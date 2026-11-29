@@ -13,6 +13,17 @@ import ../inline_site_table
 
 export linux_mapping_policy
 
+# The trap signal's virtualisation (the trap signal stays the shim's for the
+# life of the image): see linux_trap_signal.c's header. The
+# object is named after a hash of the C source, so a C-only edit always
+# rebuilds it (a plain `{.compile.}` trusts the object's newer mtime; see
+# io_mon/macos_tree_guard for the failure).
+import std/hashes as trapSignalHashes
+const TrapSignalCHash =
+  $cast[uint](trapSignalHashes.hash(staticRead("linux_trap_signal.c")))
+{.compile: ("linux_trap_signal.c",
+            "linux_trap_signal_" & TrapSignalCHash & ".o").}
+
 const linuxPreloadBackend* = "stackable_hooks/platform/linux_preload"
 const
   linuxProtWrite = 0x2
@@ -1218,6 +1229,28 @@ extern int stackable_linux_write_syscall_result_to_ucontext(
 extern int stackable_linux_chain_sigtrap(int signum, void *siginfo_ptr,
                                          void *ucontext_ptr);
 #endif /* __x86_64__ || __arm__ */
+
+/* linux_trap_signal.c: the program's virtual view of the trap signal (see
+ * that file's header: the trap signal stays the shim's for the life of the
+ * image). */
+#define CT_TRAPSIG_HANDLED 0
+#define CT_TRAPSIG_DIE 1
+#define CT_TRAPSIG_INACTIVE 2
+struct ct_trapsig_exec_state { int blocked; int ignored; };
+extern void ct_trapsig_prime(void) __attribute__((visibility("hidden")));
+extern int ct_trapsig_deliver(int signum, siginfo_t *info, void *ucontext)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_die(int signum) __attribute__((visibility("hidden")));
+extern int ct_trapsig_filter_syscall(long nr, const long *args, long *result,
+                                     void *ucontext)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_prepare(struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
+extern const posix_spawnattr_t *ct_trapsig_spawn_attr(
+    const posix_spawnattr_t *attr, posix_spawnattr_t *storage)
+    __attribute__((visibility("hidden")));
 
 /* Provided by shim/linux_preload.nim. Async-signal-safe: writes the
  * batched read frames + the pre-encoded committed marker via raw
@@ -3310,7 +3343,15 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   }
 #endif
   if (rc != 0 || ct_inline_syscall_site_index(regs.syscall_address) < 0) {
-    rc = stackable_linux_chain_sigtrap(signum, info, ucontext);
+    /* Not one of our sites: it goes to the program's virtual disposition,
+     * as the kernel would have delivered it without the shim. Before the
+     * virtualisation is active (the handler is being installed), the
+     * disposition saved at installation is chained to as before. */
+    int delivery = ct_trapsig_deliver(signum, info, ucontext);
+    if (delivery == CT_TRAPSIG_HANDLED) return;
+    rc = delivery == CT_TRAPSIG_DIE
+             ? 1
+             : stackable_linux_chain_sigtrap(signum, info, ucontext);
     if (rc != 0) {
       /* A genuine trap-signal crash (not one of our sites) with no previous
        * handler to chain to: the process is about to die by this signal, so
@@ -3329,8 +3370,9 @@ static void ct_linux_inline_syscall_sigtrap_handler(
         (void)ct_linux_report_inline_events_at_signal_death();
         repro_linux_sig_safe_flush();
       }
-      signal(signum, SIG_DFL);
-      raise(signum);
+      /* The real default and a re-raise, never through the interposed
+       * signal(3), which would only change the virtual disposition. */
+      ct_trapsig_die(signum);
     }
     return;
   }
@@ -3447,7 +3489,17 @@ static void ct_linux_inline_syscall_sigtrap_handler(
 #endif
   if (read_only)
     __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
-  long result = stackable_linux_replay_syscall_regs(&regs);
+  /* A disposition or mask call is rewritten as its libc and syscall(2)
+   * forms are (the program's view is virtual), and an exec carries the
+   * program's view of the trap signal across. The interrupted context goes
+   * with it: a mask change made here would be undone by this handler's
+   * rt_sigreturn, so it is made to the context's uc_sigmask instead. */
+  long result;
+  struct ct_trapsig_exec_state trap_exec;
+  if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
+    result = stackable_linux_replay_syscall_regs(&regs);
+  if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
     __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
   ct_raw_owner_after_raw_fork(regs.nr, regs.args[0], result);
@@ -4353,7 +4405,18 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   int forks = ct_raw_call_forks_process(nr, a1) && !CT_BYPASS() &&
               ct_raw_fork_sample != NULL && ct_raw_fork_child != NULL;
   int parent_single = forks ? CT_CALL_HOOK(ct_raw_fork_sample()) : 1;
-  long result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+  int execs = nr == SYS_execve
+#ifdef SYS_execveat
+              || nr == SYS_execveat
+#endif
+      ;
+  long trap_args[6] = {a1, a2, a3, a4, a5, a6};
+  struct ct_trapsig_exec_state trap_exec;
+  long result;
+  if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
+    result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+  if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_raw_owner_after_raw_fork(nr, a1, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
@@ -5499,6 +5562,20 @@ int ct_linux_preload_real_fexecve(int fd, char **argv, char **envp);
 int ct_linux_preload_real_execveat(int dirfd, const char *path, char **argv,
                                    char **envp, int flags);
 
+/* Every real exec: the program's view of the trap signal (a virtual mask
+ * that blocks it, a virtual SIG_IGN) is applied to the real state just
+ * before it, so the kernel carries it into the new image, and undone when
+ * the exec returns (it failed). */
+#define CT_TRAPSIG_EXEC(call) do { \
+    struct ct_trapsig_exec_state _ct_trap_exec; \
+    ct_trapsig_exec_prepare(&_ct_trap_exec); \
+    int _ct_exec_rc = (call); \
+    int _ct_exec_errno = errno; \
+    ct_trapsig_exec_failed(&_ct_trap_exec); \
+    errno = _ct_exec_errno; \
+    return _ct_exec_rc; \
+  } while (0)
+
 int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
   if (ct_exec_announce_only) {
     errno = ENOENT;
@@ -5514,22 +5591,22 @@ int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
                                           envp, redirect.flags);
   }
   CT_REAL("execve", real_execve_ptr, ct_execve_real_fn);
-  return real_execve_ptr(path, argv, envp);
+  CT_TRAPSIG_EXEC(real_execve_ptr(path, argv, envp));
 }
 
 int ct_linux_preload_real_execvp(char *file, char **argv) {
   CT_REAL("execvp", real_execvp_ptr, ct_execvp_real_fn);
-  return real_execvp_ptr(file, argv);
+  CT_TRAPSIG_EXEC(real_execvp_ptr(file, argv));
 }
 
 int ct_linux_preload_real_execvpe(char *file, char **argv, char **envp) {
   CT_REAL("execvpe", real_execvpe_ptr, ct_execvpe_real_fn);
-  return real_execvpe_ptr(file, argv, envp);
+  CT_TRAPSIG_EXEC(real_execvpe_ptr(file, argv, envp));
 }
 
 int ct_linux_preload_real_fexecve(int fd, char **argv, char **envp) {
   CT_REAL("fexecve", real_fexecve_ptr, ct_fexecve_real_fn);
-  return real_fexecve_ptr(fd, argv, envp);
+  CT_TRAPSIG_EXEC(real_fexecve_ptr(fd, argv, envp));
 }
 
 /* glibc has an execveat wrapper only since 2.34; before that, and in a libc
@@ -5539,10 +5616,13 @@ int ct_linux_preload_real_execveat(int dirfd, const char *path, char **argv,
   if (real_execveat_ptr == NULL)
     real_execveat_ptr = (ct_execveat_real_fn)ct_resolve("execveat");
   if (real_execveat_ptr != NULL)
-    return real_execveat_ptr(dirfd, path, argv, envp, flags);
+    CT_TRAPSIG_EXEC(real_execveat_ptr(dirfd, path, argv, envp, flags));
 #ifdef SYS_execveat
+  struct ct_trapsig_exec_state trap_exec;
+  ct_trapsig_exec_prepare(&trap_exec);
   long rc = ct_raw_syscall6(SYS_execveat, dirfd, (long)path, (long)argv,
                             (long)envp, flags, 0);
+  ct_trapsig_exec_failed(&trap_exec);
   if (rc < 0 && rc > -4096) {
     errno = (int)-rc;
     return -1;
@@ -5756,14 +5836,18 @@ int ct_linux_preload_real_posix_spawn(pid_t *pid, char *path,
                                       void *file_actions, void *attrp,
                                       char **argv, char **envp) {
   CT_REAL("posix_spawn", real_posix_spawn_ptr, ct_posix_spawn_real_fn);
-  return real_posix_spawn_ptr(pid, path, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_posix_spawn_ptr(pid, path, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 int ct_linux_preload_real_posix_spawnp(pid_t *pid, char *file,
                                        void *file_actions, void *attrp,
                                        char **argv, char **envp) {
   CT_REAL("posix_spawnp", real_posix_spawnp_ptr, ct_posix_spawn_real_fn);
-  return real_posix_spawnp_ptr(pid, file, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_posix_spawnp_ptr(pid, file, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 /* The pid a pidfd names, read from the "Pid:" line of /proc/self/fdinfo/<fd>
@@ -5820,14 +5904,18 @@ int ct_linux_preload_real_pidfd_spawn(int *pidfd, char *path,
                                       void *file_actions, void *attrp,
                                       char **argv, char **envp) {
   CT_REAL("pidfd_spawn", real_pidfd_spawn_ptr, ct_posix_spawn_real_fn);
-  return real_pidfd_spawn_ptr(pidfd, path, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_pidfd_spawn_ptr(pidfd, path, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 int ct_linux_preload_real_pidfd_spawnp(int *pidfd, char *file,
                                        void *file_actions, void *attrp,
                                        char **argv, char **envp) {
   CT_REAL("pidfd_spawnp", real_pidfd_spawnp_ptr, ct_posix_spawn_real_fn);
-  return real_pidfd_spawnp_ptr(pidfd, file, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_pidfd_spawnp_ptr(pidfd, file, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
@@ -5855,6 +5943,7 @@ int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
 #define CT_PRIME(slot, type, name) \
   do { if ((slot) == NULL) (slot) = (type)ct_resolve(name); } while (0)
 void ct_linux_preload_prime_real_functions(void) {
+  ct_trapsig_prime();
   CT_PRIME(real_open_ptr, ct_open_real_fn, "open");
   CT_PRIME(real_open64_ptr, ct_open_real_fn, "open64");
   CT_PRIME(real_open64_ptr, ct_open_real_fn, "open");
@@ -8561,6 +8650,12 @@ proc cInlineSyscallRecordSite(address, limit: culong): cint
   {.importc: "ct_linux_inline_syscall_record_site", raises: [].}
 proc cInlineSyscallHandlerAddress(): pointer
   {.importc: "ct_linux_inline_syscall_handler_address", raises: [].}
+proc cTrapSignalActivate(handler: pointer)
+  {.importc: "ct_trapsig_activate", raises: [].}
+proc cTrapSignalInstalled()
+  {.importc: "ct_trapsig_installed", raises: [].}
+proc cTrapSignalHandlerFlags(): cint
+  {.importc: "ct_trapsig_handler_flags", raises: [].}
 proc cInlineSyscallSiteCount(): clong
   {.importc: "ct_linux_inline_syscall_site_count", raises: [].}
 proc cInlineSyscallSiteTailMatches(index: clong; limit: culong): cint
@@ -10210,8 +10305,18 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     status.installDiagnostic = lrsInvalidArgument
     inlineSyscallPatchStatus = status
     return status
-  status.installDiagnostic = installLinuxSigtrapHandler(handler)
+  # The trap signal stays the shim's for the life of the image: the
+  # disposition and mask in place now become the program's virtual ones, the
+  # handler is installed SA_ONSTACK | SA_NODEFER (Go runs foreign handlers on
+  # its 32 KiB signal stack; a site reached from a program handler the shim
+  # calls must not find the signal blocked), and from then on every change
+  # the program makes to either is kept virtual (linux_trap_signal.c).
+  cTrapSignalActivate(handler)
+  status.installDiagnostic = installLinuxSigtrapHandler(handler,
+    cTrapSignalHandlerFlags())
   status.handlerInstalled = status.installDiagnostic == lrsOk
+  if status.handlerInstalled:
+    cTrapSignalInstalled()
   if not status.handlerInstalled:
     inlineSyscallPatchStatus = status
     return status

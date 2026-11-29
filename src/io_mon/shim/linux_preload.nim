@@ -1414,6 +1414,24 @@ extern int ct_linux_drain_inline_events_before_image_end(void);
 extern void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5)
     __attribute__((visibility("hidden")));
 extern void ct_linux_preload_after_raw_fork_syscall(long, long, long);
+/* linux_trap_signal.c (through linux_preload_runtime.nim): the program's
+ * virtual view of the trap signal. rt_sigaction, rt_sigprocmask and the
+ * mask-taking waits are rewritten here as their libc forms are; an exec
+ * carries the virtual mask and a virtual SIG_IGN into the new image. */
+struct ct_trapsig_exec_state { int blocked; int ignored; };
+/* `ucontext` is NULL here: this is the syscall(2) route, which runs in the
+ * program's own context, so a mask change is made to the real mask. Only a
+ * trapped inline site passes its interrupted context. The prototype must
+ * match the definition's four parameters: with three, the fourth argument
+ * register is whatever the caller left there, and a non-NULL value sends
+ * rt_sigprocmask to the in-context path with a garbage context. */
+extern int ct_trapsig_filter_syscall(long nr, const long *args, long *result,
+                                     void *ucontext)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_prepare(struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
 
 typedef long (*repro_libc_syscall_fn)(long, ...);
 static repro_libc_syscall_fn repro_real_libc_syscall = NULL;
@@ -1467,8 +1485,30 @@ long syscall(long number, ...) {
      * harmless. */
     ct_linux_check_raw_exec_entry(number, a0, a1, a4);
   }
+  {
+    /* Handled in full here (the raw call included), so libc's syscall(2),
+     * or the runtime's replacement it is redirected to, never sees it. */
+    long trap_args[6] = {a0, a1, a2, a3, a4, a5};
+    long trap_result;
+    if (active && ct_trapsig_filter_syscall(number, trap_args, &trap_result,
+                                            NULL)) {
+      if (trap_result < 0 && trap_result >= -4095) {
+        errno = (int)-trap_result;
+        return -1;
+      }
+      return trap_result;
+    }
+  }
+  int execs = active && (number == SYS_execve
+#ifdef SYS_execveat
+      || number == SYS_execveat
+#endif
+      );
+  struct ct_trapsig_exec_state trap_exec;
+  if (execs) ct_trapsig_exec_prepare(&trap_exec);
   if (repro_real_libc_syscall != NULL) {
     long result = repro_real_libc_syscall(number, a0, a1, a2, a3, a4, a5);
+    if (execs) ct_trapsig_exec_failed(&trap_exec);
     /* An earlier image can own the libc patch while this entry point merely
      * forwards. It still must recognize its own raw-fork child before the
      * application resumes and reaches this image's other interposers. */
@@ -1479,6 +1519,7 @@ long syscall(long number, ...) {
    * (extremely unusual — implies a statically-linked host or a stripped
    * libc). */
   long result = repro_raw_syscall6(number, a0, a1, a2, a3, a4, a5);
+  if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_linux_preload_after_raw_fork_syscall(number, a0, result);
   return result;
 }

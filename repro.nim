@@ -142,6 +142,10 @@ package io_mon:
       "nm"
       "strace"
       "patchelf"
+      # tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim builds
+      # a cgo Go program, the host whose SIGTRAP handler the trap-signal
+      # rules were written for.
+      "go"
       when defined(amd64):
         "io-mon-test-i686-sh"
       when defined(amd64) or defined(arm64):
@@ -426,7 +430,12 @@ package io_mon:
           # Compares the alternate-stack depth of an unmonitored control with
           # a monitored run; the outer monitor re-injects itself into the
           # control, so both measured 8104 bytes at 7a9b2f3.
-          "test_io_mon_shim_inline_trap_small_sigaltstack.nim"]) or
+          "test_io_mon_shim_inline_trap_small_sigaltstack.nim",
+          # Compares each trap-signal host (and a cgo Go program) unmonitored
+          # with a run under its private shim, and measures the alternate
+          # stack the shim's trap paths add; an outer shim would be loaded
+          # into the unmonitored controls too.
+          "test_io_mon_linux_trap_signal_stays_the_shims.nim"]) or
         (defined(windows) and source.extractFilename in [
         "test_io_mon_cli_exit_status.nim",
         "test_io_mon_windows_exit_status.nim",
@@ -508,6 +517,8 @@ package io_mon:
               ["io-mon-test-i686-sh"])
         if stem == "test_io_mon_shim_static_tls_small_stack_threads":
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["node"])
+        if stem == "test_io_mon_linux_trap_signal_stays_the_shims":
+          appendRegisteredActionToolIdentityRefs(executeEdge.id, ["go"])
         when defined(amd64) or defined(arm64):
           if stem == "test_io_mon_linux_shim_refuses_non_glibc":
             appendRegisteredActionToolIdentityRefs(executeEdge.id,

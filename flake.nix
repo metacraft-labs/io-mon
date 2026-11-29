@@ -8,6 +8,13 @@
     };
     nixos-modules.url = "github:metacraft-labs/devops-modules";
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
+    # The nixpkgs revision whose `go` Reprobuild's stdlib `go` package
+    # realizes (`CanonicalNixpkgsRev` in repro_dsl_stdlib/nixpkgs_pin.nim of
+    # the Reprobuild that evaluates repro.nim, addf7cf5 since reprobuild
+    # bc474ec2). The dev shell takes `go` from it, so `just test` in this
+    # shell and `repro test` build the trap-signal gate's cgo host with the
+    # same Go derivation. Move it whenever that package changes.
+    nixpkgs-repro-go.url = "github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8";
     flake-parts.follows = "nixos-modules/flake-parts";
     git-hooks.follows = "nixos-modules/git-hooks-nix";
     stackable-hooks-src = {
@@ -413,6 +420,11 @@
               pkgs.stdenv.cc
               pkgs.clang
               pkgs.strace
+              # The cgo host of the trap-signal gate
+              # (tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim):
+              # the Go repro.nim's `uses: "go"` realizes (see the
+              # nixpkgs-repro-go input).
+              inputs.nixpkgs-repro-go.legacyPackages.${system}.go
               pkgs.zig
               pkgs.patchelf
               pkgs.binutils

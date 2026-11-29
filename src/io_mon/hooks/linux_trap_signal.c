@@ -1,0 +1,1673 @@
+/* THE TRAP SIGNAL STAYS THE SHIM'S FOR THE LIFE OF THE IMAGE (Linux).
+ *
+ * The inline raw-syscall scan (linux_preload_runtime.nim) replaces each raw
+ * `syscall` of a monitored program with a trap instruction: `int3`, which
+ * raises SIGTRAP, on x86-64, and a `udf`, which raises SIGILL, on 32-bit
+ * ARM. A patched site is only as safe as the disposition and the mask of
+ * that signal. A program can take the signal away after the shim's
+ * constructor has run: Go's runtime installs its own handler in `initsig`,
+ * crash reporters and OpenSSL's ARM capability probe do the same, and any
+ * program can block the signal in a thread mask or in the `sa_mask` of
+ * another handler. The kernel forces the default action of a blocked or
+ * ignored synchronous trap, so the next patched site then kills the process
+ * (a cgo Go program outside the store exited 133 under the shim and 0
+ * without it).
+ *
+ * This file keeps the signal the shim's for the life of the image and
+ * gives the program a VIRTUAL view of it:
+ *
+ *   - The real disposition is the shim's handler, installed with
+ *     SA_SIGINFO | SA_ONSTACK | SA_NODEFER, and SA_RESTART following the
+ *     virtual disposition (set while that is SIG_DFL or SIG_IGN).
+ *   - Every call that sets or reads the trap signal's disposition or a
+ *     signal mask is interposed (the libc entry points below, rt_sigaction
+ *     and rt_sigprocmask and the mask-taking waits through syscall(2) and
+ *     through a trapped inline site: ct_trapsig_filter_syscall). A request
+ *     for the trap signal's disposition is recorded as the program's virtual
+ *     disposition and the old action returned is the previous virtual one.
+ *     A trapped call runs inside the shim's handler, whose rt_sigreturn
+ *     restores the interrupted mask, so a trapped rt_sigprocmask is applied
+ *     to the interrupted context's uc_sigmask; a bad pointer given to any of
+ *     these raw forms fails it with EFAULT, as the kernel would.
+ *   - The trap signal is stripped from every mask before it reaches the
+ *     kernel: the thread mask, the temporary mask of sigsuspend / ppoll /
+ *     pselect / epoll_pwait, a context's uc_sigmask, and the sa_mask of
+ *     every handler of every signal. What the program asked for is its
+ *     virtual mask. Only the trap bit of a virtual mask ever differs from
+ *     the real one, so the per-thread virtual state is that one bit.
+ *   - A trap that is not at a patched site goes to the virtual disposition
+ *     (ct_trapsig_deliver): a handler is called as the kernel would call it,
+ *     SIG_DFL ends the process with the signal, SIG_IGN discards an
+ *     asynchronous delivery, a synchronous trap that is ignored or blocked is
+ *     treated as SIG_DFL, and an asynchronous delivery that the virtual mask
+ *     blocks is held and runs when the program unblocks it.
+ *   - A child that shares the parent's memory (vfork, CLONE_VM without
+ *     CLONE_SIGHAND) keeps its own dispositions and masks: they live in a
+ *     side table keyed by the child's pid / tid, never in the parent's.
+ *   - An exec hands over the program's view: the virtual mask and a virtual
+ *     SIG_IGN are applied to the real state just before it (undone if it
+ *     fails); posix_spawn gets POSIX_SPAWN_SETSIGMASK with the virtual mask;
+ *     the new image adopts both as its initial virtual state
+ *     (ct_trapsig_activate).
+ *
+ * What the shim cannot see stays a residual:
+ *   - a disposition or mask change by a raw syscall in an image the scan
+ *     excludes (another runtime's own rt_sigaction under /nix/store);
+ *   - a mask changed by libc's internal calls (glibc's system and popen call
+ *     posix_spawn without the PLT, so their shell does not get a virtual
+ *     block of the trap signal);
+ *   - a handler for another signal that adds the trap signal to its
+ *     uc_sigmask before it returns;
+ *   - a saved mask: sigsetjmp and getcontext record the real mask, which
+ *     never blocks the trap signal, so restoring one unblocks it virtually;
+ *   - a raw clone thread with a TLS of its own starts virtually unblocked,
+ *     and the trap paths that read the virtual mask need the thread pointer
+ *     to be glibc's;
+ *   - waiting on the trap signal (sigwait, signalfd) never sees it pending.
+ *
+ * ASYNC-SIGNAL SAFETY. Everything reachable from the trap handler
+ * (ct_trapsig_deliver, ct_trapsig_filter_syscall, ct_trapsig_exec_*) uses
+ * raw system calls only, takes no lock while it calls program code, and
+ * allocates nothing. The process-wide virtual disposition is a seqlock whose
+ * writers run with every signal blocked, so a reader in a signal handler
+ * never waits on a writer of its own thread.
+ *
+ * STACK. The handler may run on Go's 32 KiB signal stack. Nothing here puts
+ * more than a few hundred bytes on the stack on the handler's paths (the
+ * largest frame is the 512-byte directory buffer of the thread search in
+ * ct_ts_forward_process_delivery); the libc-level interposers, which never
+ * run inside the shim's handler, copy a sigset_t or a ucontext_t. The bound
+ * the gate measures is TrapPathBudget in
+ * tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim.
+ *
+ * Only x86-64 and 32-bit ARM have the inline trap backend; elsewhere this
+ * file compiles to the inert entry points the runtime links against. */
+
+#define _GNU_SOURCE
+/* This file defines libc entry points (longjmp, __longjmp_chk, ppoll,
+ * __ppoll_chk, ...). Under _FORTIFY_SOURCE the headers rename some of them
+ * to their checking forms, which then collide with the definitions here
+ * (gcc: "symbol `__longjmp_chk' is already defined"); nixpkgs' cc-wrapper
+ * enables it by default. */
+#undef _FORTIFY_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/epoll.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <poll.h>
+#include <ucontext.h>
+#include <unistd.h>
+#include <dlfcn.h>
+
+#define CT_TS_HIDDEN __attribute__((visibility("hidden")))
+#define CT_TS_EXPORT __attribute__((visibility("default")))
+
+/* What ct_trapsig_deliver tells the trap handler to do. */
+#define CT_TRAPSIG_HANDLED 0
+#define CT_TRAPSIG_DIE 1
+#define CT_TRAPSIG_INACTIVE 2
+
+#if (defined(__x86_64__) || (defined(__arm__) && defined(__ARM_EABI__))) && \
+    defined(__GLIBC__)
+
+#if defined(__x86_64__)
+#define CT_TRAP_SIGNAL SIGTRAP
+#else
+#define CT_TRAP_SIGNAL SIGILL
+#endif
+
+/* The kernel's sigset is 64 bits on both architectures (the size every
+ * rt_* call below must be given). */
+#define CT_KSIGSET_SIZE 8
+
+extern long stackable_linux_raw_syscall6(long nr, long a1, long a2, long a3,
+                                         long a4, long a5, long a6);
+
+static long ct_ts_raw(long nr, long a1, long a2, long a3, long a4, long a5,
+                      long a6) {
+  return stackable_linux_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+}
+
+static int ct_ts_failed(long r) { return r < 0 && r >= -4095; }
+
+/* The kernel's `struct sigaction` for rt_sigaction (x86-64 and ARM EABI:
+ * handler, flags, restorer, then the 64-bit mask). */
+struct ct_ksigaction {
+  void *handler;
+  unsigned long flags;
+  void *restorer;
+  unsigned char mask[CT_KSIGSET_SIZE];
+};
+
+#define CT_TRAP_BIT_INDEX (CT_TRAP_SIGNAL - 1)
+
+static int ct_kmask_has_trap(const unsigned char *mask) {
+  return (mask[CT_TRAP_BIT_INDEX / 8] >> (CT_TRAP_BIT_INDEX % 8)) & 1;
+}
+static void ct_kmask_set_trap(unsigned char *mask, int on) {
+  unsigned char bit = (unsigned char)(1u << (CT_TRAP_BIT_INDEX % 8));
+  if (on) mask[CT_TRAP_BIT_INDEX / 8] |= bit;
+  else mask[CT_TRAP_BIT_INDEX / 8] &= (unsigned char)~bit;
+}
+
+/* A virtual disposition, in libc's terms. */
+struct ct_ts_action {
+  void *handler;         /* sa_handler / sa_sigaction */
+  int flags;             /* sa_flags as the program gave them */
+  void *restorer;        /* as given to rt_sigaction (reported back only) */
+  unsigned char mask[CT_KSIGSET_SIZE]; /* the program's sa_mask, trap kept */
+};
+
+static void ct_ts_action_from_libc(struct ct_ts_action *out,
+                                   const struct sigaction *in) {
+  memset(out, 0, sizeof(*out));
+  out->handler = (void *)in->sa_handler;
+  out->flags = in->sa_flags;
+#if defined(__GLIBC__)
+  out->restorer = (void *)in->sa_restorer;
+#endif
+  memcpy(out->mask, &in->sa_mask, CT_KSIGSET_SIZE);
+}
+
+static void ct_ts_action_to_libc(struct sigaction *out,
+                                 const struct ct_ts_action *in) {
+  memset(out, 0, sizeof(*out));
+  out->sa_handler = (void (*)(int))in->handler;
+  out->sa_flags = in->flags;
+  sigemptyset(&out->sa_mask);
+  memcpy(&out->sa_mask, in->mask, CT_KSIGSET_SIZE);
+#if defined(__GLIBC__)
+  out->sa_restorer = (void (*)(void))in->restorer;
+#endif
+}
+
+/* ------------------------------------------------------------------ */
+/* Real libc entry points, resolved with RTLD_NEXT at start-up (the     */
+/* constructor primes them before host code runs, as the runtime does   */
+/* for its own forwarders: a lazy dlsym inside a hook can take the      */
+/* host allocator's lock).                                               */
+
+typedef int (*ct_sigaction_fn)(int, const struct sigaction *,
+                               struct sigaction *);
+typedef int (*ct_sigprocmask_fn)(int, const sigset_t *, sigset_t *);
+typedef int (*ct_sigsuspend_fn)(const sigset_t *);
+typedef int (*ct_ppoll_fn)(struct pollfd *, nfds_t, const struct timespec *,
+                           const sigset_t *);
+typedef int (*ct_ppoll_chk_fn)(struct pollfd *, nfds_t,
+                               const struct timespec *, const sigset_t *,
+                               size_t);
+typedef int (*ct_pselect_fn)(int, fd_set *, fd_set *, fd_set *,
+                             const struct timespec *, const sigset_t *);
+typedef int (*ct_epoll_pwait_fn)(int, struct epoll_event *, int, int,
+                                 const sigset_t *);
+typedef int (*ct_epoll_pwait2_fn)(int, struct epoll_event *, int,
+                                  const struct timespec *, const sigset_t *);
+typedef int (*ct_setcontext_fn)(const ucontext_t *);
+typedef int (*ct_swapcontext_fn)(ucontext_t *, const ucontext_t *);
+typedef int (*ct_attr_setsigmask_fn)(pthread_attr_t *, const sigset_t *);
+typedef int (*ct_attr_getsigmask_fn)(const pthread_attr_t *, sigset_t *);
+typedef int (*ct_attr_fn)(pthread_attr_t *);
+typedef int (*ct_pthread_create_fn)(pthread_t *, const pthread_attr_t *,
+                                    void *(*)(void *), void *);
+typedef void (*ct_siglongjmp_fn)(sigjmp_buf, int);
+
+static ct_sigaction_fn real_sigaction;
+static ct_sigprocmask_fn real_sigprocmask;
+static ct_sigprocmask_fn real_pthread_sigmask;
+static ct_sigsuspend_fn real_sigsuspend;
+static ct_ppoll_fn real_ppoll;
+static ct_ppoll_chk_fn real_ppoll_chk;
+static ct_pselect_fn real_pselect;
+static ct_epoll_pwait_fn real_epoll_pwait;
+static ct_epoll_pwait2_fn real_epoll_pwait2;
+static ct_setcontext_fn real_setcontext;
+static ct_swapcontext_fn real_swapcontext;
+static ct_attr_setsigmask_fn real_attr_setsigmask;
+static ct_attr_getsigmask_fn real_attr_getsigmask;
+static ct_attr_fn real_attr_init;
+static ct_attr_fn real_attr_destroy;
+static ct_pthread_create_fn real_pthread_create;
+static ct_siglongjmp_fn real_siglongjmp;
+static ct_siglongjmp_fn real_longjmp;
+static ct_siglongjmp_fn real_longjmp_chk;
+
+/* The runtime's RTLD_NEXT resolver (nim-stackable-hooks). */
+extern void *stackable_linux_preload_resolve_next(const char *name);
+
+#define CT_TS_RESOLVE(slot, type, name) \
+  do { \
+    if ((slot) == NULL) (slot) = (type)stackable_linux_preload_resolve_next(name); \
+  } while (0)
+
+CT_TS_HIDDEN void ct_trapsig_prime(void) {
+  CT_TS_RESOLVE(real_sigaction, ct_sigaction_fn, "sigaction");
+  CT_TS_RESOLVE(real_sigprocmask, ct_sigprocmask_fn, "sigprocmask");
+  CT_TS_RESOLVE(real_pthread_sigmask, ct_sigprocmask_fn, "pthread_sigmask");
+  CT_TS_RESOLVE(real_sigsuspend, ct_sigsuspend_fn, "sigsuspend");
+  CT_TS_RESOLVE(real_ppoll, ct_ppoll_fn, "ppoll");
+  CT_TS_RESOLVE(real_ppoll_chk, ct_ppoll_chk_fn, "__ppoll_chk");
+  CT_TS_RESOLVE(real_pselect, ct_pselect_fn, "pselect");
+  CT_TS_RESOLVE(real_epoll_pwait, ct_epoll_pwait_fn, "epoll_pwait");
+  CT_TS_RESOLVE(real_epoll_pwait2, ct_epoll_pwait2_fn, "epoll_pwait2");
+  CT_TS_RESOLVE(real_setcontext, ct_setcontext_fn, "setcontext");
+  CT_TS_RESOLVE(real_swapcontext, ct_swapcontext_fn, "swapcontext");
+  CT_TS_RESOLVE(real_attr_setsigmask, ct_attr_setsigmask_fn,
+                "pthread_attr_setsigmask_np");
+  CT_TS_RESOLVE(real_attr_getsigmask, ct_attr_getsigmask_fn,
+                "pthread_attr_getsigmask_np");
+  CT_TS_RESOLVE(real_attr_init, ct_attr_fn, "pthread_attr_init");
+  CT_TS_RESOLVE(real_attr_destroy, ct_attr_fn, "pthread_attr_destroy");
+  CT_TS_RESOLVE(real_pthread_create, ct_pthread_create_fn, "pthread_create");
+  CT_TS_RESOLVE(real_siglongjmp, ct_siglongjmp_fn, "siglongjmp");
+  CT_TS_RESOLVE(real_longjmp, ct_siglongjmp_fn, "longjmp");
+  CT_TS_RESOLVE(real_longjmp_chk, ct_siglongjmp_fn, "__longjmp_chk");
+}
+
+/* ------------------------------------------------------------------ */
+/* Process-wide state.                                                  */
+
+/* Set once the shim's handler is the real disposition. Until then every
+ * interposer forwards unchanged. */
+static volatile int ct_ts_active = 0;
+static void *ct_ts_handler = NULL;
+
+/* The pid whose virtual disposition `ct_ts_primary` is. A task of another
+ * pid that runs this image's code shares the parent's memory (a vfork child,
+ * a CLONE_VM process) or has a private copy the shim did not see being made
+ * (a raw fork in an excluded image); either way it uses a side slot. */
+static volatile int ct_ts_owner_pid = 0;
+
+struct ct_ts_disposition {
+  volatile unsigned seq;   /* odd while a writer is in the middle */
+  struct ct_ts_action action;
+};
+static struct ct_ts_disposition ct_ts_primary;
+
+/* Writers of any disposition serialise on this word, with every signal
+ * blocked so no handler of their own thread can wait for them. */
+static volatile int ct_ts_writer_lock = 0;
+
+/* Side slots for tasks that share this memory but are not its owner. */
+#define CT_TS_CHILD_SLOTS 32
+struct ct_ts_child_disposition {
+  volatile int pid;
+  struct ct_ts_disposition disposition;
+};
+static struct ct_ts_child_disposition ct_ts_child_dispositions[CT_TS_CHILD_SLOTS];
+static volatile unsigned ct_ts_child_disposition_next = 0;
+
+/* Per-thread virtual state. `tid` names the task the TLS belongs to: a task
+ * whose tid differs uses this thread's TLS without owning it (a vfork child,
+ * or a CLONE_VM task without CLONE_SETTLS), so it gets a side slot. */
+struct ct_ts_thread {
+  int tid;
+  volatile int vblocked;  /* the trap signal is in the virtual mask */
+  volatile int held;      /* an asynchronous delivery waits for unblock */
+  siginfo_t held_info;
+};
+static __thread struct ct_ts_thread ct_ts_tls
+    __attribute__((tls_model("initial-exec")));
+
+struct ct_ts_child_thread {
+  volatile int tid;
+  struct ct_ts_thread thread;
+};
+static struct ct_ts_child_thread ct_ts_child_threads[CT_TS_CHILD_SLOTS];
+static volatile unsigned ct_ts_child_thread_next = 0;
+
+/* A process-directed delivery held until some thread unblocks. */
+static volatile int ct_ts_process_held = 0;
+static siginfo_t ct_ts_process_held_info;
+
+/* Threads whose virtual mask blocks the trap signal, for forwarding a
+ * process-directed delivery to one that does not. A thread missing from a
+ * full table is taken as unblocked; the delivery then reaches it, it finds
+ * itself blocked, and holds it for itself, which is still the kernel's
+ * behaviour for a thread-directed signal. */
+#define CT_TS_BLOCKED_THREADS 128
+static volatile int ct_ts_blocked_tids[CT_TS_BLOCKED_THREADS];
+
+/* Per signal: the program's sa_mask for it held the trap signal (stripped
+ * before it reached the kernel; restored in what a query returns). */
+static volatile unsigned char ct_ts_samask_trap[65];
+
+/* ------------------------------------------------------------------ */
+
+static int ct_ts_gettid(void) { return (int)ct_ts_raw(SYS_gettid, 0, 0, 0, 0, 0, 0); }
+static int ct_ts_getpid(void) { return (int)ct_ts_raw(SYS_getpid, 0, 0, 0, 0, 0, 0); }
+
+static void ct_ts_cpu_relax(void) {
+#if defined(__x86_64__)
+  __asm__ __volatile__("pause");
+#else
+  __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+/* Block every signal (raw), returning the previous mask in `old`. */
+static void ct_ts_block_all(unsigned char *old) {
+  unsigned char all[CT_KSIGSET_SIZE];
+  memset(all, 0xff, sizeof(all));
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_SETMASK, (long)all, (long)old,
+            CT_KSIGSET_SIZE, 0, 0);
+}
+static void ct_ts_restore_mask(const unsigned char *old) {
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_SETMASK, (long)old, 0, CT_KSIGSET_SIZE,
+            0, 0);
+}
+
+/* Bounded: a lock word inherited mid-write by a raw fork child is broken
+ * rather than waited on forever. */
+static void ct_ts_lock(void) {
+  for (unsigned long spins = 0;; ++spins) {
+    if (__atomic_exchange_n(&ct_ts_writer_lock, 1, __ATOMIC_ACQUIRE) == 0)
+      return;
+    if (spins > (1ul << 22)) return;
+    ct_ts_cpu_relax();
+  }
+}
+static void ct_ts_unlock(void) {
+  __atomic_store_n(&ct_ts_writer_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* A writer can be preempted in the middle (it blocks signals, not the
+ * scheduler), so a reader that keeps finding it there yields rather than
+ * spinning, and only takes the action as it stands after the bound: a
+ * writer that never finishes is one a raw fork child inherited mid-write. */
+#define CT_TS_READ_SPINS 1000
+#define CT_TS_READ_TRIES (1 << 16)
+static void ct_ts_read_disposition(const struct ct_ts_disposition *d,
+                                   struct ct_ts_action *out) {
+  for (int tries = 0;; ++tries) {
+    unsigned before = __atomic_load_n(&d->seq, __ATOMIC_ACQUIRE);
+    if ((before & 1) == 0 || tries > CT_TS_READ_TRIES) {
+      memcpy(out, (const void *)&d->action, sizeof(*out));
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&d->seq, __ATOMIC_RELAXED) == before ||
+          tries > CT_TS_READ_TRIES)
+        return;
+    }
+    if (tries < CT_TS_READ_SPINS) ct_ts_cpu_relax();
+    else ct_ts_raw(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+  }
+}
+
+/* The disposition this task reads and writes. */
+static struct ct_ts_disposition *ct_ts_disposition_for_task(int create) {
+  int pid = ct_ts_getpid();
+  if (pid == ct_ts_owner_pid) return &ct_ts_primary;
+  for (int i = 0; i < CT_TS_CHILD_SLOTS; ++i)
+    if (ct_ts_child_dispositions[i].pid == pid)
+      return &ct_ts_child_dispositions[i].disposition;
+  if (!create) return &ct_ts_primary; /* reads see the inherited copy */
+  /* A new side slot, initialised from the disposition it shares memory
+   * with, which is what the kernel copied into the child's handler table. */
+  unsigned i = __atomic_fetch_add(&ct_ts_child_disposition_next, 1,
+                                  __ATOMIC_RELAXED) % CT_TS_CHILD_SLOTS;
+  struct ct_ts_child_disposition *slot = &ct_ts_child_dispositions[i];
+  struct ct_ts_action inherited;
+  ct_ts_read_disposition(&ct_ts_primary, &inherited);
+  slot->pid = 0;
+  __atomic_add_fetch(&slot->disposition.seq, 1, __ATOMIC_ACQ_REL);
+  memcpy((void *)&slot->disposition.action, &inherited, sizeof(inherited));
+  __atomic_add_fetch(&slot->disposition.seq, 1, __ATOMIC_ACQ_REL);
+  __atomic_store_n(&slot->pid, pid, __ATOMIC_RELEASE);
+  return &slot->disposition;
+}
+
+/* The virtual thread state of the calling task. */
+static struct ct_ts_thread *ct_ts_thread_for_task(void) {
+  int tid = ct_ts_gettid();
+  /* Only a thread of the owning process claims an unclaimed TLS: a vfork
+   * child of a thread that has not called in yet runs on that thread's TLS,
+   * and claiming it would leave the parent on a side slot once the child
+   * has gone. */
+  if (ct_ts_tls.tid == 0 && ct_ts_getpid() == ct_ts_owner_pid)
+    ct_ts_tls.tid = tid;
+  if (ct_ts_tls.tid == tid) return &ct_ts_tls;
+  for (int i = 0; i < CT_TS_CHILD_SLOTS; ++i)
+    if (ct_ts_child_threads[i].tid == tid)
+      return &ct_ts_child_threads[i].thread;
+  unsigned i = __atomic_fetch_add(&ct_ts_child_thread_next, 1,
+                                  __ATOMIC_RELAXED) % CT_TS_CHILD_SLOTS;
+  struct ct_ts_child_thread *slot = &ct_ts_child_threads[i];
+  slot->tid = 0;
+  slot->thread.tid = tid;
+  /* The kernel gave the child a copy of its creator's mask. */
+  slot->thread.vblocked = ct_ts_tls.vblocked;
+  slot->thread.held = 0;
+  __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
+  return &slot->thread;
+}
+
+static void ct_ts_note_blocked_tid(int tid, int blocked) {
+  for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) {
+    if (ct_ts_blocked_tids[i] == tid) {
+      if (!blocked) __atomic_store_n(&ct_ts_blocked_tids[i], 0, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+  if (!blocked) return;
+  for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) {
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&ct_ts_blocked_tids[i], &expected, tid, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return;
+  }
+}
+
+static int ct_ts_tid_blocked(int tid) {
+  for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i)
+    if (__atomic_load_n(&ct_ts_blocked_tids[i], __ATOMIC_ACQUIRE) == tid)
+      return 1;
+  return 0;
+}
+
+static void ct_ts_run_held(struct ct_ts_thread *t);
+
+/* Change the calling task's virtual trap bit. Unblocking runs a held
+ * delivery, as the kernel delivers a pending signal when it is unblocked. */
+static void ct_ts_set_vblocked(struct ct_ts_thread *t, int blocked) {
+  int was = t->vblocked;
+  t->vblocked = blocked;
+  if (t == &ct_ts_tls && was != blocked) ct_ts_note_blocked_tid(t->tid, blocked);
+  if (was && !blocked) ct_ts_run_held(t);
+}
+
+/* The real flags of the shim's handler for a virtual disposition. */
+static int ct_ts_real_flags(const struct ct_ts_action *virt) {
+  int flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+  if (virt->handler == (void *)SIG_DFL || virt->handler == (void *)SIG_IGN ||
+      (virt->flags & SA_RESTART))
+    flags |= SA_RESTART;
+  return flags;
+}
+
+static void ct_ts_install_real(int flags) {
+  if (real_sigaction == NULL) return;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = (void (*)(int, siginfo_t *, void *))ct_ts_handler;
+  sa.sa_flags = flags;
+  sigemptyset(&sa.sa_mask);
+  real_sigaction(CT_TRAP_SIGNAL, &sa, NULL);
+}
+
+/* Replace the calling task's virtual disposition; returns the old one. */
+static void ct_ts_write_disposition(const struct ct_ts_action *next,
+                                    struct ct_ts_action *old) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  struct ct_ts_disposition *d = ct_ts_disposition_for_task(next != NULL);
+  ct_ts_lock();
+  if (old != NULL) memcpy(old, (const void *)&d->action, sizeof(*old));
+  if (next != NULL) {
+    int before = ct_ts_real_flags(&d->action);
+    __atomic_add_fetch(&d->seq, 1, __ATOMIC_ACQ_REL);
+    memcpy((void *)&d->action, next, sizeof(*next));
+    __atomic_add_fetch(&d->seq, 1, __ATOMIC_ACQ_REL);
+    int after = ct_ts_real_flags(&d->action);
+    /* A child sharing memory has its own handler table, so this writes the
+     * child's real disposition, not the parent's. */
+    if (before != after) ct_ts_install_real(after);
+  }
+  ct_ts_unlock();
+  ct_ts_restore_mask(saved);
+}
+
+/* ------------------------------------------------------------------ */
+/* Delivery to the virtual disposition.                                 */
+
+CT_TS_HIDDEN void ct_trapsig_die(int signum) {
+  /* Restore the real default and re-raise: the process ends with the
+   * signal, as it would have without the shim. The signal is unblocked
+   * (it is never blocked for real), so the tgkill below is delivered
+   * before it returns. */
+  if (real_sigaction != NULL) {
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    real_sigaction(signum, &dfl, NULL);
+  } else {
+    struct ct_ksigaction k;
+    memset(&k, 0, sizeof(k));
+    ct_ts_raw(SYS_rt_sigaction, signum, (long)&k, 0, CT_KSIGSET_SIZE, 0, 0);
+  }
+  unsigned char one[CT_KSIGSET_SIZE];
+  memset(one, 0, sizeof(one));
+  one[(signum - 1) / 8] = (unsigned char)(1u << ((signum - 1) % 8));
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE, 0,
+            0);
+  ct_ts_raw(SYS_tgkill, ct_ts_getpid(), ct_ts_gettid(), signum, 0, 0, 0);
+  /* A default action that does not end the process (it cannot happen for
+   * SIGTRAP or SIGILL) leaves the handler table at the default; returning
+   * is all that is left. */
+}
+
+/* Call the program's handler as the kernel would: with its own sa_mask
+ * added to the virtual mask, the trap signal itself added unless
+ * SA_NODEFER, SA_RESETHAND honoured, and the virtual mask in the context
+ * it is given. Its changes to the context take effect at rt_sigreturn. */
+static void ct_ts_call_handler(struct ct_ts_thread *t,
+                               const struct ct_ts_action *act, int signum,
+                               siginfo_t *info, void *ucontext) {
+  ucontext_t *uc = (ucontext_t *)ucontext;
+  int saved = t->vblocked;
+  if (act->flags & SA_RESETHAND) {
+    struct ct_ts_action dfl;
+    memset(&dfl, 0, sizeof(dfl));
+    dfl.handler = (void *)SIG_DFL;
+    ct_ts_write_disposition(&dfl, NULL);
+  }
+  /* The program's view of the context: the mask it will return to. */
+  if (uc != NULL)
+    ct_kmask_set_trap((unsigned char *)&uc->uc_sigmask, saved);
+  /* The other signals of its sa_mask are blocked for real (the shim's own
+   * real sa_mask is empty); rt_sigreturn restores the context's mask. */
+  unsigned char block[CT_KSIGSET_SIZE];
+  memcpy(block, act->mask, sizeof(block));
+  ct_kmask_set_trap(block, 0);
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, (long)block, 0, CT_KSIGSET_SIZE, 0,
+            0);
+  int during = saved || ct_kmask_has_trap(act->mask) ||
+               (act->flags & SA_NODEFER) == 0;
+  /* Not through ct_ts_set_vblocked: nothing held can become deliverable by
+   * blocking, and the registry is updated below. */
+  t->vblocked = during;
+  if (t == &ct_ts_tls && during != saved) ct_ts_note_blocked_tid(t->tid, during);
+  if (act->flags & SA_SIGINFO)
+    ((void (*)(int, siginfo_t *, void *))act->handler)(signum, info, ucontext);
+  else
+    ((void (*)(int))act->handler)(signum);
+  /* Back from the handler: the mask the kernel restores is the context's,
+   * which the handler may have changed. Its trap bit is the virtual one;
+   * the real mask never carries it. */
+  int after = saved;
+  if (uc != NULL) {
+    after = ct_kmask_has_trap((const unsigned char *)&uc->uc_sigmask);
+    ct_kmask_set_trap((unsigned char *)&uc->uc_sigmask, 0);
+  }
+  t->vblocked = after;
+  if (t == &ct_ts_tls && after != during) ct_ts_note_blocked_tid(t->tid, after);
+  /* A delivery held while the handler blocked the signal runs once the
+   * handler has returned, which is when the kernel would deliver it. */
+  if (!after && t->held) ct_ts_run_held(t);
+}
+
+/* Hand a process-directed delivery the calling thread blocks to a thread
+ * whose virtual mask allows it (tgkill, as the spec says), or hold it for
+ * the process until one does. */
+static void ct_ts_forward_process_delivery(const siginfo_t *info) {
+  int self = ct_ts_gettid();
+  int pid = ct_ts_getpid();
+  long fd = ct_ts_raw(SYS_openat, AT_FDCWD, (long)"/proc/self/task",
+                      O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+  if (!ct_ts_failed(fd)) {
+    char buf[512];
+    for (;;) {
+      long n = ct_ts_raw(SYS_getdents64, fd, (long)buf, sizeof(buf), 0, 0, 0);
+      if (n <= 0) break;
+      for (long off = 0; off < n;) {
+        struct {
+          unsigned long long ino;
+          long long off;
+          unsigned short reclen;
+          unsigned char type;
+          char name[];
+        } *entry = (void *)(buf + off);
+        int tid = 0;
+        for (const char *p = entry->name; *p >= '0' && *p <= '9'; ++p)
+          tid = tid * 10 + (*p - '0');
+        off += entry->reclen;
+        if (tid <= 0 || tid == self || ct_ts_tid_blocked(tid)) continue;
+        if (!ct_ts_failed(ct_ts_raw(SYS_tgkill, pid, tid, CT_TRAP_SIGNAL, 0, 0,
+                                    0))) {
+          ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+          return;
+        }
+      }
+    }
+    ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+  }
+  if (__atomic_load_n(&ct_ts_process_held, __ATOMIC_ACQUIRE) == 0) {
+    memcpy(&ct_ts_process_held_info, info, sizeof(*info));
+    __atomic_store_n(&ct_ts_process_held, 1, __ATOMIC_RELEASE);
+  }
+}
+
+/* Deliver what the calling task holds, now that it does not block it: the
+ * held siginfo is queued to this thread again (rt_tgsigqueueinfo keeps the
+ * original si_code and sender), and since the real mask never blocks the
+ * signal the kernel delivers it to the shim's handler before the call
+ * returns. */
+static void ct_ts_run_held(struct ct_ts_thread *t) {
+  if (t->vblocked) return;
+  siginfo_t info;
+  if (t->held) {
+    memcpy(&info, &t->held_info, sizeof(info));
+    t->held = 0;
+    ct_ts_raw(SYS_rt_tgsigqueueinfo, ct_ts_getpid(), ct_ts_gettid(),
+              CT_TRAP_SIGNAL, (long)&info, 0, 0);
+  }
+  if (t->vblocked) return;
+  int expected = 1;
+  if (__atomic_load_n(&ct_ts_process_held, __ATOMIC_ACQUIRE) &&
+      __atomic_compare_exchange_n(&ct_ts_process_held, &expected, 2, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    memcpy(&info, &ct_ts_process_held_info, sizeof(info));
+    __atomic_store_n(&ct_ts_process_held, 0, __ATOMIC_RELEASE);
+    ct_ts_raw(SYS_rt_tgsigqueueinfo, ct_ts_getpid(), ct_ts_gettid(),
+              CT_TRAP_SIGNAL, (long)&info, 0, 0);
+  }
+}
+
+/* A trap that is not at a patched site. Returns CT_TRAPSIG_DIE when the
+ * process must end with the signal (the caller flushes, then calls
+ * ct_trapsig_die), CT_TRAPSIG_INACTIVE when the virtualisation is not
+ * active (the caller keeps its old behaviour). */
+CT_TS_HIDDEN int ct_trapsig_deliver(int signum, siginfo_t *info,
+                                    void *ucontext) {
+  if (!ct_ts_active || signum != CT_TRAP_SIGNAL) return CT_TRAPSIG_INACTIVE;
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  struct ct_ts_action act;
+  ct_ts_read_disposition(ct_ts_disposition_for_task(0), &act);
+  /* si_code > 0: raised by the kernel for an instruction (a synchronous
+   * trap). Not positive: SI_USER, SI_TKILL, SI_QUEUE, SI_TIMER, ... */
+  int synchronous = info != NULL && info->si_code > 0;
+  /* The kernel forces the default action on a synchronous trap that is
+   * ignored or blocked. */
+  if (synchronous && (act.handler == (void *)SIG_DFL ||
+                      act.handler == (void *)SIG_IGN || t->vblocked))
+    return CT_TRAPSIG_DIE;
+  /* An asynchronous delivery the virtual mask blocks stays pending whatever
+   * the disposition: the kernel neither ignores nor acts on a blocked
+   * signal, and the disposition in force when it is unblocked decides
+   * (ct_ts_run_held re-queues it then). */
+  if (!t->vblocked) {
+    if (act.handler == (void *)SIG_DFL) return CT_TRAPSIG_DIE;
+    if (act.handler == (void *)SIG_IGN) return CT_TRAPSIG_HANDLED;
+  }
+  if (t->vblocked) {
+    if (info != NULL && info->si_code == SI_TKILL) {
+      if (!t->held) {
+        memcpy(&t->held_info, info, sizeof(*info));
+        t->held = 1;
+      }
+    } else if (info != NULL) {
+      ct_ts_forward_process_delivery(info);
+    }
+    return CT_TRAPSIG_HANDLED;
+  }
+  ct_ts_call_handler(t, &act, signum, info, ucontext);
+  return CT_TRAPSIG_HANDLED;
+}
+
+/* ------------------------------------------------------------------ */
+/* Activation.                                                          */
+
+/* Defined with the thread-attribute table below. */
+static volatile int ct_ts_attr_lock;
+
+static void ct_ts_atfork_child(void) {
+  /* A fork child has a private copy: it owns it from now on. */
+  ct_ts_owner_pid = ct_ts_getpid();
+  ct_ts_tls.tid = ct_ts_gettid();
+  ct_ts_writer_lock = 0;
+  /* The attribute table's lock too: a fork made while another thread held
+   * it would otherwise leave the child's pthread_attr_* spinning forever. */
+  ct_ts_attr_lock = 0;
+  if (ct_ts_primary.seq & 1) ct_ts_primary.seq++;
+  /* A fork child starts with no pending signals (fork(2)), so nothing the
+   * parent held is the child's to deliver. */
+  ct_ts_tls.held = 0;
+  ct_ts_process_held = 0;
+  for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) ct_ts_blocked_tids[i] = 0;
+  if (ct_ts_tls.vblocked) ct_ts_blocked_tids[0] = ct_ts_tls.tid;
+}
+
+/* Called by the runtime just before it installs `handler` as the real trap
+ * disposition. Adopts what the image inherited (an exec carries the
+ * program's mask and a SIG_IGN across; anything else is a handler or
+ * SIG_DFL) as the initial virtual state. */
+CT_TS_HIDDEN void ct_trapsig_activate(void *handler) {
+  ct_trapsig_prime();
+  if (real_sigaction == NULL) return;
+  struct sigaction current;
+  memset(&current, 0, sizeof(current));
+  if (real_sigaction(CT_TRAP_SIGNAL, NULL, &current) != 0) return;
+  ct_ts_handler = handler;
+  ct_ts_owner_pid = ct_ts_getpid();
+  ct_ts_action_from_libc((struct ct_ts_action *)&ct_ts_primary.action,
+                         &current);
+  unsigned char mask[CT_KSIGSET_SIZE];
+  memset(mask, 0, sizeof(mask));
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, 0, (long)mask, CT_KSIGSET_SIZE, 0,
+            0);
+  ct_ts_tls.tid = ct_ts_gettid();
+  ct_ts_tls.vblocked = ct_kmask_has_trap(mask);
+  if (ct_ts_tls.vblocked) ct_ts_note_blocked_tid(ct_ts_tls.tid, 1);
+  /* Handlers installed before activation (by a library constructor that ran
+   * before the shim's, or before a late scan) never went through the
+   * interposers: strip the trap signal from their sa_mask now, keeping it in
+   * what a query returns. The kernel's own struct is read and written back,
+   * so the handler, flags and restorer stay exactly as they were. */
+  for (int sig = 1; sig <= 64; ++sig) {
+    if (sig == CT_TRAP_SIGNAL || sig == SIGKILL || sig == SIGSTOP) continue;
+    struct ct_ksigaction k;
+    if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                               CT_KSIGSET_SIZE, 0, 0)))
+      continue;
+    if (k.handler == (void *)SIG_DFL || k.handler == (void *)SIG_IGN ||
+        !ct_kmask_has_trap(k.mask))
+      continue;
+    ct_kmask_set_trap(k.mask, 0);
+    if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, (long)&k, 0,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      ct_ts_samask_trap[sig] = 1;
+  }
+  pthread_atfork(NULL, NULL, ct_ts_atfork_child);
+}
+
+/* Called once the handler is installed: the real flags follow the virtual
+ * disposition, and the signal is unblocked for real. */
+CT_TS_HIDDEN void ct_trapsig_installed(void) {
+  if (ct_ts_handler == NULL) return;
+  ct_ts_install_real(ct_ts_real_flags((const struct ct_ts_action *)&ct_ts_primary.action));
+  unsigned char one[CT_KSIGSET_SIZE];
+  memset(one, 0, sizeof(one));
+  ct_kmask_set_trap(one, 1);
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE, 0,
+            0);
+  __atomic_store_n(&ct_ts_active, 1, __ATOMIC_RELEASE);
+}
+
+/* The flags the runtime installs the handler with. */
+CT_TS_HIDDEN int ct_trapsig_handler_flags(void) {
+  return SA_ONSTACK | SA_NODEFER | SA_RESTART;
+}
+
+/* ------------------------------------------------------------------ */
+/* Raw forms: rt_sigaction, rt_sigprocmask and the mask-taking waits,    */
+/* reached through syscall(2) or a trapped inline site. Returns 1 when   */
+/* the call was handled here, with the kernel-convention result in       */
+/* `*result`; 0 to let the caller issue it unchanged.                    */
+
+/* The program's pointers are copied through the kernel, so a bad one
+ * fails the call with EFAULT, as the kernel's own copy would, instead of
+ * faulting inside the shim (where a trapped call runs in its signal
+ * handler). process_vm_readv / process_vm_writev on the calling process
+ * always pass the kernel's access check (the caller and the target are the
+ * same thread group; ptrace(2) "Ptrace access mode checking"). Where a
+ * seccomp filter refuses them, the copy is made directly, as before: a bad
+ * pointer then faults as it did. Returns 0 or -EFAULT. */
+static long ct_ts_copy_in(void *dst, const void *src, size_t n) {
+  struct iovec local = {dst, n};
+  struct iovec remote = {(void *)src, n};
+  long r = ct_ts_raw(SYS_process_vm_readv, ct_ts_getpid(), (long)&local, 1,
+                     (long)&remote, 1, 0);
+  if (r == (long)n) return 0;
+  if (r >= 0 || r == -EFAULT) return -EFAULT; /* a partial copy too */
+  memcpy(dst, src, n);
+  return 0;
+}
+static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
+  struct iovec local = {(void *)src, n};
+  struct iovec remote = {dst, n};
+  long r = ct_ts_raw(SYS_process_vm_writev, ct_ts_getpid(), (long)&local, 1,
+                     (long)&remote, 1, 0);
+  if (r == (long)n) return 0;
+  if (r >= 0 || r == -EFAULT) return -EFAULT;
+  memcpy(dst, src, n);
+  return 0;
+}
+
+static long ct_ts_wait_with_mask(struct ct_ts_thread *t, int temp_blocked,
+                                 long nr, long a0, long a1, long a2, long a3,
+                                 long a4, long a5) {
+  int saved = t->vblocked;
+  /* A held delivery the temporary mask allows interrupts the wait before
+   * it starts, as a pending unblocked signal would. */
+  if (!temp_blocked && (t->held || ct_ts_process_held == 1)) {
+    t->vblocked = 0;
+    ct_ts_run_held(t);
+    t->vblocked = saved;
+    return -EINTR;
+  }
+  /* Through ct_ts_set_vblocked both ways: the forwarding registry follows
+   * the temporary mask, so a process-directed delivery can reach a thread
+   * whose wait allows it, and a delivery held while the temporary mask
+   * blocked the signal runs as the wait restores a mask that allows it,
+   * which is when the kernel would deliver it. */
+  ct_ts_set_vblocked(t, temp_blocked);
+  long r = ct_ts_raw(nr, a0, a1, a2, a3, a4, a5);
+  ct_ts_set_vblocked(t, saved);
+  return r;
+}
+
+/* rt_sigprocmask made from a trapped inline site. The call runs inside the
+ * shim's trap handler, whose rt_sigreturn restores the interrupted
+ * context's uc_sigmask: a change made to the real mask here would be lost
+ * there. The change is made to that uc_sigmask instead (its first 64 bits
+ * are the kernel's sigset on both architectures), which the rt_sigreturn
+ * then installs, so the program resumes with the mask it asked for. The
+ * real mask in the handler is the interrupted one (the shim's handler has
+ * an empty sa_mask and SA_NODEFER), so the context's mask is also the old
+ * mask the call reports. */
+static long ct_ts_sigprocmask_in_context(struct ct_ts_thread *t, int how,
+                                         const unsigned char *set,
+                                         unsigned char *oset,
+                                         ucontext_t *uc) {
+  unsigned char *ctx = (unsigned char *)&uc->uc_sigmask;
+  unsigned char old[CT_KSIGSET_SIZE];
+  memcpy(old, ctx, sizeof(old));
+  int old_v = t->vblocked;
+  int new_v = old_v;
+  if (set != NULL) {
+    if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK)
+      return -EINVAL;
+    unsigned char next[CT_KSIGSET_SIZE];
+    for (int i = 0; i < CT_KSIGSET_SIZE; ++i) {
+      if (how == SIG_BLOCK) next[i] = (unsigned char)(old[i] | set[i]);
+      else if (how == SIG_UNBLOCK) next[i] = (unsigned char)(old[i] & ~set[i]);
+      else next[i] = set[i];
+    }
+    int bit = ct_kmask_has_trap(set);
+    if (how == SIG_BLOCK) new_v = old_v || bit;
+    else if (how == SIG_UNBLOCK) new_v = old_v && !bit;
+    else new_v = bit;
+    ct_kmask_set_trap(next, 0);
+    /* The kernel never blocks SIGKILL or SIGSTOP (rt_sigreturn drops them
+     * too); clearing them keeps a later read of the context exact. */
+    next[(SIGKILL - 1) / 8] &= (unsigned char)~(1u << ((SIGKILL - 1) % 8));
+    next[(SIGSTOP - 1) / 8] &= (unsigned char)~(1u << ((SIGSTOP - 1) % 8));
+    memcpy(ctx, next, sizeof(next));
+  }
+  long r = 0;
+  if (oset != NULL) {
+    ct_kmask_set_trap(old, old_v);
+    /* As the kernel does, the change stands when only oset is bad. */
+    if (ct_ts_copy_out(oset, old, sizeof(old)) != 0) r = -EFAULT;
+  }
+  if (set != NULL) ct_ts_set_vblocked(t, new_v);
+  return r;
+}
+
+/* Read the temporary mask of a wait; 1 when the call was answered here
+ * (a bad pointer), with `*result` set. */
+static int ct_ts_read_wait_mask(long pointer, unsigned char *copy,
+                                int *temp, long *result) {
+  if (ct_ts_copy_in(copy, (const void *)pointer, CT_KSIGSET_SIZE) != 0) {
+    *result = -EFAULT;
+    return 1;
+  }
+  *temp = ct_kmask_has_trap(copy);
+  ct_kmask_set_trap(copy, 0);
+  return 0;
+}
+
+CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
+                                           long *result, void *ucontext) {
+  if (!ct_ts_active) return 0;
+  if (nr == SYS_rt_sigaction) {
+    int sig = (int)args[0];
+    const struct ct_ksigaction *act = (const struct ct_ksigaction *)args[1];
+    struct ct_ksigaction *oact = (struct ct_ksigaction *)args[2];
+    if (args[3] != CT_KSIGSET_SIZE || sig <= 0 || sig > 64) return 0;
+    /* The kernel reads the new action first (a bad pointer changes
+     * nothing) and writes the old one after the change. */
+    struct ct_ksigaction copy;
+    if (act != NULL && ct_ts_copy_in(&copy, act, sizeof(copy)) != 0) {
+      *result = -EFAULT;
+      return 1;
+    }
+    if (sig == CT_TRAP_SIGNAL) {
+      struct ct_ts_action old;
+      if (act != NULL) {
+        struct ct_ts_action next;
+        memset(&next, 0, sizeof(next));
+        next.handler = copy.handler;
+        next.flags = (int)copy.flags;
+        next.restorer = copy.restorer;
+        memcpy(next.mask, copy.mask, sizeof(next.mask));
+        ct_ts_write_disposition(&next, &old);
+      } else {
+        ct_ts_write_disposition(NULL, &old);
+      }
+      long r = 0;
+      if (oact != NULL) {
+        struct ct_ksigaction out;
+        memset(&out, 0, sizeof(out));
+        out.handler = old.handler;
+        out.flags = (unsigned long)(unsigned)old.flags;
+        out.restorer = old.restorer;
+        memcpy(out.mask, old.mask, sizeof(out.mask));
+        if (ct_ts_copy_out(oact, &out, sizeof(out)) != 0) r = -EFAULT;
+      }
+      *result = r;
+      return 1;
+    }
+    int had_trap = 0;
+    if (act != NULL) {
+      had_trap = ct_kmask_has_trap(copy.mask);
+      ct_kmask_set_trap(copy.mask, 0);
+    }
+    int old_trap = ct_ts_samask_trap[sig];
+    long r = ct_ts_raw(SYS_rt_sigaction, sig, act != NULL ? (long)&copy : 0,
+                       (long)oact, CT_KSIGSET_SIZE, 0, 0);
+    /* With the new action read here, an EFAULT names oact, written after
+     * the change was made. */
+    if (!ct_ts_failed(r) || (r == -EFAULT && act != NULL)) {
+      if (!ct_ts_failed(r) && oact != NULL && old_trap)
+        ct_kmask_set_trap(oact->mask, 1);
+      if (act != NULL) ct_ts_samask_trap[sig] = (unsigned char)had_trap;
+    }
+    *result = r;
+    return 1;
+  }
+  if (nr == SYS_rt_sigprocmask) {
+    int how = (int)args[0];
+    const unsigned char *set = (const unsigned char *)args[1];
+    unsigned char *oset = (unsigned char *)args[2];
+    if (args[3] != CT_KSIGSET_SIZE) return 0;
+    unsigned char copy[CT_KSIGSET_SIZE];
+    if (set != NULL && ct_ts_copy_in(copy, set, sizeof(copy)) != 0) {
+      *result = -EFAULT;
+      return 1;
+    }
+    struct ct_ts_thread *t = ct_ts_thread_for_task();
+    if (ucontext != NULL) {
+      *result = ct_ts_sigprocmask_in_context(t, how, set != NULL ? copy : NULL,
+                                             oset, (ucontext_t *)ucontext);
+      return 1;
+    }
+    int old_v = t->vblocked;
+    int new_v = old_v;
+    if (set != NULL) {
+      int bit = ct_kmask_has_trap(copy);
+      if (how == SIG_BLOCK) new_v = old_v || bit;
+      else if (how == SIG_UNBLOCK) new_v = old_v && !bit;
+      else if (how == SIG_SETMASK) new_v = bit;
+      ct_kmask_set_trap(copy, 0);
+    }
+    long r = ct_ts_raw(SYS_rt_sigprocmask, how, set != NULL ? (long)copy : 0,
+                       (long)oset, CT_KSIGSET_SIZE, 0, 0);
+    if (!ct_ts_failed(r) && oset != NULL) ct_kmask_set_trap(oset, old_v);
+    /* With the set read here, an EFAULT names oset, written after the
+     * change was made. */
+    if (set != NULL && (!ct_ts_failed(r) || r == -EFAULT))
+      ct_ts_set_vblocked(t, new_v);
+    *result = r;
+    return 1;
+  }
+  /* The waits restore the mask they replaced when they return, which in
+   * the trap handler is the interrupted context's mask (see
+   * ct_ts_sigprocmask_in_context), so they need nothing of the context. */
+  if (nr == SYS_rt_sigsuspend) {
+    if (args[0] == 0 || args[1] != CT_KSIGSET_SIZE) return 0;
+    unsigned char copy[CT_KSIGSET_SIZE];
+    int temp = 0;
+    if (ct_ts_read_wait_mask(args[0], copy, &temp, result)) return 1;
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr,
+                                   (long)copy, CT_KSIGSET_SIZE, 0, 0, 0, 0);
+    return 1;
+  }
+#ifdef SYS_ppoll
+  if (nr == SYS_ppoll) {
+    if (args[3] == 0 || args[4] != CT_KSIGSET_SIZE) return 0;
+    unsigned char copy[CT_KSIGSET_SIZE];
+    int temp = 0;
+    if (ct_ts_read_wait_mask(args[3], copy, &temp, result)) return 1;
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr, args[0],
+                                   args[1], args[2], (long)copy, args[4], 0);
+    return 1;
+  }
+#endif
+#ifdef SYS_pselect6
+  if (nr == SYS_pselect6) {
+    /* The sixth argument points at { const sigset_t *ss; size_t ss_len; }. */
+    long pair[2];
+    if (args[5] == 0) return 0;
+    if (ct_ts_copy_in(pair, (const void *)args[5], sizeof(pair)) != 0) {
+      *result = -EFAULT;
+      return 1;
+    }
+    if (pair[0] == 0 || pair[1] != CT_KSIGSET_SIZE) return 0;
+    unsigned char copy[CT_KSIGSET_SIZE];
+    int temp = 0;
+    if (ct_ts_read_wait_mask(pair[0], copy, &temp, result)) return 1;
+    long new_pair[2] = {(long)copy, CT_KSIGSET_SIZE};
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr, args[0],
+                                   args[1], args[2], args[3], args[4],
+                                   (long)new_pair);
+    return 1;
+  }
+#endif
+  if (0
+#ifdef SYS_epoll_pwait
+      || nr == SYS_epoll_pwait
+#endif
+#ifdef SYS_epoll_pwait2
+      || nr == SYS_epoll_pwait2
+#endif
+      ) {
+    if (args[4] == 0 || args[5] != CT_KSIGSET_SIZE) return 0;
+    unsigned char copy[CT_KSIGSET_SIZE];
+    int temp = 0;
+    if (ct_ts_read_wait_mask(args[4], copy, &temp, result)) return 1;
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr, args[0],
+                                   args[1], args[2], args[3], (long)copy,
+                                   args[5]);
+    return 1;
+  }
+  return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* exec hands over the program's view.                                  */
+
+struct ct_trapsig_exec_state {
+  int blocked;  /* the trap signal was blocked for real for this exec */
+  int ignored;  /* SIG_IGN was installed for real for this exec */
+};
+
+CT_TS_HIDDEN void ct_trapsig_exec_prepare(struct ct_trapsig_exec_state *state) {
+  state->blocked = 0;
+  state->ignored = 0;
+  if (!ct_ts_active) return;
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  struct ct_ts_action act;
+  ct_ts_read_disposition(ct_ts_disposition_for_task(0), &act);
+  if (act.handler == (void *)SIG_IGN && real_sigaction != NULL) {
+    struct sigaction ign;
+    memset(&ign, 0, sizeof(ign));
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    if (real_sigaction(CT_TRAP_SIGNAL, &ign, NULL) == 0) state->ignored = 1;
+  }
+  if (t->vblocked) {
+    unsigned char one[CT_KSIGSET_SIZE];
+    memset(one, 0, sizeof(one));
+    ct_kmask_set_trap(one, 1);
+    if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, (long)one, 0,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      state->blocked = 1;
+  }
+}
+
+/* The exec failed and returned: the shim's handler and an unblocked signal
+ * again. */
+CT_TS_HIDDEN void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *state) {
+  if (state->blocked) {
+    unsigned char one[CT_KSIGSET_SIZE];
+    memset(one, 0, sizeof(one));
+    ct_kmask_set_trap(one, 1);
+    ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE,
+              0, 0);
+  }
+  if (state->ignored) {
+    struct ct_ts_action act;
+    ct_ts_read_disposition(ct_ts_disposition_for_task(0), &act);
+    ct_ts_install_real(ct_ts_real_flags(&act));
+  }
+}
+
+/* posix_spawn: the child gets the virtual mask through the attributes.
+ * Returns the attributes to pass (`storage` when rewritten). */
+CT_TS_HIDDEN const posix_spawnattr_t *ct_trapsig_spawn_attr(
+    const posix_spawnattr_t *attr, posix_spawnattr_t *storage) {
+  if (!ct_ts_active) return attr;
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  if (!t->vblocked) return attr;
+  short flags = 0;
+  if (attr != NULL) {
+    if (posix_spawnattr_getflags(attr, &flags) != 0) return attr;
+    /* A mask the program set for the child is the child's, as given. */
+    if (flags & POSIX_SPAWN_SETSIGMASK) return attr;
+    memcpy(storage, attr, sizeof(*storage));
+  } else if (posix_spawnattr_init(storage) != 0) {
+    return attr;
+  }
+  sigset_t mask;
+  sigemptyset(&mask);
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, 0, (long)&mask, CT_KSIGSET_SIZE, 0,
+            0);
+  sigaddset(&mask, CT_TRAP_SIGNAL);
+  posix_spawnattr_setsigmask(storage, &mask);
+  posix_spawnattr_setflags(storage, (short)(flags | POSIX_SPAWN_SETSIGMASK));
+  return storage;
+}
+
+/* ------------------------------------------------------------------ */
+/* libc entry points.                                                   */
+
+static int ct_ts_sigaction_impl(int sig, const struct sigaction *act,
+                                struct sigaction *oact) {
+  if (real_sigaction == NULL) ct_trapsig_prime();
+  if (real_sigaction == NULL) { errno = ENOSYS; return -1; }
+  /* The runtime's own installation of the handler, and anything before
+   * activation, goes straight through. */
+  if (!ct_ts_active ||
+      (act != NULL && (void *)act->sa_sigaction == ct_ts_handler &&
+       ct_ts_handler != NULL))
+    return real_sigaction(sig, act, oact);
+  if (sig == CT_TRAP_SIGNAL) {
+    struct ct_ts_action old;
+    if (act != NULL) {
+      struct ct_ts_action next;
+      ct_ts_action_from_libc(&next, act);
+      ct_ts_write_disposition(&next, &old);
+    } else {
+      ct_ts_write_disposition(NULL, &old);
+    }
+    if (oact != NULL) ct_ts_action_to_libc(oact, &old);
+    return 0;
+  }
+  if (sig <= 0 || sig > 64) return real_sigaction(sig, act, oact);
+  struct sigaction copy;
+  const struct sigaction *pass = act;
+  int had_trap = 0;
+  if (act != NULL) {
+    memcpy(&copy, act, sizeof(copy));
+    had_trap = sigismember(&copy.sa_mask, CT_TRAP_SIGNAL) == 1;
+    sigdelset(&copy.sa_mask, CT_TRAP_SIGNAL);
+    pass = &copy;
+  }
+  int old_trap = ct_ts_samask_trap[sig];
+  int r = real_sigaction(sig, pass, oact);
+  if (r == 0) {
+    if (oact != NULL && old_trap) sigaddset(&oact->sa_mask, CT_TRAP_SIGNAL);
+    if (act != NULL) ct_ts_samask_trap[sig] = (unsigned char)had_trap;
+  }
+  return r;
+}
+
+CT_TS_EXPORT int sigaction(int sig, const struct sigaction *act,
+                           struct sigaction *oact) {
+  return ct_ts_sigaction_impl(sig, act, oact);
+}
+CT_TS_EXPORT int __sigaction(int sig, const struct sigaction *act,
+                             struct sigaction *oact) {
+  return ct_ts_sigaction_impl(sig, act, oact);
+}
+
+/* sigprocmask / pthread_sigmask, through the given real function. */
+static int ct_ts_mask_impl(ct_sigprocmask_fn real, int how,
+                           const sigset_t *set, sigset_t *oset,
+                           int returns_errno) {
+  if (real == NULL) ct_trapsig_prime();
+  if (real == NULL) {
+    if (returns_errno) return ENOSYS;
+    errno = ENOSYS;
+    return -1;
+  }
+  if (!ct_ts_active) return real(how, set, oset);
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  int old_v = t->vblocked;
+  int new_v = old_v;
+  sigset_t copy;
+  const sigset_t *pass = NULL;
+  if (set != NULL) {
+    memcpy(&copy, set, sizeof(copy));
+    int bit = sigismember(&copy, CT_TRAP_SIGNAL) == 1;
+    if (how == SIG_BLOCK) new_v = old_v || bit;
+    else if (how == SIG_UNBLOCK) new_v = old_v && !bit;
+    else if (how == SIG_SETMASK) new_v = bit;
+    sigdelset(&copy, CT_TRAP_SIGNAL);
+    pass = &copy;
+  }
+  int r = real(how, pass, oset);
+  if (r == 0) {
+    if (oset != NULL) {
+      if (old_v) sigaddset(oset, CT_TRAP_SIGNAL);
+      else sigdelset(oset, CT_TRAP_SIGNAL);
+    }
+    if (set != NULL) ct_ts_set_vblocked(t, new_v);
+  }
+  return r;
+}
+
+CT_TS_EXPORT int sigprocmask(int how, const sigset_t *set, sigset_t *oset) {
+  return ct_ts_mask_impl(real_sigprocmask, how, set, oset, 0);
+}
+CT_TS_EXPORT int pthread_sigmask(int how, const sigset_t *set,
+                                 sigset_t *oset) {
+  return ct_ts_mask_impl(real_pthread_sigmask, how, set, oset, 1);
+}
+
+/* The libc waits that take a temporary mask. `temp` is the program's mask;
+ * the call runs with a stripped copy and the virtual bit swapped in. */
+#define CT_TS_WAIT(real_call, temp_mask, ...) \
+  ({ \
+    struct ct_ts_thread *_t = ct_ts_thread_for_task(); \
+    int _saved = _t->vblocked; \
+    int _temp = sigismember((temp_mask), CT_TRAP_SIGNAL) == 1; \
+    int _r; \
+    if (!_temp && (_t->held || ct_ts_process_held == 1)) { \
+      _t->vblocked = 0; \
+      ct_ts_run_held(_t); \
+      _t->vblocked = _saved; \
+      errno = EINTR; \
+      _r = -1; \
+    } else { \
+      sigset_t _copy; \
+      memcpy(&_copy, (temp_mask), sizeof(_copy)); \
+      sigdelset(&_copy, CT_TRAP_SIGNAL); \
+      ct_ts_set_vblocked(_t, _temp); \
+      _r = real_call(__VA_ARGS__); \
+      int _e = errno; \
+      ct_ts_set_vblocked(_t, _saved); /* see ct_ts_wait_with_mask */ \
+      errno = _e; \
+    } \
+    _r; \
+  })
+
+CT_TS_EXPORT int sigsuspend(const sigset_t *mask) {
+  if (real_sigsuspend == NULL) ct_trapsig_prime();
+  if (real_sigsuspend == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL) return real_sigsuspend(mask);
+  return CT_TS_WAIT(real_sigsuspend, mask, &_copy);
+}
+
+CT_TS_EXPORT int ppoll(struct pollfd *fds, nfds_t nfds,
+                       const struct timespec *timeout, const sigset_t *mask) {
+  if (real_ppoll == NULL) ct_trapsig_prime();
+  if (real_ppoll == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL) return real_ppoll(fds, nfds, timeout, mask);
+  return CT_TS_WAIT(real_ppoll, mask, fds, nfds, timeout, &_copy);
+}
+
+CT_TS_EXPORT int __ppoll_chk(struct pollfd *fds, nfds_t nfds,
+                             const struct timespec *timeout,
+                             const sigset_t *mask, size_t fdslen) {
+  if (real_ppoll_chk == NULL) ct_trapsig_prime();
+  if (real_ppoll_chk == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_ppoll_chk(fds, nfds, timeout, mask, fdslen);
+  return CT_TS_WAIT(real_ppoll_chk, mask, fds, nfds, timeout, &_copy, fdslen);
+}
+
+CT_TS_EXPORT int pselect(int nfds, fd_set *r, fd_set *w, fd_set *e,
+                         const struct timespec *timeout,
+                         const sigset_t *mask) {
+  if (real_pselect == NULL) ct_trapsig_prime();
+  if (real_pselect == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_pselect(nfds, r, w, e, timeout, mask);
+  return CT_TS_WAIT(real_pselect, mask, nfds, r, w, e, timeout, &_copy);
+}
+
+CT_TS_EXPORT int epoll_pwait(int epfd, struct epoll_event *events,
+                             int maxevents, int timeout,
+                             const sigset_t *mask) {
+  if (real_epoll_pwait == NULL) ct_trapsig_prime();
+  if (real_epoll_pwait == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_epoll_pwait(epfd, events, maxevents, timeout, mask);
+  return CT_TS_WAIT(real_epoll_pwait, mask, epfd, events, maxevents, timeout,
+                    &_copy);
+}
+
+CT_TS_EXPORT int epoll_pwait2(int epfd, struct epoll_event *events,
+                              int maxevents, const struct timespec *timeout,
+                              const sigset_t *mask) {
+  if (real_epoll_pwait2 == NULL) ct_trapsig_prime();
+  if (real_epoll_pwait2 == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_epoll_pwait2(epfd, events, maxevents, timeout, mask);
+  return CT_TS_WAIT(real_epoll_pwait2, mask, epfd, events, maxevents, timeout,
+                    &_copy);
+}
+
+/* signal(3) and the System V / BSD calls, written over the virtual
+ * sigaction and sigprocmask with glibc's semantics (glibc implements them
+ * with internal calls no interposer sees). */
+static sigset_t ct_ts_sigintr; /* siginterrupt(sig, 1) per signal */
+
+CT_TS_EXPORT __sighandler_t signal(int sig, __sighandler_t handler) {
+  struct sigaction act, old;
+  if (handler == SIG_ERR || sig <= 0 || sig >= NSIG) {
+    errno = EINVAL;
+    return SIG_ERR;
+  }
+  memset(&act, 0, sizeof(act));
+  act.sa_handler = handler;
+  sigemptyset(&act.sa_mask);
+  sigaddset(&act.sa_mask, sig);
+  act.sa_flags = sigismember(&ct_ts_sigintr, sig) == 1 ? 0 : SA_RESTART;
+  if (ct_ts_sigaction_impl(sig, &act, &old) < 0) return SIG_ERR;
+  return old.sa_handler;
+}
+CT_TS_EXPORT __sighandler_t bsd_signal(int sig, __sighandler_t handler) {
+  return signal(sig, handler);
+}
+
+CT_TS_EXPORT int siginterrupt(int sig, int interrupt) {
+  struct sigaction act;
+  if (ct_ts_sigaction_impl(sig, NULL, &act) < 0) return -1;
+  if (interrupt) {
+    sigaddset(&ct_ts_sigintr, sig);
+    act.sa_flags &= ~SA_RESTART;
+  } else {
+    sigdelset(&ct_ts_sigintr, sig);
+    act.sa_flags |= SA_RESTART;
+  }
+  return ct_ts_sigaction_impl(sig, &act, NULL);
+}
+
+static int ct_ts_one(int how, int sig, sigset_t *old) {
+  sigset_t set;
+  sigemptyset(&set);
+  if (sigaddset(&set, sig) < 0) return -1;
+  return sigprocmask(how, &set, old);
+}
+
+CT_TS_EXPORT int sighold(int sig) { return ct_ts_one(SIG_BLOCK, sig, NULL); }
+CT_TS_EXPORT int sigrelse(int sig) { return ct_ts_one(SIG_UNBLOCK, sig, NULL); }
+
+CT_TS_EXPORT int sigignore(int sig) {
+  struct sigaction act;
+  memset(&act, 0, sizeof(act));
+  act.sa_handler = SIG_IGN;
+  sigemptyset(&act.sa_mask);
+  return ct_ts_sigaction_impl(sig, &act, NULL);
+}
+
+CT_TS_EXPORT __sighandler_t sigset(int sig, __sighandler_t disp) {
+  sigset_t old;
+  struct sigaction oact;
+  if (disp == SIG_HOLD) {
+    if (ct_ts_one(SIG_BLOCK, sig, &old) < 0) return SIG_ERR;
+    if (sigismember(&old, sig) == 1) return SIG_HOLD;
+    if (ct_ts_sigaction_impl(sig, NULL, &oact) < 0) return SIG_ERR;
+    return oact.sa_handler;
+  }
+  struct sigaction act;
+  memset(&act, 0, sizeof(act));
+  act.sa_handler = disp;
+  sigemptyset(&act.sa_mask);
+  if (ct_ts_sigaction_impl(sig, &act, &oact) < 0) return SIG_ERR;
+  if (ct_ts_one(SIG_UNBLOCK, sig, &old) < 0) return SIG_ERR;
+  return sigismember(&old, sig) == 1 ? SIG_HOLD : oact.sa_handler;
+}
+
+/* BSD sigpause: the argument is a mask of the first 32 signals. Spelled
+ * through an assembler name because <signal.h> under _GNU_SOURCE maps the
+ * C name `sigpause` to the XSI `__xpg_sigpause`. */
+CT_TS_EXPORT int ct_ts_bsd_sigpause(int mask) __asm__("sigpause");
+CT_TS_EXPORT int ct_ts_bsd_sigpause(int mask) {
+  sigset_t set;
+  sigemptyset(&set);
+  for (int sig = 1; sig < 32; ++sig)
+    if (mask & (1u << (sig - 1))) sigaddset(&set, sig);
+  return sigsuspend(&set);
+}
+/* XSI sigpause: the current mask without `sig`. */
+CT_TS_EXPORT int __xpg_sigpause(int sig) {
+  sigset_t set;
+  if (sigprocmask(SIG_BLOCK, NULL, &set) < 0) return -1;
+  if (sigdelset(&set, sig) < 0) return -1;
+  return sigsuspend(&set);
+}
+
+static int ct_ts_bsd_mask(int how, int mask) {
+  sigset_t set, old;
+  sigemptyset(&set);
+  for (int sig = 1; sig < 32; ++sig)
+    if (mask & (1u << (sig - 1))) sigaddset(&set, sig);
+  if (sigprocmask(how, &set, &old) < 0) return -1;
+  int result = 0;
+  for (int sig = 1; sig < 32; ++sig)
+    if (sigismember(&old, sig) == 1) result |= (int)(1u << (sig - 1));
+  return result;
+}
+CT_TS_EXPORT int sigblock(int mask) { return ct_ts_bsd_mask(SIG_BLOCK, mask); }
+CT_TS_EXPORT int sigsetmask(int mask) {
+  return ct_ts_bsd_mask(SIG_SETMASK, mask);
+}
+CT_TS_EXPORT int siggetmask(void) { return ct_ts_bsd_mask(SIG_BLOCK, 0); }
+
+/* Contexts: uc_sigmask is a mask like any other. */
+CT_TS_EXPORT int setcontext(const ucontext_t *ucp) {
+  if (real_setcontext == NULL) ct_trapsig_prime();
+  if (real_setcontext == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || ucp == NULL) return real_setcontext(ucp);
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  int saved = t->vblocked;
+  ucontext_t copy;
+  memcpy(&copy, ucp, sizeof(copy));
+  int next = sigismember(&copy.uc_sigmask, CT_TRAP_SIGNAL) == 1;
+  sigdelset(&copy.uc_sigmask, CT_TRAP_SIGNAL);
+  t->vblocked = next;
+  if (t == &ct_ts_tls) ct_ts_note_blocked_tid(t->tid, next);
+  int r = real_setcontext(&copy); /* returns only on failure */
+  t->vblocked = saved;
+  if (t == &ct_ts_tls) ct_ts_note_blocked_tid(t->tid, saved);
+  return r;
+}
+
+CT_TS_EXPORT int swapcontext(ucontext_t *oucp, const ucontext_t *ucp) {
+  if (real_swapcontext == NULL) ct_trapsig_prime();
+  if (real_swapcontext == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || ucp == NULL) return real_swapcontext(oucp, ucp);
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  int saved = t->vblocked;
+  ucontext_t copy;
+  memcpy(&copy, ucp, sizeof(copy));
+  int next = sigismember(&copy.uc_sigmask, CT_TRAP_SIGNAL) == 1;
+  sigdelset(&copy.uc_sigmask, CT_TRAP_SIGNAL);
+  t->vblocked = next;
+  if (t == &ct_ts_tls) ct_ts_note_blocked_tid(t->tid, next);
+  int r = real_swapcontext(oucp, &copy);
+  /* Back here: either the switch failed or someone resumed `oucp`. Either
+   * way the mask is the one this context had when it switched away. */
+  t = ct_ts_thread_for_task();
+  t->vblocked = saved;
+  if (t == &ct_ts_tls) ct_ts_note_blocked_tid(t->tid, saved);
+  return r;
+}
+
+/* siglongjmp out of a handler restores the virtual mask the jump buffer
+ * saved (glibc's struct __jmp_buf_tag: __mask_was_saved, __saved_mask).
+ * glibc's longjmp is the same function, and a program built with
+ * _FORTIFY_SOURCE calls either as __longjmp_chk. */
+static void ct_ts_before_longjmp(struct __jmp_buf_tag *env) {
+  if (!ct_ts_active || env == NULL || !env->__mask_was_saved) return;
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  int next = sigismember((sigset_t *)&env->__saved_mask, CT_TRAP_SIGNAL) == 1;
+  sigdelset((sigset_t *)&env->__saved_mask, CT_TRAP_SIGNAL);
+  t->vblocked = next;
+  if (t == &ct_ts_tls) ct_ts_note_blocked_tid(t->tid, next);
+}
+
+CT_TS_EXPORT __attribute__((noreturn)) void siglongjmp(sigjmp_buf env,
+                                                       int value) {
+  if (real_siglongjmp == NULL) ct_trapsig_prime();
+  ct_ts_before_longjmp(env);
+  real_siglongjmp(env, value);
+  __builtin_unreachable();
+}
+CT_TS_EXPORT __attribute__((noreturn)) void longjmp(jmp_buf env, int value) {
+  if (real_longjmp == NULL) ct_trapsig_prime();
+  ct_ts_before_longjmp(env);
+  real_longjmp(env, value);
+  __builtin_unreachable();
+}
+
+/* _FORTIFY_SOURCE compiles both siglongjmp and longjmp to __longjmp_chk. */
+CT_TS_EXPORT __attribute__((noreturn)) void __longjmp_chk(jmp_buf env,
+                                                          int value) {
+  if (real_longjmp_chk == NULL) ct_trapsig_prime();
+  ct_ts_before_longjmp(env);
+  if (real_longjmp_chk != NULL) real_longjmp_chk(env, value);
+  real_siglongjmp(env, value);
+  __builtin_unreachable();
+}
+
+/* Threads. A new thread starts with its creator's virtual mask, or with the
+ * mask pthread_attr_setsigmask_np set; the attribute itself carries a
+ * stripped mask, so glibc's internal sigprocmask in the new thread never
+ * blocks the signal for real. */
+#define CT_TS_ATTR_SLOTS 64
+static struct {
+  const void *volatile attr;
+  int blocked;
+} ct_ts_attr_masks[CT_TS_ATTR_SLOTS];
+static volatile int ct_ts_attr_lock = 0;
+
+static void ct_ts_attr_record(const pthread_attr_t *attr, int set, int blocked) {
+  while (__atomic_exchange_n(&ct_ts_attr_lock, 1, __ATOMIC_ACQUIRE))
+    ct_ts_cpu_relax();
+  int free_slot = -1;
+  for (int i = 0; i < CT_TS_ATTR_SLOTS; ++i) {
+    if (ct_ts_attr_masks[i].attr == attr) {
+      if (set) ct_ts_attr_masks[i].blocked = blocked;
+      else ct_ts_attr_masks[i].attr = NULL;
+      __atomic_store_n(&ct_ts_attr_lock, 0, __ATOMIC_RELEASE);
+      return;
+    }
+    if (free_slot < 0 && ct_ts_attr_masks[i].attr == NULL) free_slot = i;
+  }
+  if (set && free_slot >= 0) {
+    ct_ts_attr_masks[free_slot].attr = attr;
+    ct_ts_attr_masks[free_slot].blocked = blocked;
+  }
+  __atomic_store_n(&ct_ts_attr_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* -1: the attribute carries no recorded mask. */
+static int ct_ts_attr_lookup(const pthread_attr_t *attr) {
+  int result = -1;
+  while (__atomic_exchange_n(&ct_ts_attr_lock, 1, __ATOMIC_ACQUIRE))
+    ct_ts_cpu_relax();
+  for (int i = 0; i < CT_TS_ATTR_SLOTS; ++i)
+    if (ct_ts_attr_masks[i].attr == attr) result = ct_ts_attr_masks[i].blocked;
+  __atomic_store_n(&ct_ts_attr_lock, 0, __ATOMIC_RELEASE);
+  return result;
+}
+
+CT_TS_EXPORT int pthread_attr_setsigmask_np(pthread_attr_t *attr,
+                                            const sigset_t *mask) {
+  if (real_attr_setsigmask == NULL) ct_trapsig_prime();
+  if (real_attr_setsigmask == NULL) return ENOSYS;
+  if (!ct_ts_active || mask == NULL) {
+    int r = real_attr_setsigmask(attr, mask);
+    if (r == 0) ct_ts_attr_record(attr, 0, 0);
+    return r;
+  }
+  sigset_t copy;
+  memcpy(&copy, mask, sizeof(copy));
+  int blocked = sigismember(&copy, CT_TRAP_SIGNAL) == 1;
+  sigdelset(&copy, CT_TRAP_SIGNAL);
+  int r = real_attr_setsigmask(attr, &copy);
+  if (r == 0) ct_ts_attr_record(attr, 1, blocked);
+  return r;
+}
+
+CT_TS_EXPORT int pthread_attr_getsigmask_np(const pthread_attr_t *attr,
+                                            sigset_t *mask) {
+  if (real_attr_getsigmask == NULL) ct_trapsig_prime();
+  if (real_attr_getsigmask == NULL) return ENOSYS;
+  int r = real_attr_getsigmask(attr, mask);
+  if (r == 0 && mask != NULL && ct_ts_attr_lookup(attr) == 1)
+    sigaddset(mask, CT_TRAP_SIGNAL);
+  return r;
+}
+
+CT_TS_EXPORT int pthread_attr_init(pthread_attr_t *attr) {
+  if (real_attr_init == NULL) ct_trapsig_prime();
+  if (real_attr_init == NULL) return ENOSYS;
+  ct_ts_attr_record(attr, 0, 0);
+  return real_attr_init(attr);
+}
+
+CT_TS_EXPORT int pthread_attr_destroy(pthread_attr_t *attr) {
+  if (real_attr_destroy == NULL) ct_trapsig_prime();
+  if (real_attr_destroy == NULL) return ENOSYS;
+  ct_ts_attr_record(attr, 0, 0);
+  return real_attr_destroy(attr);
+}
+
+struct ct_ts_start {
+  void *(*start)(void *);
+  void *arg;
+};
+
+static void *ct_ts_thread_start_blocked(void *raw) {
+  struct ct_ts_start start = *(struct ct_ts_start *)raw;
+  free(raw);
+  ct_ts_tls.tid = ct_ts_gettid();
+  ct_ts_tls.vblocked = 1;
+  ct_ts_note_blocked_tid(ct_ts_tls.tid, 1);
+  void *result = start.start(start.arg);
+  ct_ts_note_blocked_tid(ct_ts_tls.tid, 0);
+  return result;
+}
+
+CT_TS_EXPORT int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+                                void *(*start)(void *), void *arg) {
+  if (real_pthread_create == NULL) ct_trapsig_prime();
+  if (real_pthread_create == NULL) return ENOSYS;
+  if (!ct_ts_active) return real_pthread_create(thread, attr, start, arg);
+  int blocked = -1;
+  if (attr != NULL && real_attr_getsigmask != NULL) {
+    sigset_t probe;
+    /* Only an attribute that still carries a mask: an address reused by a
+     * new attribute without one is not taken for the old one. */
+    if (real_attr_getsigmask(attr, &probe) == 0)
+      blocked = ct_ts_attr_lookup(attr);
+  }
+  if (blocked < 0) blocked = ct_ts_thread_for_task()->vblocked;
+  /* A new thread's TLS starts unblocked; only a blocked one needs a word
+   * from its creator. */
+  if (!blocked) return real_pthread_create(thread, attr, start, arg);
+  struct ct_ts_start *box = malloc(sizeof(*box));
+  if (box == NULL) return EAGAIN;
+  box->start = start;
+  box->arg = arg;
+  int r = real_pthread_create(thread, attr, ct_ts_thread_start_blocked, box);
+  if (r != 0) free(box);
+  return r;
+}
+
+#else /* no inline trap backend on this architecture */
+
+struct ct_trapsig_exec_state { int blocked; int ignored; };
+CT_TS_HIDDEN void ct_trapsig_prime(void) {}
+CT_TS_HIDDEN void ct_trapsig_activate(void *handler) { (void)handler; }
+CT_TS_HIDDEN void ct_trapsig_installed(void) {}
+CT_TS_HIDDEN int ct_trapsig_handler_flags(void) { return 0; }
+CT_TS_HIDDEN int ct_trapsig_deliver(int signum, siginfo_t *info, void *uc) {
+  (void)signum; (void)info; (void)uc;
+  return CT_TRAPSIG_INACTIVE;
+}
+CT_TS_HIDDEN void ct_trapsig_die(int signum) { (void)signum; }
+CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
+                                           long *result, void *ucontext) {
+  (void)nr; (void)args; (void)result; (void)ucontext;
+  return 0;
+}
+CT_TS_HIDDEN void ct_trapsig_exec_prepare(struct ct_trapsig_exec_state *s) {
+  s->blocked = 0;
+  s->ignored = 0;
+}
+CT_TS_HIDDEN void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *s) {
+  (void)s;
+}
+CT_TS_HIDDEN const posix_spawnattr_t *ct_trapsig_spawn_attr(
+    const posix_spawnattr_t *attr, posix_spawnattr_t *storage) {
+  (void)storage;
+  return attr;
+}
+
+#endif
