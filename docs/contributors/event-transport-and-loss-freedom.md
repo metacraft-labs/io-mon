@@ -94,16 +94,24 @@ gets its own structure, the action cache keeps its ring).
 **No shim buffering (retires read-tail netting).** Because a store is instantly
 consumer-visible, the shim does **not batch**. It publishes each input observation
 **before returning the observed data to the monitored process** (record the
-read/stat/mmap dependency, then hand back the syscall result). So the process can
-never act on data whose dependency is not already in consumer-owned memory — the
-"acted-on-unrecorded-read" cardinal-sin window is closed _structurally_, and the
-whole file-era batch apparatus (64 KiB/100 ms buffer, `read-tail-pending`/
-`read-tail-committed` markers, `.io-mon-reading` sentinel, sig-safe committed
-frame, `mergeFragments` netting — the `io-mon-Dependency-Flush-Robustness` protocol)
-is deleted, not ported. It existed _only_ to compensate for the buffer. A producer
-killed mid-insert (before the publishing release-store) loses only a slot the
-consumer skips (torn-writer skip) — and that is not a loss, because the process had
-not yet received the data. Idempotency, not batching, is the throughput mechanism.
+read/stat/mmap dependency, then hand back the syscall result). So the calling
+thread can never act on data whose dependency is not already in consumer-owned
+memory, and the whole file-era batch apparatus (64 KiB/100 ms buffer,
+`read-tail-pending`/`read-tail-committed` markers, `.io-mon-reading` sentinel,
+sig-safe committed frame, `mergeFragments` netting — the
+`io-mon-Dependency-Flush-Robustness` protocol) has no place in the design. Idempotency,
+not batching, is the throughput mechanism.
+
+Publishing before the hook returns is not publishing before every effect of the
+call. Some effects exist before the hook regains control: a mutating call (write,
+rename, unlink, mkdir), a kernel-side transfer (`sendfile`, `copy_file_range`,
+`splice`) whose bytes another process can already read, and a read whose buffer
+another thread, or another process through shared memory, consumes. A producer
+killed after the real call returns and before the publishing release-store leaves
+no element, or a torn slot the consumer skips. It loses nothing only when the
+data had reached no one but the killed thread, or the element was already in the
+set. Otherwise it is an event loss, and LF-1 applies: the route detects the open
+window and the edge is `mcIncomplete`.
 
 **The data is a set, not a stream.** The high-volume traffic is file
 reads/writes/probes; the deliverable is the _distinct_ input set (reduction — a
