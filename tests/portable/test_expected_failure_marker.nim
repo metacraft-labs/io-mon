@@ -12,7 +12,7 @@
 ## as a child, and each outcome is read from its exit status and its output.
 import foreign_preload_isolation
 
-import std/[os, osproc, streams, strtabs, strutils, unittest]
+import std/[os, osproc, strutils, unittest]
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -36,13 +36,11 @@ suite "the strict expected-failure marker":
   require buildCode == 0
 
   proc runMode(mode: string): tuple[output: string; code: int] =
-    var env = newStringTable(modeCaseSensitive)
-    for k, v in envPairs(): env[k] = v
-    env["IO_MON_MARKER_FIXTURE_MODE"] = mode
-    let p = startProcess(bin, env = env, options = {poStdErrToStdOut})
-    result.output = p.outputStream.readAll()
-    result.code = p.waitForExit()
-    p.close()
+    # `execCmdEx`, not `startProcess` + `outputStream.readAll`: on Windows the
+    # latter returned only the child's first write (measured, Nim 2.2.8).
+    putEnv("IO_MON_MARKER_FIXTURE_MODE", mode)
+    (result.output, result.code) = execCmdEx(quoteShell(bin))
+    delEnv("IO_MON_MARKER_FIXTURE_MODE")
     echo "  [", mode, "] exit ", result.code
     for line in result.output.splitLines():
       if line.len > 0: echo "    | ", line
