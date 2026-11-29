@@ -402,7 +402,7 @@ jobs:
         # build/nimcache for five hours and held the macOS runner until the
         # job was cancelled.
         timeout-minutes: 15
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@9456226e58b7db8538c96936136fe73a1a12974d
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@648b34cb917967a71048b7486f5f1ed0a2726dd6
         with:
           path: build/
           prefix: reprobuild-logs-${{ matrix.os }}-${{ matrix.arch }}/${{ github.run_id }}
