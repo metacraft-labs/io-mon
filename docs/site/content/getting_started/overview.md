@@ -52,8 +52,10 @@ The core design principle of `io-mon` is **honest completeness**:
 
 Every `.iomon` depfile contains a `completeness` field:
 
-- **`mcComplete`**: The monitor observed every operation with provable integrity. The consumer can safely store action results in a cache.
+- **`mcComplete`**: The monitor observed every operation with provable integrity.
 - **`mcIncomplete`**: The monitor encountered an unmonitored boundary (such as an untracked SIP binary, an inline unhooked syscall, an out-of-band IPC connection, or buffer overflow). Consumers must treat this as a signal to conservatively invalidate or re-run the action.
+
+Completeness is necessary for reusing an action's result, and not sufficient. A consumer caches the result only when, in addition, the capture's evidence scope covers what its invalidation needs: `observedEvidenceScopeCovers(dep, esFull)` when a file created where a lookup failed must invalidate the result (see [Evidence Scopes](#evidence-scopes)).
 
 ---
 
