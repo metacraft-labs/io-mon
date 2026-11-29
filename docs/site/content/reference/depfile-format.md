@@ -22,9 +22,8 @@ Every `.iomon` file begins with a binary header:
   added `mrConnectAttempt`.
 - **Producer Version**: Version identifier of the `io-mon` binary that wrote the file.
 - **Backend Family**: Identifies the host capture engine (`posix-preload`, `macos-interpose`, `windows-shim`).
-- **Completeness Status**: The critical validation flag:
-  - `mcComplete`: The capture observed every operation with provable integrity.
-  - `mcIncomplete`: The monitor detected unmonitored boundaries, dropped events, or unaccounted daemons.
+- **Completeness Status**: The critical validation flag, `mcComplete` or `mcIncomplete`, defined in
+  [The Completeness Guarantee](/getting_started/overview#the-completeness-guarantee).
 
 ---
 

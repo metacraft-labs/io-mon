@@ -52,8 +52,8 @@ The core design principle of `io-mon` is **honest completeness**:
 
 Every `.iomon` depfile contains a `completeness` field:
 
-- **`mcComplete`**: The monitor observed every operation with provable integrity.
-- **`mcIncomplete`**: The monitor encountered an unmonitored boundary (such as an untracked SIP binary, an inline unhooked syscall, an out-of-band IPC connection, or buffer overflow). Consumers must treat this as a signal to conservatively invalidate or re-run the action.
+- **`mcComplete`**: The monitor observed every input channel of its default evidence floor and lost no event. Raw system calls that a program issues from executable memory the shim does not scan are a threat model outside that floor: a consumer that must rule them out calls `evaluateMonitorEvidence(dep, required)` with `mcapAdversarialRawSyscall` and `mcapExecutableMappingLifecycle` in `required`.
+- **`mcIncomplete`**: The monitor encountered an unmonitored boundary (such as an untracked SIP binary, an executable image it could not scan for inline system calls, an out-of-band IPC connection, or buffer overflow). Consumers must treat this as a signal to conservatively invalidate or re-run the action.
 
 Completeness is necessary for reusing an action's result, and not sufficient. A consumer caches the result only when, in addition:
 
