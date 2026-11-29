@@ -270,8 +270,11 @@ to `nim-shm-queue`).
 
 **Pure membership (chosen).** The element is the full observation tuple
 (`path`, `obsKind`, `flags`, `result`); the only shared-memory operation is an
-**idempotent slot-claim** (CAS an empty slot to the element hash; identical element
-already there ⇒ done). There is **no per-element mutable value and no atomic value
+**idempotent slot-claim**: write the element's arena record in full, then publish
+it with one release CAS of an empty slot to the record's offset; a live slot whose
+record matches the element byte for byte ⇒ done. A slot is either empty or points at
+a fully written record, so no producer can find a claimed slot whose element is not
+yet visible. There is **no per-element mutable value and no atomic value
 read-modify-write**, so the lost-update race class simply does not exist. Any
 reduction (deriving that a path was read _and_ written from two membership
 elements) is done in the single-threaded final merge, where there is no
@@ -289,8 +292,8 @@ proves a problem.)
   snapshots at edge end (or reads live for progress). No poll, no busy-wait on
   either side — the cleanest answer to the two-sided busy-wait critique.
 - **Append-only ⇒ tractable lock-free design.** No deletion ⇒ no tombstones: CAS
-  an empty slot empty→key (linear probe on collision), or join the value on a key
-  match. That is the only concurrent operation.
+  an empty slot to a fully written record (linear probe on collision); a matching
+  record is a duplicate. That is the only concurrent operation.
 
 **Growth by sharding, not migration.** "Full" must never mean drop (LF-1). Instead
 of the concurrent-resize hazard (lost value-joins during the copy, per-slot
