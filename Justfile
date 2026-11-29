@@ -67,6 +67,14 @@ test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
     bash tests/test_dev_shell_nimble_runs_tasks.sh
     bash tests/test_dev_shell_asan_program_reaches_main.sh
+    bash tests/test_downstream_lane_substitutes_io_mon.sh
+
+# The downstream lane: build and test one of io-mon's consumers
+# (.github/downstream-consumers: reprobuild, codetracer) against this commit.
+# Needs the consumer checked out beside this one (../<consumer>), committed
+# work in both, and nix. See docs/contributors/building-and-testing.md.
+test-downstream consumer:
+    bash scripts/downstream_lane.sh {{consumer}}
 
 # Linux recipe/compiler integration, using the Reprobuild on PATH (or the
 # source-built CLI selected by IO_MON_TEST_REPRO). CI supplies its pinned CLI.
