@@ -94,16 +94,24 @@ gets its own structure, the action cache keeps its ring).
 **No shim buffering (retires read-tail netting).** Because a store is instantly
 consumer-visible, the shim does **not batch**. It publishes each input observation
 **before returning the observed data to the monitored process** (record the
-read/stat/mmap dependency, then hand back the syscall result). So the process can
-never act on data whose dependency is not already in consumer-owned memory — the
-"acted-on-unrecorded-read" cardinal-sin window is closed _structurally_, and the
-whole file-era batch apparatus (64 KiB/100 ms buffer, `read-tail-pending`/
-`read-tail-committed` markers, `.io-mon-reading` sentinel, sig-safe committed
-frame, `mergeFragments` netting — the `io-mon-Dependency-Flush-Robustness` protocol)
-is deleted, not ported. It existed _only_ to compensate for the buffer. A producer
-killed mid-insert (before the publishing release-store) loses only a slot the
-consumer skips (torn-writer skip) — and that is not a loss, because the process had
-not yet received the data. Idempotency, not batching, is the throughput mechanism.
+read/stat/mmap dependency, then hand back the syscall result). So the calling
+thread can never act on data whose dependency is not already in consumer-owned
+memory, and the whole file-era batch apparatus (64 KiB/100 ms buffer,
+`read-tail-pending`/`read-tail-committed` markers, `.io-mon-reading` sentinel,
+sig-safe committed frame, `mergeFragments` netting — the
+`io-mon-Dependency-Flush-Robustness` protocol) has no place in the design. Idempotency,
+not batching, is the throughput mechanism.
+
+Publishing before the hook returns is not publishing before every effect of the
+call. Some effects exist before the hook regains control: a mutating call (write,
+rename, unlink, mkdir), a kernel-side transfer (`sendfile`, `copy_file_range`,
+`splice`) whose bytes another process can already read, and a read whose buffer
+another thread, or another process through shared memory, consumes. A producer
+killed after the real call returns and before the publishing release-store leaves
+no element, or a torn slot the consumer skips. It loses nothing only when the
+data had reached no one but the killed thread, or the element was already in the
+set. Otherwise it is an event loss, and LF-1 applies: the route detects the open
+window and the edge is `mcIncomplete`.
 
 **The data is a set, not a stream.** The high-volume traffic is file
 reads/writes/probes; the deliverable is the _distinct_ input set (reduction — a
@@ -262,8 +270,11 @@ to `nim-shm-queue`).
 
 **Pure membership (chosen).** The element is the full observation tuple
 (`path`, `obsKind`, `flags`, `result`); the only shared-memory operation is an
-**idempotent slot-claim** (CAS an empty slot to the element hash; identical element
-already there ⇒ done). There is **no per-element mutable value and no atomic value
+**idempotent slot-claim**: write the element's arena record in full, then publish
+it with one release CAS of an empty slot to the record's offset; a live slot whose
+record matches the element byte for byte ⇒ done. A slot is either empty or points at
+a fully written record, so no producer can find a claimed slot whose element is not
+yet visible. There is **no per-element mutable value and no atomic value
 read-modify-write**, so the lost-update race class simply does not exist. Any
 reduction (deriving that a path was read _and_ written from two membership
 elements) is done in the single-threaded final merge, where there is no
@@ -281,8 +292,8 @@ proves a problem.)
   snapshots at edge end (or reads live for progress). No poll, no busy-wait on
   either side — the cleanest answer to the two-sided busy-wait critique.
 - **Append-only ⇒ tractable lock-free design.** No deletion ⇒ no tombstones: CAS
-  an empty slot empty→key (linear probe on collision), or join the value on a key
-  match. That is the only concurrent operation.
+  an empty slot to a fully written record (linear probe on collision); a matching
+  record is a duplicate. That is the only concurrent operation.
 
 **Growth by sharding, not migration.** "Full" must never mean drop (LF-1). Instead
 of the concurrent-resize hazard (lost value-joins during the copy, per-slot
@@ -293,6 +304,14 @@ not noticed keep writing older shards — harmless, because there is no migratio
 race and the reader unions all shards. This _defers_ the merge work to a single
 place instead of doing it eagerly under contention, and keeps pure append-only
 lock-freedom.
+
+- **Saturation is signalled outside the set.** When an element cannot be
+  published (growth fails, the newest shard will not map, or a no-grow insert finds
+  shard0 full), the producer bumps the growth-failure counter in shard0's header.
+  The bump allocates nothing and is async-signal-safe, so it works in exactly the
+  condition that stopped the insert. The consumer reads the counter after the
+  union, independently of enumerating the set, and a non-zero count makes the edge
+  `mcIncomplete`.
 
 - **Loose shards, tight tally.** Shards run at low load factor (short probes; and
   the sum of shard capacities exceeds the true distinct-key count, so the final

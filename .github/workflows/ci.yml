@@ -60,7 +60,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@9456226e58b7db8538c96936136fe73a1a12974d
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
           gh-token: ${{ steps.app-token.outputs.token }}
@@ -83,7 +83,7 @@ jobs:
       - name: Mirror logs to S3 (non-blocking)
         if: always()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@9456226e58b7db8538c96936136fe73a1a12974d
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@648b34cb917967a71048b7486f5f1ed0a2726dd6
         with:
           path: lint.log
           prefix: lint-logs/${{ github.run_id }}
@@ -122,7 +122,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@9456226e58b7db8538c96936136fe73a1a12974d
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
           gh-token: ${{ steps.app-token.outputs.token }}
@@ -142,7 +142,7 @@ jobs:
       - name: Mirror logs to S3 (non-blocking)
         if: always()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@9456226e58b7db8538c96936136fe73a1a12974d
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@648b34cb917967a71048b7486f5f1ed0a2726dd6
         with:
           path: build.log
           prefix: build-logs-${{ matrix.slug }}/${{ github.run_id }}
@@ -184,17 +184,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@9456226e58b7db8538c96936136fe73a1a12974d
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: ${{ matrix.env }}
-          repro-from-source: ${{ matrix.env == 'reprobuild' }}
-          # The same engine, and its own flake-lock RunQuota and io-mon
-          # bootstrap inputs, as ci-reprobuild.yml: reprobuild v0.2.35 (2e0c670b). An
-          # older engine rejects the committed v3 `repro.lock`
+          # The reprobuild leg runs the fleet pin, the action's default, as
+          # ci-reprobuild.yml does: no override, so both run one engine
           # (tests/test_ci_engine_reads_committed_lock.py checks both files).
-          repro-build-pin: 2e0c670b3a9f35e24d33a6235cc98de6d76ec3dd
-          repro-runquota-pin: 6ff973131e7f715f0237cb0f08b8dd16cbeba0dc
-          repro-io-mon-pin: b1c32599f9cd671b150f68de2b21bdc9ae0c42be
           gh-token: ${{ steps.app-token.outputs.token }}
 
       - name: Point sibling source overrides at the locked checkouts
@@ -216,6 +211,41 @@ jobs:
             echo "${pair##*:}=$dir" >> "$GITHUB_ENV"
             echo "${pair##*:}=$dir ($(git -C "$dir" rev-parse HEAD))"
           done
+
+      - name: Allow unprivileged user namespaces on the hosted Linux runner
+        # Ubuntu 24.04, the image GitHub-hosted runners use, ships
+        # kernel.apparmor_restrict_unprivileged_userns=1. Under it
+        # `unshare --user --map-root-user` cannot write /proc/self/uid_map, so
+        # the pid-namespace cases of tests/linux/test_io_mon_linux_tree_ledger.nim
+        # (7, 13, 14, 16) skipped on every Linux run and the guarantee they cover
+        # was checked on no lane (reprobuild-pm issue
+        # 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+        # Hosted runners grant passwordless sudo; self-hosted classes are
+        # configured by their image instead, so the step is limited to hosted
+        # Linux, and to kernels that have the setting at all.
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          knob=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$knob" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          else
+            echo "$knob is absent; unprivileged user namespaces are not restricted by AppArmor here"
+          fi
+
+      - name: Require unprivileged user namespaces in the Linux tests
+        # The Linux tests that need an unprivileged user namespace
+        # (tests/helpers/userns_requirement.nim) skip where the host refuses
+        # one. A Linux CI lane must provide them, so a refusal here is a runner
+        # defect: IO_MON_TEST_REQUIRE_USERNS=1 makes those cases fail with the
+        # cause instead of skipping. Without it the four tree-ledger
+        # pid-namespace cases skipped unnoticed on every hosted run, and a later
+        # runner change would bring the skips back the same way. This applies
+        # to self-hosted Linux classes too: their images must allow
+        # unprivileged user namespaces.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "IO_MON_TEST_REQUIRE_USERNS=1" >> "$GITHUB_ENV"
 
       - name: Run tests
         # See the note on `Run lint`: without pipefail, `| tee` masks failure.
@@ -245,6 +275,22 @@ jobs:
         shell: bash
         run: dev-exec just test-dev-shell 2>&1 | tee -a test.log
 
+      - name: Run real-build completeness oracle
+        # The §4.5(h) cardinal-sin gate: real cmake+ninja and cargo builds run
+        # under the monitor, and the captured inputs are checked against the
+        # fixtures' known closure, the toolchains' own dep data and `strace -f`,
+        # plus a SIGKILL-under-load battery. An under-captured input reported
+        # as complete is the one failure io-mon exists to prevent, and no other
+        # test drives a real build. Linux only: differential C is `strace -f`,
+        # which macOS does not have. Nix flavour only: the
+        # oracle needs this repo's dev shell (cc, cmake, ninja, cargo, rustc,
+        # strace from flake.nix). The full tier costs about 6 s over --fast.
+        # tests/portable/test_ci_runs_every_test_recipe.nim fails if no
+        # workflow runs this recipe.
+        if: matrix.env == 'nix' && matrix.slug == 'linux-x64'
+        shell: bash
+        run: dev-exec just test-realbuild-oracle --full 2>&1 | tee -a test.log
+
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -255,7 +301,7 @@ jobs:
       - name: Mirror logs to S3 (non-blocking)
         if: always()
         continue-on-error: true
-        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@9456226e58b7db8538c96936136fe73a1a12974d
+        uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@648b34cb917967a71048b7486f5f1ed0a2726dd6
         with:
           path: test.log
           prefix: test-logs-${{ matrix.env }}-${{ matrix.slug }}/${{ github.run_id }}
@@ -289,7 +335,7 @@ jobs:
         with:
           repository: metacraft-labs/nim-stackable-hooks
           # Keep in lockstep with stackable-hooks-src in flake.nix.
-          ref: 059c549306621e2f769adf75630b0b7f29018dca
+          ref: ec6b02d45180735d08611c5cece842d57f941966
           path: nim-stackable-hooks
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
@@ -301,9 +347,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/nim-shm-gset
-          # Same revision as .github/sibling-repos and shm-gset-src in flake.nix:
-          # src/io_mon/writer.nim calls `emitNoGrow`, which arrived in 7bc81ad2.
-          ref: 7bc81ad2440860a8a9254eb2757c585df9652438
+          # Same revision as .github/sibling-repos and shm-gset-src in flake.nix
+          # (src/io_mon/writer.nim calls `emitNoGrow`, which arrived in 7bc81ad2).
+          ref: 803a4faa23f985ad9697437603436f2f784072be
           path: nim-shm-gset
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
@@ -311,7 +357,7 @@ jobs:
           repository: metacraft-labs/nim-cli-spec
           # Same revision as .github/sibling-repos and cli-spec-src in flake.nix:
           # the `io-mon` binary's command line is a clispec description.
-          ref: fcd5b309c2cb38656d8d2c3b39a7c4e72b5dfb3a
+          ref: 6e0b4e78d96c4118103f2be571e1edd6ff0c938d
           path: nim-cli-spec
           token: ${{ steps.app-token.outputs.token }}
 

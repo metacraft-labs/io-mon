@@ -18,8 +18,10 @@ build-snoop:
 test:
     nim e scripts/run_tests.nims
 
-# Real-build completeness oracle (§4.5(h)) — fast fixtures + class-(a) gate.
-# The heavier B/C/D differentials run with: tests/realbuild/run_oracle.sh --full
+# Real-build completeness oracle (§4.5(h)) — fast fixtures + class-(a) gate by
+# default. `just test-realbuild-oracle --full` adds the B/C/D differentials
+# (toolchain dep data, `strace -f`, the SIGKILL battery); CI runs `--full` on
+# the Linux Nix leg of ci.yml's Test job.
 #
 # Needs io-mon's OWN devShell: the real builds it drives use cc, cmake, ninja,
 # cargo, rustc (+ strace for --full), and those are pinned in this repo's
@@ -27,8 +29,8 @@ test:
 #   nix develop <io-mon> -c just test-realbuild-oracle
 # From a shell without them the script aborts naming the missing tool, so an
 # environment gap can never be misread as an io-mon capture gap.
-test-realbuild-oracle:
-    tests/realbuild/run_oracle.sh --fast
+test-realbuild-oracle tier="--fast":
+    tests/realbuild/run_oracle.sh {{tier}}
 
 # Run portable tests only
 test-portable:
@@ -84,7 +86,13 @@ serve-docs:
 open-docs *args:
     just -f docs/site/Justfile --working-directory docs/site open-docs {{args}}
 
-# Compile each workflow-selected engine's real reader against the shipping lock.
-# Needs an adjacent Reprobuild Git checkout containing the selected revisions.
+# The docs site builds only from its committed flake lock, as the Pages
+# workflow builds it. Runs `nix develop` itself, so run it outside the dev shell.
+test-docs-site:
+    python3 tests/test_docs_site_flake_is_locked.py --build
+
+# Compile the CI engine's real reader (the fleet Reprobuild pin) against the
+# shipping lock. Needs adjacent metacraft-github-actions (pins/reprobuild.json)
+# and Reprobuild Git checkouts, the latter containing the pinned revision.
 test-ci-engine-lock:
     python3 tests/test_ci_engine_reads_committed_lock.py

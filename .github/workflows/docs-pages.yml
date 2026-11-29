@@ -8,14 +8,18 @@ name: Docs — GitHub Pages
 # using the modern Pages flow (configure-pages + upload-pages-artifact +
 # deploy-pages). The site is self-contained: its flake (docs/site/flake.nix)
 # declares the isonim-docs framework + toolchain as inputs, so the build needs
-# no sibling checkouts.
+# no sibling checkouts. Its inputs are locked by docs/site/flake.lock, and the
+# build refuses to re-resolve them (--no-update-lock-file), so the published
+# site changes only when io-mon does. `agents` is not a trigger: pushes to the
+# agent landing branch run no CI.
 
 on:
   push:
-    branches: [dev, stable, agents]
+    branches: [dev, stable]
     paths:
       - "docs/site/**"
       - ".github/workflows/docs-pages.yml"
+      - "tests/test_docs_site_flake_is_locked.py"
   workflow_dispatch:
 
 permissions:
@@ -42,13 +46,27 @@ jobs:
 
       - name: Nix build cache
         uses: DeterminateSystems/magic-nix-cache-action@main
+        # The GitHub Actions cache only. With FlakeHub on, every run printed a
+        # FlakeHub authentication `##[error]` that was not the failure.
+        with:
+          use-flakehub: false
+
+      - name: Check the site builds from its committed lock
+        # The body of `just test-docs-site`, run directly because this job has
+        # Nix but no dev shell (the script runs `nix develop` itself). It fails
+        # on an untracked or stale docs/site/flake.lock, on a build step here
+        # that may re-resolve the inputs, and on a site that does not build
+        # from git-tracked files alone. Every test recipe runs in some workflow
+        # (docs/contributors/building-and-testing.md, enforced by
+        # tests/portable/test_ci_runs_every_test_recipe.nim).
+        run: python3 tests/test_docs_site_flake_is_locked.py --build
 
       - name: Configure Pages
         uses: actions/configure-pages@v5
 
       - name: Build static site
         run: |
-          nix develop ./docs/site --command bash -c '
+          nix develop ./docs/site --no-update-lock-file --command bash -c '
             cd docs/site &&
             nim c -r --hints:off -o:build/build src/build.nim
           '

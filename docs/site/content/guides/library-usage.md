@@ -27,9 +27,12 @@ import io_mon
 try:
   let dep = readMonitorDepFile("build.iomon")
 
-  # 1. Always verify completeness before trusting dependencies!
+  # 1. Always verify completeness and evidence scope before trusting dependencies!
   if dep.completeness != mcComplete:
     echo "Warning: capture is incomplete (reason: ", dep.capabilityGaps, ")"
+    quit(1)
+  if not observedEvidenceScopeCovers(dep, esFull):
+    echo "Warning: capture omits failed lookups (evidence scope ", dep.observedEvidenceScopeToken, ")"
     quit(1)
 
   # 2. Iterate through recorded observations
@@ -77,10 +80,11 @@ req.streamMode = fsoNone
 
 let result = runMonitored(req)
 
-if result.exitCode == 0 and result.completeness == mcComplete:
+if result.exitCode == 0 and result.completeness == mcComplete and
+    observedEvidenceScopeCovers(result.depFile, esFull):
   echo "Successfully built and captured ", result.records.len, " records."
 else:
-  echo "Command failed (exit code ", result.exitCode, ") or capture was incomplete."
+  echo "Command failed (exit code ", result.exitCode, ") or capture was incomplete or narrowed."
 ```
 
 #### Safety Properties

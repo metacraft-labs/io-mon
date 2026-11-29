@@ -48,6 +48,10 @@ when defined(linux):
   const
     LinuxInjectedDescendantGraceMsDefault = 500
     LinuxInjectedDescendantPollMsDefault = 25
+    LinuxInjectedDescendantGraceCeilingMsDefault = 5000
+      ## The hard ceiling on the extended window (see
+      ## `waitForLinuxInjectedDescendants`, "WHY A ROUND THAT ONLY SAW THE
+      ## LEDGER GROW DOES NOT END THE WINDOW"). Never below the grace window.
     ## `/proc/<pid>/stat` is one generated line: a 16-byte comm plus ~50 numeric
     ## fields, so 4 KiB holds it with room to spare. A pid whose line somehow did
     ## NOT fit still yields its run state (field 3, immediately after the comm)
@@ -462,6 +466,18 @@ when defined(linux):
         continue
       result.add e.pid
 
+  when defined(ioMonLinuxTreeGuardFaultTest):
+    var linuxTreeGuardRoundHook*: proc (fragmentDir: string; round: int)
+      {.nimcall, gcsafe, raises: [].}
+      ## TEST SEAM, compiled only under `-d:ioMonLinuxTreeGuardFaultTest`
+      ## (`tests/linux/test_io_mon_linux_tree_guard_settle.nims`), so it is
+      ## absent from every shipped artefact and every other test binary. Called
+      ## in each guard round after the first ledger read has been checked and
+      ## before the second read, which is exactly where a tree process that
+      ## writes its own entry (a fork child before it runs program code) can
+      ## land on a loaded host. The hook lets a test put an entry there on a
+      ## chosen round instead of waiting for the scheduler to do it.
+
   proc waitForLinuxInjectedDescendants(fragmentDir, runId: string;
       rootPid: uint64; minStartTicks: uint64; depSetPath0 = "";
       rootUninjectable = false) =
@@ -486,12 +502,36 @@ when defined(linux):
     ## already reported as an image the shim cannot enter
     ## (`rootUninjectable`): its missing entry is that loss, not a second
     ## one, and the guard goes on to check the descendants it can see.
+    ##
+    ## WHY A ROUND THAT ONLY SAW THE LEDGER GROW DOES NOT END THE WINDOW. An
+    ## entry the second read finds and the first did not belongs to a process
+    ## this round has not checked: a fork child writes its own entry before it
+    ## runs program code, and may clear its needles right after, so the round
+    ## can see neither its needles nor its entry. Such a round says nothing
+    ## about the new entries, and ending the window on it reported a live
+    ## descendant as "could not settle" whenever the scheduler put that write
+    ## at the end of the window (a loaded host). So once the window has
+    ## closed, a round whose ONLY obstacle is ledger growth is followed by
+    ## another, until a round reads the same ledger twice and is classified
+    ## like any other, or until the ceiling `IO_MON_LINUX_DESCENDANT_GRACE_
+    ## CEILING_MS` (never below the window). The ledger can only keep growing
+    ## while some process of the tree is alive to write entries, and that
+    ## process is checked in every round, so the ceiling is reached only by a
+    ## tree that keeps creating processes faster than a round runs while none
+    ## of them is caught live. The extension cannot complete a capture by
+    ## itself: completion still needs a round with no carrier, no live entry
+    ## and no growth, exactly as within the window. A live carrier or live
+    ## entry ends the window as before.
     let graceMs = envInt("IO_MON_LINUX_DESCENDANT_GRACE_MS",
       LinuxInjectedDescendantGraceMsDefault, 0)
     let pollMs = envInt("IO_MON_LINUX_DESCENDANT_POLL_MS",
       LinuxInjectedDescendantPollMsDefault, 1)
+    let ceilingMs = max(graceMs,
+      envInt("IO_MON_LINUX_DESCENDANT_GRACE_CEILING_MS",
+        LinuxInjectedDescendantGraceCeilingMsDefault, 0))
     let start = getMonoTime()
     let ownPidNs = linuxSelfPidNamespace()
+    var round = 0
     while true:
       var before, after: seq[TreeLedgerEntry]
       if not readTreeLedger(fragmentDir, before):
@@ -540,6 +580,10 @@ when defined(linux):
           "linux injected-descendant /proc scan failed", depSetPath0)
         return
       let recorded = liveLedgerEntries(before, rootPid, minStartTicks)
+      when defined(ioMonLinuxTreeGuardFaultTest):
+        if linuxTreeGuardRoundHook != nil:
+          linuxTreeGuardRoundHook(fragmentDir, round)
+      inc round
       if not readTreeLedger(fragmentDir, after):
         appendLauncherEventLoss(fragmentDir, runId,
           "linux descendant guard failed: the tree ledger could not be read",
@@ -548,8 +592,9 @@ when defined(linux):
       let ledgerGrew = after != before
       if live.pids.len == 0 and recorded.len == 0 and not ledgerGrew:
         return
-      let elapsedMs = inMilliseconds(getMonoTime() - start)
-      if elapsedMs >= graceMs:
+      let elapsedMs = int(inMilliseconds(getMonoTime() - start))
+      let onlyGrowth = live.pids.len == 0 and recorded.len == 0
+      if elapsedMs >= graceMs and not (onlyGrowth and elapsedMs < ceilingMs):
         let ledgerOnly = recorded.filterIt(it notin live.pids)
         if live.pids.len > 0:
           var detail = "linux injected descendants still live after root " &
@@ -566,10 +611,14 @@ when defined(linux):
         else:
           appendLauncherEventLoss(fragmentDir, runId,
             "linux descendant guard could not settle the tree ledger: " &
-              "entries kept appearing after root exit entries=" & $after.len,
+              "entries kept appearing after root exit entries=" & $after.len &
+              " grace-ms=" & $elapsedMs & " ceiling-ms=" & $ceilingMs,
             depSetPath0)
         return
-      sleep(min(pollMs, graceMs - int(elapsedMs)))
+      # Past the window, only new entries are left to check: the next round
+      # checks them, after one poll interval (never past the ceiling).
+      let windowEnd = if elapsedMs >= graceMs: ceilingMs else: graceMs
+      sleep(min(pollMs, windowEnd - elapsedMs))
 
 # Windows: pull in the CreateRemoteThread+LoadLibraryW injector that
 # substitutes for the macOS DYLD_INSERT_LIBRARIES env-var injection.
@@ -640,15 +689,38 @@ const AppleToolchainDropIns* = [
   # was the difference between a provider compile that publishes to the
   # action cache and one that recompiles on every new shell (20.5 s).
   #
-  # `gcc` and `g++` are the same `xcode_select` shims (`/usr/bin/gcc` runs
-  # `xcrun gcc`, Apple clang in gcc driver mode), and builds reach them:
+  # `gcc` and `g++` are the same `xcode_select` shims, and builds reach them:
   # reprobuild's C conventions run a bare `gcc`, and a Nix dev shell's clang
   # wrapper provides `cc` and `clang` but not `gcc`, so `gcc` resolves to
   # `/usr/bin/gcc`. Without a drop-in that root keeps its SIP path, the
   # capture reports an unknown-scope loss, and the edge is never cached.
+  # What their drop-ins run is `appleToolchainExecTarget`'s concern.
   "cc", "clang", "c++", "clang++", "gcc", "g++", "cpp",
   "ld", "as", "ar", "nm", "strip", "lipo", "libtool",
 ]
+
+func appleToolchainExecTarget*(name: string): string =
+  ## The developer-directory tool the drop-in for ``/usr/bin/<name>`` runs:
+  ## ``name`` itself, except for ``gcc`` and ``g++``.
+  ##
+  ## ``xcrun -f gcc`` names ``<developer dir>/usr/bin/gcc`` (``g++`` is a
+  ## symlink to it), in an Xcode.app selection and a Command Line Tools one
+  ## alike. That file is not a compiler but a 51-101 KB trampoline signed
+  ## ``com.apple.gcc``: it runs ``/usr/bin/xcode-select -print-path`` and then
+  ## execs ``/usr/bin/xcrun clang`` (``clang++`` when called as ``g++``).
+  ## Both are SIP binaries, so a drop-in that execs the trampoline loses the
+  ## injection one exec later; the capture then reports the trampoline's
+  ## exec as one without a post-exec process start, and the compile goes
+  ## unobserved. The drop-in therefore runs what the trampoline ends up
+  ## running, the toolchain's ``clang`` / ``clang++``. That is the same
+  ## compiler, not a substitute: measured on macOS 26.5 (Xcode 26.6 and
+  ## Command Line Tools selections), ``gcc -### -c x.c`` and
+  ## ``xcrun clang -### -c x.c`` print identical command lines, as do
+  ## ``g++`` and ``xcrun clang++``.
+  case name
+  of "gcc": "clang"
+  of "g++": "clang++"
+  else: name
 
 proc renderAppleToolchainDropIn*(shell, tool, defaultSdk: string): string =
   ## The body of one Apple toolchain drop-in (see
@@ -797,10 +869,14 @@ when defined(macosx):
     ## SIP prefix — the one property the whole mechanism rests on, and one that
     ## cannot be observed from the outside without re-running `xcrun`.
     ##
-    ## Absolute path of ``name`` inside the ACTIVE developer directory, via
-    ## ``xcrun -f``. That is the only correct resolver: the toolchain path
-    ## depends on `xcode-select -p` (Xcode.app vs CommandLineTools) and on the
-    ## selected toolchain, and hardcoding either spelling breaks on the other.
+    ## Absolute path, inside the ACTIVE developer directory, of the binary
+    ## the ``/usr/bin/<name>`` shim ends up running: ``xcrun -f`` of
+    ## ``appleToolchainExecTarget(name)``, which is ``name`` itself except
+    ## for ``gcc`` / ``g++`` (whose developer-directory entry is a trampoline
+    ## back into ``/usr/bin/xcrun clang``; see there). ``xcrun -f`` is the
+    ## only correct resolver: the toolchain path depends on
+    ## `xcode-select -p` (Xcode.app vs CommandLineTools) and on the selected
+    ## toolchain, and hardcoding either spelling breaks on the other.
     ##
     ## ``xcrun`` itself is SIP-protected, which does not matter: this runs in
     ## the monitor host at populate time, not inside a monitored action — the
@@ -808,8 +884,8 @@ when defined(macosx):
     ## developer's own PATH.
     var resolved = ""
     try:
-      let probe = execCmdEx("/usr/bin/xcrun -f " & quoteShell(name) &
-        " 2>/dev/null")
+      let probe = execCmdEx("/usr/bin/xcrun -f " &
+        quoteShell(appleToolchainExecTarget(name)) & " 2>/dev/null")
       if probe.exitCode != 0:
         return ""
       resolved = probe.output.strip()
