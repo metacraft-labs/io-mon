@@ -43,7 +43,10 @@
       # machine gate: a root no shim of the injecting process can serve,
       # including a hybrid ARM64X image run as x64, is resumed uninjected
       # and reported through `monitoringSkipped` instead of failing the
-      # command (reprobuild-pm issue 2026-11-20).
+      # command. Before it, such a root (a native ARM64 child of an x64
+      # monitor emulated on Windows on Arm, for one) failed the injection
+      # as a setup failure, so the whole monitored command failed instead
+      # of running unmonitored with the gap reported.
       # 0ada76e -> ec6b02d (2026-11-25): grandchild propagation applies the
       # same machine gate (`injectShimIntoChildReport` returns
       # `ioUnsupportedMachine`), which this shim's spawn hook now relies on
