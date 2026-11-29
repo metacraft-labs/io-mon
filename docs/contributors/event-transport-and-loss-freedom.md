@@ -305,6 +305,14 @@ race and the reader unions all shards. This _defers_ the merge work to a single
 place instead of doing it eagerly under contention, and keeps pure append-only
 lock-freedom.
 
+- **Saturation is signalled outside the set.** When an element cannot be
+  published (growth fails, the newest shard will not map, or a no-grow insert finds
+  shard0 full), the producer bumps the growth-failure counter in shard0's header.
+  The bump allocates nothing and is async-signal-safe, so it works in exactly the
+  condition that stopped the insert. The consumer reads the counter after the
+  union, independently of enumerating the set, and a non-zero count makes the edge
+  `mcIncomplete`.
+
 - **Loose shards, tight tally.** Shards run at low load factor (short probes; and
   the sum of shard capacities exceeds the true distinct-key count, so the final
   table is guaranteed room). The parent's final merge is **single-threaded** —
