@@ -245,6 +245,17 @@ against the monitored tree, and an accepted TCP connection, or a bound-only
 socket, read through an inherited descriptor number stays a conservative
 out-of-tree downgrade. A failed call records nothing.
 
+A create pairs only the reads made while the peer it judged is still the
+socket's peer. A datagram socket's association can change after the create:
+`connect(AF_UNSPEC)` dissolves it, a `connect` to another address replaces it,
+and a `bind` lets any sender reach it. Each of these, made by any process
+holding the object, ends the create's pairing for that `(dev,ino)`, and the
+shim records the end (`chan=localfd role=unpair`). A read
+of the object ordered after an unpair is graded as an out-of-tree content
+channel unless a later create for the same object judges a peer again, so an
+in-tree `socketpair` endpoint that is disconnected and rebound to receive
+external datagrams cannot hide its sender.
+
 ---
 
 ## 4. Relocation & Sibling Topologies
