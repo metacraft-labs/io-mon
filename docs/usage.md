@@ -666,7 +666,10 @@ primitive for this: the Job Object. What a host can rely on:
   and grades `mcIncomplete`, as Linux does for a detached descendant. Those
   members are **left running**: the job has no
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and closing it does not end them. A
-  long-lived server a step leaves behind (`mspdbsrv.exe`, MSBuild nodes,
+  child whose injector dies while the child is parked at its entry point is
+  the one that does not outlive it: nim-stackable-hooks'
+  `docs/windows-borrowed-call-deadline.md`, "Who owns a parked or borrowed
+  child", owns that rule. A long-lived server a step leaves behind (`mspdbsrv.exe`, MSBuild nodes,
   `VBCSCompiler.exe`) makes the step incomplete by design. Keep such servers
   out of steps you want cached.
 - If the guard cannot be established, the command still runs and the capture
