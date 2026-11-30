@@ -505,10 +505,12 @@ on N threads of one host process and each gets its own uncontaminated evidence
 environment block. All three arms compose that environment with one helper
 (`fs_snoop.childEnv`), so the layering rule above holds identically everywhere.
 
-One residual exception, documented at the call site: on **macOS** `osproc`
-implements `workingDir` with a process-global `setCurrentDir` around
-`posix_spawn`, so a non-empty `cwd` is not thread-safe there. Linux `chdir`s in
-the forked child and Windows passes `lpCurrentDirectory`, so both are.
+The working directory is the child's alone on every arm: Linux `chdir`s in the
+forked child, macOS adds it to the spawn with
+`posix_spawn_file_actions_addchdir_np`, and Windows passes
+`lpCurrentDirectory`. No arm changes the host's working directory, even
+briefly, so a host thread's relative paths are never resolved against another
+monitor's `cwd`.
 
 Executable resolution still uses the HOST's `PATH` on every arm, and `env` does
 not redirect it — same answer on all three arms, reached three different ways:
