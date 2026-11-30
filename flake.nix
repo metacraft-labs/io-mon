@@ -41,7 +41,10 @@
       # same machine gate (`injectShimIntoChildReport` returns
       # `ioUnsupportedMachine`), which this shim's spawn hook now relies on
       # instead of a process-machine check of its own.
-      url = "github:metacraft-labs/nim-stackable-hooks/ec6b02d45180735d08611c5cece842d57f941966";
+      # ec6b02d -> cbcc139 (2026-11-30): the SIP-replacement check
+      # canonicalises into a buffer it allocated, so the macOS shim's private
+      # heap never frees the C library's `realpath(path, NULL)` result.
+      url = "github:metacraft-labs/nim-stackable-hooks/cbcc1399a25a4b23486dd1bd5eef3079cdefbe1f";
       flake = false;
     };
     shm-queue-src = {

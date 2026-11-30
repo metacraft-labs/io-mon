@@ -5199,17 +5199,17 @@
     "stackable-hooks-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1795613584,
-        "narHash": "sha256-ZIaKguffm9UQ6encIHN9+AveHiswb6UAK03J4huOwcM=",
+        "lastModified": 1796026399,
+        "narHash": "sha256-r1d2zAMYmFQCipBljrwU+ZVK2suLd7qL1YizcZfzj+4=",
         "owner": "metacraft-labs",
         "repo": "nim-stackable-hooks",
-        "rev": "ec6b02d45180735d08611c5cece842d57f941966",
+        "rev": "cbcc1399a25a4b23486dd1bd5eef3079cdefbe1f",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "nim-stackable-hooks",
-        "rev": "ec6b02d45180735d08611c5cece842d57f941966",
+        "rev": "cbcc1399a25a4b23486dd1bd5eef3079cdefbe1f",
         "type": "github"
       }
     },
