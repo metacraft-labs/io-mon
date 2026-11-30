@@ -58,7 +58,10 @@ and a passing full native suite.
    Verify x86_64 in the live apt and RPM indices and install from
    those repositories in clean environments. Also verify publication to the
    maintained Nix channels, Homebrew tap and Scoop bucket, then run the
-   publisher's live Homebrew and Scoop installation workflows. The producer
+   publisher's live Homebrew and Scoop installation workflows. Every
+   installation check passes only when the installed package is the version
+   being released and its installed files equal the released archive's bytes;
+   an older version served by a stale index or cache fails it. The producer
    carries no package repository keys or bucket credentials.
 6. Download the published archives, verify `SHA256SUMS` (and its Sigstore bundle for signed releases),
    and record the tag SHA, dry-run/tag/publisher URLs and installation evidence.
