@@ -62,10 +62,13 @@ io-mon run --capture-stdio-path build.log --depfile build.iomon -- make
 
 On macOS, binaries protected by System Integrity Protection (such as `/bin/sh`, `/bin/cat`, `/usr/bin/tar`) strip `DYLD_INSERT_LIBRARIES` upon execution. If a build script invokes `/bin/sh`, child monitoring would normally break.
 
-To ensure uninterrupted observation:
+`io-mon` keeps such a program in the monitored tree by running a non-SIP drop-in in its place:
 
-- `io-mon` automatically creates clean, non-SIP wrapper drop-ins for standard utilities during execution.
-- You can optionally point `CT_SANDBOX_TOOLS_DIR` at a pre-built directory of portable coreutils:
+- Every `exec` and `posix_spawn` of a path under `/bin`, `/sbin`, `/usr/bin` or `/usr/sbin` is rewritten to the drop-in of the same name, so an explicit `/bin/sh -c …` stays monitored. When the command itself is a script, a `#!` interpreter under those prefixes is replaced the same way.
+- Drop-ins are looked up in `CT_SANDBOX_TOOLS_DIR`, then `STACKABLE_HOOKS_TOOLS_DIR`, then the bundle built into `io-mon`. When `CT_SANDBOX_TOOLS_DIR` is unset, `io-mon run` creates and fills a temporary one.
+- A protected program with no drop-in, or one the kernel starts as the `#!` interpreter of a script run inside the build, runs unmonitored, and the run is `mcIncomplete`.
+
+To widen the set of drop-ins, point `CT_SANDBOX_TOOLS_DIR` at a pre-built directory of portable coreutils:
 
 ```bash
 export CT_SANDBOX_TOOLS_DIR=/opt/metacraft/sandbox-tools
