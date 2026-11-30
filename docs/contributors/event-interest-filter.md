@@ -53,10 +53,11 @@ engine asked for every category unconditionally, and its `captureNonDeterminism`
 The fix is not "more categories". It is that a category is now the unit a
 _single_ consumer reads, so a narrowing can be argued one consumer at a time.
 
-### 1.2 Three classes of kind have NO category and are never gated
+### 1.2 Four classes of kind are never gated at the producer
 
 `categoryOf(kind: MonitorRecordKind): Option[EventCategory]` maps a record kind
-to its category, and `none` means **no interest set may suppress this record**:
+to its category, and `none` means **no interest set may suppress this record**.
+Three classes have no category:
 
 - **META** — `mrEventLoss` (LF-1: loss markers must always flow, or a dropped
   input becomes a false `mcComplete`), `mrBackendProfile`, `mrCapabilityGap`.
@@ -77,9 +78,25 @@ to its category, and `none` means **no interest set may suppress this record**:
   switch off is not one. One record per failed connect, so being always on
   costs nothing measurable.
 
+The fourth class has a category, and the producer never gates it either:
+
+- **LIFECYCLE** — `mrProcessStart`, `mrProcessExec` and `mrProcessSpawn`
+  (`ecProcessTree`). `mergeFragments` grades the tree from them: the root
+  guard of the launcher contract downgrades a root that has no
+  `mrProcessStart`, the exec check counts execs into an un-injectable image
+  against the starts, the in-tree test of an IPC peer matches the peer
+  against the starts, and each start record states what its shim observed
+  (§5.3). They are completeness-bearing in exactly the sense of the class
+  above, so the shim's gate at `emitRecord` never declines them, whatever the
+  interest. `proc` is applied to the consumer's projection only: the host
+  filter removes them after the merge (§5), so a capture that leaves out
+  `proc` grades as the full capture does and its depfile carries no process
+  records.
+
 Gating a loss marker is forbidden by construction: `categoryOf` answers `none`,
 and the gate only ever suppresses kinds whose category is _present and
-disabled_. `recordIsFailedExistenceLookup` asks the same `categoryOf`, so the
+disabled_. The shim's gate also passes every LIFECYCLE kind, so the records the
+grade is derived from are the same under every interest. `recordIsFailedExistenceLookup` asks the same `categoryOf`, so the
 evidence axis inherits the identical protection from one definition.
 
 ## 2. Request API
@@ -290,12 +307,15 @@ legacy category it names contains a record kind this interest wants —
 emit legacyInterestToken(L)   iff   legacyMemberKinds(L) ∩ wanted ≠ {}
 ```
 
-— where `wanted` is `recordWanted` over every kind, so the ungate-able kinds
-(`mrIpcConnect`, `mrExternalContent`) count as wanted always and `ipc` and
-`nondet` are therefore emitted for **every** interest set. That is deliberate:
-those two kinds are what `mergeFragments` derives its synthetic event-loss markers
-from, so an old shim that gates them away is precisely the false `mcComplete` this
-axis exists to refuse.
+— where `wanted` is every kind the shim must emit under this interest: the kinds
+`recordWanted` keeps, plus the LIFECYCLE kinds (§1.2). So the ungate-able kinds
+(`mrIpcConnect`, `mrExternalContent`) and the LIFECYCLE kinds count as wanted
+always, and `ipc`, `nondet` and `proc` are therefore emitted for **every**
+interest set. The canonical part of the value names `proc` for every interest
+set too, so a shim that gates the LIFECYCLE kinds by their category is asked for
+them. That is deliberate: those kinds are what `mergeFragments` derives its
+synthetic event-loss markers and its grade from, so a shim that gates them away
+produces a grade the full capture would not.
 
 **Why this direction is safe, in two lines.** Let `K` be the kinds the host wants
 and `E` the kinds an old shim emits under this value. Take any `k ∈ K`. Either the
@@ -305,8 +325,8 @@ old vocabulary classed `k` as META, in which case no vocabulary ever gated it an
 `k ∈ E`. Hence **`E ⊇ K` for every interest set** — the old shim over-captures,
 never under-captures, and the host filter (§5) narrows `E` back to exactly `K`.
 Asserted over all 256 sets, with the canonical-only encoder as the negative
-control: that encoder — what shipped before this fix — under-captures on **193**
-of the 256, `FullInterest` among them.
+control: that encoder under-captures on most of the 256, `FullInterest` among
+them.
 
 **The weaker rule is not enough.** "Emit the token when ALL of a legacy category's
 members are requested" is a strict subset of the rule above. It repairs the
@@ -343,8 +363,9 @@ vocabulary change, including one that retires `proc` or `lib`.
 **Recording, at the emit funnel.** The POSIX shims read `REPRO_MONITOR_INTEREST`
 at init into a global `set[EventCategory]` and consult it at exactly ONE site
 each — `emitRecord` in `shim/linux_preload.nim` and in `shim/macos_interpose.nim`
-— returning early when the record's category is disabled, _before_ constructing
-the record and publishing it to the gset. That removes the expensive part
+— returning early when the record's category is disabled and the record is not
+a LIFECYCLE kind (§1.2), _before_ constructing the record and publishing it to
+the gset. That removes the expensive part
 (record build + shm insert + dedup) for unwanted categories. The hook still
 fires but does almost nothing.
 
@@ -375,7 +396,9 @@ before it reaches the depfile, so:
 - the invariant "the depfile contains only categories the consumer asked for"
   holds regardless of shim version.
 
-`mrEventLoss`/meta are never dropped.
+`mrEventLoss`/meta are never dropped. This filter is the only place `proc`
+takes effect: the LIFECYCLE kinds reach the merge under every interest (§1.2),
+and the filter removes them from the depfile when `proc` was not asked for.
 
 **"THE HOST IS THE SOURCE OF TRUTH" IS TRUE OF WHAT THE DEPFILE CONTAINS AND
 FALSE OF WHAT IT IS MISSING**, and the two used to be stated as one. This filter
@@ -474,12 +497,11 @@ capture was lost". A consumer that disables `ecEntropy` and then a
 non-deterministic read happens is `mcComplete` (it asked not to see it); a
 consumer that keeps a category and loses an event is `mcIncomplete` as today.
 
-**This rule used to have a measured exception, and DA-5 removed the exception
-rather than the rule.** Until the split, `ecIpc` and `ecNonDeterminism` were
-completeness-BEARING and disabling either turned an `mcIncomplete` edge into an
-`mcComplete` one. Those two kinds are now ungate-able (§1.2), so **no interest
-set can move the grade**, and the rule above holds for every category without a
-caveat. §7 keeps the measurement, because it is what the rule now rests on.
+**No interest set can move the grade.** Every kind the merge derives a loss
+marker or a process's grade from is passed by the shim's gate under every
+interest (§1.2), so the merge grades the same records whatever the consumer
+asked for, and the rule above holds for every category. §7 keeps the
+measurement of what gating a completeness-bearing kind does.
 
 ## 7. Non-goals
 
@@ -604,7 +626,7 @@ connect to an out-of-tree breakaway daemon`. Reducing the interest did not
 - §3.3, the ENV channel's encoder, over **all 256 interest sets**: the padding
   rule is exactly "the legacy category holds a wanted kind"; a pre-DA-5 shim
   under-captures on **none** of the 256 (the canonical-only encoder, as a
-  negative control, under-captures on **193**, `FullInterest` among them); every
+  negative control, under-captures on most of them, `FullInterest` among them); every
   fully-requested legacy category is named, so the weaker "ALL members" rule is
   strictly contained; the value round-trips through this build's own decoder, so
   the fence keeps the padding away from a current shim; and no value that ever
