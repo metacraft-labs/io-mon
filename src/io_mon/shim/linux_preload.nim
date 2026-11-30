@@ -26,11 +26,13 @@ when appType == "lib" and not defined(useMalloc):
     "scripts/build_shim.sh sets it, and says why".}
 
 when defined(ioMonGlibcPrivateHeap):
-  # Object named after a hash of the C source, so a C-only edit always
-  # rebuilds it (a plain `{.compile.}` trusts the object's newer mtime; see
-  # io_mon/macos_tree_guard for the failure).
+  # Object named after a hash of the C sources (the file and the allocator
+  # core it includes), so a C-only edit always rebuilds it (a plain
+  # `{.compile.}` trusts the object's newer mtime; see io_mon/macos_tree_guard
+  # for the failure).
   import std/hashes
-  const PrivateHeapCHash = $cast[uint](hash(staticRead("linux_private_heap.c")))
+  const PrivateHeapCHash = $cast[uint](hash(staticRead("linux_private_heap.c") &
+    staticRead("private_heap_core.h")))
   {.compile: ("linux_private_heap.c",
               "linux_private_heap_" & PrivateHeapCHash & ".o").}
   {.passL: "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".}

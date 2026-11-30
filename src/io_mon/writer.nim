@@ -172,9 +172,9 @@ const
     ## `mrEventLoss`, forcing `mcIncomplete` (fail-incomplete): the capped run is
     ## honestly reported as needing a re-run rather than a false `mcComplete`.
 
-const fragmentFileIsFd = not (defined(macosx) or defined(windows))
+const fragmentFileIsFd = not defined(windows)
   ## HOW THE FRAGMENT WRITER TALKS TO ITS FILE — and why not through stdio on
-  ## Linux.
+  ## Linux and macOS.
   ##
   ## The fragment writer runs inside a hook, i.e. inside whatever the host was
   ## doing when it made the observed call — possibly while holding its own
@@ -192,10 +192,19 @@ const fragmentFileIsFd = not (defined(macosx) or defined(windows))
   ## `write(2)`; nothing on the path allocates outside the shim. Flushing is a
   ## no-op there because nothing is buffered in user space: `write` has
   ## already handed the bytes to the kernel, which is the durability point the
-  ## stdio `flushFile` reached (a SIGKILL after it loses nothing). The macOS
-  ## and Windows shims keep `File`: their writers do not have this hazard
-  ## under the hosts they monitor today, and their file arms are being
-  ## retired in favour of the shared-memory set (`hostUsesFileFallback`).
+  ## stdio `flushFile` reached (a SIGKILL after it loses nothing).
+  ##
+  ## macOS has the same hazard through libmalloc: Darwin's `fopen` allocates
+  ## the `FILE` and its buffer with `malloc`, and a hook that records from a
+  ## signal handler which interrupted the host inside `malloc` would take the
+  ## zone lock its own thread holds (libmalloc then kills the process;
+  ## `tests/macos/test_io_mon_macos_signal_reentry`). A worker thread opens
+  ## and closes its fragment around every record, so any of its records could
+  ## be that one. The macOS shim's own allocations come from its private heap
+  ## (`shim/macos_private_heap.c`), and its fragment handle is a descriptor
+  ## too. The Windows shim keeps `File`: its writer does not have this hazard
+  ## under the hosts it monitors today, and its file arm is being retired in
+  ## favour of the shared-memory set (`hostUsesFileFallback`).
 
 when fragmentFileIsFd:
   from std/posix import nil
@@ -268,7 +277,8 @@ type
     # `free` needs no destructor.
     isOpen: bool
     file: FragFile
-      ## A descriptor on Linux, a `File` elsewhere — see `fragmentFileIsFd`.
+      ## A descriptor on Linux and macOS, a `File` on Windows — see
+      ## `fragmentFileIsFd`.
       ## Zero-filled memory is NOT "no file" on Linux (fd 0); `isOpen` is
       ## what says whether `file` is meaningful.
     fileDevice: uint64
