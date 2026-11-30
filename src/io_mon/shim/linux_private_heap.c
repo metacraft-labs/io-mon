@@ -85,12 +85,12 @@ static void ph_unmap(void *p, size_t bytes) {
   (void)repro_linux_raw_syscall6(SYS_munmap, (long)p, (long)bytes, 0, 0, 0, 0);
 }
 
-static long ph_now_ns(void) {
+static int64_t ph_now_ns(void) {
   struct timespec ts;
   if (repro_linux_raw_syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&ts,
                                 0, 0, 0, 0) != 0)
     return 0;
-  return (long)ts.tv_sec * 1000000000L + ts.tv_nsec;
+  return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
 static void ph_yield(void) {

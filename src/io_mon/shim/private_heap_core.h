@@ -46,7 +46,8 @@
  *   - static void *ph_map(size_t bytes): an anonymous read/write mapping, or
  *     NULL, issued so that the shim's own mmap hooks do not see it;
  *   - static void ph_unmap(void *p, size_t bytes);
- *   - static long ph_now_ns(void): a monotonic clock in nanoseconds, or 0;
+ *   - static int64_t ph_now_ns(void): a monotonic clock in nanoseconds, or
+ *     0 (64-bit on every ABI: a 32-bit long overflows in about 2 s);
  *   - static void ph_yield(void): give up the processor once;
  *   - the names of the entry points (PH_ENTRY_MALLOC, PH_ENTRY_CALLOC,
  *     PH_ENTRY_REALLOC, PH_ENTRY_FREE), of the two test exports
@@ -76,7 +77,7 @@
 /* How long a waiter spins on one hold before treating it as never ending.
  * Legitimate holds last microseconds; this only bounds the abnormal cases
  * listed at the top of the file. */
-#define PH_WAIT_NS 200000000L      /* 200 ms */
+#define PH_WAIT_NS ((int64_t)200000000) /* 200 ms, 64-bit on ILP32 too */
 #define PH_YIELDS_PER_CLOCK 64u
 /* The same bound when the clock cannot be read. */
 #define PH_MAX_YIELDS (1u << 22)
@@ -125,7 +126,7 @@ static uint32_t ph_fork_seq[PH_CLASSES];
 static uint32_t ph_lock(unsigned cls) {
   uint32_t v = __atomic_load_n(&ph_locks[cls], __ATOMIC_RELAXED);
   uint32_t watched = 0; /* the hold being timed; 0 = none yet */
-  long deadline = 0;
+  int64_t deadline = 0;
   unsigned yields = 0;
   for (;;) {
     if ((v & 1u) == 0) {
@@ -144,7 +145,7 @@ static uint32_t ph_lock(unsigned cls) {
     ph_yield();
     int expired = ++yields >= PH_MAX_YIELDS;
     if (!expired && yields % PH_YIELDS_PER_CLOCK == 0) {
-      long now = ph_now_ns();
+      int64_t now = ph_now_ns();
       if (deadline == 0) deadline = now + PH_WAIT_NS;
       else expired = now - deadline > 0;
     }
@@ -431,7 +432,7 @@ int PH_EXPORT_SELFTEST(void) {
   PH_ENTRY_FREE(kept);
 
   unsigned cls = ph_class_for(100);
-  long t0, t1;
+  int64_t t0, t1;
 
   /* Re-entry on one thread (a signal handler interrupting an allocation):
    * the interrupted call holds the lock; a nested call must neither wait

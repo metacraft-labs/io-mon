@@ -95,9 +95,10 @@ static void ph_unmap(void *p, size_t bytes) {
  * loop treats as "no clock" and bounds by yields instead. */
 static mach_timebase_info_data_t ph_timebase;
 
-static long ph_now_ns(void) {
+static int64_t ph_now_ns(void) {
   if (ph_timebase.denom == 0) return 0;
-  return (long)(mach_absolute_time() * ph_timebase.numer / ph_timebase.denom);
+  return (int64_t)(mach_absolute_time() * ph_timebase.numer /
+                   ph_timebase.denom);
 }
 
 static void ph_yield(void) { (void)sched_yield(); }
