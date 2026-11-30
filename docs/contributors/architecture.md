@@ -143,6 +143,14 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   build and test arm, and a decision on injecting a companion shim into
   32-bit children. Test: `tests/portable/test_linux_shim_compiles_for_every_target.nim`
   (every supported CPU type-checks; i386 is refused by name).
+- **One filesystem view**: a recorded path means what it names in the monitor
+  host's mount namespace and root, because that is where a consumer resolves it.
+  A monitored process whose mount namespace (`/proc/self/ns/mnt`) or root
+  differs from the host's, whether it started that way or changed it with
+  `unshare`, `setns`, `clone(CLONE_NEWNS)`, `chroot` or `pivot_root`, records
+  an event loss naming the transition, and the capture is `mcIncomplete`, as
+  for a process in another pid namespace (`docs/usage.md`, "The §4.1
+  descendant guard is not yours to remember").
 - **One active shim per process**: nested monitors can preload two distinct
   shim builds into one child (an inner host puts its shim in front of the
   list it inherited, or an outer exec hook meets a route that names another
