@@ -34,6 +34,8 @@
 ## through the same helper.
 ##
 ## Mocks: none. A real compiled probe, real `unshare(1)`, a real kernel limit.
+import foreign_preload_isolation
+
 import std/[os, osproc, streams, strtabs, strutils, tempfiles, unittest]
 import userns_requirement
 
