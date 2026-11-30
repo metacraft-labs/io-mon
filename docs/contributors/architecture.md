@@ -216,6 +216,10 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   without injection, with an unsupported-machine spawn diagnostic and missing
   process-start loss evidence. Its capture remains incomplete; this does not
   provide a native Windows ARM64 backend.
+- **32-bit (WOW64) children**: an i686 companion shim (`librepro_monitor_shim32.dll`), built from the same source, is
+  injected into 32-bit children and covers the same hooks as the x64 shim. Each shim decodes the NT structures it is
+  handed (`OBJECT_ATTRIBUTES`, `UNICODE_STRING`, `IO_STATUS_BLOCK`) at the layout of its own architecture, so a 32-bit
+  program's direct `NtCreateFile` is recorded and classified as the x64 shim records a 64-bit one's.
 
 ### In-tree local-fd creation records
 
