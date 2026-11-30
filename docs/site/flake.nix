@@ -21,7 +21,10 @@
     # makes the hash the same in every Nix version.
     isonim.url = "git+https://github.com/metacraft-labs/isonim?ref=agents&submodules=1";
 
-    isonim-docs.url = "github:metacraft-labs/isonim-docs/dev";
+    # `agents`, like isonim's: the framework revision that pairs with isonim
+    # `agents` (and the site's tests need) is not on isonim-docs `dev` yet.
+    # Return this to `dev` with isonim's once both promote `agents`.
+    isonim-docs.url = "github:metacraft-labs/isonim-docs/agents";
     isonim-docs.inputs.isonim.follows = "isonim";
 
     nim-everywhere = {
