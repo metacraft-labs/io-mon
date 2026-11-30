@@ -6,10 +6,28 @@ This guide details how to build and test the `io-mon` monitor, shim libraries, a
 
 ## 1. Prerequisites & Sibling Layouts
 
-`io-mon` compiles against `nim-stackable-hooks`. In typical workspace development:
+The simplest route is the flake's dev shell: `nix develop` provides every tool
+below and sets every source variable, then `just build` builds.
 
-- `nim-stackable-hooks` must be checked out as a sibling directory at `../nim-stackable-hooks/`.
-- Paths are resolved automatically by the `Justfile` and `io_mon.nimble` targets.
+Without Nix, a build needs these tools:
+
+- Nim 2.0 or later;
+- a C compiler;
+- [`just`](https://github.com/casey/just), which runs the build recipes;
+- `bash`, which runs `scripts/build_shim.sh`.
+
+`io-mon` compiles against four Nim source trees. Each is found through its
+environment variable, or, when the variable is unset, in a sibling checkout:
+
+| Source tree           | Variable              | Default path                  |
+| --------------------- | --------------------- | ----------------------------- |
+| `nim-stackable-hooks` | `STACKABLE_HOOKS_SRC` | `../nim-stackable-hooks/src/` |
+| `nim-shm-queue`       | `SHM_QUEUE_SRC`       | `../nim-shm-queue/src/`       |
+| `nim-shm-gset`        | `SHM_GSET_SRC`        | `../nim-shm-gset/src/`        |
+| `nim-cli-spec`        | `CLI_SPEC_SRC`        | `../nim-cli-spec/src/`        |
+
+The dev shell sets each variable to the sibling checkout when there is one, and
+otherwise to the source the flake pins.
 
 ---
 

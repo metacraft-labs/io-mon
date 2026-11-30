@@ -107,16 +107,17 @@ Each archive contains:
 
 ## Building from Source
 
-To compile `io-mon` directly from source, ensure you have [Nim 2.0+](https://nim-lang.org/) and a C compiler installed.
-
-Clone the repository and build:
+The flake's dev shell provides every build prerequisite:
 
 ```bash
 git clone https://github.com/metacraft-labs/io-mon.git
 cd io-mon
 
-# Build the CLI and default shims using just
+# Enter the dev shell, then build the CLI and default shims
+nix develop
 just build
 ```
+
+To build without Nix, install the tools and the Nim source trees listed in [Prerequisites & Sibling Layouts](https://github.com/metacraft-labs/io-mon/blob/dev/docs/contributors/building-and-testing.md#1-prerequisites--sibling-layouts), then run `just build`.
 
 The resulting binaries will be placed in `build/bin/io-mon` and `build/lib/`.
