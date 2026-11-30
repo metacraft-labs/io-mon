@@ -445,6 +445,27 @@ conflated**: a record is written iff its category is wanted AND its result is in
 scope. Each is stamped separately so a consumer can evaluate one without the
 other. See [evidence-scope.md](evidence-scope.md).
 
+## 5.3 Each shim STATES what it observed
+
+The interest stamp of §5.1 says what the host **asked** for, and the backend
+profile's capability list is a table compiled into the host. Neither shows what
+the shim loaded into a process could observe: an operator may pin an older shim
+(`REPRO_MONITOR_SHIM_LIB`), and a shim that accepts every token of §3.3 may still
+predate a hook a later build added.
+
+So each shim states, in its process's `mrProcessStart` record, the build it is
+(`shim=<build id>`) and the capabilities it realises (`caps=<capability
+tokens>`). The merge grades each process against the intersection of the
+requested interest and that statement:
+
+- a requested category the shim did not state is a capability gap for that
+  process (`mrCapabilityGap`), and the capture is `mcIncomplete`;
+- a process whose start record states no capabilities is treated as one the
+  shim did not enter, as for a missing `mrProcessStart`.
+
+The host table remains the profile's description of the current build; it is
+never evidence that a given process was observed.
+
 ## 6. Completeness semantics
 
 Disabling a category is a **consumer choice, not data loss** — so it does **not**
