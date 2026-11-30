@@ -25,7 +25,7 @@ Most traditional build systems rely on compiler-emitted dependency lists (such a
 
 | Platform    | Injection Mechanism                   | Interception Techniques                                                                                                                                              |
 | :---------- | :------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Linux**   | `LD_PRELOAD` dynamic linker insertion | C library function hooks, supplemented by raw assembly system call interception (`SIGTRAP`/`INT3`) for static and low-level binaries.                                |
+| **Linux**   | `LD_PRELOAD` dynamic linker insertion | C library function hooks, supplemented by trapping (`SIGTRAP`/`INT3`) the inline `syscall` instructions of the images the shim is loaded into. A program the loader cannot enter, such as a static one, makes the run `mcIncomplete` ([Monitoring Builds](/guides/monitoring-builds)). |
 | **macOS**   | `DYLD_INSERT_LIBRARIES` interposition | Function body patching to capture system library calls, paired with non-SIP tool drop-ins to maintain tracing across Apple's System Integrity Protection boundaries. |
 | **Windows** | Early thread injection                | Remote thread creation (`CreateRemoteThread`) and module injection (`LoadLibraryW`) into spawned processes.                                                          |
 
