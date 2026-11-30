@@ -592,8 +592,7 @@ time), written synchronously before the creating call or shim init returns to
 the program, and not gated by the event interest. A live ledger process is a
 live descendant whatever its memory says. The `mrProcessStart` /
 `mrProcessSpawn` records carry the same identities but cannot serve: they are
-batched until the producer flushes, which a quiet live process never does, and
-they are gated by `ecProcessTree`. Which mechanism catches which descendant,
+batched until the producer flushes, which a quiet live process never does. Which mechanism catches which descendant,
 and the one residual case (a raw-syscall fork whose child also overwrites its
 area), is argued in the header of `src/io_mon/macos_tree_guard.nim`. Linux's
 `/proc/<pid>/environ` scan reads live memory too, so the Linux guard checks the
