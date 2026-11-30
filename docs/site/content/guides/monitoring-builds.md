@@ -98,3 +98,7 @@ If the daemon is trusted and cooperates with `io-mon`:
 - Configure the daemon to emit breakaway dependency reports into a shared directory.
 - Point `IO_MON_BREAKAWAY_REPORT_DIR` at that location.
 - `io-mon` will merge the daemon's recorded reads into the main depfile and exempt the connection from downgrading completeness.
+
+A report accounts for one connection: the monitored client that made it, in this run, to the daemon named by its pid
+and kernel start time. Only that connection is exempt. Another connection to the same daemon that no report accounts
+for, such as a second request the daemon served concurrently, still makes the run `mcIncomplete`.
