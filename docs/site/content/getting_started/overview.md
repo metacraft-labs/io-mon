@@ -38,7 +38,10 @@ When a monitored root process runs, `io-mon` tracks the full lifetime of all des
 - Windows process creation (`CreateProcessW`)
 
 Every process record (start, exec, spawn) carries the originating `osPid`, `parentOsPid`, and `threadId`, producing a
-complete tree of execution. A file read or probe is recorded once per distinct observation rather than once per
+complete tree of execution. A process is identified by its pid together with its kernel start time, which its records
+carry as `detail` tokens: `start=` on a process-start, `childstart=` on a spawn (the child's), `peerstart=` on an IPC
+connect (the peer's), and `run=`, the invocation's run id. A reused pid therefore names a different process, and a
+consumer that rebuilds the tree matches on the pair, not on the pid alone. A file read or probe is recorded once per distinct observation rather than once per
 process, so it does not always name the process that made it; see
 [Observer Attribution](/reference/depfile-format#observer-attribution).
 
