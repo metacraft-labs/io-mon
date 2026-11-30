@@ -89,7 +89,7 @@ else:
 
 #### Safety Properties
 
-- **Zero Orphan Guarantee**: Allocates and binds shared-memory transports so that monitored child processes never outlive their monitoring session.
+- **Detached Descendants**: Handled as in the decomposed API's Detached Descendant Guard below.
 - **Thread Safety**: Does not modify process-global environment variables during spawn; multiple threads in a host process can execute concurrent `runMonitored` calls safely.
 
 ---
@@ -128,4 +128,4 @@ while pending > 0:
 
 1. **Strict Linearity (`MonitorHandle`)**: `MonitorHandle` cannot be copied (`=copy` is disabled). The only way to obtain the resulting `MonitorResult` is to move and consume the handle with `finishMonitor`.
 2. **Deterministic Cleanup**: If a `MonitorHandle` is dropped early (e.g. due to an exception, `break`, or early `return`), its destructor reaps the monitored child and tears down shared-memory segments before releasing resources, avoiding leaked child processes.
-3. **Detached Descendant Guard**: If a child forks a background daemon that stays alive after the main process exits, `finishMonitor` detects surviving descendant processes, flags event loss, and safely downgrades the capture to `mcIncomplete`.
+3. **Detached Descendant Guard**: If a child forks a background daemon that stays alive after the main process exits, `finishMonitor` detects surviving descendant processes, flags event loss, and downgrades the capture to `mcIncomplete`. `io-mon` kills nothing: a surviving descendant is left running.
