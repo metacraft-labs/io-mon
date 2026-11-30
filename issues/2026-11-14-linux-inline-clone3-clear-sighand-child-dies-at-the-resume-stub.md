@@ -56,3 +56,17 @@ matches what an unmonitored `syscall` leaves there), sets `rax` to 0 with
 `mov`, and jumps. A fork-like child with `CLONE_CLEAR_SIGHAND` still needs the
 inherited-lock reclaim that the trap gives it today, and needs a design of
 its own.
+
+## 2026-11-30: found again by a specification review
+
+A specification review of `docs/contributors/architecture.md` (§3, "Raw
+Syscall Hooking") found this defect again from the text, which said that
+the child "does not survive". An independent check upheld it. The
+architecture document now states the rule the fix is judged against (io-mon
+`agents` `d8930fc`): "Every child a trapped clone creates survives as it
+would unmonitored." A child that could not reach its stub's trap with the
+shim's handler installed is never sent through the stub; the call is issued
+on the program's own stack and registers, the parent records an event loss
+naming the call, and the capture is `mcIncomplete`. On 32-bit ARM, a clone
+that names a child stack is not replayed inside the SIGILL handler. The
+measurements above are unchanged.
