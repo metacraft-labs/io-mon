@@ -198,16 +198,25 @@ post-map context (not malloc-reentrant).
 on foreign threads under a real allocator mutex, plus actual rustc target
 enumeration, with checked timeouts and time-evidence assertions.
 
-**How `mmap` obeys the rule:** `repro_wrap_mmap` decides from the mmap **flags
-alone**, in pure C, whether a mapping could ever be recorded. Only a `MAP_SHARED`
-mapping with a real fd can (a `MAP_SHARED|PROT_WRITE` file content-write or a
-`MAP_SHARED` shm read — see `recordMmap`), and libmalloc never issues those. Every
-other mapping — every anonymous allocator map, every private file map, every
-fd-less map — forwards via the raw inline-asm `SYS_mmap` syscall **without entering
-Nim and without touching any thread-local**. The Nim hook (and its `inMmapHook`
-`{.threadvar.}` re-entrancy guard) therefore runs only for `MAP_SHARED`+fd
-mappings, which are never issued from inside libmalloc. All recording behaviour is
-preserved. See `tests/macos/test_io_mon_macos_mmap_reentrancy.nim`.
+**How `mmap` obeys the rule:** `repro_wrap_mmap` decides in pure C, from the
+flags, the protection and the fd, whether a mapping could be recorded. Three kinds
+forward via the raw inline-asm `SYS_mmap` syscall **without entering Nim and
+without touching any thread-local**:
+
+- an fd-less (anonymous) mapping, the only kind libmalloc issues;
+- a `MAP_PRIVATE` mapping of an fd opened inside the monitored tree
+  (`repro_intree_fd_has`), whose open already recorded the dependency;
+- a `MAP_PRIVATE` `PROT_EXEC` mapping, which is code, not a data input.
+
+Every other mapping enters the Nim hook: any `MAP_SHARED` file mapping (a
+content-write or a shm read, see `recordMmap`), and a non-exec `MAP_PRIVATE`
+mapping of an fd the tree did not open (inherited across exec or received by
+`SCM_RIGHTS`), which `recordMmap` resolves with `F_GETPATH` and records as a
+content read. Both are a program's own explicit `mmap` calls, never issued from
+inside libmalloc, so the Nim hook (and its `inMmapHook` `{.threadvar.}`
+re-entrancy guard) never runs in an allocator-reentrant context. See
+`tests/macos/test_io_mon_macos_mmap_reentrancy.nim` and
+`tests/macos/test_io_mon_macos_r5_mmap_fd.nim`.
 
 ## macOS variadic syscall forwarding
 
