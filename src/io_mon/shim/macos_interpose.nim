@@ -458,6 +458,90 @@ var inMmapHook {.threadvar.}: int
   ## takes the plain forward without recording. Separate from `disabled` because
   ## the OUTER call must still record (emitRecord bails on disabled>0). See
   ## repro_hook_mmap.
+var shimLockDepth {.threadvar.}: int
+  ## How many shim table locks this thread holds right now (`shimAcquire`).
+  ## A hook entered while it is above zero is a SAME-THREAD re-entry: a signal
+  ## handler that interrupted the shim inside a critical section and called an
+  ## interposed function (bash's SIGCHLD handler calls `waitpid`, and another
+  ## interposer's `waitpid` calls `write`). Every shim lock is non-recursive,
+  ## so such a hook must not take one: it forwards to the real call (see
+  ## `shouldBypass` / `bypassEvidence`). The locked sections only update
+  ## tables and call nothing interposed, so nothing else enters a hook while a
+  ## shim lock is held.
+var shimReentrySkipped {.threadvar.}: bool
+  ## Set when a re-entered hook forwarded without recording or without
+  ## updating a shim table. Reported as one event-loss once this thread holds
+  ## no shim lock again (`shimRelease`), so the capture is graded incomplete
+  ## rather than silently missing what the handler did.
+
+var inProcessSeq {.threadvar.}: bool
+  ## True while this thread holds `recordLock` (it is taken only by
+  ## `processSeq`). Emitting a record takes it, so a report made from a
+  ## re-entered hook (`reportPendingReentry`) must not be made while it is set.
+var reentryUnreported: int
+  ## Process-wide: how many threads have a re-entry skip not yet reported. A
+  ## thread's own report clears its share. The last-chance report at the end
+  ## of the image (`reportPendingReentry`) uses it for a thread that can no
+  ## longer report itself: one whose handler left a critical section by
+  ## `siglongjmp`, so its lock count never returns to zero.
+var reentryLastChanceDone: bool
+  ## The process-wide last-chance report was made (at most once).
+
+const ReentrySkippedDetail* =
+  "macos hook re-entered under a shim lock skipped evidence"
+  ## The event-loss detail of `reportReentrySkippedEvidence`.
+
+proc reportReentrySkippedEvidence() {.raises: [].}
+
+proc markReentrySkipped() {.inline, raises: [].} =
+  ## A re-entered hook forwarded without its work: remember to report it.
+  if not shimReentrySkipped:
+    shimReentrySkipped = true
+    atomicInc(reentryUnreported)
+
+template shimAcquire(lock: var Lock) =
+  ## Take a shim table lock, counting it first, so that a signal handler that
+  ## interrupts this thread while it waits for or holds the lock finds the
+  ## count raised and does not try to take the lock again.
+  inc shimLockDepth
+  acquire(lock)
+
+template shimRelease(lock: var Lock) =
+  ## Give back a shim table lock taken with `shimAcquire`. When it was the
+  ## last one and a re-entered hook skipped work meanwhile, report that now:
+  ## this thread can record again.
+  release(lock)
+  dec shimLockDepth
+  if shimLockDepth == 0 and shimReentrySkipped:
+    reportReentrySkippedEvidence()
+
+when defined(ioMonShimReentryTest):
+  proc c_raise(sig: cint): cint {.importc: "raise", header: "<signal.h>",
+    raises: [].}
+  var reentryTestSite: cint = 0
+  var reentryTestSignal: cint = 0
+
+  proc repro_test_raise_under_fd_lock(site, signo: cint): cint
+      {.exportc, cdecl, dynlib, raises: [].} =
+    ## Test-only (`-d:ioMonShimReentryTest`): on the next pass through `site`
+    ## while it holds a shim lock -- 1 `pathForFd` (`fdLock`; a read or write
+    ## hook naming its descriptor), 2 `removeFdPath` (`fdLock`; the close
+    ## hook), 3 `processSeq` (`recordLock`; every record) -- raise `signo` on
+    ## the calling thread, as a signal arriving at that instant would. Once.
+    ## 1 on success, 0 for an unknown site.
+    if site notin [1.cint, 2, 3]:
+      return 0
+    reentryTestSignal = signo
+    reentryTestSite = site
+    1
+
+  template reentryTestPoint(site: cint) =
+    if reentryTestSignal != 0 and reentryTestSite == site:
+      let signo = reentryTestSignal
+      reentryTestSignal = 0
+      discard c_raise(signo)
+else:
+  template reentryTestPoint(site: cint) = discard
 
 proc c_getpid(): cint {.importc: "getpid", header: "<unistd.h>".}
 proc c_getppid(): cint {.importc: "getppid", header: "<unistd.h>".}
@@ -472,10 +556,13 @@ proc currentThreadId(): uint64 =
     result = tid
 
 proc processSeq(): uint64 =
-  acquire(recordLock)
+  shimAcquire(recordLock)
+  inProcessSeq = true
+  reentryTestPoint(3)
   inc nextProcessSeq
   result = nextProcessSeq
-  release(recordLock)
+  inProcessSeq = false
+  shimRelease(recordLock)
 
 template withShimMuted(body: untyped) =
   inc disabled
@@ -601,10 +688,17 @@ proc reportForkChildSkippedEvidence() {.raises: [].} =
 
 proc shouldBypass(): bool {.inline, raises: [].} =
   ## Whether a hook must forward without touching shim state: the calling
-  ## thread is muted, or this is a fork child whose tables are suspect. For
-  ## hooks that only maintain bookkeeping (close, dup, closedir, munmap) and for
-  ## the fork hook. (`repro_hook_execve` reports its skip; see there.)
-  disabled > 0 or forkChildBypass
+  ## thread is muted, or this is a fork child whose tables are suspect, or the
+  ## hook re-entered this thread while it holds a shim lock (a signal handler;
+  ## see `shimLockDepth`), when the skipped table update is reported as loss.
+  ## For hooks that only maintain bookkeeping (close, dup, closedir, munmap)
+  ## and for the fork hook. (`repro_hook_execve` reports its skip; see there.)
+  if disabled > 0 or forkChildBypass:
+    return true
+  if shimLockDepth > 0:
+    markReentrySkipped()
+    return true
+  false
 
 proc bypassEvidence(): bool {.raises: [].} =
   ## `shouldBypass` for a hook that produces evidence: in a bypassed fork child
@@ -614,7 +708,49 @@ proc bypassEvidence(): bool {.raises: [].} =
   if forkChildBypass:
     reportForkChildSkippedEvidence()
     return true
+  if shimLockDepth > 0:
+    # Re-entered from a signal handler inside a shim critical section: taking
+    # the lock again would wait on this thread forever. Forward, and report
+    # the evidence skipped once the outer critical section ends.
+    markReentrySkipped()
+    return true
   false
+
+proc reportReentrySkippedEvidence() {.raises: [].} =
+  ## One event-loss for the hooks that re-entered this thread under a shim
+  ## lock and forwarded without recording. The flag is cleared first: the
+  ## record's own sequence number takes `recordLock` through `shimAcquire`.
+  if shimReentrySkipped:
+    shimReentrySkipped = false
+    atomicDec(reentryUnreported)
+  var loss = baseRecord(mrEventLoss, moEventLoss)
+  loss.detail = ReentrySkippedDetail
+  emitRecord(loss)
+
+proc reportPendingReentry() {.raises: [].} =
+  ## The last chance to report a re-entry skip, where the process image is
+  ## about to end before the outer critical section can finish: a handler
+  ## that calls `execve` or `_exit`, the dyld destructor and the explicit
+  ## flush. This thread's own skip first; otherwise, once per process, a
+  ## skip another thread could not report. Never while this thread holds
+  ## `recordLock`, which the report itself takes; that one is lost, and only
+  ## a handler that ends the image from inside `processSeq` can cause it.
+  ##
+  ## When this thread still holds another shim lock the report is made from
+  ## inside a handler that interrupted the shim. Taking `recordLock` is then
+  ## safe, but the allocation the record needs runs on an interrupted
+  ## thread; it is done because the image is ending and the alternative is a
+  ## capture graded complete with the handler's work missing.
+  if inProcessSeq:
+    return
+  if shimReentrySkipped:
+    reportReentrySkippedEvidence()
+  elif reentryUnreported > 0 and not reentryLastChanceDone:
+    reentryLastChanceDone = true
+    var loss = baseRecord(mrEventLoss, moEventLoss)
+    loss.detail = ReentrySkippedDetail
+    emitRecord(loss)
+
 
 proc repro_macos_atfork_prepare() {.cdecl, raises: [].} =
   ## Runs on the forking thread, before libsystem's own fork prepare handlers.
@@ -787,25 +923,27 @@ proc reproSharedMmapAdd(adr: pointer; length: csize_t): cint
 proc updateFdPath(fd: cint; path: cstring) =
   if fd < 0 or path == nil:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   fdPaths[fd] = $path
-  release(fdLock)
+  shimRelease(fdLock)
   reproIntreeFdMark(fd)
 
 proc removeFdPath(fd: cint) =
-  acquire(fdLock)
+  shimAcquire(fdLock)
+  reentryTestPoint(2)
   fdPaths.del(fd)
   reproIntreeFdClear(fd)
   # ROUND-3 S1 — drop any shm / empty-fd-classification state on close so a
   # recycled fd number never inherits a stale shm name or opaque classification.
   shmFds.del(fd)
   classifiedEmptyFds.excl fd
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc pathForFd(fd: cint): string =
-  acquire(fdLock)
+  shimAcquire(fdLock)
+  reentryTestPoint(1)
   result = fdPaths.getOrDefault(fd, "")
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc copyFdPath(oldfd, newfd: cint) =
   ## ROUND-3 S2d — after a successful dup/dup2/fcntl(F_DUPFD*), mirror the source
@@ -823,7 +961,7 @@ proc copyFdPath(oldfd, newfd: cint) =
   ## critical section so a concurrent close/read sees a consistent table.
   if newfd < 0:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   let srcPath = fdPaths.getOrDefault(oldfd, "")
   let srcShm = shmFds.getOrDefault(oldfd, "")
   # Drop any stale destination state left by the kernel's internal close of an
@@ -835,7 +973,7 @@ proc copyFdPath(oldfd, newfd: cint) =
     fdPaths[newfd] = srcPath
   if srcShm.len > 0:
     shmFds[newfd] = srcShm
-  release(fdLock)
+  shimRelease(fdLock)
   # ROUND-5 Break B — mirror the newfd's fdPaths membership into the C in-tree table
   # (a dup of an in-tree fd is itself in-tree; a dup of an out-of-tree fd stays out).
   if srcPath.len > 0: reproIntreeFdMark(newfd)
@@ -846,29 +984,29 @@ proc addShmFd(fd: cint; name: string) =
   ## so a later read-only MAP_SHARED mmap of it is recorded as a content read.
   if fd < 0:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   shmFds[fd] = name
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc shmNameForFd(fd: cint): string =
   ## The shm object name `fd` was shm_open'd against, or "" if `fd` is not shm.
-  acquire(fdLock)
+  shimAcquire(fdLock)
   result = shmFds.getOrDefault(fd, "")
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc markEmptyFdClassified(fd: cint) =
   ## ROUND-3 S1c — record that `fd`'s empty-path read was classified opaque, so
   ## subsequent reads skip the (re-)classification on the hot path.
   if fd < 0:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   classifiedEmptyFds.incl fd
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc emptyFdAlreadyClassified(fd: cint): bool =
-  acquire(fdLock)
+  shimAcquire(fdLock)
   result = fd in classifiedEmptyFds
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc dirKey(dirp: pointer): uint =
   cast[uint](dirp)
@@ -876,22 +1014,22 @@ proc dirKey(dirp: pointer): uint =
 proc updateDirPath(dirp: pointer; path: cstring) =
   if dirp == nil or path == nil:
     return
-  acquire(dirLock)
+  shimAcquire(dirLock)
   dirPaths[dirKey(dirp)] = $path
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc removeDirPath(dirp: pointer) =
-  acquire(dirLock)
+  shimAcquire(dirLock)
   dirPaths.del(dirKey(dirp))
   # ROUND-4 RW2 (break D1) — drop the cached dir-mtime metadata on closedir so a
   # recycled DIR* pointer never inherits a stale enumeration's mtime/size.
   dirMeta.del(dirKey(dirp))
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc pathForDir(dirp: pointer): string =
-  acquire(dirLock)
+  shimAcquire(dirLock)
   result = dirPaths.getOrDefault(dirKey(dirp), "")
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc updateDirMeta(dirp: pointer; path: cstring) {.raises: [].} =
   ## ROUND-4 RW2 (break D1) — capture the enumerated directory's (mtime, size)
@@ -907,14 +1045,14 @@ proc updateDirMeta(dirp: pointer; path: cstring) {.raises: [].} =
   if not ct_macos_stat_path_mtime_size(path, addr mtime, addr size):
     return
   let meta = metaSuffix("", mtime, size)
-  acquire(dirLock)
+  shimAcquire(dirLock)
   dirMeta[dirKey(dirp)] = meta
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc metaForDir(dirp: pointer): string =
-  acquire(dirLock)
+  shimAcquire(dirLock)
   result = dirMeta.getOrDefault(dirKey(dirp), "")
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc rangeEnd(start: uint; length: csize_t): uint {.inline.} =
   start + uint(length)
@@ -985,9 +1123,9 @@ proc canonicalPathFor(rawPath: string): string {.raises: [].} =
   # canonical / unresolvable, no companion needed". getOrDefault("") therefore
   # cleanly distinguishes a MISS ("") from a stored skip (== rawPath), without the
   # KeyError-raising `[]` (illegal in this raises:[] proc).
-  acquire(canonicalLock)
+  shimAcquire(canonicalLock)
   let cached = canonicalCache.getOrDefault(rawPath, "")
-  release(canonicalLock)
+  shimRelease(canonicalLock)
   if cached.len > 0:
     return (if cached == rawPath: "" else: cached)
   var buf: array[1024, char]
@@ -1002,11 +1140,11 @@ proc canonicalPathFor(rawPath: string): string {.raises: [].} =
   let canonical = if ok: $cast[cstring](addr buf[0]) else: ""
   let stored = if canonical.len > 0 and canonical != rawPath: canonical
                else: rawPath
-  acquire(canonicalLock)
+  shimAcquire(canonicalLock)
   if canonicalCache.len >= CanonicalCacheCap:
     canonicalCache.clear()
   canonicalCache[rawPath] = stored
-  release(canonicalLock)
+  shimRelease(canonicalLock)
   if stored == rawPath: "" else: stored
 
 proc lexicalCanonicalPathFor(rawPath: string): string {.raises: [].} =
@@ -1539,8 +1677,8 @@ proc isDeclaredAppleService(name: string): bool {.raises: [].} =
   ## token) in the SIP-protected launchd plists — and therefore EXEMPT from the
   ## breakaway downgrade. The SIP set is built once, lazily; the decision is memoised
   ## per name (bounded by MachServiceCacheCap). All under `machServiceLock`.
-  acquire(machServiceLock)
-  defer: release(machServiceLock)
+  shimAcquire(machServiceLock)
+  defer: shimRelease(machServiceLock)
   if appleServiceDecision.hasKey(name):
     return appleServiceDecision.getOrDefault(name, false)
   if not appleServiceBlobBuilt:
@@ -1794,6 +1932,9 @@ proc repro_monitor_shim_flush*(): cint {.exportc, dynlib.} =
   ## amount of I/O and exits promptly (the common body-patch case — a tiny
   ## tool that opens a few files and returns) would otherwise lose its buffered
   ## records, so we flush explicitly here (and from the destructor below).
+  ## A re-entry skip not yet reported is reported first (`reportPendingReentry`).
+  if initialized and disabled == 0:
+    reportPendingReentry()
   withShimMuted:
     closeFragmentSlot()
   result = 0
@@ -2039,19 +2180,19 @@ proc rememberSharedMmap(callResult: pointer; length: csize_t; prot: cint;
     return
   if reproSharedMmapAdd(callResult, length) == 0:
     return
-  acquire(mmapLock)
+  shimAcquire(mmapLock)
   for m in sharedMmaps.mitems:
     if m.start == start and m.finish == finish and m.path == path:
       if (prot and ProtWrite) != 0:
         m.mprotectWriteEmitted = true
-      release(mmapLock)
+      shimRelease(mmapLock)
       return
   sharedMmaps.add SharedMmapRange(
     start: start,
     finish: finish,
     path: path,
     mprotectWriteEmitted: (prot and ProtWrite) != 0)
-  release(mmapLock)
+  shimRelease(mmapLock)
 
 proc emitMprotectPromotions(adr: pointer; length: csize_t) {.raises: [].} =
   ## Called ONLY from the C-gated mprotect thunk after a successful
@@ -2065,13 +2206,13 @@ proc emitMprotectPromotions(adr: pointer; length: csize_t) {.raises: [].} =
   if finish <= start:
     return
   var writes: seq[SharedMmapRange] = @[]
-  acquire(mmapLock)
+  shimAcquire(mmapLock)
   for m in sharedMmaps.mitems:
     if not m.mprotectWriteEmitted and
         rangesIntersect(start, finish, m.start, m.finish):
       m.mprotectWriteEmitted = true
       writes.add m
-  release(mmapLock)
+  shimRelease(mmapLock)
   for m in writes:
     var record = baseRecord(mrFileWrite, moFileWrite)
     record.path = m.path
@@ -2090,13 +2231,13 @@ proc forgetSharedMmaps(adr: pointer; length: csize_t) {.raises: [].} =
   let finish = rangeEnd(start, length)
   if finish <= start:
     return
-  acquire(mmapLock)
+  shimAcquire(mmapLock)
   var kept: seq[SharedMmapRange] = @[]
   for m in sharedMmaps:
     if not rangesIntersect(start, finish, m.start, m.finish):
       kept.add m
   sharedMmaps = kept
-  release(mmapLock)
+  shimRelease(mmapLock)
 
 proc recordMmap(callResult: pointer; length: csize_t; prot, flags, fd: cint)
     {.raises: [].} =
@@ -2551,13 +2692,13 @@ proc recordObservedOnce(kind: MonitorRecordKind; obs: MonitorObservationKind;
   if not initialized or fragmentDir.len == 0 or disabled > 0:
     return
   var fresh = false
-  acquire(observedLock)
+  shimAcquire(observedLock)
   if dedupKey notin seenObservedInputs:
     if seenObservedInputs.len >= ObservedInputCacheCap:
       seenObservedInputs.clear()
     seenObservedInputs.incl dedupKey
     fresh = true
-  release(observedLock)
+  shimRelease(observedLock)
   if not fresh:
     return
   var record = baseRecord(kind, obs)
@@ -3729,20 +3870,20 @@ proc trackPendingAppleXpc(conn: pointer; name: string) {.raises: [].} =
   ## signature. Bounded by MachServiceCacheCap (cleared wholesale when exceeded).
   if conn == nil:
     return
-  acquire(machServiceLock)
+  shimAcquire(machServiceLock)
   if pendingAppleXpc.len >= MachServiceCacheCap:
     pendingAppleXpc.clear()
   pendingAppleXpc[cast[uint](conn)] = name
-  release(machServiceLock)
+  shimRelease(machServiceLock)
 
 proc pendingAppleXpcName(conn: pointer): string {.raises: [].} =
   ## ROUND-4 S0' — the exempted `com.apple.*` service name `conn` was created for,
   ## or "" if `conn` is not a tracked exempted Apple XPC connection.
   if conn == nil:
     return ""
-  acquire(machServiceLock)
+  shimAcquire(machServiceLock)
   result = pendingAppleXpc.getOrDefault(cast[uint](conn), "")
-  release(machServiceLock)
+  shimRelease(machServiceLock)
 
 proc repro_hook_xpc_connection_create_mach_service*(name: cstring;
     targetq: pointer; flags: uint64): pointer {.exportc, cdecl, dynlib.} =
@@ -3806,9 +3947,9 @@ proc repro_hook_xpc_connection_send_message_with_reply_sync*(conn: pointer;
     # Verified (platform OR authoritative non-platform): drop the pending entry so
     # the breakaway is recorded at most once. An UNKNOWN (-1) keeps it pending in
     # case a later reply establishes the peer.
-    acquire(machServiceLock)
+    shimAcquire(machServiceLock)
     pendingAppleXpc.del(cast[uint](conn))
-    release(machServiceLock)
+    shimRelease(machServiceLock)
 
 # --- ROUND-2 R-D (break R10) non-file determinism hooks -------------------
 #
@@ -4116,6 +4257,14 @@ proc repro_hook_execve*(path: cstring; argv, envp: cstringArray): cint
   ## only in that child's buffer, which exec would otherwise discard.)
   if not initialized or disabled > 0:
     return ct_macos_interpose_real_execve(path, argv, envp)
+  if shimLockDepth > 0:
+    # A signal handler execs while this thread is inside a shim critical
+    # section: recording the exec would take `recordLock` or `canonicalLock`,
+    # which may be the one held. Report the skip (the image is about to be
+    # replaced, so this is the last chance), flush, and forward.
+    markReentrySkipped()
+    discard repro_monitor_shim_flush()
+    return ct_macos_interpose_real_execve(path, argv, envp)
   if forkChildBypass:
     # A fork child that bypasses shim tables records no exec. When the new
     # image loads the shim it records itself, but when it cannot (a binary
@@ -4191,6 +4340,9 @@ proc repro_hook_exit*(status: cint) {.exportc, cdecl, dynlib, noreturn.} =
   ## async-signal-safe enough for the vfork-child context. Forwarding via the raw
   ## syscall (not the possibly body-patched libsystem `_exit`) avoids re-entry.
   if initialized and disabled == 0:
+    # A handler that `_exit`s from inside a shim critical section ends the
+    # image before the section reports its re-entry skip.
+    reportPendingReentry()
     withShimMuted:
       try:
         flushFragmentBatch()
