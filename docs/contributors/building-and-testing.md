@@ -282,13 +282,20 @@ step _Run real-build completeness oracle_). It does not run on macOS, because
 ### Every test recipe runs in CI
 
 Every Justfile recipe whose name starts with `test` runs in some workflow
-under `.github/workflows/`. The workflow either calls `just <recipe>` or runs
-the recipe's commands directly. The only other case is a recipe that runs a
-strict subset of another scheduled recipe: `test-portable` and
-`test-platform` are arms of `scripts/run_tests.nims`, and `just test` runs
-all of it. `tests/portable/test_ci_runs_every_test_recipe.nim` enforces this
-on every OS as part of `just test`. Its failure names each unscheduled
-recipe.
+under `.github/workflows/`. That covers every Justfile in the repository, not
+only the root one: `docs/site/Justfile` has test recipes too. The workflow
+either calls `just <recipe>` against that recipe's Justfile or runs the
+recipe's commands directly in that Justfile's directory. A recipe in
+`docs/site/Justfile` is reached with
+`just --justfile docs/site/Justfile --working-directory docs/site <recipe>`,
+from a step with `working-directory: docs/site`, or after `cd docs/site`; the
+root's `just test` does not run the site's `test`. A recipe that another
+scheduled recipe depends on runs with it, so it counts as scheduled. The only
+other case is a recipe that runs a strict subset of another scheduled recipe:
+`test-portable` and `test-platform` are arms of `scripts/run_tests.nims`, and
+`just test` runs all of it. `tests/portable/test_ci_runs_every_test_recipe.nim`
+enforces this on every OS as part of `just test`. Its failure names each
+unscheduled recipe and its Justfile.
 
 When you add a test recipe, add the CI step with it. A recipe may skip CI
 only if it needs hardware that CI does not have. List such a recipe here as
