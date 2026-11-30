@@ -67,4 +67,4 @@ io-mon run --interest file-writes,proc -- ninja
 
 - **Omitting `--interest` means all categories**: If the flag is omitted or empty (`--interest ""`), `io-mon` captures everything. Forgetting the flag only costs slightly more capture work, never a missed dependency.
 - **Validation**: Specifying only unknown tokens is refused with an error to prevent silent filtering mistakes. Unknown tokens alongside valid ones are ignored to support forward compatibility across `io-mon` versions.
-- **Legacy spellings**: Pre-DA-5 tokens (`file`, `proc`, `lib`, `nondet`, `ipc`) remain supported and expand to their modern category equivalents.
+- **Legacy spellings**: The older tokens are still accepted. `file` expands to `file-reads,path-probes,file-writes` and `nondet` to `env,entropy,ambient`; `proc` and `lib` are unchanged. `ipc` selects nothing, because IPC connections are always recorded whatever the interest set; a value naming only `ipc` is refused.
