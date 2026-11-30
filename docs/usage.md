@@ -47,6 +47,15 @@ monitored command's exit status on success, or non-zero on a capture error
 (the driver never raises — it converts errors to a stderr diagnostic + non-zero
 exit so an out-of-process caller can fail-safe).
 
+A depfile path holds one run's depfile or nothing. Once its arguments are
+accepted, `run` removes any file at the `--depfile` path before it starts the
+command. The merge writes the new depfile to a temporary file in the same
+directory and renames it onto the path only after the whole file is written, so
+a reader sees either no file or a complete one. A run that fails before that
+rename leaves no depfile at the path, never an earlier run's. `mergeFragments`
+and `writeCanonical` publish the same way. Two concurrent runs that name the
+same path are a caller error; the file left behind is one of the two, whole.
+
 The `run` verb is optional for backward compatibility: a bare
 `io-mon --depfile <out> -- <command>` works identically (the legacy
 reprobuild `repro internal io monitor` form). The bare form takes the same
