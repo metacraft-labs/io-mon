@@ -46,10 +46,10 @@ Most modern compilers are not monolithic executables:
 
 By default, the monitored child inherits the parent's `stdin`, `stdout`, and `stderr`.
 
-When running inside an automated build engine (like `reprobuild`), you may want `io-mon` to capture standard output and standard error:
+When running inside an automated build engine (like `reprobuild`), you may want `io-mon` to take the command's standard output and standard error off the parent's streams. `--capture-stdio` captures them merged and discards them; `--capture-stdio-path PATH` captures them merged and writes them to `PATH`. Either way they do not reach the parent's `stdout` or `stderr`:
 
 ```bash
-# Capture merged stdout and stderr in-memory
+# Capture merged stdout and stderr, and discard them
 io-mon run --capture-stdio --depfile build.iomon -- make
 
 # Capture and write merged output to a dedicated file

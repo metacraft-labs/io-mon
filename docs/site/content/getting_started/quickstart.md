@@ -98,5 +98,5 @@ else:
 ## Next Steps
 
 - Learn how to wrap complex multi-process build pipelines in [Monitoring Builds](/guides/monitoring-builds).
-- Explore live event streaming and category filtering in [Capturing Events](/guides/capturing-events).
+- Explore event rendering and category filtering in [Capturing Events](/guides/capturing-events).
 - Understand the tradeoffs between full and reads-only evidence in [Evidence Scope & Hazards](/guides/evidence-scope).
