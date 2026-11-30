@@ -7,7 +7,7 @@ and the `mcComplete` / `mcIncomplete` correctness contract) by defining the
 _transport_ underneath that contract.
 
 Read this before touching `src/io_mon/writer.nim`, `src/io_mon/shm/dep_queue.nim`,
-`src/io_mon/fs_snoop.nim`, or the `nim-shm-queue` ring.
+`src/io_mon/fs_snoop.nim`, or the `nim-shm-gset` set transport.
 
 ---
 
@@ -124,18 +124,16 @@ transport decision in §3.
 
 ---
 
-## 3. Transport (open design decision)
+## 3. Transport
 
-> **Status: decided by benchmark.** Three candidate transports are on the table.
-> They all satisfy the loss-freedom requirements (§1); they differ in how, and
-> in how much mechanism the "capture everything without dropping" property
-> costs. The decision is that **both principal models are implemented and
-> benchmarked head-to-head under a real probe storm** before one is chosen —
-> Candidate A (the `nim-shm-queue` ring + backpressure) and Candidate C (a **new
-> `nim-shm-gset` library**), with the small ordered side channel (§2) built on
-> Candidate B. The head-to-head benchmark is the M1 spike of the
-> lossless-event-capture work. This section records the candidates and their
-> trade-offs so the decision is made in the open.
+> **Decided: Candidate C.** Dependency records travel in the consumer-owned
+> `nim-shm-gset` set. Three candidate transports satisfy the loss-freedom
+> requirements (§1); they differ in how, and in how much mechanism the "capture
+> everything without dropping" property costs. A head-to-head benchmark of A and
+> C under a real probe storm chose C. The candidates and their trade-offs are
+> kept below because they are the reasons for the choice. Which platforms
+> already produce into the set, and which still write the per-process file, is
+> §5.
 
 ### Candidate A — SHM ring + compile-time backpressure policy
 
@@ -397,18 +395,12 @@ processes) + ASan/UBSan + DRD. **Mandatory on x86 AND ARM64.**
 | Liveness / orphan | heartbeat + `prConsumerGone`      | native (`EPIPE`)           | consumer-owned; reaper for cross-restart    |
 | Complexity        | ring + grafted blocking           | lowest                     | set + shards + intern arena                 |
 
-**Decision:** implement **both** principal models — Candidate **A** (the
-`nim-shm-queue` ring with the `opBlockProducer` policy) and Candidate **C** (the
-new sharded `nim-shm-gset`, plus a **size-once baseline**) — behind a common
-producer/consumer interface, and **benchmark them head-to-head** under a real
-fork/probe storm including a many-producer `cargo` build (M1). The prior is that
-C wins the file-dependency **set** because dedup-at-source dissolves the
-backpressure and volume problems; the Candidate-B ordered side channel is built
-**only if** M1 finds a folded field that is not a semilattice join. A is the
-reference the benchmark must beat and the fallback if a single uniform transport
-is required. Whichever wins, the loss-freedom requirements (§1) and the no-file /
-no-orphan-spill rules (§4) are invariant, and the interface (§6) makes the choice
-swappable.
+**Decision:** Candidate **C**, the sharded `nim-shm-gset`, carries the
+file-dependency **set**: dedup at the source dissolves the backpressure and
+volume problems that A must solve with blocking. A Candidate-B ordered side
+channel is needed only for a folded field that is not a semilattice join. The
+loss-freedom requirements (§1) and the no-file / no-orphan-spill rules (§4) do
+not depend on the transport, and the interface (§6) keeps it swappable.
 
 ---
 
@@ -454,18 +446,17 @@ deleted together with the file producer.
 ## 5. Per-OS producer arms
 
 Loss-freedom is delivered per platform; the file path is only retired on a
-platform once that platform's ring producer exists.
+platform once that platform's set producer exists.
 
-| Platform    | Producer mechanism                                        | Ring producer status                                          | File fallback                                  |
-| ----------- | --------------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------- |
-| **Linux**   | `LD_PRELOAD` shim + raw-syscall substrate                 | present (`dep_queue` attaches via `REPRO_MONITOR_DEP_SHM`)    | **removed** once `opBlockProducer` lands       |
-| **macOS**   | interpose + `mach_vm_remap` body-patch / EndpointSecurity | `depQueueSupported` compiles, **producer arm is future work** | retained until the macOS ring producer lands   |
-| **Windows** | injected hooks (`CreateRemoteThread` + `LoadLibraryW`)    | not yet                                                       | retained until the Windows ring producer lands |
+| Platform    | Producer mechanism                                        | Set producer                                   | File fallback                                 |
+| ----------- | --------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------- |
+| **Linux**   | `LD_PRELOAD` shim + raw-syscall substrate                 | present (attaches via `REPRO_MONITOR_DEP_SHM`) | **removed**                                   |
+| **macOS**   | interpose + `mach_vm_remap` body-patch / EndpointSecurity | not yet                                        | retained until the macOS set producer lands   |
+| **Windows** | injected hooks (`CreateRemoteThread` + `LoadLibraryW`)    | not yet                                        | retained until the Windows set producer lands |
 
-`depQueueSupported = defined(linux) or defined(macosx)`; on any other platform the
-ring is a no-op and the producer must degrade to an explicit `mcIncomplete`
-(never a silent capture). The lossless-event-capture work lands one platform
-at a time, and the table above is updated as each producer arm lands.
+The Linux producer publishes into the set and writes no `.iomon-frag`, and the
+launcher's own loss markers go into the same set. The table is updated as each
+producer arm lands.
 
 ---
 
@@ -479,8 +470,9 @@ library API**, not only a CLI:
 
 - **Producer side** is already a drop-in: the shim is built `--app:lib` and the
   parent reimplements nothing; it sets env and launches.
-- **Protocol/ring** is already one shared library (`nim-shm-queue`, reused by the
-  action cache) — the wire format is not duplicated per repo.
+- **Protocol** is one shared library (`nim-shm-gset`), with io-mon's record
+  codec in `src/io_mon/shm/dep_queue.nim` — the wire format is not duplicated
+  per repo.
 - **Consumer/host side** is now exported (**M6 part A landed**, Linux x86-64).
   The batch host API is public in `fs_snoop.nim` and re-exported from `io_mon`:
 
@@ -652,13 +644,10 @@ is inherent to owning the wait and is documented for callers in
 - **LF-1** every event reaches the consumer or becomes an `mcIncomplete` marker;
   no silent drop, no write-only spill.
 - **LF-2** unattached ring ⇒ hard fail, never a spill file.
-- **Transport** chosen per §3 (open decision); whichever wins, §1/§4 hold.
-- **Policy split (Candidate A only)** `opDropSignalled` (action cache) vs
-  `opBlockProducer` (io-mon deps) chosen at compile time via
-  `static OverflowPolicy` + `when`.
+- **Transport** is the `nim-shm-gset` set (§3); §1/§4 hold on it.
 - **Liveness** a blocked/waiting producer waits only while the consumer is alive;
   dead consumer ⇒ `prConsumerGone` (or native `EPIPE`), never a hang.
 - **Oversize** handled by worst-case slot sizing or jumbo framing, else
   `mcIncomplete` — never a silent drop.
-- **No file producer on a platform whose ring producer exists** (Linux first;
-  macOS/Windows tracked per-OS).
+- **No file producer on a platform whose set producer exists** (Linux today;
+  macOS/Windows tracked per-OS in §5).
