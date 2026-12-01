@@ -67,7 +67,11 @@ static void set_depth(uintptr_t d) {
 
 /* The participant's own work: raise the depth unless told to work at zero. */
 __attribute__((visibility("default")))
+int synth_dep_value(void);
+int synth_shared_value(void);
 void participant_own_work(const char *probe, int raise) {
+  (void)synth_dep_value();
+  (void)synth_shared_value();
   uintptr_t saved = depth();
   if (raise) set_depth(saved + 1);
   struct stat st;
@@ -82,13 +86,19 @@ void participant_own_work(const char *probe, int raise) {
 }
 """
 
+  # The participant's own dependency, and one it shares with the program.
+  DepSource = "int synth_dep_value(void) { return 1; }\n"
+  SharedSource = "int synth_shared_value(void) { return 2; }\n"
+
   ProgramSource = """
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
 #include <sys/stat.h>
 void participant_own_work(const char *probe, int raise);
+int synth_shared_value(void);
 int main(int argc, char **argv) {
+  (void)synth_shared_value();
   struct stat st;
   /* The participant's work FIRST: what it reads must not hide the same read
      made by the program afterwards. */
@@ -155,13 +165,20 @@ suite "the participant-busy depth on macOS":
     createDir(work)
     writeFile(work / "participant.c", ParticipantSource)
     writeFile(work / "program.c", ProgramSource)
+    writeFile(work / "dep.c", DepSource)
+    writeFile(work / "shared.c", SharedSource)
     let cc = quoteShell(getEnv("CC", "cc"))
+    for lib in ["dep", "shared"]:
+      sh(cc & " -arch arm64 -dynamiclib -install_name @rpath/libsynth" & lib &
+        ".dylib " & quoteShell(work / (lib & ".c")) & " -o " &
+        quoteShell(work / ("libsynth" & lib & ".dylib")))
     sh(cc & " -arch arm64 -dynamiclib -install_name @rpath/libsynthpart.dylib " &
-      quoteShell(work / "participant.c") & " -o " &
+      quoteShell(work / "participant.c") & " -L" & quoteShell(work) &
+      " -lsynthdep -lsynthshared -Wl,-rpath," & quoteShell(work) & " -o " &
       quoteShell(work / "libsynthpart.dylib"))
     sh(cc & " -arch arm64 " & quoteShell(work / "program.c") & " -L" &
-      quoteShell(work) & " -lsynthpart -Wl,-rpath," & quoteShell(work) &
-      " -o " & quoteShell(work / "program"))
+      quoteShell(work) & " -lsynthpart -lsynthshared -Wl,-rpath," &
+      quoteShell(work) & " -o " & quoteShell(work / "program"))
     let programProbe = work / "program-own-probe"
     let participantProbe = work / "participant-own-probe"
     let blessed = "endpoint=unix:" & work / "never.sock" & ";client=" &
@@ -189,17 +206,35 @@ suite "the participant-busy depth on macOS":
         "SYNTH_SHARED_VAR" in it.path & it.detail)
       check dep.records.anyIt(it.kind == mrNonDeterministic and
         "getentropy" in it.path & it.detail)
+      # The loader's maps: the participant and the library only it needs are
+      # its own (elided, counted as library loads); the one the program also
+      # links is the program's input and stays.
+      check not dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthpart.dylib"))
+      check not dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthdep.dylib"))
+      check dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthshared.dylib"))
+      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) >= 2
 
     test "blessed, depth zero: the participant's work is recorded":
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = false, blessed, "b")
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
-      check dep.elisions().len == 0
+      # Its work at depth zero is not elided. Its loader-time maps still are:
+      # with a blessing, the client's own image and the library only it needs
+      # are the client's whatever the depth, because no depth can mark a map
+      # the loader made before the client's code ran.
+      check dep.elisions().allIt(it.flags == uint32(ord(mrLibraryLoad)))
 
     test "not blessed, depth raised: nothing is elided":
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = true, "", "c")
+      for lib in ["libsynthpart", "libsynthdep", "libsynthshared"]:
+        checkpoint lib
+        check dep.records.anyIt(it.kind == mrLibraryLoad and
+          it.path.endsWith("/" & lib & ".dylib"))
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
       check dep.elisions().len == 0

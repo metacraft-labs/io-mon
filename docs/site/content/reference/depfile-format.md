@@ -159,4 +159,10 @@ made at a non-zero depth as an `mrParticipantElision` record instead of the obse
 elided record's kind in `flags`, and its ordinal in its process in `result`, so every elision is counted. An elided
 observation is never an input of the program, and it does not stand in for a later observation of the same name by
 the program, which is recorded as usual. With no blessed daemon named, the depth is never read and nothing is elided.
+
+The loader maps a client library and the libraries it needs before any of its code runs, so no depth can mark those
+maps. They are attributed by image instead. The client closure is the named client libraries, plus every loaded
+library that only the closure depends on (its install name named by no other loaded image), computed once when the
+monitor starts. Library loads of the closure are written as `mrParticipantElision` too. A library the program, or any
+other image, also links is the program's input and stays recorded, and the main executable is never in the closure.
 macOS is the first platform with this; the Linux and Windows shims record such work as the program's.
