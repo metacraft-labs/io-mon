@@ -77,6 +77,10 @@ Three classes have no category:
   destination a sandbox's network refused, and a detection a narrowing could
   switch off is not one. One record per failed connect, so being always on
   costs nothing measurable.
+- **COUNTING** — `mrParticipantElision` (an observation elided as another
+  hooking library's own work). It is the only trace of what was elided, so an
+  interest set that could switch it off would make an elision silent. One
+  record per elided observation.
 
 The fourth class has a category, and the producer never gates it either:
 

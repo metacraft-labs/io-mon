@@ -16,10 +16,10 @@ order: 2
 Every `.iomon` file begins with a binary header:
 
 - **Magic Identifier**: 4 bytes (`IOMN`).
-- **Format Version**: Wire version number (currently `2`). A reader accepts every version from `1` up to the one it
+- **Format Version**: Wire version number (currently `3`). A reader accepts every version from `1` up to the one it
   was built with, and rejects a newer file as `mrUnsupportedVersion`. The version is bumped whenever a writer can emit
   bytes an older reader would reject, such as a new record kind (`IomonVersion` in `src/io_mon/types.nim`). Version `2`
-  added `mrConnectAttempt`.
+  added `mrConnectAttempt`; version `3` added `mrParticipantElision`.
 - **Producer Version**: Version identifier of the `io-mon` binary that wrote the file.
 - **Backend Family**: Identifies the host capture engine (`posix-preload`, `macos-interpose`, `windows-shim`).
 - **Completeness Status**: The critical validation flag, `mcComplete` or `mcIncomplete`, defined in
@@ -44,6 +44,7 @@ The depfile body consists of a sequence of binary records representing discrete 
 | `mrLibraryLoad`        | Shared library load (`dlopen`, `LoadLibraryW`)  | `path`, `detail`                   |
 | `mrIpcConnect`         | Connection to a UNIX or TCP socket              | `osPid`, `path`, `detail`          |
 | `mrConnectAttempt`     | Failed TCP (AF_INET/AF_INET6) connect           | `osPid`, `path`, `detail`          |
+| `mrParticipantElision` | An observation elided as a hook participant's own work (see below) | `osPid`, `result` (ordinal), `flags` (elided kind) |
 | `mrEventLoss`          | Transport buffer saturation or dropped event    | `osPid`, `detail`                  |
 | `mrBackendProfile`     | Environmental telemetry and host flags          | `detail`                           |
 | `mrCapabilityGap`      | Platform boundary that prevented observation    | `detail`                           |
@@ -107,7 +108,7 @@ and the same environment read down thousands of times, differing only in the pid
 
 - **Process records keep their observer on every platform.** No transport and no merge step drops the observer of
   `mrProcessStart`, `mrProcessExec`, `mrProcessSpawn`, `mrFileWrite`, `mrIpcConnect`, `mrConnectAttempt`,
-  `mrExternalContent`, `mrPathMutation`, `mrEventLoss` or the other process-scoped kinds: they carry the pid of the
+  `mrParticipantElision`, `mrExternalContent`, `mrPathMutation`, `mrEventLoss` or the other process-scoped kinds: they carry the pid of the
   process that produced them. The process tree, and which program each process ran, are read from these records. The
   exception is an `mrEventLoss` that the monitor writes on a process's behalf, such as the marker for a record the set
   transport could not take or a loss the merge detects; it may have `osPid` `0`.
@@ -140,3 +141,22 @@ name looked up in the program's own `PATH`, a relative path, or a descriptor. An
 empty `path` with the `detail` token `image=unresolved`. Like every shim record it is reported by the monitored process
 itself, so it is as trustworthy as the exec and file records and no more. See `docs/usage.md`, "The process-start
 image".
+
+## Elided Participant Work
+
+Another hooking library may run in the monitored program beside io-mon's shim: an agent harness's tracer, for
+example, built on the same stackable-hooks framework. Such a library does work of its own in every process: it reads
+its own environment variables, probes paths, reads entropy, talks to its daemon. None of that is the program's input.
+
+It cannot be recognised by the image that made a call, because the same library forwards the program's own calls from
+inside its image. Libraries that take part in stackable-hooks coordination therefore keep a per-thread "busy depth":
+they raise it around their own work and run every call they forward at depth zero. The shared counter is found through
+the exported `__STACKABLE_BUSY` object (`{pthread_once_t; pthread_key_t}`), the depth being the thread's
+`pthread_getspecific` value.
+
+When a blessed daemon is named (`REPRO_MONITOR_BLESSED_DAEMON`, see the usage guide), the shim writes an observation
+made at a non-zero depth as an `mrParticipantElision` record instead of the observation: no path and no detail, the
+elided record's kind in `flags`, and its ordinal in its process in `result`, so every elision is counted. An elided
+observation is never an input of the program, and it does not stand in for a later observation of the same name by
+the program, which is recorded as usual. With no blessed daemon named, the depth is never read and nothing is elided.
+macOS is the first platform with this; the Linux and Windows shims record such work as the program's.

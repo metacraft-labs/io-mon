@@ -780,6 +780,62 @@ proc baseRecord(kind: MonitorRecordKind; observationKind: MonitorObservationKind
     threadId: currentThreadId(),
     probeResult: prUnknown)
 
+# The participant-busy depth of the stackable-hooks coordination ABI v1
+# (§3a). Every participant exports `__STACKABLE_BUSY`, a
+# `{pthread_once_t; pthread_key_t}` whose canonical instance is the one
+# `dlsym(RTLD_DEFAULT, ...)` returns; the depth of the current thread is
+# `(uintptr_t) pthread_getspecific(key)` after `pthread_once` has created the
+# key. A participant raises the depth around its OWN work and runs every call
+# it forwards for the program at depth zero, so a non-zero depth means "this
+# observation is the participant's, not the program's". A process with no
+# participant has no symbol and reads as depth zero.
+{.emit: """
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+typedef struct { pthread_once_t once; pthread_key_t key; } repro_stackable_busy_t;
+static repro_stackable_busy_t *repro_busy_canon = 0;
+static void repro_busy_create_key(void) {
+  (void)pthread_key_create(&repro_busy_canon->key, 0);
+}
+static void repro_busy_resolve(void) {
+  repro_busy_canon = (repro_stackable_busy_t *)dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
+}
+static uintptr_t repro_busy_depth(void) {
+  if (repro_busy_canon == 0) return 0;
+  (void)pthread_once(&repro_busy_canon->once, repro_busy_create_key);
+  return (uintptr_t)pthread_getspecific(repro_busy_canon->key);
+}
+""".}
+proc repro_busy_resolve() {.importc, nodecl.}
+proc repro_busy_depth(): uint {.importc, nodecl.}
+
+var gParticipantElisions: int64
+  ## How many observations this process elided at a non-zero depth; each one's
+  ## ordinal goes into its `mrParticipantElision` record (zero-initialised:
+  ## see `gBlessedEndpoint`).
+
+const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
+  mrFileWrite, mrDirectoryEnumerate, mrPathMutation, mrLibraryLoad,
+  mrEnvRead, mrSysctlRead, mrTimeRead, mrNonDeterministic, mrIpcConnect,
+  mrConnectAttempt, mrExternalContent}
+  ## What a participant's own work can produce in a program's process. Not the
+  ## process tree (a participant forwards every exec at depth zero, and a
+  ## process's existence is never "its own work"), and never a META or loss
+  ## record.
+
+proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
+  ## The record written in place of `record` when a participant was busy: its
+  ## process and thread, the elided kind in `flags`, and its ordinal in this
+  ## process in `result`. No path and no detail: the observation is not an
+  ## input of the program, and what it named is the participant's business.
+  inc gParticipantElisions
+  MonitorRecord(kind: mrParticipantElision,
+    observationKind: moParticipantElision,
+    osPid: record.osPid, parentOsPid: record.parentOsPid,
+    threadId: record.threadId, result: gParticipantElisions,
+    flags: uint32(ord(record.kind)))
+
 proc emitRecord(record: MonitorRecord) {.raises: [].} =
   if not initialized or fragmentDir.len == 0 or disabled > 0:
     return
@@ -789,8 +845,17 @@ proc emitRecord(record: MonitorRecord) {.raises: [].} =
   # docs/contributors/event-interest-filter.md §4.1.
   if not recordWanted(gInterest, record.kind):
     return
+  # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
+  # not the program's input: it is written as a counted `mrParticipantElision`
+  # instead. The depth is resolved only when a blessed daemon is named, so
+  # without one this is a zero test and nothing changes.
+  let written =
+    if record.kind in ParticipantElidableKinds and repro_busy_depth() > 0:
+      participantElision(record)
+    else:
+      record
   withShimMuted:
-    appendFragmentRecord(fragmentDir, record)
+    appendFragmentRecord(fragmentDir, written)
     # Threaded-write capture fix: if this record was emitted from a WORKER thread
     # (not the main/constructor thread), flush and close its fragment slot
     # synchronously. The batch is otherwise flushed only on overflow / 100 ms age
@@ -2201,6 +2266,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
       let parsed = parseBlessedDaemon(blessedValue)
       if parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
+        # Only a named, parsed blessing turns the depth on: with nothing
+        # blessed, a participant's work is recorded as it always was.
+        repro_busy_resolve()
       else:
         gBlessedRefused = true
     # ROUND-5 F — publish the run token to the fragment writer so the kill-before-
@@ -3018,6 +3086,16 @@ proc recordObservedOnce(kind: MonitorRecordKind; obs: MonitorObservationKind;
   ## emit so the emit's own muting does not interfere.
   if not initialized or fragmentDir.len == 0 or disabled > 0:
     return
+  if kind in ParticipantElidableKinds and repro_busy_depth() > 0:
+    # A participant's own read is elided (see `emitRecord`) and must NOT mark
+    # the key as seen: a later read of the same name by the program would
+    # otherwise be the repeat that bails here, and the program's input would
+    # be lost.
+    var record = baseRecord(kind, obs)
+    record.path = namePath
+    record.detail = detail
+    emitRecord(record)
+    return
   var fresh = false
   shimAcquire(observedLock)
   if dedupKey notin seenObservedInputs:
@@ -3085,7 +3163,9 @@ template timeHook(source: TimeSource; call: untyped): untyped =
   result = forward call
   let savedErrno = getErrno()
   recordTimeRead($source)
-  if fragmentDir.len > 0:
+  # Not when a participant made the read: it was elided, and the program's own
+  # first read of this source must still be recorded.
+  if fragmentDir.len > 0 and repro_busy_depth() == 0:
     timeReadRecorded[source] = true
   setErrno(savedErrno)
 

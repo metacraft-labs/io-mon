@@ -26,6 +26,7 @@ proc recordKindName(record: MonitorRecord): string =
   of mrExternalContent: "external-content"
   of mrPathMutation: "path-mutation"
   of mrConnectAttempt: "connect-attempt"
+  of mrParticipantElision: "participant-elision"
 
 proc observationKindName(record: MonitorRecord): string =
   case record.observationKind
@@ -47,6 +48,7 @@ proc observationKindName(record: MonitorRecord): string =
   of moExternalContent: "external-content"
   of moPathMutation: "path-mutation"
   of moConnectAttempt: "connect-attempt"
+  of moParticipantElision: "participant-elision"
 
 proc itemKindName(kind: FsSnoopStreamItemKind): string =
   case kind

@@ -25,7 +25,8 @@ import io_mon/types
 
 const
   Ungateable = {mrEventLoss, mrBackendProfile, mrCapabilityGap,
-                mrIpcConnect, mrExternalContent, mrConnectAttempt}
+                mrIpcConnect, mrExternalContent, mrConnectAttempt,
+                mrParticipantElision}
     ## Every kind `categoryOf` must answer `none` for, restated here
     ## INDEPENDENTLY of `categoryOf` so the assertions below are not a tautology
     ## over the thing they grade. Two classes, one property: META (LF-1) and
@@ -33,7 +34,9 @@ const
     ## from `mrIpcConnect` / `mrExternalContent` AFTER the shim's gate has run,
     ## so a category holding them converts `mcIncomplete` into `mcComplete`),
     ## plus the detection-bearing `mrConnectAttempt` (a failed connect: the
-    ## only evidence of an attempt a sandbox denied).
+    ## only evidence of an attempt a sandbox denied), and the counted
+    ## `mrParticipantElision` (an elision a narrowing could switch off would
+    ## be silent).
 
 func expectedCategory(kind: MonitorRecordKind): Option[EventCategory] =
   ## THE MEMBERSHIP TABLE, WRITTEN OUT BY HAND AND EXHAUSTIVELY. Deliberately
@@ -62,6 +65,7 @@ func expectedCategory(kind: MonitorRecordKind): Option[EventCategory] =
   of mrBackendProfile: none(EventCategory)    # META
   of mrCapabilityGap: none(EventCategory)     # META
   of mrConnectAttempt: none(EventCategory)    # detection-bearing
+  of mrParticipantElision: none(EventCategory) # an elision's count
 
 func oldReaderCategories(s: string): set[LegacyEventCategory] =
   ## THE PRE-DA-5 DECODER, in the pre-DA-5 vocabulary. Not a reimplementation
@@ -100,7 +104,7 @@ func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   # The three META kinds belonged to no category in EITHER vocabulary.
   result.incl({mrEventLoss, mrBackendProfile, mrCapabilityGap})
 
-const KindsNoLegacyShimHasAHookFor = {mrConnectAttempt}
+const KindsNoLegacyShimHasAHookFor = {mrConnectAttempt, mrParticipantElision}
   ## Kinds added after DA-5 whose HOOK a pre-DA-5 shim does not have at all
   ## (`mrConnectAttempt`). No token can make an old shim emit them, so
   ## their absence from its output is version skew, not under-capture by the
@@ -126,7 +130,7 @@ suite "event-interest categories (DA-5: one category per consumer)":
       check categoryOf(kind) == expectedCategory(kind)
     # A count, so a `MonitorRecordKind` that stopped being iterable (a hole cut
     # into the enum) cannot quietly shrink this case to nothing.
-    check checkedKinds == 20
+    check checkedKinds == 21
 
   test "t_the_ungateable_kinds_are_exactly_the_meta_and_completeness_bearing_ones":
     # The set equality in BOTH directions, because either inclusion alone is
@@ -141,6 +145,7 @@ suite "event-interest categories (DA-5: one category per consumer)":
     check mrExternalContent in actual
     check mrEventLoss in actual
     check mrConnectAttempt in actual        # detection-bearing
+    check mrParticipantElision in actual    # an elision's count
 
   test "t_every_category_is_reachable_from_some_record_kind":
     # A category no kind maps to is a token a consumer can ask for that gates
