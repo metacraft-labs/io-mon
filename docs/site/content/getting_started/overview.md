@@ -25,7 +25,7 @@ Most traditional build systems rely on compiler-emitted dependency lists (such a
 
 | Platform    | Injection Mechanism                   | Interception Techniques                                                                                                                                              |
 | :---------- | :------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Linux**   | `LD_PRELOAD` dynamic linker insertion | C library function hooks, supplemented by raw assembly system call interception (`SIGTRAP`/`INT3`) for static and low-level binaries.                                |
+| **Linux**   | `LD_PRELOAD` dynamic linker insertion | C library function hooks, supplemented by trapping (`SIGTRAP`/`INT3`) the inline `syscall` instructions of the images the shim is loaded into. A program the loader cannot enter, such as a static one, makes the run `mcIncomplete` ([Monitoring Builds](/guides/monitoring-builds)). |
 | **macOS**   | `DYLD_INSERT_LIBRARIES` interposition | Function body patching to capture system library calls, paired with non-SIP tool drop-ins to maintain tracing across Apple's System Integrity Protection boundaries. |
 | **Windows** | Early thread injection                | Remote thread creation (`CreateRemoteThread`) and module injection (`LoadLibraryW`) into spawned processes.                                                          |
 
@@ -38,7 +38,10 @@ When a monitored root process runs, `io-mon` tracks the full lifetime of all des
 - Windows process creation (`CreateProcessW`)
 
 Every process record (start, exec, spawn) carries the originating `osPid`, `parentOsPid`, and `threadId`, producing a
-complete tree of execution. A file read or probe is recorded once per distinct observation rather than once per
+complete tree of execution. A process is identified by its pid together with its kernel start time, which its records
+carry as `detail` tokens: `start=` on a process-start, `childstart=` on a spawn (the child's), `peerstart=` on an IPC
+connect (the peer's), and `run=`, the invocation's run id. A reused pid therefore names a different process, and a
+consumer that rebuilds the tree matches on the pair, not on the pid alone. A file read or probe is recorded once per distinct observation rather than once per
 process, so it does not always name the process that made it; see
 [Observer Attribution](/reference/depfile-format#observer-attribution).
 

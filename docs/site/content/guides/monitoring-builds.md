@@ -46,10 +46,10 @@ Most modern compilers are not monolithic executables:
 
 By default, the monitored child inherits the parent's `stdin`, `stdout`, and `stderr`.
 
-When running inside an automated build engine (like `reprobuild`), you may want `io-mon` to capture standard output and standard error:
+When running inside an automated build engine (like `reprobuild`), you may want `io-mon` to take the command's standard output and standard error off the parent's streams. `--capture-stdio` captures them merged and discards them; `--capture-stdio-path PATH` captures them merged and writes them to `PATH`. Either way they do not reach the parent's `stdout` or `stderr`:
 
 ```bash
-# Capture merged stdout and stderr in-memory
+# Capture merged stdout and stderr, and discard them
 io-mon run --capture-stdio --depfile build.iomon -- make
 
 # Capture and write merged output to a dedicated file
@@ -62,10 +62,13 @@ io-mon run --capture-stdio-path build.log --depfile build.iomon -- make
 
 On macOS, binaries protected by System Integrity Protection (such as `/bin/sh`, `/bin/cat`, `/usr/bin/tar`) strip `DYLD_INSERT_LIBRARIES` upon execution. If a build script invokes `/bin/sh`, child monitoring would normally break.
 
-To ensure uninterrupted observation:
+`io-mon` keeps such a program in the monitored tree by running a non-SIP drop-in in its place:
 
-- `io-mon` automatically creates clean, non-SIP wrapper drop-ins for standard utilities during execution.
-- You can optionally point `CT_SANDBOX_TOOLS_DIR` at a pre-built directory of portable coreutils:
+- Every `exec` and `posix_spawn` of a path under `/bin`, `/sbin`, `/usr/bin` or `/usr/sbin` is rewritten to the drop-in of the same name, so an explicit `/bin/sh -c …` stays monitored. When the command itself is a script, a `#!` interpreter under those prefixes is replaced the same way.
+- Drop-ins are looked up in `CT_SANDBOX_TOOLS_DIR`, then `STACKABLE_HOOKS_TOOLS_DIR`, then the bundle built into `io-mon`. When `CT_SANDBOX_TOOLS_DIR` is unset, `io-mon run` creates and fills a temporary one.
+- A protected program with no drop-in, or one the kernel starts as the `#!` interpreter of a script run inside the build, runs unmonitored, and the run is `mcIncomplete`.
+
+To widen the set of drop-ins, point `CT_SANDBOX_TOOLS_DIR` at a pre-built directory of portable coreutils:
 
 ```bash
 export CT_SANDBOX_TOOLS_DIR=/opt/metacraft/sandbox-tools
@@ -95,3 +98,7 @@ If the daemon is trusted and cooperates with `io-mon`:
 - Configure the daemon to emit breakaway dependency reports into a shared directory.
 - Point `IO_MON_BREAKAWAY_REPORT_DIR` at that location.
 - `io-mon` will merge the daemon's recorded reads into the main depfile and exempt the connection from downgrading completeness.
+
+A report accounts for one connection: the monitored client that made it, in this run, to the daemon named by its pid
+and kernel start time. Only that connection is exempt. Another connection to the same daemon that no report accounts
+for, such as a second request the daemon served concurrently, still makes the run `mcIncomplete`.

@@ -12,6 +12,18 @@ when appType == "lib" and not defined(useMalloc):
   {.error: "the io-mon shim must be built with -d:useMalloc; " &
     "scripts/build_shim.sh sets it, and says why".}
 
+# The shim's private heap (macos_private_heap.c): `-d:useMalloc`'s calls,
+# and every other allocation the shim's C makes, are renamed to it by
+# macos_interpose.nim.cfg, so no hook allocates from libmalloc, whose locks a
+# signal handler's interrupted thread may hold. The object is named after a
+# hash of its sources, so a C-only edit always rebuilds it (a plain
+# `{.compile.}` trusts the object's newer mtime; see io_mon/macos_tree_guard).
+import std/hashes
+const MacosPrivateHeapCHash = $cast[uint](hash(
+  staticRead("macos_private_heap.c") & staticRead("private_heap_core.h")))
+{.compile: ("macos_private_heap.c",
+            "macos_private_heap_" & MacosPrivateHeapCHash & ".o").}
+
 import std/[locks, os, sets, strutils, tables]
 from io_mon/paths import extendedPath
 
@@ -28,6 +40,10 @@ import io_mon/posix_connect
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <pthread/introspection.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -458,6 +474,267 @@ var inMmapHook {.threadvar.}: int
   ## takes the plain forward without recording. Separate from `disabled` because
   ## the OUTER call must still record (emitRecord bails on disabled>0). See
   ## repro_hook_mmap.
+var shimLockDepth {.threadvar.}: int
+  ## How many shim table locks this thread holds right now (`shimAcquire`).
+  ## A hook entered while it is above zero is a SAME-THREAD re-entry: a signal
+  ## handler that interrupted the shim inside a critical section and called an
+  ## interposed function (bash's SIGCHLD handler calls `waitpid`, and another
+  ## interposer's `waitpid` calls `write`). Every shim lock is non-recursive,
+  ## so such a hook must not take one: it forwards to the real call (see
+  ## `shouldBypass` / `bypassEvidence`). The locked sections only update
+  ## tables and call nothing interposed, so nothing else enters a hook while a
+  ## shim lock is held.
+var shimReentrySkipped {.threadvar.}: bool
+  ## Set when a re-entered hook forwarded without recording or without
+  ## updating a shim table. Reported as one event-loss once this thread holds
+  ## no shim lock again (`shimRelease`), so the capture is graded incomplete
+  ## rather than silently missing what the handler did.
+
+var inProcessSeq {.threadvar.}: bool
+  ## True while this thread holds `recordLock` (it is taken only by
+  ## `processSeq`). Emitting a record takes it, so a report made from a
+  ## re-entered hook (`reportPendingReentry`) must not be made while it is set.
+var reentryUnreported: int
+  ## Process-wide: how many threads have a re-entry skip not yet reported. A
+  ## thread's own report clears its share. The last-chance report at the end
+  ## of the image (`reportPendingReentry`) uses it for a thread that can no
+  ## longer report itself: one whose handler left a critical section by
+  ## `siglongjmp`, so its lock count never returns to zero.
+var reentryLastChanceDone: bool
+  ## The process-wide last-chance report was made (at most once).
+
+const ReentrySkippedDetail* =
+  "macos hook re-entered under a shim lock skipped evidence"
+  ## The event-loss detail of `reportReentrySkippedEvidence`. With signals
+  ## held during the shim's work (`holdAsyncSignals`) only a synchronous
+  ## fault signal raised inside that work can still produce it.
+const AbandonedForwardDetail* =
+  "macos hook abandoned after its call and before its record"
+  ## The event-loss detail of `reportAbandonedForwards`.
+const AbandonedShimWorkDetail* =
+  "macos shim work abandoned by a jump out of a fault-signal handler"
+  ## The event-loss detail of a jump that leaves the shim's own work
+  ## (`repro_hook_abandoning_exit`).
+
+# --- Signals are held while the shim works on a thread ----------------------
+#
+# A signal handler must never run while this thread is inside the shim's own
+# work: holding a shim lock (the handler's hook would wait on it forever, or
+# leave it held if the handler `siglongjmp`s), inside a muted region (the
+# handler's hooks would forward without recording, silently), or between a
+# hook's forwarded call and its record (a handler that `siglongjmp`s would
+# discard the record). So the shim blocks every asynchronous signal for the
+# length of that work and restores the thread's own mask when it ends; a
+# signal that arrives meanwhile stays pending and is delivered the moment the
+# mask is restored, outside the shim, where the handler's calls are hooked
+# and recorded like any others.
+#
+# The forwarded call itself runs with the program's own mask (`forward`), so
+# a call that blocks (a `read` on a pipe, a `waitpid`) is interrupted by a
+# signal exactly as it would be unmonitored. That leaves one window: after
+# the call has returned and before the hook records it. A handler run there
+# that does not return (it `siglongjmp`s, execs, `_exit`s, or ends the
+# thread) abandons the record; `pendingForwards` counts the calls in that
+# state, and `reportAbandonedForwards` reports them as an event loss.
+#
+# Synchronous signals (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGSYS,
+# SIGEMT) are never held: a fault raised while its signal is blocked is not
+# delivered, and the faulting instruction runs again forever (measured on
+# macOS 26.5.1 with SIGSEGV). SIGABRT is held: no fault raises it, and
+# abort(3) unblocks it before raising it.
+#
+# Costs: one `pthread_sigmask` pair (about 0.2 us on an M-series host) per
+# outermost section, muted region or recorded hook.
+
+proc c_hold_async_signals(saved: ptr uint32)
+  {.importc: "repro_macos_hold_async_signals", cdecl, raises: [].}
+proc c_restore_signal_mask(saved: ptr uint32)
+  {.importc: "repro_macos_restore_signal_mask", cdecl, raises: [].}
+proc c_set_program_mask(saved: ptr uint32)
+  {.importc: "repro_macos_set_program_mask", cdecl, raises: [].}
+
+var sigHoldDepth {.threadvar.}: int
+  ## How many holds this thread has open (`holdAsyncSignals`); the signals
+  ## are blocked while it is above zero.
+var sigHoldSaved {.threadvar.}: uint32
+  ## The thread's own mask from before the outermost hold (`sigset_t` is 32
+  ## bits on Darwin), restored when the last hold ends.
+var hookHolds {.threadvar.}: int
+  ## Holds taken by `forward` after a forwarded call, still open.
+var hookHoldBase {.threadvar.}: int
+  ## `hookHolds` when the innermost `hookScope` began: the holds above it
+  ## belong to that hook and end with it.
+var internalMuteDepth {.threadvar.}: int
+  ## The part of `disabled` this thread's own muted regions hold
+  ## (`muteBegin`), as opposed to `repro_monitor_shim_disable_current_thread`.
+var pendingForwards {.threadvar.}: int
+  ## Forwarded calls on this thread that have taken effect (or may have)
+  ## and whose record is still to be made. Above zero only while a hook is
+  ## between its call and its record, or nested inside such a call.
+
+proc holdAsyncSignals() {.inline, raises: [].} =
+  ## Open a hold: block every asynchronous signal on this thread until the
+  ## matching `releaseAsyncSignals`. Nests; only the outermost one touches
+  ## the mask.
+  if sigHoldDepth == 0:
+    c_hold_async_signals(addr sigHoldSaved)
+  inc sigHoldDepth
+
+proc releaseAsyncSignals() {.inline, raises: [].} =
+  ## Close a hold. The last one restores the thread's own mask, and a signal
+  ## that arrived meanwhile is delivered at that instant.
+  dec sigHoldDepth
+  if sigHoldDepth == 0:
+    c_restore_signal_mask(addr sigHoldSaved)
+
+template muteBegin() =
+  ## Start an internal muted region: hooks the shim's own calls reach forward
+  ## without recording. Signals are held first, so no handler runs muted.
+  holdAsyncSignals()
+  inc disabled
+  inc internalMuteDepth
+
+template muteEnd() =
+  dec internalMuteDepth
+  dec disabled
+  releaseAsyncSignals()
+
+proc reportReentrySkippedEvidence() {.raises: [].}
+
+proc markReentrySkipped() {.inline, raises: [].} =
+  ## A re-entered hook forwarded without its work: remember to report it.
+  if not shimReentrySkipped:
+    shimReentrySkipped = true
+    atomicInc(reentryUnreported)
+
+template shimAcquire(lock: var Lock) =
+  ## Take a shim table lock. Asynchronous signals are held first, so no
+  ## handler runs on this thread while it waits for or holds the lock. The
+  ## count is a second guard, for a synchronous fault signal raised inside
+  ## the section: a hook its handler reaches forwards instead of taking the
+  ## lock again.
+  holdAsyncSignals()
+  inc shimLockDepth
+  acquire(lock)
+
+template shimRelease(lock: var Lock) =
+  ## Give back a shim table lock taken with `shimAcquire`; the signals held
+  ## for it are let in once this thread's last hold ends. When it was the
+  ## last lock and a re-entered hook skipped work meanwhile, report that now:
+  ## this thread can record again.
+  release(lock)
+  dec shimLockDepth
+  releaseAsyncSignals()
+  if shimLockDepth == 0 and shimReentrySkipped:
+    reportReentrySkippedEvidence()
+
+when defined(ioMonShimReentryTest):
+  proc c_raise(sig: cint): cint {.importc: "raise", header: "<signal.h>",
+    raises: [].}
+  var reentryTestSite: cint = 0
+  var reentryTestSignal: cint = 0
+
+  proc repro_test_raise_at_shim_site(site, signo: cint): cint
+      {.exportc, cdecl, dynlib, raises: [].} =
+    ## Test-only (`-d:ioMonShimReentryTest`): on the next pass through `site`
+    ## raise `signo` on the calling thread, as a signal arriving at that
+    ## instant would. Once. The sites: 1 `pathForFd` (holding `fdLock`; a
+    ## read or write hook naming its descriptor), 2 `removeFdPath` (holding
+    ## `fdLock`; the close hook), 3 `processSeq` (holding `recordLock`; every
+    ## record), 4 the muted realpath of `canonicalPathFor`, 5 the instant a
+    ## hook's forwarded call has returned, before the hook records it, 6 the
+    ## opendir hook's muted region, just before its forwarded call. 1 on
+    ## success, 0 for an unknown site.
+    if site notin [1.cint, 2, 3, 4, 5, 6]:
+      return 0
+    reentryTestSignal = signo
+    reentryTestSite = site
+    1
+
+  template reentryTestPoint(site: cint) =
+    if reentryTestSignal != 0 and reentryTestSite == site:
+      let signo = reentryTestSignal
+      reentryTestSignal = 0
+      discard c_raise(signo)
+else:
+  template reentryTestPoint(site: cint) = discard
+
+proc reportAbandonedForwards() {.raises: [].}
+
+template hookScope() =
+  ## The first statement of a hook after its bypass gate: the holds the
+  ## hook's `forward`s take end when the hook returns, by any path.
+  let ioMonOuterHoldBase = hookHoldBase
+  hookHoldBase = hookHolds
+  defer:
+    while hookHolds > hookHoldBase:
+      dec hookHolds
+      releaseAsyncSignals()
+    hookHoldBase = ioMonOuterHoldBase
+
+template withProgramMask(call: untyped): untyped =
+  ## Run an exec or a spawn with the program's own signal mask even if this
+  ## thread has a hold open: the new image inherits the calling thread's
+  ## mask, and must never start with the shim's hold. Normally no hold is
+  ## open there (`forwardCall` has just ended this hook's), so this is one
+  ## comparison. Only for those calls: any other call made inside a hold
+  ## (a muted region's forward) must stay held, or a handler could run
+  ## muted. Inside a fault-signal handler the program's mask is the thread's
+  ## current mask without the bits the shim's hold added
+  ## (`repro_macos_set_program_mask`), so the faulting signal stays blocked
+  ## for the new image as it would unmonitored; an asynchronous signal the
+  ## handler's `sa_mask` added cannot be told from the hold, and is let in.
+  block:
+    let ioMonHeld = sigHoldDepth > 0
+    if ioMonHeld:
+      c_set_program_mask(addr sigHoldSaved)
+    when typeof(call) is void:
+      call
+      if ioMonHeld:
+        var ioMonUnused: uint32
+        c_hold_async_signals(addr ioMonUnused)
+    else:
+      let ioMonResult = call
+      if ioMonHeld:
+        var ioMonUnused: uint32
+        c_hold_async_signals(addr ioMonUnused)
+      ioMonResult
+
+template forwardReturned(pending: bool) =
+  ## The forwarded call has returned: hold the signals for the hook's record.
+  reentryTestPoint(5)
+  holdAsyncSignals()
+  inc hookHolds
+  if pending and pendingForwards > 0:
+    dec pendingForwards
+
+template forwardCall(pending: bool; call: untyped): untyped =
+  ## Make a hook's forwarded call with the program's own signal mask, then
+  ## hold the signals for the rest of the hook's work (its record). `pending`
+  ## is false only for a call whose record the hook made before it (the exec
+  ## family): such a call leaves nothing to abandon.
+  while hookHolds > hookHoldBase:
+    dec hookHolds
+    releaseAsyncSignals()
+  let ioMonPending = pending
+  if ioMonPending:
+    inc pendingForwards
+  when typeof(call) is void:
+    call
+    forwardReturned(ioMonPending)
+  else:
+    let ioMonForwarded = call
+    forwardReturned(ioMonPending)
+    ioMonForwarded
+
+
+template forward(call: untyped): untyped =
+  ## `forwardCall` for a hook that records after its call.
+  forwardCall(true, call)
+
+template forwardPrerecorded(call: untyped): untyped =
+  ## `forwardCall` for a call whose record was already made (exec family).
+  forwardCall(false, call)
 
 proc c_getpid(): cint {.importc: "getpid", header: "<unistd.h>".}
 proc c_getppid(): cint {.importc: "getppid", header: "<unistd.h>".}
@@ -472,20 +749,23 @@ proc currentThreadId(): uint64 =
     result = tid
 
 proc processSeq(): uint64 =
-  acquire(recordLock)
+  shimAcquire(recordLock)
+  inProcessSeq = true
+  reentryTestPoint(3)
   inc nextProcessSeq
   result = nextProcessSeq
-  release(recordLock)
+  inProcessSeq = false
+  shimRelease(recordLock)
 
 template withShimMuted(body: untyped) =
-  inc disabled
+  muteBegin()
   try:
     try:
       body
     except CatchableError:
       discard
   finally:
-    dec disabled
+    muteEnd()
 
 proc baseRecord(kind: MonitorRecordKind; observationKind: MonitorObservationKind): MonitorRecord =
   MonitorRecord(
@@ -601,10 +881,17 @@ proc reportForkChildSkippedEvidence() {.raises: [].} =
 
 proc shouldBypass(): bool {.inline, raises: [].} =
   ## Whether a hook must forward without touching shim state: the calling
-  ## thread is muted, or this is a fork child whose tables are suspect. For
-  ## hooks that only maintain bookkeeping (close, dup, closedir, munmap) and for
-  ## the fork hook. (`repro_hook_execve` reports its skip; see there.)
-  disabled > 0 or forkChildBypass
+  ## thread is muted, or this is a fork child whose tables are suspect, or the
+  ## hook re-entered this thread while it holds a shim lock (a signal handler;
+  ## see `shimLockDepth`), when the skipped table update is reported as loss.
+  ## For hooks that only maintain bookkeeping (close, dup, closedir, munmap)
+  ## and for the fork hook. (`repro_hook_execve` reports its skip; see there.)
+  if disabled > 0 or forkChildBypass:
+    return true
+  if shimLockDepth > 0:
+    markReentrySkipped()
+    return true
+  false
 
 proc bypassEvidence(): bool {.raises: [].} =
   ## `shouldBypass` for a hook that produces evidence: in a bypassed fork child
@@ -614,16 +901,126 @@ proc bypassEvidence(): bool {.raises: [].} =
   if forkChildBypass:
     reportForkChildSkippedEvidence()
     return true
+  if shimLockDepth > 0:
+    # Re-entered from a signal handler inside a shim critical section: taking
+    # the lock again would wait on this thread forever. Forward, and report
+    # the evidence skipped once the outer critical section ends.
+    markReentrySkipped()
+    return true
   false
+
+proc reportReentrySkippedEvidence() {.raises: [].} =
+  ## One event-loss for the hooks that re-entered this thread under a shim
+  ## lock and forwarded without recording. The flag is cleared first: the
+  ## record's own sequence number takes `recordLock` through `shimAcquire`.
+  if shimReentrySkipped:
+    shimReentrySkipped = false
+    atomicDec(reentryUnreported)
+  var loss = baseRecord(mrEventLoss, moEventLoss)
+  loss.detail = ReentrySkippedDetail
+  emitRecord(loss)
+
+proc reportPendingReentry() {.raises: [].} =
+  ## The last chance to report a re-entry skip, where the process image is
+  ## about to end before the outer critical section can finish: a handler
+  ## that calls `execve` or `_exit`, the dyld destructor and the explicit
+  ## flush. This thread's own skip first; otherwise, once per process, a
+  ## skip another thread could not report. Never while this thread holds
+  ## `recordLock`, which the report itself takes; that one is lost, and only
+  ## a handler that ends the image from inside `processSeq` can cause it.
+  ##
+  ## When this thread still holds another shim lock the report is made from
+  ## inside a handler that interrupted the shim. Taking `recordLock` is then
+  ## safe, but the allocation the record needs runs on an interrupted
+  ## thread; it is done because the image is ending and the alternative is a
+  ## capture graded complete with the handler's work missing.
+  if inProcessSeq:
+    return
+  if shimReentrySkipped:
+    reportReentrySkippedEvidence()
+  elif reentryUnreported > 0 and not reentryLastChanceDone:
+    reentryLastChanceDone = true
+    var loss = baseRecord(mrEventLoss, moEventLoss)
+    loss.detail = ReentrySkippedDetail
+    emitRecord(loss)
+
+
+proc reportAbandonedForwards() {.raises: [].} =
+  ## Hooks on this thread made their forwarded call and will never make
+  ## its record: a signal handler run in that window `siglongjmp`s out of it,
+  ## execs, `_exit`s or ends the thread (or a callback inside a forwarded call
+  ## does). Report one event loss for them, so the capture is not graded
+  ## complete without the call. Conservative, never the other way: the count
+  ## is raised before the call, so a handler that jumps out of a call it
+  ## interrupted (an `alarm` timeout around a blocking `read`, which returned
+  ## EINTR and did nothing) is reported as well, and so is a jump whose
+  ## target lies inside the same window.
+  if pendingForwards <= 0:
+    return
+  pendingForwards = 0
+  if not initialized or disabled > 0 or inProcessSeq:
+    return
+  var loss = baseRecord(mrEventLoss, moEventLoss)
+  loss.detail = AbandonedForwardDetail
+  emitRecord(loss)
+
+proc repro_hook_abandoning_exit*() {.exportc, cdecl, dynlib, raises: [].} =
+  ## Called by the `longjmp` / `_longjmp` / `siglongjmp` / `pthread_exit`
+  ## interpose thunks before they forward: frames are about to be discarded.
+  ##
+  ## With a hold open, the jump leaves the shim's own work: only a handler
+  ## for a fault signal, which is never held, can run there. The holds and
+  ## internal mutes it leaves would never end, so every later hold would
+  ## miss the mask and a later spawn would leave the program's signals
+  ## blocked. They are ended here, the program's mask is restored (a
+  ## `siglongjmp` restores its own saved mask after this), and the abandoned
+  ## work is reported. A shim lock the work held stays held: its table may
+  ## be half updated, so this thread's hooks keep forwarding through the
+  ## lock count (`shimLockDepth`), and that skip is reported at the end of
+  ## the image.
+  if sigHoldDepth > 0:
+    c_restore_signal_mask(addr sigHoldSaved)
+    sigHoldDepth = 0
+    hookHolds = 0
+    hookHoldBase = 0
+    disabled -= internalMuteDepth
+    internalMuteDepth = 0
+    if shimLockDepth > 0:
+      markReentrySkipped()
+    elif initialized and disabled == 0:
+      var loss = baseRecord(mrEventLoss, moEventLoss)
+      loss.detail = AbandonedShimWorkDetail
+      emitRecord(loss)
+  reportAbandonedForwards()
+
+proc repro_forward_window_begin*() {.exportc, cdecl, dynlib, raises: [].} =
+  ## The C `mprotect` / `munmap` thunks: a tracked mapping's call is about to
+  ## be made and recorded after it (see `pendingForwards`).
+  inc pendingForwards
+
+proc repro_forward_window_end*() {.exportc, cdecl, dynlib, raises: [].} =
+  if pendingForwards > 0:
+    dec pendingForwards
+
+proc repro_macos_instantiate_thread_locals*() {.exportc, cdecl, raises: [].} =
+  ## Called on every new thread before it runs anything of its own (the
+  ## pthread introspection hook, THREAD_START), so dyld allocates this
+  ## image's thread-local block then, from an ordinary context. Its first
+  ## touch would otherwise happen in whatever hook the thread reaches first,
+  ## and when that is a signal handler interrupting `malloc`, dyld's
+  ## allocation of the block takes the zone lock the thread already holds
+  ## and the process is killed (measured on macOS 26.5.1).
+  let p = addr sigHoldDepth
+  doAssert p != nil
 
 proc repro_macos_atfork_prepare() {.cdecl, raises: [].} =
   ## Runs on the forking thread, before libsystem's own fork prepare handlers.
   ## Mute it: the hooks libsystem's fork handlers reach (in the parent and,
   ## before our child handler runs, in the child) then forward without a lock.
-  inc disabled
+  muteBegin()
 
 proc repro_macos_atfork_parent() {.cdecl, raises: [].} =
-  dec disabled
+  muteEnd()
 
 proc repro_macos_atfork_child() {.cdecl, raises: [].} =
   ## Runs in the child, after libsystem's own fork child handlers and before
@@ -636,7 +1033,7 @@ proc repro_macos_atfork_child() {.cdecl, raises: [].} =
   forkChildLossReported = false
   if not shimTableLocksFreeInForkChild():
     forkChildBypass = true
-  dec disabled
+  muteEnd()
 
 proc pthread_atfork(prepare, parent, child: pointer): cint
   {.importc: "pthread_atfork", header: "<pthread.h>", raises: [].}
@@ -787,25 +1184,27 @@ proc reproSharedMmapAdd(adr: pointer; length: csize_t): cint
 proc updateFdPath(fd: cint; path: cstring) =
   if fd < 0 or path == nil:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   fdPaths[fd] = $path
-  release(fdLock)
+  shimRelease(fdLock)
   reproIntreeFdMark(fd)
 
 proc removeFdPath(fd: cint) =
-  acquire(fdLock)
+  shimAcquire(fdLock)
+  reentryTestPoint(2)
   fdPaths.del(fd)
   reproIntreeFdClear(fd)
   # ROUND-3 S1 — drop any shm / empty-fd-classification state on close so a
   # recycled fd number never inherits a stale shm name or opaque classification.
   shmFds.del(fd)
   classifiedEmptyFds.excl fd
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc pathForFd(fd: cint): string =
-  acquire(fdLock)
+  shimAcquire(fdLock)
+  reentryTestPoint(1)
   result = fdPaths.getOrDefault(fd, "")
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc copyFdPath(oldfd, newfd: cint) =
   ## ROUND-3 S2d — after a successful dup/dup2/fcntl(F_DUPFD*), mirror the source
@@ -823,7 +1222,7 @@ proc copyFdPath(oldfd, newfd: cint) =
   ## critical section so a concurrent close/read sees a consistent table.
   if newfd < 0:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   let srcPath = fdPaths.getOrDefault(oldfd, "")
   let srcShm = shmFds.getOrDefault(oldfd, "")
   # Drop any stale destination state left by the kernel's internal close of an
@@ -835,7 +1234,7 @@ proc copyFdPath(oldfd, newfd: cint) =
     fdPaths[newfd] = srcPath
   if srcShm.len > 0:
     shmFds[newfd] = srcShm
-  release(fdLock)
+  shimRelease(fdLock)
   # ROUND-5 Break B — mirror the newfd's fdPaths membership into the C in-tree table
   # (a dup of an in-tree fd is itself in-tree; a dup of an out-of-tree fd stays out).
   if srcPath.len > 0: reproIntreeFdMark(newfd)
@@ -846,29 +1245,29 @@ proc addShmFd(fd: cint; name: string) =
   ## so a later read-only MAP_SHARED mmap of it is recorded as a content read.
   if fd < 0:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   shmFds[fd] = name
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc shmNameForFd(fd: cint): string =
   ## The shm object name `fd` was shm_open'd against, or "" if `fd` is not shm.
-  acquire(fdLock)
+  shimAcquire(fdLock)
   result = shmFds.getOrDefault(fd, "")
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc markEmptyFdClassified(fd: cint) =
   ## ROUND-3 S1c — record that `fd`'s empty-path read was classified opaque, so
   ## subsequent reads skip the (re-)classification on the hot path.
   if fd < 0:
     return
-  acquire(fdLock)
+  shimAcquire(fdLock)
   classifiedEmptyFds.incl fd
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc emptyFdAlreadyClassified(fd: cint): bool =
-  acquire(fdLock)
+  shimAcquire(fdLock)
   result = fd in classifiedEmptyFds
-  release(fdLock)
+  shimRelease(fdLock)
 
 proc dirKey(dirp: pointer): uint =
   cast[uint](dirp)
@@ -876,22 +1275,22 @@ proc dirKey(dirp: pointer): uint =
 proc updateDirPath(dirp: pointer; path: cstring) =
   if dirp == nil or path == nil:
     return
-  acquire(dirLock)
+  shimAcquire(dirLock)
   dirPaths[dirKey(dirp)] = $path
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc removeDirPath(dirp: pointer) =
-  acquire(dirLock)
+  shimAcquire(dirLock)
   dirPaths.del(dirKey(dirp))
   # ROUND-4 RW2 (break D1) — drop the cached dir-mtime metadata on closedir so a
   # recycled DIR* pointer never inherits a stale enumeration's mtime/size.
   dirMeta.del(dirKey(dirp))
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc pathForDir(dirp: pointer): string =
-  acquire(dirLock)
+  shimAcquire(dirLock)
   result = dirPaths.getOrDefault(dirKey(dirp), "")
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc updateDirMeta(dirp: pointer; path: cstring) {.raises: [].} =
   ## ROUND-4 RW2 (break D1) — capture the enumerated directory's (mtime, size)
@@ -907,14 +1306,14 @@ proc updateDirMeta(dirp: pointer; path: cstring) {.raises: [].} =
   if not ct_macos_stat_path_mtime_size(path, addr mtime, addr size):
     return
   let meta = metaSuffix("", mtime, size)
-  acquire(dirLock)
+  shimAcquire(dirLock)
   dirMeta[dirKey(dirp)] = meta
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc metaForDir(dirp: pointer): string =
-  acquire(dirLock)
+  shimAcquire(dirLock)
   result = dirMeta.getOrDefault(dirKey(dirp), "")
-  release(dirLock)
+  shimRelease(dirLock)
 
 proc rangeEnd(start: uint; length: csize_t): uint {.inline.} =
   start + uint(length)
@@ -985,9 +1384,9 @@ proc canonicalPathFor(rawPath: string): string {.raises: [].} =
   # canonical / unresolvable, no companion needed". getOrDefault("") therefore
   # cleanly distinguishes a MISS ("") from a stored skip (== rawPath), without the
   # KeyError-raising `[]` (illegal in this raises:[] proc).
-  acquire(canonicalLock)
+  shimAcquire(canonicalLock)
   let cached = canonicalCache.getOrDefault(rawPath, "")
-  release(canonicalLock)
+  shimRelease(canonicalLock)
   if cached.len > 0:
     return (if cached == rawPath: "" else: cached)
   var buf: array[1024, char]
@@ -995,18 +1394,19 @@ proc canonicalPathFor(rawPath: string): string {.raises: [].} =
   # otherwise record a path-probe for every component (and risk recursion). Manual
   # inc/dec (not the withShimMuted template) keeps this value-returning raises:[]
   # proc free of an enclosing try/finally.
-  inc disabled
+  muteBegin()
+  reentryTestPoint(4)
   let ok = ct_macos_canonical_path(cstring(rawPath), addr buf[0],
     csize_t(buf.len)) != 0
-  dec disabled
+  muteEnd()
   let canonical = if ok: $cast[cstring](addr buf[0]) else: ""
   let stored = if canonical.len > 0 and canonical != rawPath: canonical
                else: rawPath
-  acquire(canonicalLock)
+  shimAcquire(canonicalLock)
   if canonicalCache.len >= CanonicalCacheCap:
     canonicalCache.clear()
   canonicalCache[rawPath] = stored
-  release(canonicalLock)
+  shimRelease(canonicalLock)
   if stored == rawPath: "" else: stored
 
 proc lexicalCanonicalPathFor(rawPath: string): string {.raises: [].} =
@@ -1389,9 +1789,9 @@ proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
   # sin). repro_macos_random_u64 already resolves the genuine arc4random_buf
   # (bypassing the interpose wrapper); muting here is the belt-and-suspenders guard
   # against the wrapper being hit during dlsym's one-time internal resolution.
-  inc disabled
+  muteBegin()
   let nonce = ct_macos_random_u64()
-  dec disabled
+  muteEnd()
   d.add " nonce=" & $nonce
   record.detail = d
   emitRecord(record)
@@ -1539,8 +1939,8 @@ proc isDeclaredAppleService(name: string): bool {.raises: [].} =
   ## token) in the SIP-protected launchd plists — and therefore EXEMPT from the
   ## breakaway downgrade. The SIP set is built once, lazily; the decision is memoised
   ## per name (bounded by MachServiceCacheCap). All under `machServiceLock`.
-  acquire(machServiceLock)
-  defer: release(machServiceLock)
+  shimAcquire(machServiceLock)
+  defer: shimRelease(machServiceLock)
   if appleServiceDecision.hasKey(name):
     return appleServiceDecision.getOrDefault(name, false)
   if not appleServiceBlobBuilt:
@@ -1591,9 +1991,9 @@ proc emitMachBreakaway(serviceName: cstring; callResult: cint;
   var d = "connect mach-service " & peerDetail & " service=" & $serviceName
   d.add runIdToken()
   # ROUND-2 R-D — mute the shim's own nonce randomness (see recordIpcConnect).
-  inc disabled
+  muteBegin()
   let nonce = ct_macos_random_u64()
-  dec disabled
+  muteEnd()
   d.add " nonce=" & $nonce
   record.detail = d
   emitRecord(record)
@@ -1674,6 +2074,7 @@ proc repro_hook_dyld_add_image*(mh: pointer; slide: int)
   ##     I/O. No heavy work, no dlopen, no symbol resolution here.
   if not initialized or bypassEvidence():
     return
+  hookScope()
   var buf: array[1024, char]
   buf[0] = '\0'
   # ROUND-2 R6 — the filter now realpath-CANONICALISES the candidate path (so a
@@ -1682,9 +2083,9 @@ proc repro_hook_dyld_add_image*(mh: pointer; slide: int)
   # the shim around the C call: a muted lstat forwards without recording (no
   # recursion), and we un-mute before recordLibraryLoad so the library-load record
   # is actually emitted.
-  inc disabled
+  muteBegin()
   let recordable = ct_macos_dyld_image_dep_path(mh, addr buf[0], csize_t(buf.len)) != 0
-  dec disabled
+  muteEnd()
   if recordable:
     recordLibraryLoad(cast[cstring](addr buf[0]))
     # This image is NON-SYSTEM (it passed the same /usr/lib + /System +
@@ -1794,6 +2195,12 @@ proc repro_monitor_shim_flush*(): cint {.exportc, dynlib.} =
   ## amount of I/O and exits promptly (the common body-patch case — a tiny
   ## tool that opens a few files and returns) would otherwise lose its buffered
   ## records, so we flush explicitly here (and from the destructor below).
+  ## A re-entry skip not yet reported is reported first (`reportPendingReentry`).
+  if initialized and disabled == 0:
+    reportPendingReentry()
+    # `exit` from a signal handler run between a hook's call and its record
+    # reaches the destructor's flush on that thread with the record unmade.
+    reportAbandonedForwards()
   withShimMuted:
     closeFragmentSlot()
   result = 0
@@ -2039,19 +2446,19 @@ proc rememberSharedMmap(callResult: pointer; length: csize_t; prot: cint;
     return
   if reproSharedMmapAdd(callResult, length) == 0:
     return
-  acquire(mmapLock)
+  shimAcquire(mmapLock)
   for m in sharedMmaps.mitems:
     if m.start == start and m.finish == finish and m.path == path:
       if (prot and ProtWrite) != 0:
         m.mprotectWriteEmitted = true
-      release(mmapLock)
+      shimRelease(mmapLock)
       return
   sharedMmaps.add SharedMmapRange(
     start: start,
     finish: finish,
     path: path,
     mprotectWriteEmitted: (prot and ProtWrite) != 0)
-  release(mmapLock)
+  shimRelease(mmapLock)
 
 proc emitMprotectPromotions(adr: pointer; length: csize_t) {.raises: [].} =
   ## Called ONLY from the C-gated mprotect thunk after a successful
@@ -2065,13 +2472,13 @@ proc emitMprotectPromotions(adr: pointer; length: csize_t) {.raises: [].} =
   if finish <= start:
     return
   var writes: seq[SharedMmapRange] = @[]
-  acquire(mmapLock)
+  shimAcquire(mmapLock)
   for m in sharedMmaps.mitems:
     if not m.mprotectWriteEmitted and
         rangesIntersect(start, finish, m.start, m.finish):
       m.mprotectWriteEmitted = true
       writes.add m
-  release(mmapLock)
+  shimRelease(mmapLock)
   for m in writes:
     var record = baseRecord(mrFileWrite, moFileWrite)
     record.path = m.path
@@ -2090,13 +2497,13 @@ proc forgetSharedMmaps(adr: pointer; length: csize_t) {.raises: [].} =
   let finish = rangeEnd(start, length)
   if finish <= start:
     return
-  acquire(mmapLock)
+  shimAcquire(mmapLock)
   var kept: seq[SharedMmapRange] = @[]
   for m in sharedMmaps:
     if not rangesIntersect(start, finish, m.start, m.finish):
       kept.add m
   sharedMmaps = kept
-  release(mmapLock)
+  shimRelease(mmapLock)
 
 proc recordMmap(callResult: pointer; length: csize_t; prot, flags, fd: cint)
     {.raises: [].} =
@@ -2183,12 +2590,14 @@ proc repro_hook_mprotect_promote*(adr: pointer; length: csize_t; prot: cint)
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence() or (prot and ProtWrite) == 0:
     return
+  hookScope()
   emitMprotectPromotions(adr, length)
 
 proc repro_hook_munmap_cleanup*(adr: pointer; length: csize_t)
     {.exportc, cdecl, dynlib.} =
   if not initialized or shouldBypass():
     return
+  hookScope()
   forgetSharedMmaps(adr, length)
 
 proc recordSetexecExec(attrp: pointer; path: cstring;
@@ -2551,13 +2960,13 @@ proc recordObservedOnce(kind: MonitorRecordKind; obs: MonitorObservationKind;
   if not initialized or fragmentDir.len == 0 or disabled > 0:
     return
   var fresh = false
-  acquire(observedLock)
+  shimAcquire(observedLock)
   if dedupKey notin seenObservedInputs:
     if seenObservedInputs.len >= ObservedInputCacheCap:
       seenObservedInputs.clear()
     seenObservedInputs.incl dedupKey
     fresh = true
-  release(observedLock)
+  shimRelease(observedLock)
   if not fresh:
     return
   var record = baseRecord(kind, obs)
@@ -2596,6 +3005,31 @@ proc recordNonDeterministic(source: string) {.raises: [].} =
   recordObservedOnce(mrNonDeterministic, moNonDeterministic, "nd:" & source,
     source, NonDeterministicEntropyDetail)
 
+type TimeSource = enum
+  tsClockGettime = "clock_gettime"
+  tsGettimeofday = "gettimeofday"
+  tsTime = "time"
+
+var timeReadRecorded: array[TimeSource, bool]
+  ## A source whose read this process has recorded. Its record is made once
+  ## per process (`recordObservedOnce`), so a later read of it has nothing to
+  ## record, and its hook forwards at once: no hook scope, no signal hold, no
+  ## lock. Programs read the clock in tight loops, and the hold alone would
+  ## cost them about 0.2 us per read. Written once per source; a stale
+  ## `false` read on another thread only takes the full path.
+
+template timeHook(source: TimeSource; call: untyped): untyped =
+  ## The body of a wall-clock hook (after its bypass gate).
+  if timeReadRecorded[source]:
+    return call
+  hookScope()
+  result = forward call
+  let savedErrno = getErrno()
+  recordTimeRead($source)
+  if fragmentDir.len > 0:
+    timeReadRecorded[source] = true
+  setErrno(savedErrno)
+
 proc recordTimeRead(source: string) {.raises: [].} =
   ## Record a WALL-CLOCK read (clock_gettime/gettimeofday/time/mach_absolute_time)
   ## as a marker but DO NOT downgrade — almost every program reads a clock for
@@ -2622,7 +3056,8 @@ proc recordTimeRead(source: string) {.raises: [].} =
 proc repro_hook_open*(path: cstring; flags, mode: cint): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_interpose_real_open(path, flags, mode)
-  result = ct_macos_interpose_real_open(path, flags, mode)
+  hookScope()
+  result = forward ct_macos_interpose_real_open(path, flags, mode)
   let savedErrno = getErrno()
   # Every record and the fd table name the ABSOLUTE path, anchored on the cwd
   # the open resolved against (see anchoredPath).
@@ -2648,7 +3083,8 @@ proc repro_hook_openat*(dirfd: cint; path: cstring; flags, mode: cint): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_interpose_real_openat(dirfd, path, flags, mode)
-  result = ct_macos_interpose_real_openat(dirfd, path, flags, mode)
+  hookScope()
+  result = forward ct_macos_interpose_real_openat(dirfd, path, flags, mode)
   let savedErrno = getErrno()
   # A dirfd-relative path is anchored on the dirfd's directory, an AT_FDCWD
   # one on the cwd (see anchoredPath).
@@ -2672,7 +3108,8 @@ proc repro_hook_openat*(dirfd: cint; path: cstring; flags, mode: cint): cint
 proc repro_hook_read*(fd: cint; buf: pointer; count: csize_t): int {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_interpose_real_read(fd, buf, count)
-  result = ct_macos_interpose_real_read(fd, buf, count)
+  hookScope()
+  result = forward ct_macos_interpose_real_read(fd, buf, count)
   let savedErrno = getErrno()
   if result >= 0:
     # ROUND-3 S1c — recordFdRead names an in-tree fd's read normally and resolves /
@@ -2684,7 +3121,8 @@ proc repro_hook_read*(fd: cint; buf: pointer; count: csize_t): int {.exportc, cd
 proc repro_hook_write*(fd: cint; buf: pointer; count: csize_t): int {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_interpose_real_write(fd, buf, count)
-  result = ct_macos_interpose_real_write(fd, buf, count)
+  hookScope()
+  result = forward ct_macos_interpose_real_write(fd, buf, count)
   if result >= 0:
     # ROUND-4 RW1 — write(2) and the new positioned/vectored write hooks share one
     # recorder (recordFdWrite), which applies the `fd > 2` std-stream guard.
@@ -2693,7 +3131,8 @@ proc repro_hook_write*(fd: cint; buf: pointer; count: csize_t): int {.exportc, c
 proc repro_hook_close*(fd: cint): cint {.exportc, cdecl, dynlib.} =
   if not initialized or shouldBypass():
     return ct_macos_interpose_real_close(fd)
-  result = ct_macos_interpose_real_close(fd)
+  hookScope()
+  result = forward ct_macos_interpose_real_close(fd)
   removeFdPath(fd)
 
 proc repro_hook_dup*(fd: cint): cint {.exportc, cdecl, dynlib.} =
@@ -2702,7 +3141,8 @@ proc repro_hook_dup*(fd: cint): cint {.exportc, cdecl, dynlib.} =
   ## the right file (r3_fd p_dup). Errno is preserved across the bookkeeping.
   if not initialized or shouldBypass():
     return ct_macos_real_dup(fd)
-  result = ct_macos_real_dup(fd)
+  hookScope()
+  result = forward ct_macos_real_dup(fd)
   let savedErrno = getErrno()
   if result >= 0:
     copyFdPath(fd, result)
@@ -2715,7 +3155,8 @@ proc repro_hook_dup2*(oldfd, newfd: cint): cint {.exportc, cdecl, dynlib.} =
   ## to A, not B's old file (r3_fd p_dup2 / p_dup2swap). On success result == newfd.
   if not initialized or shouldBypass():
     return ct_macos_real_dup2(oldfd, newfd)
-  result = ct_macos_real_dup2(oldfd, newfd)
+  hookScope()
+  result = forward ct_macos_real_dup2(oldfd, newfd)
   let savedErrno = getErrno()
   if result >= 0:
     copyFdPath(oldfd, result)
@@ -2730,7 +3171,8 @@ proc repro_hook_fcntl*(fd, cmd: cint; arg: pointer): cint
   ## argument is read as a void* by the interpose thunk and forwarded verbatim.
   if not initialized or shouldBypass():
     return ct_macos_real_fcntl(fd, cmd, arg)
-  result = ct_macos_real_fcntl(fd, cmd, arg)
+  hookScope()
+  result = forward ct_macos_real_fcntl(fd, cmd, arg)
   let savedErrno = getErrno()
   if result >= 0 and (cmd == FDupFd or cmd == FDupFdCloexec):
     copyFdPath(fd, result)
@@ -2753,7 +3195,8 @@ proc repro_hook_getxattr*(path, name: cstring; value: pointer; size: csize_t;
   ## attr name, value length) dependency so a consumer folds the value into its key.
   if not initialized or bypassEvidence():
     return ct_macos_real_getxattr(path, name, value, size, position, options)
-  result = ct_macos_real_getxattr(path, name, value, size, position, options)
+  hookScope()
+  result = forward ct_macos_real_getxattr(path, name, value, size, position, options)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -2768,7 +3211,8 @@ proc repro_hook_fgetxattr*(fd: cint; name: cstring; value: pointer;
   ## recorded path, else F_GETPATH) so the dependency names the real file.
   if not initialized or bypassEvidence():
     return ct_macos_real_fgetxattr(fd, name, value, size, position, options)
-  result = ct_macos_real_fgetxattr(fd, name, value, size, position, options)
+  hookScope()
+  result = forward ct_macos_real_fgetxattr(fd, name, value, size, position, options)
   let savedErrno = getErrno()
   var p = pathForFd(fd)
   if p.len == 0:
@@ -2786,7 +3230,8 @@ proc repro_hook_listxattr*(path: cstring; namebuf: pointer; size: csize_t;
   ## branch on whether an attr is present, as in r3_xattr/list_read.c).
   if not initialized or bypassEvidence():
     return ct_macos_real_listxattr(path, namebuf, size, options)
-  result = ct_macos_real_listxattr(path, namebuf, size, options)
+  hookScope()
+  result = forward ct_macos_real_listxattr(path, namebuf, size, options)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -2799,7 +3244,8 @@ proc repro_hook_flistxattr*(fd: cint; namebuf: pointer; size: csize_t;
   ## ROUND-3 S1a — flistxattr(2): the fd variant of the nameset dependency.
   if not initialized or bypassEvidence():
     return ct_macos_real_flistxattr(fd, namebuf, size, options)
-  result = ct_macos_real_flistxattr(fd, namebuf, size, options)
+  hookScope()
+  result = forward ct_macos_real_flistxattr(fd, namebuf, size, options)
   let savedErrno = getErrno()
   var p = pathForFd(fd)
   if p.len == 0:
@@ -2818,7 +3264,8 @@ proc repro_hook_setxattr*(path, name: cstring; value: pointer; size: csize_t;
   ## is matchable too).
   if not initialized or bypassEvidence():
     return ct_macos_real_setxattr(path, name, value, size, position, options)
-  result = ct_macos_real_setxattr(path, name, value, size, position, options)
+  hookScope()
+  result = forward ct_macos_real_setxattr(path, name, value, size, position, options)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -2832,7 +3279,8 @@ proc repro_hook_fsetxattr*(fd: cint; name: cstring; value: pointer;
   ## ROUND-3 S1a (output side) — fsetxattr(2): the fd variant.
   if not initialized or bypassEvidence():
     return ct_macos_real_fsetxattr(fd, name, value, size, position, options)
-  result = ct_macos_real_fsetxattr(fd, name, value, size, position, options)
+  hookScope()
+  result = forward ct_macos_real_fsetxattr(fd, name, value, size, position, options)
   let savedErrno = getErrno()
   var p = pathForFd(fd)
   if p.len == 0:
@@ -2849,7 +3297,8 @@ proc repro_hook_removexattr*(path, name: cstring; options: cint): cint
   ## ROUND-3 S1a (output side) — removexattr(2): an OUTPUT mutation of the file.
   if not initialized or bypassEvidence():
     return ct_macos_real_removexattr(path, name, options)
-  result = ct_macos_real_removexattr(path, name, options)
+  hookScope()
+  result = forward ct_macos_real_removexattr(path, name, options)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -2862,7 +3311,8 @@ proc repro_hook_fremovexattr*(fd: cint; name: cstring; options: cint): cint
   ## ROUND-3 S1a (output side) — fremovexattr(2): the fd variant.
   if not initialized or bypassEvidence():
     return ct_macos_real_fremovexattr(fd, name, options)
-  result = ct_macos_real_fremovexattr(fd, name, options)
+  hookScope()
+  result = forward ct_macos_real_fremovexattr(fd, name, options)
   let savedErrno = getErrno()
   var p = pathForFd(fd)
   if p.len == 0:
@@ -2882,7 +3332,8 @@ proc repro_hook_shm_open*(name: cstring; oflag, mode: cint): cint
   ## stays mcComplete (the cardinal-sin guard). See recordShmOpen.
   if not initialized or bypassEvidence():
     return ct_macos_real_shm_open(name, oflag, mode)
-  result = ct_macos_real_shm_open(name, oflag, mode)
+  hookScope()
+  result = forward ct_macos_real_shm_open(name, oflag, mode)
   let savedErrno = getErrno()
   recordShmOpen(result, name, oflag)
   setErrno(savedErrno)
@@ -2895,7 +3346,8 @@ proc repro_hook_sendfile*(fd, s: cint; offset: int64; len: ptr int64;
   ## only its open record). research/.../r3_channel/probeB_sendfile.c.
   if not initialized or bypassEvidence():
     return ct_macos_real_sendfile(fd, s, offset, len, hdtr, flags)
-  result = ct_macos_real_sendfile(fd, s, offset, len, hdtr, flags)
+  hookScope()
+  result = forward ct_macos_real_sendfile(fd, s, offset, len, hdtr, flags)
   let savedErrno = getErrno()
   if result == 0:
     let moved = if len != nil: int(len[]) else: 0
@@ -2908,7 +3360,8 @@ proc repro_hook_pread*(fd: cint; buf: pointer; count: csize_t;
   ## read(2). Record an mrFileRead on the fd's path (probeA_pread.c).
   if not initialized or bypassEvidence():
     return ct_macos_real_pread(fd, buf, count, offset)
-  result = ct_macos_real_pread(fd, buf, count, offset)
+  hookScope()
+  result = forward ct_macos_real_pread(fd, buf, count, offset)
   let savedErrno = getErrno()
   if result >= 0:
     recordFdRead(fd, result)
@@ -2919,7 +3372,8 @@ proc repro_hook_preadv*(fd: cint; iov: pointer; iovcnt: cint;
   ## ROUND-3 S1d — preadv(2): positioned scatter read.
   if not initialized or bypassEvidence():
     return ct_macos_real_preadv(fd, iov, iovcnt, offset)
-  result = ct_macos_real_preadv(fd, iov, iovcnt, offset)
+  hookScope()
+  result = forward ct_macos_real_preadv(fd, iov, iovcnt, offset)
   let savedErrno = getErrno()
   if result >= 0:
     recordFdRead(fd, result)
@@ -2930,7 +3384,8 @@ proc repro_hook_readv*(fd: cint; iov: pointer; iovcnt: cint): int
   ## ROUND-3 S1d — readv(2): scatter read (NOT the hooked read(2)). probeA_pread.c.
   if not initialized or bypassEvidence():
     return ct_macos_real_readv(fd, iov, iovcnt)
-  result = ct_macos_real_readv(fd, iov, iovcnt)
+  hookScope()
+  result = forward ct_macos_real_readv(fd, iov, iovcnt)
   let savedErrno = getErrno()
   if result >= 0:
     recordFdRead(fd, result)
@@ -2962,7 +3417,8 @@ proc repro_hook_pwrite*(fd: cint; buf: pointer; count: csize_t;
   ## as a pure INPUT. recordFdWrite marks the path written (INPUT→OUTPUT).
   if not initialized or bypassEvidence():
     return ct_macos_real_pwrite(fd, buf, count, offset)
-  result = ct_macos_real_pwrite(fd, buf, count, offset)
+  hookScope()
+  result = forward ct_macos_real_pwrite(fd, buf, count, offset)
   let savedErrno = getErrno()
   if result >= 0:
     recordFdWrite(fd, result)
@@ -2973,7 +3429,8 @@ proc repro_hook_pwritev*(fd: cint; iov: pointer; iovcnt: cint;
   ## ROUND-4 RW1 — pwritev(2): positioned scatter/gather write (macOS 11+).
   if not initialized or bypassEvidence():
     return ct_macos_real_pwritev(fd, iov, iovcnt, offset)
-  result = ct_macos_real_pwritev(fd, iov, iovcnt, offset)
+  hookScope()
+  result = forward ct_macos_real_pwritev(fd, iov, iovcnt, offset)
   let savedErrno = getErrno()
   if result >= 0:
     recordFdWrite(fd, result)
@@ -2985,7 +3442,8 @@ proc repro_hook_writev*(fd: cint; iov: pointer; iovcnt: cint): int
   ## linker/archiver/log-writer idiom; r4_write rdwr_writev.c recorded it as INPUT.
   if not initialized or bypassEvidence():
     return ct_macos_real_writev(fd, iov, iovcnt)
-  result = ct_macos_real_writev(fd, iov, iovcnt)
+  hookScope()
+  result = forward ct_macos_real_writev(fd, iov, iovcnt)
   let savedErrno = getErrno()
   if result >= 0:
     recordFdWrite(fd, result)
@@ -3000,7 +3458,8 @@ proc repro_hook_ftruncate*(fd: cint; length: int64): cint
   ## fd's path; `length` (the new size) is stamped for provenance.
   if not initialized or bypassEvidence():
     return ct_macos_real_ftruncate(fd, length)
-  result = ct_macos_real_ftruncate(fd, length)
+  hookScope()
+  result = forward ct_macos_real_ftruncate(fd, length)
   let savedErrno = getErrno()
   if result == 0:
     recordFdWrite(fd, int(length), "ftruncate")
@@ -3014,7 +3473,8 @@ proc repro_hook_truncate*(path: cstring; length: int64): cint
   ## (mirroring the rename-dest output handling).
   if not initialized or bypassEvidence():
     return ct_macos_real_truncate(path, length)
-  result = ct_macos_real_truncate(path, length)
+  hookScope()
+  result = forward ct_macos_real_truncate(path, length)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3056,8 +3516,9 @@ proc repro_hook_mmap*(adr: pointer; length: csize_t; prot, flags, fd: cint;
   # (recordMmap → baseRecord/emitRecord mmap → this hook) from recursion.
   if not initialized or bypassEvidence() or inMmapHook > 0:
     return ct_macos_real_mmap(adr, length, prot, flags, fd, offset)
+  hookScope()
   inc inMmapHook
-  result = ct_macos_real_mmap(adr, length, prot, flags, fd, offset)
+  result = forward ct_macos_real_mmap(adr, length, prot, flags, fd, offset)
   let savedErrno = getErrno()
   recordMmap(result, length, prot, flags, fd)
   setErrno(savedErrno)
@@ -3066,11 +3527,13 @@ proc repro_hook_mmap*(adr: pointer; length: csize_t; prot, flags, fd: cint;
 proc repro_hook_opendir*(path: cstring): pointer {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_interpose_real_opendir(path)
-  inc disabled
+  hookScope()
+  muteBegin()
   try:
-    result = ct_macos_interpose_real_opendir(path)
+    reentryTestPoint(6)
+    result = forward ct_macos_interpose_real_opendir(path)
   finally:
-    dec disabled
+    muteEnd()
   if result != nil:
     # Remember the ABSOLUTE directory (anchored on the cwd at opendir time):
     # every readdir record of this DIR* names it, possibly after a chdir.
@@ -3085,16 +3548,17 @@ proc repro_hook_opendir*(path: cstring): pointer {.exportc, cdecl, dynlib.} =
 proc repro_hook_readdir*(dirp: pointer): pointer {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_interpose_real_readdir(dirp)
+  hookScope()
   let dirPath = pathForDir(dirp)
   # ROUND-4 RW2 (break D1) — the dir's mtime+size, captured once at opendir (NOT
   # re-stat'd per readdir). A net-zero add+remove bumps the dir mtime, so this
   # makes a glob-based dependency that the bare count signal hid detectable.
   let dirMetaStr = metaForDir(dirp)
-  inc disabled
+  muteBegin()
   try:
-    result = ct_macos_interpose_real_readdir(dirp)
+    result = forward ct_macos_interpose_real_readdir(dirp)
   finally:
-    dec disabled
+    muteEnd()
   if result != nil:
     var record = baseRecord(mrDirectoryEnumerate, moDirectoryEnumerate)
     record.path = dirPath
@@ -3105,11 +3569,12 @@ proc repro_hook_readdir*(dirp: pointer): pointer {.exportc, cdecl, dynlib.} =
 proc repro_hook_closedir*(dirp: pointer): cint {.exportc, cdecl, dynlib.} =
   if not initialized or shouldBypass():
     return ct_macos_interpose_real_closedir(dirp)
-  inc disabled
+  hookScope()
+  muteBegin()
   try:
-    result = ct_macos_interpose_real_closedir(dirp)
+    result = forward ct_macos_interpose_real_closedir(dirp)
   finally:
-    dec disabled
+    muteEnd()
   removeDirPath(dirp)
 
 # --- Unified stat-family hooks (interpose + body-patch share ONE hook) ---
@@ -3133,7 +3598,8 @@ proc repro_hook_closedir*(dirp: pointer): cint {.exportc, cdecl, dynlib.} =
 proc repro_hook_stat*(path: cstring; buf: pointer): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_bodypatch_real_stat(path, buf)
-  result = ct_macos_bodypatch_real_stat(path, buf)
+  hookScope()
+  result = forward ct_macos_bodypatch_real_stat(path, buf)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3149,7 +3615,8 @@ proc repro_hook_stat*(path: cstring; buf: pointer): cint {.exportc, cdecl, dynli
 proc repro_hook_lstat*(path: cstring; buf: pointer): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_bodypatch_real_lstat(path, buf)
-  result = ct_macos_bodypatch_real_lstat(path, buf)
+  hookScope()
+  result = forward ct_macos_bodypatch_real_lstat(path, buf)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3172,7 +3639,8 @@ proc repro_hook_fstatat*(dirfd: cint; path: cstring; buf: pointer;
     flag: cint): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_bodypatch_real_fstatat(dirfd, path, buf, flag)
-  result = ct_macos_bodypatch_real_fstatat(dirfd, path, buf, flag)
+  hookScope()
+  result = forward ct_macos_bodypatch_real_fstatat(dirfd, path, buf, flag)
   let savedErrno = getErrno()
   let anchored = anchoredPath(dirfd, path)
   let path = cstring(anchored)
@@ -3190,7 +3658,8 @@ proc repro_hook_access*(path: cstring; mode: cint): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_bodypatch_real_access(path, mode)
-  result = ct_macos_bodypatch_real_access(path, mode)
+  hookScope()
+  result = forward ct_macos_bodypatch_real_access(path, mode)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3223,7 +3692,8 @@ proc repro_hook_statfs*(path: cstring; buf: pointer): cint
   ## extracted; the detail tags the source.
   if not initialized or bypassEvidence():
     return ct_macos_bodypatch_real_statfs(path, buf)
-  result = ct_macos_bodypatch_real_statfs(path, buf)
+  hookScope()
+  result = forward ct_macos_bodypatch_real_statfs(path, buf)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3239,7 +3709,8 @@ proc repro_hook_fstatfs*(fd: cint; buf: pointer): cint
   ## An fd with no recoverable path (e.g. a socket/pipe) records nothing.
   if not initialized or bypassEvidence():
     return ct_macos_bodypatch_real_fstatfs(fd, buf)
-  result = ct_macos_bodypatch_real_fstatfs(fd, buf)
+  hookScope()
+  result = forward ct_macos_bodypatch_real_fstatfs(fd, buf)
   let savedErrno = getErrno()
   var pbuf: array[1024, char]
   if fd >= 0 and ct_macos_fd_real_path(fd, addr pbuf[0], csize_t(pbuf.len)) != 0:
@@ -3264,7 +3735,8 @@ proc repro_hook_rename*(fromPath, toPath: cstring): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_rename(fromPath, toPath)
-  result = ct_macos_real_rename(fromPath, toPath)
+  hookScope()
+  result = forward ct_macos_real_rename(fromPath, toPath)
   let savedErrno = getErrno()
   let anchoredFrom = anchoredPath(AtFdCwd, fromPath)
   let anchoredTo = anchoredPath(AtFdCwd, toPath)
@@ -3277,7 +3749,8 @@ proc repro_hook_renameat*(fromfd: cint; fromPath: cstring; tofd: cint;
     toPath: cstring): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_renameat(fromfd, fromPath, tofd, toPath)
-  result = ct_macos_real_renameat(fromfd, fromPath, tofd, toPath)
+  hookScope()
+  result = forward ct_macos_real_renameat(fromfd, fromPath, tofd, toPath)
   let savedErrno = getErrno()
   let anchoredFrom = anchoredPath(fromfd, fromPath)
   let anchoredTo = anchoredPath(tofd, toPath)
@@ -3304,7 +3777,8 @@ proc repro_hook_mkdir*(path: cstring; mode: cint): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_mkdir(path, mode)
-  result = ct_macos_real_mkdir(path, mode)
+  hookScope()
+  result = forward ct_macos_real_mkdir(path, mode)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3315,7 +3789,8 @@ proc repro_hook_mkdirat*(dirfd: cint; path: cstring; mode: cint): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_mkdirat(dirfd, path, mode)
-  result = ct_macos_real_mkdirat(dirfd, path, mode)
+  hookScope()
+  result = forward ct_macos_real_mkdirat(dirfd, path, mode)
   let savedErrno = getErrno()
   let anchored = anchoredPath(dirfd, path)
   let path = cstring(anchored)
@@ -3325,7 +3800,8 @@ proc repro_hook_mkdirat*(dirfd: cint; path: cstring; mode: cint): cint
 proc repro_hook_rmdir*(path: cstring): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_rmdir(path)
-  result = ct_macos_real_rmdir(path)
+  hookScope()
+  result = forward ct_macos_real_rmdir(path)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3335,7 +3811,8 @@ proc repro_hook_rmdir*(path: cstring): cint {.exportc, cdecl, dynlib.} =
 proc repro_hook_unlink*(path: cstring): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_unlink(path)
-  result = ct_macos_real_unlink(path)
+  hookScope()
+  result = forward ct_macos_real_unlink(path)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3346,7 +3823,8 @@ proc repro_hook_unlinkat*(dirfd: cint; path: cstring; flags: cint): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_unlinkat(dirfd, path, flags)
-  result = ct_macos_real_unlinkat(dirfd, path, flags)
+  hookScope()
+  result = forward ct_macos_real_unlinkat(dirfd, path, flags)
   let savedErrno = getErrno()
   let anchored = anchoredPath(dirfd, path)
   let path = cstring(anchored)
@@ -3372,7 +3850,8 @@ proc repro_hook_symlink*(target, linkpath: cstring): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_symlink(target, linkpath)
-  result = ct_macos_real_symlink(target, linkpath)
+  hookScope()
+  result = forward ct_macos_real_symlink(target, linkpath)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, linkpath)
   let linkpath = cstring(anchored)
@@ -3383,7 +3862,8 @@ proc repro_hook_symlinkat*(target: cstring; dirfd: cint; linkpath: cstring): cin
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_symlinkat(target, dirfd, linkpath)
-  result = ct_macos_real_symlinkat(target, dirfd, linkpath)
+  hookScope()
+  result = forward ct_macos_real_symlinkat(target, dirfd, linkpath)
   let savedErrno = getErrno()
   let anchored = anchoredPath(dirfd, linkpath)
   let linkpath = cstring(anchored)
@@ -3402,7 +3882,8 @@ proc repro_hook_clonefile*(src, dst: cstring; flags: cint): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_clonefile(src, dst, flags)
-  result = ct_macos_real_clonefile(src, dst, flags)
+  hookScope()
+  result = forward ct_macos_real_clonefile(src, dst, flags)
   let savedErrno = getErrno()
   recordContentCopy(result, anchoredPath(AtFdCwd, src),
     anchoredPath(AtFdCwd, dst), "clonefile")
@@ -3412,7 +3893,8 @@ proc repro_hook_clonefileat*(srcfd: cint; src: cstring; dstfd: cint;
     dst: cstring; flags: cint): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_clonefileat(srcfd, src, dstfd, dst, flags)
-  result = ct_macos_real_clonefileat(srcfd, src, dstfd, dst, flags)
+  hookScope()
+  result = forward ct_macos_real_clonefileat(srcfd, src, dstfd, dst, flags)
   let savedErrno = getErrno()
   recordContentCopy(result, anchoredPath(srcfd, src), anchoredPath(dstfd, dst),
     "clonefileat srcfd=" & $srcfd & " dstfd=" & $dstfd)
@@ -3422,7 +3904,8 @@ proc repro_hook_fclonefileat*(srcfd, dstfd: cint; dst: cstring;
     flags: cint): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_fclonefileat(srcfd, dstfd, dst, flags)
-  result = ct_macos_real_fclonefileat(srcfd, dstfd, dst, flags)
+  hookScope()
+  result = forward ct_macos_real_fclonefileat(srcfd, dstfd, dst, flags)
   let savedErrno = getErrno()
   # The source is named only by fd; record its mapped path (empty ⇒ skipped).
   recordContentCopy(result, pathForFd(srcfd), anchoredPath(dstfd, dst),
@@ -3432,7 +3915,8 @@ proc repro_hook_fclonefileat*(srcfd, dstfd: cint; dst: cstring;
 proc repro_hook_link*(src, dst: cstring): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_link(src, dst)
-  result = ct_macos_real_link(src, dst)
+  hookScope()
+  result = forward ct_macos_real_link(src, dst)
   let savedErrno = getErrno()
   recordContentCopy(result, anchoredPath(AtFdCwd, src),
     anchoredPath(AtFdCwd, dst), "link")
@@ -3442,7 +3926,8 @@ proc repro_hook_linkat*(fd1: cint; src: cstring; fd2: cint; dst: cstring;
     flag: cint): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_linkat(fd1, src, fd2, dst, flag)
-  result = ct_macos_real_linkat(fd1, src, fd2, dst, flag)
+  hookScope()
+  result = forward ct_macos_real_linkat(fd1, src, fd2, dst, flag)
   let savedErrno = getErrno()
   recordContentCopy(result, anchoredPath(fd1, src), anchoredPath(fd2, dst),
     "linkat fd1=" & $fd1 & " fd2=" & $fd2)
@@ -3452,7 +3937,8 @@ proc repro_hook_copyfile*(src, dst: cstring; state: pointer;
     flags: uint32): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_copyfile(src, dst, state, flags)
-  result = ct_macos_real_copyfile(src, dst, state, flags)
+  hookScope()
+  result = forward ct_macos_real_copyfile(src, dst, state, flags)
   let savedErrno = getErrno()
   if (flags and (CopyfileClone or CopyfileCloneForce)) != 0:
     recordContentCopy(result, anchoredPath(AtFdCwd, src),
@@ -3463,7 +3949,8 @@ proc repro_hook_fcopyfile*(srcfd, dstfd: cint; state: pointer;
     flags: uint32): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_fcopyfile(srcfd, dstfd, state, flags)
-  result = ct_macos_real_fcopyfile(srcfd, dstfd, state, flags)
+  hookScope()
+  result = forward ct_macos_real_fcopyfile(srcfd, dstfd, state, flags)
   let savedErrno = getErrno()
   if (flags and (CopyfileClone or CopyfileCloneForce)) != 0:
     recordContentCopy(result, pathForFd(srcfd), pathForFd(dstfd),
@@ -3480,7 +3967,8 @@ proc repro_hook_getattrlist*(path: cstring; al, buf: pointer; size: csize_t;
     opts: culong): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_getattrlist(path, al, buf, size, opts)
-  result = ct_macos_real_getattrlist(path, al, buf, size, opts)
+  hookScope()
+  result = forward ct_macos_real_getattrlist(path, al, buf, size, opts)
   let savedErrno = getErrno()
   let anchored = anchoredPath(AtFdCwd, path)
   let path = cstring(anchored)
@@ -3491,7 +3979,8 @@ proc repro_hook_getattrlistat*(fd: cint; path: cstring; al, buf: pointer;
     size: csize_t; opts: culong): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_getattrlistat(fd, path, al, buf, size, opts)
-  result = ct_macos_real_getattrlistat(fd, path, al, buf, size, opts)
+  hookScope()
+  result = forward ct_macos_real_getattrlistat(fd, path, al, buf, size, opts)
   let savedErrno = getErrno()
   let anchored = anchoredPath(fd, path)
   let path = cstring(anchored)
@@ -3507,7 +3996,8 @@ proc repro_hook_fgetattrlist*(fd: cint; al, buf: pointer; size: csize_t;
     opts: culong): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_fgetattrlist(fd, al, buf, size, opts)
-  result = ct_macos_real_fgetattrlist(fd, al, buf, size, opts)
+  hookScope()
+  result = forward ct_macos_real_fgetattrlist(fd, al, buf, size, opts)
   let savedErrno = getErrno()
   let p = pathForFd(fd)
   if p.len > 0:
@@ -3524,7 +4014,8 @@ proc repro_hook_getattrlistbulk*(dirfd: cint; al, buf: pointer; size: csize_t;
     opts: uint64): cint {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_getattrlistbulk(dirfd, al, buf, size, opts)
-  result = ct_macos_real_getattrlistbulk(dirfd, al, buf, size, opts)
+  hookScope()
+  result = forward ct_macos_real_getattrlistbulk(dirfd, al, buf, size, opts)
   if result > 0:
     recordDirEnumByFd(dirfd, "getattrlistbulk")
 
@@ -3536,7 +4027,8 @@ proc repro_hook_getdirentries*(fd: cint; buf: pointer; nbytes: cint;
   ## here — they use `__getdirentries64` (see repro_hook_getdirentries64).
   if not initialized or bypassEvidence():
     return ct_macos_real_getdirentries(fd, buf, nbytes, basep)
-  result = ct_macos_real_getdirentries(fd, buf, nbytes, basep)
+  hookScope()
+  result = forward ct_macos_real_getdirentries(fd, buf, nbytes, basep)
   if result > 0:
     recordDirEnumByFd(fd, "getdirentries")
 
@@ -3559,7 +4051,8 @@ proc repro_hook_getdirentries64*(fd: cint; buf: pointer; bufsize: csize_t;
   ## the directory-enumerate dependency.
   if not initialized or bypassEvidence():
     return ct_macos_real_getdirentries64(fd, buf, bufsize, basep)
-  result = ct_macos_real_getdirentries64(fd, buf, bufsize, basep)
+  hookScope()
+  result = forward ct_macos_real_getdirentries64(fd, buf, bufsize, basep)
   if result > 0:
     recordDirEnumByFd(fd, "getdirentries64")
 
@@ -3574,7 +4067,8 @@ proc repro_hook_connect*(fd: cint; address: pointer; addrLen: uint32): cint
     {.exportc, cdecl, dynlib.} =
   if not initialized or bypassEvidence():
     return ct_macos_real_connect(fd, address, addrLen)
-  result = ct_macos_real_connect(fd, address, addrLen)
+  hookScope()
+  result = forward ct_macos_real_connect(fd, address, addrLen)
   let savedErrno = getErrno()
   # Record an ESTABLISHED connection (result == 0 — the blocking daemon/sccache
   # case), an in-flight NON-BLOCKING one (result < 0 && EINPROGRESS — the
@@ -3635,7 +4129,8 @@ proc repro_hook_pipe*(fds: ptr cint): cint {.exportc, cdecl, dynlib.} =
   ## end is what a downstream consumer fstats, so both must be paired).
   if not initialized or bypassEvidence():
     return ct_macos_real_pipe(fds)
-  result = ct_macos_real_pipe(fds)
+  hookScope()
+  result = forward ct_macos_real_pipe(fds)
   let savedErrno = getErrno()
   if result == 0 and fds != nil:
     let arr = cast[ptr UncheckedArray[cint]](fds)
@@ -3650,7 +4145,8 @@ proc repro_hook_socketpair*(domain, typ, protocol: cint; sv: ptr cint): cint
   ## downgrade while an out-of-tree socketpair inherited by a monitored child does.
   if not initialized or bypassEvidence():
     return ct_macos_real_socketpair(domain, typ, protocol, sv)
-  result = ct_macos_real_socketpair(domain, typ, protocol, sv)
+  hookScope()
+  result = forward ct_macos_real_socketpair(domain, typ, protocol, sv)
   let savedErrno = getErrno()
   if result == 0 and sv != nil:
     let arr = cast[ptr UncheckedArray[cint]](sv)
@@ -3667,7 +4163,8 @@ proc repro_hook_socket*(domain, typ, protocol: cint): cint
   ## IP1 opaque-read downgrade of an in-tree-created socket.
   if not initialized or bypassEvidence():
     return ct_macos_real_socket(domain, typ, protocol)
-  result = ct_macos_real_socket(domain, typ, protocol)
+  hookScope()
+  result = forward ct_macos_real_socket(domain, typ, protocol)
   let savedErrno = getErrno()
   if result >= 0:
     recordLocalFdCreate(result)
@@ -3681,7 +4178,8 @@ proc repro_hook_accept*(s: cint; address: pointer; addrLen: ptr uint32): cint
   ## intra-tree IPC pair probe, whose parent accept()s then read()s).
   if not initialized or bypassEvidence():
     return ct_macos_real_accept(s, address, addrLen)
-  result = ct_macos_real_accept(s, address, addrLen)
+  hookScope()
+  result = forward ct_macos_real_accept(s, address, addrLen)
   let savedErrno = getErrno()
   if result >= 0:
     recordLocalFdCreate(result)
@@ -3710,7 +4208,8 @@ proc repro_hook_bootstrap_look_up*(bp: uint32; serviceName: cstring;
   ## peer and is not recorded.
   if not initialized or bypassEvidence():
     return ct_macos_real_bootstrap_look_up(bp, serviceName, sp)
-  result = ct_macos_real_bootstrap_look_up(bp, serviceName, sp)
+  hookScope()
+  result = forward ct_macos_real_bootstrap_look_up(bp, serviceName, sp)
   let savedErrno = getErrno()
   if result == 0 and sp != nil and sp[] != 0'u32:
     recordMachLookup(serviceName, result)
@@ -3729,20 +4228,20 @@ proc trackPendingAppleXpc(conn: pointer; name: string) {.raises: [].} =
   ## signature. Bounded by MachServiceCacheCap (cleared wholesale when exceeded).
   if conn == nil:
     return
-  acquire(machServiceLock)
+  shimAcquire(machServiceLock)
   if pendingAppleXpc.len >= MachServiceCacheCap:
     pendingAppleXpc.clear()
   pendingAppleXpc[cast[uint](conn)] = name
-  release(machServiceLock)
+  shimRelease(machServiceLock)
 
 proc pendingAppleXpcName(conn: pointer): string {.raises: [].} =
   ## ROUND-4 S0' — the exempted `com.apple.*` service name `conn` was created for,
   ## or "" if `conn` is not a tracked exempted Apple XPC connection.
   if conn == nil:
     return ""
-  acquire(machServiceLock)
+  shimAcquire(machServiceLock)
   result = pendingAppleXpc.getOrDefault(cast[uint](conn), "")
-  release(machServiceLock)
+  shimRelease(machServiceLock)
 
 proc repro_hook_xpc_connection_create_mach_service*(name: cstring;
     targetq: pointer; flags: uint64): pointer {.exportc, cdecl, dynlib.} =
@@ -3763,7 +4262,8 @@ proc repro_hook_xpc_connection_create_mach_service*(name: cstring;
   ## name, so the name-trust is provisional pending an owner check.
   if not initialized or bypassEvidence():
     return ct_macos_real_xpc_create_mach_service(name, targetq, flags)
-  result = ct_macos_real_xpc_create_mach_service(name, targetq, flags)
+  hookScope()
+  result = forward ct_macos_real_xpc_create_mach_service(name, targetq, flags)
   if result != nil and (flags and XpcMachServiceListener) == 0:
     recordMachLookup(name, 0)
     # Track the EXEMPTED SIP-declared com.apple.* connections for S0' peer
@@ -3790,7 +4290,8 @@ proc repro_hook_xpc_connection_send_message_with_reply_sync*(conn: pointer;
   ## falsely re-run. Recorded once per connection (the entry is consumed).
   if not initialized or bypassEvidence():
     return ct_macos_real_xpc_reply_sync(conn, message)
-  result = ct_macos_real_xpc_reply_sync(conn, message)
+  hookScope()
+  result = forward ct_macos_real_xpc_reply_sync(conn, message)
   let name = pendingAppleXpcName(conn)
   if name.len == 0:
     return
@@ -3806,9 +4307,9 @@ proc repro_hook_xpc_connection_send_message_with_reply_sync*(conn: pointer;
     # Verified (platform OR authoritative non-platform): drop the pending entry so
     # the breakaway is recorded at most once. An UNKNOWN (-1) keeps it pending in
     # case a later reply establishes the peer.
-    acquire(machServiceLock)
+    shimAcquire(machServiceLock)
     pendingAppleXpc.del(cast[uint](conn))
-    release(machServiceLock)
+    shimRelease(machServiceLock)
 
 # --- ROUND-2 R-D (break R10) non-file determinism hooks -------------------
 #
@@ -3843,20 +4344,22 @@ proc repro_hook_syscall*(number, a1, a2, a3, a4, a5, a6, a7: clong): clong
   ## reaches here — it is caught at load by the main-__text scan.)
   if not initialized or bypassEvidence():
     return ct_macos_real_syscall(number, a1, a2, a3, a4, a5, a6, a7)
+  hookScope()
   if ct_macos_syscall_is_file_op(number) and not rawSyscallFileOpFlagged:
     rawSyscallFileOpFlagged = true
     var rec = baseRecord(mrEventLoss, moEventLoss)
     rec.detail = "monitored binary reads files via the syscall(2) escape hatch; " &
       "interpose cannot attribute them (raw-syscall blind spot; EndpointSecurity)"
     emitRecord(rec)
-  result = ct_macos_real_syscall(number, a1, a2, a3, a4, a5, a6, a7)
+  result = forward ct_macos_real_syscall(number, a1, a2, a3, a4, a5, a6, a7)
 
 proc repro_hook_getenv*(name: cstring): cstring {.exportc, cdecl, dynlib.} =
   ## Observed declared input (env). Forwards via the genuine getenv (environ walk)
   ## then records the queried NAME (deduped, denylisted). Does NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_getenv(name)
-  result = ct_macos_real_getenv(name)
+  hookScope()
+  result = forward ct_macos_real_getenv(name)
   let savedErrno = getErrno()
   recordEnvRead(name)
   setErrno(savedErrno)
@@ -3866,7 +4369,8 @@ proc repro_hook_sysctlbyname*(name: cstring; oldp: pointer; oldlenp: ptr csize_t
   ## Observed declared input (sysctl by name, e.g. "hw.ncpu"). Does NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_sysctlbyname(name, oldp, oldlenp, newp, newlen)
-  result = ct_macos_real_sysctlbyname(name, oldp, oldlenp, newp, newlen)
+  hookScope()
+  result = forward ct_macos_real_sysctlbyname(name, oldp, oldlenp, newp, newlen)
   let savedErrno = getErrno()
   if name != nil:
     recordSysctlRead($name)
@@ -3879,7 +4383,8 @@ proc repro_hook_sysctl*(name: ptr cint; namelen: cuint; oldp: pointer;
   ## to a stable "mib:6.5" identity for the cache key. Does NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_sysctl(name, namelen, oldp, oldlenp, newp, newlen)
-  result = ct_macos_real_sysctl(name, namelen, oldp, oldlenp, newp, newlen)
+  hookScope()
+  result = forward ct_macos_real_sysctl(name, namelen, oldp, oldlenp, newp, newlen)
   let savedErrno = getErrno()
   var buf: array[128, char]
   if ct_macos_sysctl_mib_describe(name, namelen, addr buf[0],
@@ -3891,7 +4396,8 @@ proc repro_hook_uname*(buf: pointer): cint {.exportc, cdecl, dynlib.} =
   ## Observed declared input (machine config). Does NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_uname(buf)
-  result = ct_macos_real_uname(buf)
+  hookScope()
+  result = forward ct_macos_real_uname(buf)
   let savedErrno = getErrno()
   recordSysctlRead("uname")
   setErrno(savedErrno)
@@ -3901,7 +4407,8 @@ proc repro_hook_gethostname*(name: cstring; namelen: csize_t): cint
   ## Observed declared input (host identity). Does NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_gethostname(name, namelen)
-  result = ct_macos_real_gethostname(name, namelen)
+  hookScope()
+  result = forward ct_macos_real_gethostname(name, namelen)
   let savedErrno = getErrno()
   recordSysctlRead("gethostname")
   setErrno(savedErrno)
@@ -3911,7 +4418,8 @@ proc repro_hook_gethostuuid*(uuid: pointer; timeout: pointer): cint
   ## Observed declared input (host uuid). Does NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_gethostuuid(uuid, timeout)
-  result = ct_macos_real_gethostuuid(uuid, timeout)
+  hookScope()
+  result = forward ct_macos_real_gethostuuid(uuid, timeout)
   let savedErrno = getErrno()
   recordSysctlRead("gethostuuid")
   setErrno(savedErrno)
@@ -3947,7 +4455,8 @@ proc repro_hook_getentropy*(buf: pointer; len: csize_t; caller: pointer): cint
   ## Forward genuine, conditionally flag.
   if not initialized or bypassEvidence():
     return ct_macos_real_getentropy(buf, len)
-  result = ct_macos_real_getentropy(buf, len)
+  hookScope()
+  result = forward ct_macos_real_getentropy(buf, len)
   let savedErrno = getErrno()
   if ct_macos_addr_in_nonsystem(caller):
     recordNonDeterministic("getentropy")
@@ -3957,7 +4466,8 @@ proc repro_hook_arc4random*(caller: pointer): cuint {.exportc, cdecl, dynlib.} =
   ## NON-DETERMINISM (entropy) evidence for the program's own use only.
   if not initialized or bypassEvidence():
     return ct_macos_real_arc4random()
-  result = ct_macos_real_arc4random()
+  hookScope()
+  result = forward ct_macos_real_arc4random()
   if ct_macos_addr_in_nonsystem(caller):
     recordNonDeterministic("arc4random")
 
@@ -3970,7 +4480,8 @@ proc repro_hook_arc4random_buf*(buf: pointer; n: csize_t; caller: pointer)
   if not initialized or bypassEvidence():
     ct_macos_real_arc4random_buf(buf, n)
     return
-  ct_macos_real_arc4random_buf(buf, n)
+  hookScope()
+  forward ct_macos_real_arc4random_buf(buf, n)
   if ct_macos_addr_in_nonsystem(caller):
     recordNonDeterministic("arc4random_buf")
 
@@ -3979,7 +4490,8 @@ proc repro_hook_arc4random_uniform*(upper: cuint; caller: pointer): cuint
   ## NON-DETERMINISM (entropy) evidence for the program's own use only.
   if not initialized or bypassEvidence():
     return ct_macos_real_arc4random_uniform(upper)
-  result = ct_macos_real_arc4random_uniform(upper)
+  hookScope()
+  result = forward ct_macos_real_arc4random_uniform(upper)
   if ct_macos_addr_in_nonsystem(caller):
     recordNonDeterministic("arc4random_uniform")
 
@@ -3993,7 +4505,8 @@ proc repro_hook_secrandom*(rnd: pointer; count: csize_t; bytes: pointer;
   ## (the cardinal-sin guard). Deduped once per process.
   if not initialized or bypassEvidence():
     return ct_macos_real_secrandom(rnd, count, bytes)
-  result = ct_macos_real_secrandom(rnd, count, bytes)
+  hookScope()
+  result = forward ct_macos_real_secrandom(rnd, count, bytes)
   let savedErrno = getErrno()
   if ct_macos_addr_in_nonsystem(caller):
     recordNonDeterministic("SecRandomCopyBytes")
@@ -4006,7 +4519,8 @@ proc repro_hook_ccrandom*(bytes: pointer; count: csize_t;
   ## per-process dedup.
   if not initialized or bypassEvidence():
     return ct_macos_real_ccrandom(bytes, count)
-  result = ct_macos_real_ccrandom(bytes, count)
+  hookScope()
+  result = forward ct_macos_real_ccrandom(bytes, count)
   let savedErrno = getErrno()
   if ct_macos_addr_in_nonsystem(caller):
     recordNonDeterministic("CCRandomGenerateBytes")
@@ -4019,29 +4533,20 @@ proc repro_hook_clock_gettime*(clk: cint; ts: pointer): cint
   ## under `disabled` (during emit), so they forward without recording.
   if not initialized or bypassEvidence():
     return ct_macos_real_clock_gettime(clk, ts)
-  result = ct_macos_real_clock_gettime(clk, ts)
-  let savedErrno = getErrno()
-  recordTimeRead("clock_gettime")
-  setErrno(savedErrno)
+  timeHook(tsClockGettime, ct_macos_real_clock_gettime(clk, ts))
 
 proc repro_hook_gettimeofday*(tp: pointer; tzp: pointer): cint
     {.exportc, cdecl, dynlib.} =
   ## WALL-CLOCK read — RECORD but do NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_gettimeofday(tp, tzp)
-  result = ct_macos_real_gettimeofday(tp, tzp)
-  let savedErrno = getErrno()
-  recordTimeRead("gettimeofday")
-  setErrno(savedErrno)
+  timeHook(tsGettimeofday, ct_macos_real_gettimeofday(tp, tzp))
 
 proc repro_hook_time*(tloc: pointer): clonglong {.exportc, cdecl, dynlib.} =
   ## WALL-CLOCK read — RECORD but do NOT downgrade.
   if not initialized or bypassEvidence():
     return ct_macos_real_time(tloc)
-  result = ct_macos_real_time(tloc)
-  let savedErrno = getErrno()
-  recordTimeRead("time")
-  setErrno(savedErrno)
+  timeHook(tsTime, ct_macos_real_time(tloc))
 
 # NOTE: mach_absolute_time / mach_continuous_time are intentionally NOT hooked.
 # ROUND-5 P2 attempted to record them as TIME evidence but the interpose is FATAL:
@@ -4115,7 +4620,19 @@ proc repro_hook_execve*(path: cstring; argv, envp: cstringArray): cint
   ## (The fork+exec case is the important one: a forked child's exec record lives
   ## only in that child's buffer, which exec would otherwise discard.)
   if not initialized or disabled > 0:
-    return ct_macos_interpose_real_execve(path, argv, envp)
+    return withProgramMask ct_macos_interpose_real_execve(path, argv, envp)
+  hookScope()
+  # An exec between a hook's call and its record (a signal handler's)
+  # replaces the image before the record is made.
+  reportAbandonedForwards()
+  if shimLockDepth > 0:
+    # A signal handler execs while this thread is inside a shim critical
+    # section: recording the exec would take `recordLock` or `canonicalLock`,
+    # which may be the one held. Report the skip (the image is about to be
+    # replaced, so this is the last chance), flush, and forward.
+    markReentrySkipped()
+    discard repro_monitor_shim_flush()
+    return forwardPrerecorded withProgramMask ct_macos_interpose_real_execve(path, argv, envp)
   if forkChildBypass:
     # A fork child that bypasses shim tables records no exec. When the new
     # image loads the shim it records itself, but when it cannot (a binary
@@ -4125,7 +4642,7 @@ proc repro_hook_execve*(path: cstring; argv, envp: cstringArray): cint
     # flush it now, because the exec discards this image's buffer.
     reportForkChildSkippedEvidence()
     discard repro_monitor_shim_flush()
-    return ct_macos_interpose_real_execve(path, argv, envp)
+    return forwardPrerecorded withProgramMask ct_macos_interpose_real_execve(path, argv, envp)
   # The tree-ledger entry for THIS pid, before the image is replaced: an exec
   # keeps the pid and start time, so the entry stays valid for the new image
   # even if it never loads the shim. Usually already there (shim init or the
@@ -4165,7 +4682,7 @@ proc repro_hook_execve*(path: cstring; argv, envp: cstringArray): cint
       resolved.detail = "execve resolved-target"
       emitRecord(resolved)
   discard repro_monitor_shim_flush()
-  result = ct_macos_interpose_real_execve(path, argv, envp)
+  result = forwardPrerecorded withProgramMask ct_macos_interpose_real_execve(path, argv, envp)
 
 proc repro_hook_exit*(status: cint) {.exportc, cdecl, dynlib, noreturn.} =
   ## ROUND-4 V1 — unified `_exit`/`_Exit` hook (interpose + body-patch). `_exit(2)`
@@ -4191,6 +4708,11 @@ proc repro_hook_exit*(status: cint) {.exportc, cdecl, dynlib, noreturn.} =
   ## async-signal-safe enough for the vfork-child context. Forwarding via the raw
   ## syscall (not the possibly body-patched libsystem `_exit`) avoids re-entry.
   if initialized and disabled == 0:
+    # A handler that `_exit`s from inside a shim critical section ends the
+    # image before the section reports its re-entry skip.
+    reportPendingReentry()
+    # One that `_exit`s between a hook's call and its record abandons it.
+    reportAbandonedForwards()
     withShimMuted:
       try:
         flushFragmentBatch()
@@ -4224,7 +4746,8 @@ proc repro_hook_fork*(): PidT {.exportc, cdecl, dynlib.} =
   ## re-entry-free path (the named entry is not patched there).
   if not initialized or shouldBypass():
     return ct_macos_bodypatch_call_fork(bodypatchForkTramp)
-  result = ct_macos_bodypatch_call_fork(bodypatchForkTramp)
+  hookScope()
+  result = forward ct_macos_bodypatch_call_fork(bodypatchForkTramp)
   if result > 0:
     recordSpawn(result, result, nil, "fork")
   elif result == 0:
@@ -4288,6 +4811,12 @@ proc spawnForward(tramp: pointer; pid: ptr PidT; path: cstring;
   ## re-invocation (depth > 0) forwards whatever pointer it was handed, which
   ## under body-patch is the lent one.
   let outermost = inSpawnForward == 0
+  # A SETEXEC spawn replaces this image on success; its exec was recorded
+  # before the call (`recordSetexecExec`), so it leaves nothing to abandon,
+  # and a call still pending on this thread is abandoned by it.
+  let setexec = ct_macos_spawnattr_has_setexec(attrp)
+  if setexec:
+    reportAbandonedForwards()
   var lentPid: PidT
   let callPid = if outermost and pid == nil: addr lentPid else: pid
   if tramp == nil:
@@ -4296,7 +4825,8 @@ proc spawnForward(tramp: pointer; pid: ptr PidT; path: cstring;
     # lookup, so the by-name real forwarder reaches the genuine libsystem entry
     # and is re-entry-free. (Pre-rewrite is skipped here: the by-name forwarder
     # rewrites env+path itself, exactly once.)
-    result = byName(callPid, path, fileActions, attrp, argv, envp)
+    result = forwardCall(not setexec, withProgramMask(
+      byName(callPid, path, fileActions, attrp, argv, envp)))
   else:
     # Body-patch active (``both`` / ``bodypatch``). The libsystem ``posix_spawn``
     # body is patched IN PLACE, so the by-name "real" forwarder is NOT re-entry
@@ -4315,13 +4845,15 @@ proc spawnForward(tramp: pointer; pid: ptr PidT; path: cstring;
         var effectiveEnvp: cstringArray = nil
         let effectivePath =
           ct_macos_bodypatch_spawn_rewrite(path, envp, addr effectiveEnvp)
-        result = ct_macos_bodypatch_call_posix_spawn(tramp, callPid,
-          effectivePath, fileActions, attrp, argv, effectiveEnvp)
+        result = forwardCall(not setexec, withProgramMask(
+          ct_macos_bodypatch_call_posix_spawn(tramp, callPid,
+          effectivePath, fileActions, attrp, argv, effectiveEnvp)))
       else:
         # Internal re-invocation of the already-rewritten spawn: forward verbatim
         # through the trampoline (no second rewrite, no re-entry into the patch).
-        result = ct_macos_bodypatch_call_posix_spawn(tramp, callPid, path,
-          fileActions, attrp, argv, envp)
+        result = forwardCall(not setexec, withProgramMask(
+          ct_macos_bodypatch_call_posix_spawn(tramp, callPid, path,
+          fileActions, attrp, argv, envp)))
     finally:
       dec inSpawnForward
   if outermost and result == 0 and callPid[] > 0:
@@ -4347,12 +4879,13 @@ proc spawnForwardMuted(tramp: pointer; pid: ptr PidT; path: cstring;
     let outermost = inSpawnForward == 0
     if outermost: inc inSpawnForward
     try:
-      result = ct_macos_bodypatch_call_posix_spawn(tramp, pid, path,
-        fileActions, attrp, argv, envp)
+      result = withProgramMask(ct_macos_bodypatch_call_posix_spawn(tramp,
+        pid, path, fileActions, attrp, argv, envp))
     finally:
       if outermost: dec inSpawnForward
   else:
-    result = byName(pid, path, fileActions, attrp, argv, envp)
+    result = withProgramMask(byName(pid, path, fileActions, attrp, argv,
+      envp))
 
 proc repro_hook_posix_spawn*(pid: ptr PidT; path: cstring;
     fileActions, attrp: pointer; argv, envp: cstringArray): cint
@@ -4368,6 +4901,7 @@ proc repro_hook_posix_spawn*(pid: ptr PidT; path: cstring;
     # `spawnForwardMuted` / `inSpawnForward`).
     return spawnForwardMuted(bodypatchPosixSpawnTramp, pid, path, fileActions,
       attrp, argv, envp, ct_macos_interpose_real_posix_spawn)
+  hookScope()
   # A POSIX_SPAWN_SETEXEC spawn re-images THIS process and never returns on
   # success — record + flush the exec BEFORE forwarding (break #2).
   #
@@ -4401,6 +4935,7 @@ proc repro_hook_posix_spawnp*(pid: ptr PidT; path: cstring;
     # (see `spawnForwardMuted` / `inSpawnForward`).
     return spawnForwardMuted(bodypatchPosixSpawnpTramp, pid, path, fileActions,
       attrp, argv, envp, ct_macos_interpose_real_posix_spawnp)
+  hookScope()
   # Outermost only — see the note in `repro_hook_posix_spawn`.
   if inSpawnForward == 0:
     recordSetexecExec(attrp, path, pathSearched = true)
@@ -5206,6 +5741,8 @@ extern void *repro_macos_real_mmap_syscall(void *addr, size_t len, int prot,
                                            int flags, int fd, long long offset);
 extern void repro_hook_mprotect_promote(void *addr, size_t len, int prot);
 extern void repro_hook_munmap_cleanup(void *addr, size_t len);
+extern void repro_forward_window_begin(void);
+extern void repro_forward_window_end(void);
 
 static void *repro_wrap_mmap(void *addr, size_t len, int prot, int flags,
                              int fd, off_t offset) {
@@ -5268,13 +5805,17 @@ static void *repro_wrap_mmap(void *addr, size_t len, int prot, int flags,
  * intersects a file-backed MAP_SHARED mapping recorded by repro_hook_mmap.
  */
 static int repro_wrap_mprotect(void *addr, size_t len, int prot) {
+  /* Decided before the call, in C: only a tracked MAP_SHARED mapping is
+   * recorded, and libmalloc never mprotects one, so its calls touch no
+   * thread-local. A tracked call is pending until its record is made. */
+  int tracked = repro_monitor_runtime_ready && (prot & PROT_WRITE) != 0 &&
+                repro_shared_mmap_overlaps(addr, len);
+  if (tracked) repro_forward_window_begin();
   int r = (int)repro_macos_real_syscall(SYS_mprotect, (long)addr, (long)len,
                                         prot, 0, 0, 0, 0);
   int saved_errno = errno;
-  if (repro_monitor_runtime_ready && r == 0 && (prot & PROT_WRITE) != 0 &&
-      repro_shared_mmap_overlaps(addr, len)) {
-    repro_hook_mprotect_promote(addr, len, prot);
-  }
+  if (tracked && r == 0) repro_hook_mprotect_promote(addr, len, prot);
+  if (tracked) repro_forward_window_end();
   errno = saved_errno;
   return r;
 }
@@ -5286,14 +5827,20 @@ static int repro_wrap_mprotect(void *addr, size_t len, int prot) {
  * prevents same-address reuse from inheriting stale path attribution.
  */
 static int repro_wrap_munmap(void *addr, size_t len) {
+  /* As for mprotect: a tracked range is pending until its bookkeeping is
+   * done, so a jump out of the gap is reported rather than leaving a stale
+   * attribution behind unreported. */
+  int tracked = repro_monitor_runtime_ready &&
+                repro_shared_mmap_overlaps(addr, len);
+  if (tracked) repro_forward_window_begin();
   int r = (int)repro_macos_real_syscall(SYS_munmap, (long)addr, (long)len,
                                         0, 0, 0, 0, 0);
   int saved_errno = errno;
-  if (repro_monitor_runtime_ready && r == 0 &&
-      repro_shared_mmap_overlaps(addr, len)) {
+  if (tracked && r == 0) {
     repro_shared_mmap_remove_overlaps(addr, len);
     repro_hook_munmap_cleanup(addr, len);
   }
+  if (tracked) repro_forward_window_end();
   errno = saved_errno;
   return r;
 }
@@ -6328,6 +6875,98 @@ extern ssize_t write(int fd, const void *buf, size_t count);
 
 extern void reproRuntimeInit(char **envp);
 
+/* ---- Signals held while the shim works (see `holdAsyncSignals`) --------- */
+
+_Static_assert(sizeof(sigset_t) == sizeof(uint32_t),
+               "the shim keeps a thread's saved mask as 32 bits");
+
+/* Never held: a fault signal raised while blocked is not delivered and the
+ * faulting instruction runs again forever (measured on macOS 26.5.1). SIGABRT
+ * is held like any asynchronous signal: no fault raises it, and abort(3)
+ * unblocks it itself before raising it. */
+#define REPRO_SYNCHRONOUS_SIGNALS                                            \
+  (sigmask(SIGSEGV) | sigmask(SIGBUS) | sigmask(SIGILL) | sigmask(SIGFPE) |  \
+   sigmask(SIGTRAP) | sigmask(SIGSYS) | sigmask(SIGEMT))
+
+void repro_macos_hold_async_signals(sigset_t *saved) {
+  sigset_t hold = ~(sigset_t)REPRO_SYNCHRONOUS_SIGNALS;
+  (void)pthread_sigmask(SIG_BLOCK, &hold, saved);
+}
+
+void repro_macos_restore_signal_mask(sigset_t *saved) {
+  (void)pthread_sigmask(SIG_SETMASK, saved, NULL);
+}
+
+/* The thread's mask as the program would have it: the current mask without
+ * the bits the shim's hold added (held signals the program's own mask did
+ * not block). In a fault-signal handler this keeps the faulting signal
+ * blocked, as the kernel set it. */
+void repro_macos_set_program_mask(sigset_t *saved) {
+  sigset_t current;
+  (void)pthread_sigmask(SIG_SETMASK, NULL, &current);
+  sigset_t hold = ~(sigset_t)REPRO_SYNCHRONOUS_SIGNALS;
+  sigset_t program = current & ~(hold & ~*saved);
+  (void)pthread_sigmask(SIG_SETMASK, &program, NULL);
+}
+
+/* ---- The shim's thread-local block exists before a thread runs ---------- */
+
+/* dyld allocates an image's thread-local block, with malloc, the first time a
+ * thread touches one of its thread-locals. In the shim that first touch would
+ * be whatever hook the thread reaches first; when that is a signal handler
+ * that interrupted malloc, dyld's allocation takes the zone lock the thread
+ * already holds and libmalloc kills the process. The pthread introspection
+ * hook runs on every new thread (pthread_create and dispatch workers alike)
+ * before its start routine, from an ordinary context, so the block is made
+ * there. The main thread's is made by the constructor. The previous hook,
+ * if another library installed one, is called as before. */
+extern void repro_macos_instantiate_thread_locals(void);
+static pthread_introspection_hook_t repro_prev_introspection_hook = NULL;
+
+static void repro_thread_introspection(unsigned int event, pthread_t thread,
+                                       void *addr, size_t size) {
+  if (event == PTHREAD_INTROSPECTION_THREAD_START &&
+      repro_monitor_runtime_ready)
+    repro_macos_instantiate_thread_locals();
+  if (repro_prev_introspection_hook != NULL)
+    repro_prev_introspection_hook(event, thread, addr, size);
+}
+
+/* ---- Frames discarded between a hook's call and its record -------------- */
+
+/* A signal handler that runs in a hook's forward window (the call has
+ * returned, the record is not yet made) and leaves by siglongjmp, longjmp or
+ * pthread_exit discards that hook's frame and its record. These thunks report
+ * it (`repro_hook_abandoning_exit`) and then make the call. The shim's own
+ * references to the names are not rebound by its __interpose tuples (dyld
+ * never interposes the interposing image), and none of these is body-patched,
+ * so calling the name reaches libsystem. */
+extern void repro_hook_abandoning_exit(void);
+
+__attribute__((noreturn))
+static void repro_wrap_longjmp(jmp_buf env, int value) {
+  if (repro_monitor_runtime_ready) repro_hook_abandoning_exit();
+  longjmp(env, value);
+}
+
+__attribute__((noreturn))
+static void repro_wrap__longjmp(jmp_buf env, int value) {
+  if (repro_monitor_runtime_ready) repro_hook_abandoning_exit();
+  _longjmp(env, value);
+}
+
+__attribute__((noreturn))
+static void repro_wrap_siglongjmp(sigjmp_buf env, int value) {
+  if (repro_monitor_runtime_ready) repro_hook_abandoning_exit();
+  siglongjmp(env, value);
+}
+
+__attribute__((noreturn))
+static void repro_wrap_pthread_exit(void *value) {
+  if (repro_monitor_runtime_ready) repro_hook_abandoning_exit();
+  pthread_exit(value);
+}
+
 __attribute__((constructor))
 static void repro_monitor_shim_constructor(int argc, const char **argv, char **envp) {
   /*
@@ -6350,6 +6989,11 @@ static void repro_monitor_shim_constructor(int argc, const char **argv, char **e
   NimMain();
   reproRuntimeInit(envp);
   repro_monitor_runtime_ready = 1;
+  /* Every thread started from here on gets the shim's thread-local block
+   * before it runs (see repro_thread_introspection); this one already has it
+   * (NimMain touched it). */
+  repro_prev_introspection_hook =
+    pthread_introspection_hook_install(repro_thread_introspection);
   /*
    * Install the body-patch backend AFTER the runtime is ready: the unified
    * repro_hook_* functions (used by BOTH the __interpose tuples and the
@@ -6445,6 +7089,11 @@ static struct {
    * map to the same immediate-termination syscall. */
   { (const void *)repro_wrap_exit_, (const void *)_exit },
   { (const void *)repro_wrap_exit_, (const void *)_Exit },
+  /* Frames discarded between a hook's call and its record (see the thunks). */
+  { (const void *)repro_wrap_longjmp, (const void *)longjmp },
+  { (const void *)repro_wrap__longjmp, (const void *)_longjmp },
+  { (const void *)repro_wrap_siglongjmp, (const void *)siglongjmp },
+  { (const void *)repro_wrap_pthread_exit, (const void *)pthread_exit },
   { (const void *)repro_wrap_posix_spawn, (const void *)posix_spawn },
   { (const void *)repro_wrap_posix_spawnp, (const void *)posix_spawnp },
   /* T2 content/metadata hooks (findings doc breaks #3/#5/#7). */

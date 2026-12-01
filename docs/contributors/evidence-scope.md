@@ -280,11 +280,10 @@ Nor could it move the grade even if it were recomputed: no completeness-bearing
 record is an existence lookup, and META/loss kinds are undroppable by
 construction (§3). So the grade is **invariant** under the narrowing.
 
-That used to be a contrast with the interest axis, where gating `ecIpc` removed
-the records a synthetic loss is derived from. DA-5 removed the contrast rather
-than leaving it as a caveat: `mrIpcConnect` and `mrExternalContent` are now
-ungate-able, `categoryOf` answers `none` for them alongside the META kinds, and
-**both** axes are now grade-invariant for the same structural reason.
+The interest axis is grade-invariant for the same structural reason: no kind the
+grade is derived from is ever gated at the producer
+([event-interest-filter.md §1.2](event-interest-filter.md#12-four-classes-of-kind-are-never-gated-at-the-producer)),
+so **both** axes leave the grade unchanged.
 
 ## 7. Not a cache-key component
 

@@ -1,0 +1,30 @@
+# io-mon's downstream consumers: the repositories whose build or tests import
+# io-mon, each tested against every io-mon change by the downstream lane
+# (scripts/downstream_lane.sh, `just test-downstream <name>`,
+# .github/workflows/downstream.yml). Contract: reprobuild-pm
+# spec/io-mon-Downstream-Lane.md.
+#
+# One consumer per line, six whitespace-separated fields:
+#   name        the lane's name for it, and its checkout directory (../<name>)
+#   repository  owner/name on GitHub
+#   ref         the consumer ref the lane tests (its mainline)
+#   input       the consumer's flake input that pins io-mon; the lane relocks
+#               this input, and only this one, to the io-mon revision under test
+#   leg         the io-mon script that drives the consumer's own entry points
+#   with        io-mon's own source dependencies that the consumer pins too,
+#               as `<io-mon input>=<consumer input>` pairs, comma-separated
+#               (`-` for none). The lane points each at the revision io-mon's
+#               committed flake.lock locks, because a consumer cannot take this
+#               io-mon without them. A dependency the consumer has no input for
+#               (nim-cli-spec, today, in both) is left to the consumer.
+#
+# reprobuild: the build engine (monitor driver, depfile reader, in-process
+#   host) and every reprobuild test that imports io-mon.
+# codetracer: `ct` / `ct-test` (io_mon/depfile, the incremental engine's
+#   capture) and `ct-io-mon`, through CodeTracer's Nix package and `ct test run`.
+#
+# nim-stackable-hooks, nim-shm-queue and nim-shm-gset are io-mon's own
+# dependencies, not consumers. isonim-tui and codetracer-native-recorder
+# mention io-mon only in comments (checked 2026-11-26).
+reprobuild  metacraft-labs/reprobuild  dev  io-mon-src  scripts/downstream/reprobuild.sh  shm-gset-src=nim-shm-gset-src,shm-queue-src=nim-shm-queue-src,stackable-hooks-src=nim-stackable-hooks-src
+codetracer  metacraft-labs/codetracer  dev  io-mon      scripts/downstream/codetracer.sh  shm-gset-src=nim-shm-gset,shm-queue-src=nim-shm-queue,stackable-hooks-src=nim-stackable-hooks

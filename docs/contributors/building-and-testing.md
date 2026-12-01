@@ -6,10 +6,28 @@ This guide details how to build and test the `io-mon` monitor, shim libraries, a
 
 ## 1. Prerequisites & Sibling Layouts
 
-`io-mon` compiles against `nim-stackable-hooks`. In typical workspace development:
+The simplest route is the flake's dev shell: `nix develop` provides every tool
+below and sets every source variable, then `just build` builds.
 
-- `nim-stackable-hooks` must be checked out as a sibling directory at `../nim-stackable-hooks/`.
-- Paths are resolved automatically by the `Justfile` and `io_mon.nimble` targets.
+Without Nix, a build needs these tools:
+
+- Nim 2.0 or later;
+- a C compiler;
+- [`just`](https://github.com/casey/just), which runs the build recipes;
+- `bash`, which runs `scripts/build_shim.sh`.
+
+`io-mon` compiles against four Nim source trees. Each is found through its
+environment variable, or, when the variable is unset, in a sibling checkout:
+
+| Source tree           | Variable              | Default path                  |
+| --------------------- | --------------------- | ----------------------------- |
+| `nim-stackable-hooks` | `STACKABLE_HOOKS_SRC` | `../nim-stackable-hooks/src/` |
+| `nim-shm-queue`       | `SHM_QUEUE_SRC`       | `../nim-shm-queue/src/`       |
+| `nim-shm-gset`        | `SHM_GSET_SRC`        | `../nim-shm-gset/src/`        |
+| `nim-cli-spec`        | `CLI_SPEC_SRC`        | `../nim-cli-spec/src/`        |
+
+The dev shell sets each variable to the sibling checkout when there is one, and
+otherwise to the source the flake pins.
 
 ---
 
@@ -235,6 +253,13 @@ These tests run `nix develop` themselves, so start them from a shell that has
   Linux supplies GCC's `cc` and a separate wrapped Clang. On macOS 26
   nixpkgs' compiler-rt 21.1.8 hangs every such program before main; a timeout
   fails the test and names that hang (see §4).
+- `tests/test_downstream_lane_substitutes_io_mon.sh`: the downstream lane
+  (below) hands a consumer this io-mon revision through the consumer's own
+  flake input (from a shallow clone too, as CI's checkout makes), restores the
+  consumer's `flake.lock`, counts a failing leg as
+  failed, and refuses a relock that did not take, an uncommitted io-mon or
+  consumer change and a missing consumer checkout. It uses a synthetic
+  consumer, so it runs in seconds.
 
 On Linux, `just test-repro-shim-compiler` also checks the supported combination
 of the Nix dev shell and Reprobuild shim actions. It runs both `shim` and
@@ -275,18 +300,87 @@ step _Run real-build completeness oracle_). It does not run on macOS, because
 ### Every test recipe runs in CI
 
 Every Justfile recipe whose name starts with `test` runs in some workflow
-under `.github/workflows/`. The workflow either calls `just <recipe>` or runs
-the recipe's commands directly. The only other case is a recipe that runs a
-strict subset of another scheduled recipe: `test-portable` and
-`test-platform` are arms of `scripts/run_tests.nims`, and `just test` runs
-all of it. `tests/portable/test_ci_runs_every_test_recipe.nim` enforces this
-on every OS as part of `just test`. Its failure names each unscheduled
-recipe.
+under `.github/workflows/`. That covers every Justfile in the repository, not
+only the root one: `docs/site/Justfile` has test recipes too. The workflow
+either calls `just <recipe>` against that recipe's Justfile or runs the
+recipe's commands directly in that Justfile's directory. A recipe in
+`docs/site/Justfile` is reached with
+`just --justfile docs/site/Justfile --working-directory docs/site <recipe>`,
+from a step with `working-directory: docs/site`, or after `cd docs/site`; the
+root's `just test` does not run the site's `test`. A recipe that another
+scheduled recipe depends on runs with it, so it counts as scheduled. The only
+other case is a recipe that runs a strict subset of another scheduled recipe:
+`test-portable` and `test-platform` are arms of `scripts/run_tests.nims`, and
+`just test` runs all of it. `tests/portable/test_ci_runs_every_test_recipe.nim`
+enforces this on every OS as part of `just test`. Its failure names each
+unscheduled recipe and its Justfile.
 
 When you add a test recipe, add the CI step with it. A recipe may skip CI
 only if it needs hardware that CI does not have. List such a recipe here as
 manual-only, give the reason, and extend the test with an explicit table for
 it. Do not loosen the matcher. No recipe is manual-only today.
+
+### The downstream lane
+
+```sh
+just test-downstream reprobuild    # needs ../reprobuild, committed work, nix
+just test-downstream codetracer    # needs ../codetracer with its submodules
+```
+
+reprobuild and CodeTracer import io-mon and pin it through a flake input, so
+their own CI sees an io-mon change only when someone moves the pin. The
+downstream lane tests them against an io-mon commit before that happens.
+`.github/downstream-consumers` lists the consumers, the ref tested (`dev`), the
+flake input that pins io-mon in each, and the consumer inputs that pin io-mon's
+own source dependencies (nim-shm-gset, nim-shm-queue, nim-stackable-hooks).
+`scripts/downstream_lane.sh`:
+
+1. refuses an io-mon or consumer checkout with uncommitted changes to tracked
+   files, because the verdict is about one committed revision of each;
+2. relocks the consumer's io-mon input to this checkout's `HEAD`
+   (`nix flake lock --override-input <input> git+file://…?rev=<HEAD>`, with
+   `&shallow=1` when the io-mon checkout is shallow), and
+   each mapped dependency input to the revision this commit's `flake.lock`
+   locks, then reads the lock back and refuses if any of them does not lock
+   exactly that revision. The dependencies move with io-mon because a consumer
+   cannot take an io-mon revision without them: io-mon 7555b00 calls a
+   nim-shm-gset routine (`emitNoGrow`) newer than the nim-shm-gset reprobuild
+   `dev` pins, so relocking io-mon alone failed inside io-mon, before
+   reprobuild's own code was compiled. Every other consumer input stays at the
+   consumer's pin;
+3. runs the consumer's leg (`scripts/downstream/<consumer>.sh`) in the
+   consumer's checkout, using only the consumer's own entry points;
+4. restores the consumer's `flake.lock` and prints
+   `TEST-COUNTS: executed=… passed=… failed=… skipped=0`. It never skips.
+
+What each leg runs:
+
+- **reprobuild**: in reprobuild's dev shell, which exports `IO_MON_SRC` from
+  the relocked input, its engine build (`scripts/build_apps.sh`, the body of
+  `just bootstrap`; bootstrap's freshness guard cannot see an io-mon change,
+  so it is not used), then one `repro build` of the `.#test#<name>` target of
+  every test in reprobuild's `repro_tests.nim` whose source imports io-mon (37
+  at reprobuild `dev` fc789981f). The set is read from reprobuild on every
+  run. Each selected test must execute once and succeed. The rest of
+  reprobuild's suite is not run.
+- **codetracer**: in CodeTracer's dev shell, `just test-nix-package-ct-test-run`.
+  It builds the `bin/` slice of CodeTracer's Nix package (`ct`, `ct-test`,
+  `ct-io-mon`) from the relocked input and runs `ct test run` on committed
+  fixtures, including an untracked read only io-mon's capture can see.
+  CodeTracer's `test-ct-test-incremental` and `test-ct-test-certificates`
+  lanes are not run: they compile io-mon from a `../io-mon` sibling together
+  with about ten other siblings at CodeTracer's pins, which is CodeTracer's
+  CI's provisioning to own.
+
+Logs and the reprobuild build report go to `build/downstream/<consumer>/`
+(`IO_MON_DOWNSTREAM_LOG_DIR` overrides it). CI runs both legs on Linux x64 on
+every pull request and on pushes to `dev` (`.github/workflows/downstream.yml`).
+A red lane means the io-mon commit, with the dependencies it pins, breaks that
+consumer's `dev`: the consumer has to move with io-mon, or the change has to be
+reworked.
+`tests/portable/test_ci_downstream_lane.nim` fails `just test` if a consumer is
+dropped from the table or from the workflow, or if the workflow stops running
+on pull requests.
 
 ---
 

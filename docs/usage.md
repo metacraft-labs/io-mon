@@ -47,6 +47,15 @@ monitored command's exit status on success, or non-zero on a capture error
 (the driver never raises — it converts errors to a stderr diagnostic + non-zero
 exit so an out-of-process caller can fail-safe).
 
+A depfile path holds one run's depfile or nothing. Once its arguments are
+accepted, `run` removes any file at the `--depfile` path before it starts the
+command. The merge writes the new depfile to a temporary file in the same
+directory and renames it onto the path only after the whole file is written, so
+a reader sees either no file or a complete one. A run that fails before that
+rename leaves no depfile at the path, never an earlier run's. `mergeFragments`
+and `writeCanonical` publish the same way. Two concurrent runs that name the
+same path are a caller error; the file left behind is one of the two, whole.
+
 The `run` verb is optional for backward compatibility: a bare
 `io-mon --depfile <out> -- <command>` works identically (the legacy
 reprobuild `repro internal io monitor` form). The bare form takes the same
@@ -223,7 +232,7 @@ Variables a user or consumer cares about:
 | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `REPRO_MONITOR_SHIM_LIB`      | **Operator override** for the shim shared-library path. Honoured first by `findShimLibrary()`; otherwise the canonical `build/lib/librepro_monitor_shim.<ext>` layout is probed. A set-but-nonexistent value is a **hard error**, never a silent fall-back to a discovered shim — see below.                                                                                            |
 | `CT_SANDBOX_TOOLS_DIR`        | macOS SIP bypass: directory of non-SIP drop-ins for `/bin/sh`, `/bin/cat`, coreutils, etc. If unset, `run` creates and populates a temp one. Missing entries also resolve through `STACKABLE_HOOKS_TOOLS_DIR` and the build-embedded shipped bundle, including with empty `PATH`. Point it at a pre-built portable bundle (`scripts/build-sandbox-tools.sh`) to widen subtree coverage. |
-| `IO_MON_BREAKAWAY_REPORT_DIR` | Directory where a cooperating "trusted daemon" drops breakaway reports; `mergeFragments` folds the daemon-read files into the depfile and exempts the daemon's pid from the IPC-connect downgrade (BuildXL Trusted-Tools prior art).                                                                                                                                                    |
+| `IO_MON_BREAKAWAY_REPORT_DIR` | Directory where a cooperating "trusted daemon" drops breakaway reports; `mergeFragments` folds the daemon-read files into the depfile and exempts the one connection each report accounts for (`docs/site/content/guides/monitoring-builds.md`, "Compiler Daemons & Breakaway Processes"; BuildXL Trusted-Tools prior art).                                                             |
 
 Variables the **driver sets for the shim** (you normally do not set these by
 hand): `REPRO_MONITOR_FRAGMENT_DIR` (per-capture fragment-log dir),
@@ -496,10 +505,12 @@ on N threads of one host process and each gets its own uncontaminated evidence
 environment block. All three arms compose that environment with one helper
 (`fs_snoop.childEnv`), so the layering rule above holds identically everywhere.
 
-One residual exception, documented at the call site: on **macOS** `osproc`
-implements `workingDir` with a process-global `setCurrentDir` around
-`posix_spawn`, so a non-empty `cwd` is not thread-safe there. Linux `chdir`s in
-the forked child and Windows passes `lpCurrentDirectory`, so both are.
+The working directory is the child's alone on every arm: Linux `chdir`s in the
+forked child, macOS adds it to the spawn with
+`posix_spawn_file_actions_addchdir_np`, and Windows passes
+`lpCurrentDirectory`. No arm changes the host's working directory, even
+briefly, so a host thread's relative paths are never resolved against another
+monitor's `cwd`.
 
 Executable resolution still uses the HOST's `PATH` on every arm, and `env` does
 not redirect it — same answer on all three arms, reached three different ways:
@@ -655,7 +666,10 @@ primitive for this: the Job Object. What a host can rely on:
   and grades `mcIncomplete`, as Linux does for a detached descendant. Those
   members are **left running**: the job has no
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and closing it does not end them. A
-  long-lived server a step leaves behind (`mspdbsrv.exe`, MSBuild nodes,
+  child whose injector dies while the child is parked at its entry point is
+  the one that does not outlive it: nim-stackable-hooks'
+  `docs/windows-borrowed-call-deadline.md`, "Who owns a parked or borrowed
+  child", owns that rule. A long-lived server a step leaves behind (`mspdbsrv.exe`, MSBuild nodes,
   `VBCSCompiler.exe`) makes the step incomplete by design. Keep such servers
   out of steps you want cached.
 - If the guard cannot be established, the command still runs and the capture

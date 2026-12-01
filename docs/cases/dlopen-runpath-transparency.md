@@ -1,6 +1,6 @@
 # Case: `dlopen` interposition must not change the target's library resolution
 
-**Status:** Resolved (Linux shim) — fix `fix(linux-shim): resolve dlopen soname against the caller's RUNPATH`.
+**Status:** Proposed (Linux shim).
 **Area:** `src/io_mon/hooks/linux_preload_runtime.nim` (Linux `LD_PRELOAD` shim).
 **Class:** Monitor transparency — the shim must observe, never alter, the monitored program's behavior.
 
@@ -73,7 +73,14 @@ captures `__builtin_return_address(0)`, finds the caller's `link_map`
 (`dladdr1(…, RTLD_DL_LINKMAP)`), reads its `DT_RPATH`/`DT_RUNPATH` (walking `l_ld`,
 since the public `struct link_map` does not expose glibc's private `l_info[]`), and
 replicates glibc's search order — **RPATH-if-no-RUNPATH → `LD_LIBRARY_PATH` →
-RUNPATH**, with `$ORIGIN` expanded — handing the real `dlopen` an absolute path. On a
+RUNPATH** — handing the real `dlopen` an absolute path. When the caller has no
+`DT_RUNPATH`, the RPATH step walks the loader chain as `ld.so(8)` does: the caller's
+`DT_RPATH`, then that of the object that loaded it, up to the executable. Every
+dynamic string token is expanded as `ld.so` expands it: `$ORIGIN`, `$LIB` (the
+platform's library directory name, e.g. `lib64` on x86-64 glibc) and `$PLATFORM`
+(`AT_PLATFORM` from the auxiliary vector); a directory whose token cannot be expanded
+makes the wrapper pass the soname through unchanged rather than skip that directory,
+since skipping it could select a copy from a later directory. On a
 miss it passes the soname through unchanged, so glibc's caller-independent
 `ld.so.cache` + default paths still apply. glibc still attributes that call to the
 shim, so it also searches the shim's own `DT_RPATH`/`DT_RUNPATH`: the miss path
@@ -155,8 +162,7 @@ candidate negative case. Native Linux qualification is required.
   captured either. Documented as the `adversarial-raw-syscall` capability gap. A
   low-risk follow-up could record the resolved path in `repro_hook_dlopen` (it would
   churn golden depfiles, so it was kept out of this transparency fix).
-- Resolves the caller's **own** RPATH/RUNPATH, not the full loader-chain RPATH that
-  glibc also consults; on a miss it falls through to glibc with the shim as the
+- On a miss the wrapper falls through to glibc with the shim as the
   caller. glibc then searches the shim's own search path as well, so the shim MUST be
   installed with no `DT_RPATH`/`DT_RUNPATH`. A packaged shim that carried the engine's
   runtime family (zstd, sqlite, openssl, blake3, xxhash, clingo) as `DT_RPATH` let a
@@ -164,8 +170,6 @@ candidate negative case. Native Linux qualification is required.
   2026-11-20 with the reprobuild 0.2.24 package; `LD_DEBUG=libs` names "RPATH from
   file librepro_monitor_shim.so"). reprobuild's Nix packaging strips it and fails
   the build if one remains, from reprobuild `2e30fcad08` on.
-- `$LIB` / `$PLATFORM` DT tokens are not expanded (only `$ORIGIN`); such dirs are
-  skipped and left to glibc's fallback.
 - Arch scope: the `l_ld` `DT_STRTAB` read assumes `!DL_RO_DYN_SECTION` (true for
   x86-64 / aarch64 glibc). dlmopen non-base namespaces keep their existing
   fail-closed handling.

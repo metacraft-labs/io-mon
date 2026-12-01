@@ -52,6 +52,10 @@ The observation kinds (`mrFileOpen`, `mrFileRead`, `mrPathProbe`, `mrDirectoryEn
 environment, sysctl and clock reads) do not list `osPid`: some never name the process that made the observation and
 the others name it only on some transports, so a consumer cannot rely on it. See [Observer Attribution](#observer-attribution).
 
+An `mrDirectoryEnumerate` is a dependency on the directory's membership, not on the entries it returned: a consumer
+invalidates it when an entry is added to or removed from `path`. A record whose `detail` carries
+`glob pattern=<component>` depends only on the entries that match that component.
+
 ---
 
 ## Record Data Structure

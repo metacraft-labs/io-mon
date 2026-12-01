@@ -11,10 +11,17 @@ name: Docs — GitHub Pages
 # no sibling checkouts. Its inputs are locked by docs/site/flake.lock, and the
 # build refuses to re-resolve them (--no-update-lock-file), so the published
 # site changes only when io-mon does. `agents` is not a trigger: pushes to the
-# agent landing branch run no CI.
+# agent landing branch run no CI. Pull requests into `dev` and `stable` that
+# touch the site run the checks and the site's tests, but publish nothing.
 
 on:
   push:
+    branches: [dev, stable]
+    paths:
+      - "docs/site/**"
+      - ".github/workflows/docs-pages.yml"
+      - "tests/test_docs_site_flake_is_locked.py"
+  pull_request:
     branches: [dev, stable]
     paths:
       - "docs/site/**"
@@ -27,9 +34,11 @@ permissions:
   pages: write
   id-token: write
 
+# Deploys share one group and are never cancelled. A pull request's runs are
+# grouped per pull request, and a new push cancels the run it superseded.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -61,7 +70,16 @@ jobs:
         # tests/portable/test_ci_runs_every_test_recipe.nim).
         run: python3 tests/test_docs_site_flake_is_locked.py --build
 
+      - name: Run the site's tests
+        # docs/site's `just test`: the retired-async-API gate, then the static
+        # build, in the site's flake shell. Every test recipe runs in some
+        # workflow (docs/contributors/building-and-testing.md); this step runs
+        # the site's `test` and, through it, `test-no-legacy-apis`.
+        run: |
+          nix develop ./docs/site --no-update-lock-file --command just --justfile docs/site/Justfile --working-directory docs/site test
+
       - name: Configure Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Build static site
@@ -72,6 +90,7 @@ jobs:
           '
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs/site/public
@@ -79,6 +98,7 @@ jobs:
   deploy:
     name: Deploy to Pages
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

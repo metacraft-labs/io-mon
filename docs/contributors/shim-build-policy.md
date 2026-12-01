@@ -92,8 +92,26 @@ allocating host thread exits). The wrappers do not interpose malloc for the
 host or change its allocation policy. The allocator never waits forever: a call
 re-entered from a signal handler, or one facing a lock inherited from a thread
 that does not exist in the process, is served by its own mapping instead; see
-the file's header and `tests/linux/test_io_mon_shim_private_heap.nim`. Other
-platforms retain their existing allocation path.
+the file's header and `tests/linux/test_io_mon_shim_private_heap.nim`.
+
+macOS uses the same allocator (`src/io_mon/shim/private_heap_core.h`, shared
+by `linux_private_heap.c` and `macos_private_heap.c`), for the same reason
+through libmalloc: a hook that records from a signal handler which
+interrupted the host inside `malloc` would take the zone lock its own thread
+holds, and libmalloc kills the process (measured on macOS 26.5.1, exit 137).
+ld64 has no `--wrap`, so `macos_interpose.nim.cfg` compiles every C file of
+the shim with `malloc`, `calloc`, `realloc` and `free` renamed to the heap's
+hidden entry points; the shim's image imports none of the four. The heap maps
+through the BSD system calls directly, because the shim interposes `mmap`.
+The same ownership rule holds, and the heap stops the process on a pointer it
+did not hand out: no code built into the shim may free memory the C library
+allocated. `expandFilename` does (it frees `realpath(path, NULL)`), so code on
+a hook path canonicalises into its own buffer (nim-stackable-hooks'
+`isValidSipReplacement` was the one caller, found by
+`tests/macos/test_io_mon_macos_signal_reentry.nim`'s exec cases). The
+fragment writer writes through a descriptor on macOS as on Linux, because
+Darwin's `fopen` allocates the `FILE` with `malloc` (see `fragmentFileIsFd`
+in `writer.nim`). Windows retains its existing allocation path.
 
 Linux builds also enable linker `--as-needed` before Nim's automatic system
 library arguments, so the shim's DT_NEEDED is `libc.so.6` and the loader and
@@ -184,6 +202,16 @@ its own lock and corrupts the heap. This is not fixable by compiler settings —
 even an application `{.threadvar.}` on that path is unsafe (see the stackable-hooks
 doc for the measurements).
 
+A signal handler reaches the same state from outside: a handler that interrupts
+the host inside `malloc` and makes a hooked call would be the thread's first
+touch of the shim's thread-locals if the thread had never entered the shim, and
+libmalloc kills the process (measured on macOS 26.5.1). So the shim makes every
+thread's TLV block before the thread runs anything of its own: the constructor
+installs a pthread introspection hook whose `PTHREAD_INTROSPECTION_THREAD_START`
+event runs on the new thread, `pthread_create`d or a dispatch worker, and
+touches one of the shim's thread-locals there (the previous hook, if any, is
+still called). The main thread's block is made by the constructor itself.
+
 **Audit scope:** the macOS libmalloc analysis below does not cover replacement
 allocators on Linux. In particular, rustc calls `clock_gettime` while holding
 its allocator lock during thread-destructor registration. A normal Nim clock
@@ -198,16 +226,96 @@ post-map context (not malloc-reentrant).
 on foreign threads under a real allocator mutex, plus actual rustc target
 enumeration, with checked timeouts and time-evidence assertions.
 
-**How `mmap` obeys the rule:** `repro_wrap_mmap` decides from the mmap **flags
-alone**, in pure C, whether a mapping could ever be recorded. Only a `MAP_SHARED`
-mapping with a real fd can (a `MAP_SHARED|PROT_WRITE` file content-write or a
-`MAP_SHARED` shm read — see `recordMmap`), and libmalloc never issues those. Every
-other mapping — every anonymous allocator map, every private file map, every
-fd-less map — forwards via the raw inline-asm `SYS_mmap` syscall **without entering
-Nim and without touching any thread-local**. The Nim hook (and its `inMmapHook`
-`{.threadvar.}` re-entrancy guard) therefore runs only for `MAP_SHARED`+fd
-mappings, which are never issued from inside libmalloc. All recording behaviour is
-preserved. See `tests/macos/test_io_mon_macos_mmap_reentrancy.nim`.
+**How `mmap` obeys the rule:** `repro_wrap_mmap` decides in pure C, from the
+flags, the protection and the fd, whether a mapping could be recorded. Three kinds
+forward via the raw inline-asm `SYS_mmap` syscall **without entering Nim and
+without touching any thread-local**:
+
+- an fd-less (anonymous) mapping, the only kind libmalloc issues;
+- a `MAP_PRIVATE` mapping of an fd opened inside the monitored tree
+  (`repro_intree_fd_has`), whose open already recorded the dependency;
+- a `MAP_PRIVATE` `PROT_EXEC` mapping, which is code, not a data input.
+
+Every other mapping enters the Nim hook: any `MAP_SHARED` file mapping (a
+content-write or a shm read, see `recordMmap`), and a non-exec `MAP_PRIVATE`
+mapping of an fd the tree did not open (inherited across exec or received by
+`SCM_RIGHTS`), which `recordMmap` resolves with `F_GETPATH` and records as a
+content read. Both are a program's own explicit `mmap` calls, never issued from
+inside libmalloc, so the Nim hook (and its `inMmapHook` `{.threadvar.}`
+re-entrancy guard) never runs in an allocator-reentrant context. See
+`tests/macos/test_io_mon_macos_mmap_reentrancy.nim` and
+`tests/macos/test_io_mon_macos_r5_mmap_fd.nim`.
+
+## Signals during the shim's own work (macOS)
+
+A signal handler never runs on a thread while the shim is working on that
+thread. The shim blocks every asynchronous signal (`holdAsyncSignals`) for the
+length of:
+
+- a locked section (`shimAcquire` / `shimRelease`): a handler's hook would
+  otherwise wait on the lock its own thread holds, or leave it held for every
+  other thread if the handler `siglongjmp`s out;
+- an internal muted region (`muteBegin` / `muteEnd`, `withShimMuted`): a
+  handler's hooks would otherwise forward without recording, silently;
+- a hook's work after its forwarded call returns (`hookScope` and `forward`):
+  a handler would otherwise interleave with the record, or discard it.
+
+The thread's own mask is restored when that work ends, and a signal that
+arrived meanwhile is delivered at that instant, outside the shim, where the
+handler's calls are hooked and recorded like any others. The forwarded call
+itself runs with the program's own mask, so a blocking call (`read` on a pipe,
+`waitpid`) is interrupted exactly as it would be unmonitored, and an exec'd or
+spawned image starts with the program's mask, never the shim's hold
+(`withProgramMask`).
+
+That leaves one window: after the forwarded call has returned and before the
+hook holds the signals. A handler run there that does not return (it
+`siglongjmp`s, `longjmp`s, execs, `_exit`s, calls `pthread_exit`, or `exit`s)
+abandons the hook's record. Each thread counts its calls in that state
+(`pendingForwards`), and the `longjmp` / `_longjmp` / `siglongjmp` /
+`pthread_exit` interpose thunks, the exec hooks, the `_exit` hook and the flush
+report them as one event loss, `macos hook abandoned after its call and before
+its record`, so the capture is never graded complete without the call. The C
+`mprotect` and `munmap` thunks count a tracked mapping's call the same way,
+deciding before the call, in C, whether it is tracked. The count is raised
+before the call, so the report is conservative: a handler that jumps out of a
+call it interrupted (an `alarm` timeout around a blocking `read`, which did
+nothing) is reported too.
+
+A call the shim forwards _inside_ one of its own muted regions stays held:
+`opendir`, `readdir` and `closedir` are forwarded muted so that the libc
+calls they make are not recorded twice, and a handler run during them would
+have its calls forwarded unrecorded. On a local filesystem these calls do not
+block. On a hung network or FUSE mount, a signal is delivered when the call
+returns rather than interrupting it; that is the price of never losing a
+handler's evidence silently.
+
+Synchronous signals are never held: a fault raised while its signal is blocked
+is not delivered, and the faulting instruction runs again forever (measured on
+macOS 26.5.1 with SIGSEGV). A fault inside the shim's own work is a shim
+defect; the per-thread lock count (`shimLockDepth`) still keeps a handler for
+one from waiting on the lock its thread holds, and reports what it skipped.
+If such a handler leaves the shim's work by a jump, the jump thunks end the
+holds and internal mutes it leaves (`repro_hook_abandoning_exit`), restore the
+program's mask, and report `macos shim work abandoned by a jump out of a
+fault-signal handler`; a shim lock it held stays held, because its table may
+be half updated. An exec or spawn made from such a handler gives the new
+image the program's mask plus the faulting signal; an asynchronous signal the
+handler's `sa_mask` added cannot be told from the shim's hold and is not
+passed on.
+
+The cost is one `pthread_sigmask` pair, about 0.2 us on an M-series host, per
+outermost section, muted region or recorded hook. Measured on m4 (macOS
+26.5.1, load about 25), median ns per call over five runs of 200 000 calls,
+unmonitored / previous shim / this shim: `pread` of a tracked file 289 / 879 /
+1199, `write` to `/dev/null` 356 / 735 / 818, `stat` 845 / 1729 / 1922. A
+wall-clock read is recorded once per process and source, so a repeat
+forwards before the hook's scope opens: `clock_gettime` 11 / 42 / 14.
+`tests/macos/test_io_mon_macos_signal_reentry.nim` grades all of it: handlers
+raised under each lock, in a muted region and in the forward window, leaving by
+`siglongjmp` on the main thread and on a worker, ending the image, interrupting
+`malloc` on the main thread, a fresh pthread and a dispatch worker, and the
+masks of spawned and exec'd children.
 
 ## macOS variadic syscall forwarding
 
@@ -249,7 +357,13 @@ fixtures retain their uncached execution isolation.
 4. Add a regression test that exercises the hook from inside a real allocator on
    multiple threads (a heavy multi-threaded toolchain like `rustc` is the reliable
    reproducer — see the mmap-reentrancy test).
-5. **Keep the hook path's stack frames small, and keep large state out of TLS.**
+5. **On macOS, open the hook's scope and forward through it.** After the bypass
+   gate, a hook's first statement is `hookScope()`, and its call of the real
+   function is `forward <call>` (`forwardPrerecorded <call>` for a call whose
+   record the hook made before it, as the exec family does). A forwarded call
+   made any other way runs without the hold after it, so a handler can
+   interleave with the hook's record or discard it unreported.
+6. **Keep the hook path's stack frames small, and keep large state out of TLS.**
    A hook runs on the stack of whatever host thread made the call, and a host
    may legally create that thread with `PTHREAD_STACK_MIN` (16 KiB on x86_64).
    On Linux every byte of the shim's static TLS is also subtracted from every
