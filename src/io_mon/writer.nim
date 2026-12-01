@@ -2301,6 +2301,9 @@ const
   ChildStartTimeToken = "childstart" ## spawn: the CHILD pid's kernel start usec
   PeerStartTimeToken = "peerstart"  ## ipc-connect: the PEER pid's kernel start usec
   PeerUidToken = "peeruid"          ## ipc-connect: the PEER's uid (SO_PEERCRED)
+  BlessedToken* = "blessed"         ## ipc-connect: `1` when the shim found the
+                                    ## connect to be the blessed daemon (see
+                                    ## io_mon/blessed_daemon)
   RunIdToken = "run"                ## process-start / ipc-connect: invocation run id
   NonceToken = "nonce"              ## ipc-connect: per-connection nonce (R8)
   ChanToken = "chan"                ## ROUND-3 S1: external-content channel class
@@ -2646,6 +2649,15 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
       if peer != 0 and not duplicatePeerStart and
           (childIsMonitored(peer, peerStart, startIdents, startPids) or
            peer in trustedPeerPids):
+        continue
+      # The blessed daemon connection (io_mon/blessed_daemon): the shim, inside
+      # the monitored process, found this connect to be to the one endpoint
+      # the agent harness named, with its identity checked (an exact path, a
+      # socket owned by and peered with the process's own uid). Only an
+      # unambiguous `blessed=1` exempts: a duplicated token is attacker-shaped
+      # and stays a loss, and the exemption covers this record only.
+      if not detailTokenDuplicate(r.detail, BlessedToken) and
+          trustedDetailToken(r.detail, BlessedToken) == "1":
         continue
       # The ENDPOINT is part of the key whenever it is known. On a
       # socket-activated host every service's peer is the activator (pid 1),

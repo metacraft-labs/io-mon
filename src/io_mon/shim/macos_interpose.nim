@@ -33,6 +33,9 @@ import io_mon/types
 import io_mon/writer
 import io_mon/tree_ledger
 import io_mon/posix_connect
+import io_mon/blessed_daemon
+from std/options import isSome, get
+from std/posix import Stat, lstat, S_ISSOCK, getuid, Uid, Gid
 
 {.emit: """
 #include <copyfile.h>
@@ -1732,6 +1735,50 @@ proc recordRename(callResult: cint; fromPath, toPath: cstring; detail: string) {
     record.detail = d
   emitRecord(record)
 
+var
+  gBlessedEndpoint: string
+    ## The blessed daemon's socket path, "" when nothing is blessed. Written
+    ## once at init, single-threaded, and only read afterwards.
+    ##
+    ## NO INITIALIZER, deliberately, on both. Shim init runs from the dyld
+    ## constructor before this module's top-level statements have all run,
+    ## and an initializer is such a statement: `= ""` re-assigned the endpoint
+    ## after init had parsed it, so a valid variable blessed nothing (measured;
+    ## a refused one survived only because `false` is the zero value and emits
+    ## no assignment). Zero-initialised globals are written by no code.
+  gBlessedRefused: bool
+    ## `BlessedDaemonEnvVar` was set but did not parse.
+
+proc getpeereidC(fd: cint; euid: var Uid; egid: var Gid): cint
+  {.importc: "getpeereid", header: "<unistd.h>".}
+
+proc blessedConnectToken(fd: cint; path: string): string {.raises: [].} =
+  ## The `blessed=` token for an AF_UNIX connect to `path`, or "" when the
+  ## variable is unset or names another endpoint. `blessed=1` only when every
+  ## identity check holds, read in THIS process (so in its own user
+  ## namespace): the path is the endpoint byte for byte; it is a socket and
+  ## not a symlink; it is owned by `getuid()`; and the connected peer's
+  ## effective uid (`getpeereid`, macOS's LOCAL_PEERCRED) is `getuid()` too.
+  ## Any failed check, and a refused variable, is `blessed=refused`, which the
+  ## writer grades as the loss it always was.
+  if gBlessedRefused:
+    return " " & BlessedToken & "=refused"
+  if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
+    return ""
+  let uid = getuid()
+  var st: Stat
+  var ok = false
+  # The check's own lstat must not be recorded as the program's probe.
+  muteBegin()
+  if lstat(cstring(path), st) == 0:
+    ok = S_ISSOCK(st.st_mode) and st.st_uid == uid
+  muteEnd()
+  if ok:
+    var euid: Uid
+    var egid: Gid
+    ok = getpeereidC(fd, euid, egid) == 0 and euid == uid
+  " " & BlessedToken & "=" & (if ok: "1" else: "refused")
+
 proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     callResult: cint) {.raises: [].} =
   ## Record a successful (or in-flight non-blocking) connect(2) to an
@@ -1784,6 +1831,8 @@ proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     if peerStart != 0:
       d.add " peerstart=" & $peerStart
   d.add runIdToken()
+  if family == AfUnix:
+    d.add blessedConnectToken(fd, record.path)
   # ROUND-2 R-D — the shim's OWN nonce randomness must NEVER be recorded as the
   # program's non-determinism (it would self-downgrade this capture — the cardinal
   # sin). repro_macos_random_u64 already resolves the genuine arc4random_buf
@@ -2144,6 +2193,16 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
       createDir(extendedPath(fragmentDir))
     # ROUND-2 R8 — capture the invocation run id for report authentication.
     runId = getEnv("REPRO_MONITOR_SESSION")
+    # The blessed daemon connection (io_mon/blessed_daemon), read once. An
+    # unset variable blesses nothing; a set one that does not parse blesses
+    # nothing either, and every connect it would have covered says so.
+    let blessedValue = getEnv(BlessedDaemonEnvVar)
+    if blessedValue.len > 0:
+      let parsed = parseBlessedDaemon(blessedValue)
+      if parsed.blessed.isSome:
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+      else:
+        gBlessedRefused = true
     # ROUND-5 F — publish the run token to the fragment writer so the kill-before-
     # flush markers are run-scoped (dropStaleRunRecords drops a stale run's markers
     # in a reused fragment dir, so a prior killed run cannot false-downgrade this one).
