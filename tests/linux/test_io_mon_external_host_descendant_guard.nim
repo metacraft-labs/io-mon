@@ -63,6 +63,7 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strutils, unittest]
 
 import io_mon                            # the PUBLIC host API
+import io_mon/shm/dep_set_policy
 import shm_gset                          # shmGSetSupported
 import shm_gset/transport as gsett       # attachProducer / emit / detach,
                                          # and the `EmitStatus` they answer with
@@ -772,7 +773,7 @@ suite "io-mon external host descendant guard (DH-3)":
     ## and assigned it to DH-3.
     ##
     ## A REAL producer is attached to the REAL consumer-owned set — the same
-    ## `attachProducer(path0)` the shim's producers use, on the path the
+    ## `attachProducerT(path0, IoMonKey)` the shim's producers use, on the path the
     ## monitored process was actually named — and it emits twice: once while the
     ## consumer is alive (the positive control, without which "the second emit
     ## failed" could mean the producer never worked) and once after the monitor
@@ -802,7 +803,7 @@ suite "io-mon external host descendant guard (DH-3)":
     check path0.len > 0
     check path0.endsWith(".shard0")
 
-    var prod = gsett.attachProducer(path0)
+    var prod = gsett.attachProducerT(path0, IoMonKey)
     check gsett.available(prod)
 
     # POSITIVE CONTROL — the consumer is still alive, so an emit lands.
@@ -812,7 +813,7 @@ suite "io-mon external host descendant guard (DH-3)":
     check whileAlive in {gsett.emInserted, gsett.emExists}
 
     # Finish the monitor: `releaseMonitor` announces the consumer gone
-    # (`SetHost.finish` → markConsumerGone) and unmaps. The producer above keeps
+    # (`SetHostT.finish` → markConsumerGone) and unmaps. The producer above keeps
     # its OWN mapping, exactly as a detached descendant would.
     discard finishMonitor(move(handle))
 

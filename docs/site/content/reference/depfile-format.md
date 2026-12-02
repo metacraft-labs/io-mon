@@ -174,6 +174,12 @@ could name a socket it serves and its own library as a client. Until the shim ch
 monitor's host writes for the action, a variable that parses is refused: nothing is blessed, the depth is never read,
 and the process start and every connect to the named endpoint carry `blessed=refused-unpinned`.
 
+On Linux's shared-memory transport (`REPRO_MONITOR_DEP_SHM`) the check exists: the host writes a digest of the pin
+into two control words of the dependency set before it spawns the root, the shim reads them once through the mapping
+its records go into, and a blessing that matches is honoured (one that does not carries `blessed=diverged`). Each
+blessed process stamps the words it read on its process start (`pin=`), and the host records a loss when its words, or
+any stamp, differ from what it wrote. On the file transport a blessing is still refused.
+
 On Linux, once a blessing is honoured, three more rules hold. Every Linux record carries the run stamp in its
 `detail`, an elision included (it names nothing else). A raw inline system call the shim traps is classified later, at
 exit or before an exec, by whichever thread drains it, so such a deferred observation is never elided by depth: the

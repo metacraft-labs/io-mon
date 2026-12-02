@@ -8,6 +8,8 @@ import io_mon/writer
 import io_mon/shm/dep_queue
 import io_mon/shim_discovery
 import io_mon/blessed_daemon
+import io_mon/shm/dep_set_policy
+import io_mon/shm/blessed_pin_words
 when defined(macosx) or defined(linux):
   import io_mon/nested_capture
 export shim_discovery  ## `findShimLibrary`/`ShimLibOverrideEnv` moved to their
@@ -394,7 +396,7 @@ when defined(linux):
     ## `rec.detail`, so `mergeFragments`' run-scoping keeps it for this run.
     if path0.len == 0:
       return false
-    var prod = shmset.attachProducer(path0)
+    var prod = shmset.attachProducerT(path0, IoMonKey)
     if not prod.available:
       prod.detach()
       return false
@@ -1873,7 +1875,10 @@ type
       process: Process
       nestedCapture: NestedCapture
     when defined(linux):
-      depSet: SetHost
+      depSet: SetHostT[IoMonKey]
+      pinContent: string
+        ## The pin the host wrote for the root (`hostPinContent`), file and
+        ## set alike; checked again in the set after the run.
       depSetLive: bool
       rootStartTicks: uint64   ## The monitored ROOT's own start time (field 22
                                ## of `/proc/<rootPid>/stat`, USER_HZ ticks since
@@ -2219,9 +2224,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
-    discard writeBlessedPinContent(h.fragmentDir, hostPinContent(
+    h.pinContent = hostPinContent(
       requestEnvValue(request, BlessedDaemonEnvVar),
-      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR")))
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR"))
+    discard writeBlessedPinContent(h.fragmentDir, h.pinContent)
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2311,9 +2317,12 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
-    discard writeBlessedPinContent(h.fragmentDir, hostPinContent(
+    # On Linux a nested host judges the enclosing blessing by the enclosing
+    # set's words, never by a pin found by path (links can forge one).
+    h.pinContent = hostPinContentFromWords(
       requestEnvValue(request, BlessedDaemonEnvVar),
-      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR")))
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR"))
+    discard writeBlessedPinContent(h.fragmentDir, h.pinContent)
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2359,7 +2368,12 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       var depSetAppId = requestEnvValue(request, "REPRO_MONITOR_APP_ID")
       if depSetAppId.len == 0:
         depSetAppId = "io-mon"
-      h.depSet = startHost(h.fragmentDir, h.runId, appId = depSetAppId)
+      h.depSet = startHostT(h.fragmentDir, h.runId, IoMonKey,
+        appId = depSetAppId)
+      # The action's blessing pin in the set itself, before the root exists
+      # (`io_mon/shm/blessed_pin_words`): the only write of those words.
+      if h.depSet.available:
+        discard hostWritePinWords(h.depSet.path0, h.pinContent)
       # From here the CONSUMER structure exists, so the handle owns it: every
       # exit from this proc, and every exit from the caller's scope, goes
       # through `releaseMonitor`'s `finish()` (markConsumerGone + unmap).
@@ -2453,9 +2467,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
-    discard writeBlessedPinContent(h.fragmentDir, hostPinContent(
+    h.pinContent = hostPinContent(
       requestEnvValue(request, BlessedDaemonEnvVar),
-      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR")))
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR"))
+    discard writeBlessedPinContent(h.fragmentDir, h.pinContent)
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2672,17 +2687,38 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     # and the depfile is byte-reproducible (the golden-regression invariant).
     var depDrained: seq[MonitorRecord] = @[]
     if h.depSetLive:
+      # The pin words are written once, by the host, before the spawn; a
+      # different value now means a process wrote the monitor's own state.
+      if not hostPinWordsIntact(h.depSet, h.pinContent):
+        depDrained.add MonitorRecord(kind: mrEventLoss,
+          observationKind: moEventLoss,
+          detail: "dep-set blessing pin words changed during the run")
       var elems = h.depSet.snapshot()
       elems.sort(proc (a, b: seq[byte]): int =
         let m = min(a.len, b.len)
         for i in 0 ..< m:
           if a[i] != b[i]: return cmp(a[i], b[i])
         cmp(a.len, b.len))
+      # Every process that asked for a blessing stamped the words it read on
+      # its process start; each must be the words the host wrote. Words
+      # changed and then restored before the run ended pass the check above
+      # and are caught here.
+      let wantStamp = pinStamp(pinDigestWords(h.pinContent))
+      var forgedPinReads = 0
       for elem in elems:
         var ok = false
         let rec = decodeDepRecord(elem, ok)
         if ok:
+          if rec.kind == mrProcessStart:
+            let stamp = detailToken(rec.detail, PinStampToken)
+            if stamp.len > 0 and stamp != wantStamp:
+              inc forgedPinReads
           depDrained.add rec
+      if forgedPinReads > 0:
+        depDrained.add MonitorRecord(kind: mrEventLoss,
+          observationKind: moEventLoss,
+          detail: "dep-set blessing pin words read by " & $forgedPinReads &
+            " process(es) differ from the host's")
       # A SIGNALLED growth failure is never a silent drop: the set lacks an
       # element a producer had. It is an OOM growth failure, or an element a
       # producer published with `emitNoGrow` (the shim's descriptor-free loss

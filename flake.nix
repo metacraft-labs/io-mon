@@ -68,7 +68,11 @@
       # pins. That engine judges this checkout's ../nim-shm-gset sibling against
       # its own pin and refuses one behind it ("no acceptable source for
       # SHM_GSET_SRC"); 803a4fa adds four reader/flatten/insert fixes.
-      url = "github:metacraft-labs/nim-shm-gset/803a4faa23f985ad9697437603436f2f784072be";
+      # Bumped 803a4fa -> fbb5cf9 (2026-12-02, `agents`): a producer can read
+      # a policy control word through its own mapping (`readPolicyWord` on
+      # SetProducerT), which the Linux shim uses to read the action's
+      # blessing pin from the set its records go into.
+      url = "github:metacraft-labs/nim-shm-gset/fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7";
       flake = false;
     };
     cli-spec-src = {

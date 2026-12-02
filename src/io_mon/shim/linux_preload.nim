@@ -47,6 +47,7 @@ import io_mon/tree_ledger
 import io_mon/posix_connect
 import io_mon/writer
 import io_mon/blessed_daemon
+import io_mon/shm/blessed_pin_words
 from std/options import isSome, get
 from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath
 import io_mon/hooks/linux_preload_runtime
@@ -644,6 +645,11 @@ var
     ## read, so a depfile reader can tell the two from a failed identity
     ## check. The writer grades both as the loss.
   gBlessedPinToken: string
+  gBlessedPinStamp: string
+    ## " pin=<32 hex>": the set's pin words as this process read them, on its
+    ## process-start record, so the host can check them against the words it
+    ## wrote (a forger that changes the words and restores them before the
+    ## run ends is caught by the stamp, not by the words).
     ## " blessed=diverged" or " blessed=unverified" for the process-start
     ## record when the pin did not match; "" when it did.
   # The consumer's event-interest set (REPRO_MONITOR_INTEREST). Set ONCE at init
@@ -2397,7 +2403,7 @@ proc recordProcessStart() {.raises: [].} =
   else:
     markSelfInTreeLedger()
   var record = baseRecord(mrProcessStart, moProcessStart)
-  record.detail = "linux-preload-hooks" & gBlessedPinToken
+  record.detail = "linux-preload-hooks" & gBlessedPinToken & gBlessedPinStamp
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -3268,6 +3274,15 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
     # unset variable blesses nothing; a set one that does not parse blesses
     # nothing either, and every connect it would have covered says so.
+    # DEP-SHM-2 — attach the process to the edge's shared-memory dependency
+    # queue (the FAST PATH in front of the file fragments). The engine created
+    # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
+    # a failed attach silently leaves us on the file path (correctness never
+    # depends on the ring being present). Attached BEFORE the blessing below,
+    # which reads the action's pin through this very mapping.
+    depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
+    if depShmPath.len > 0:
+      attachDepQueueForShim(depShmPath)
     let blessedValue = getEnv(BlessedDaemonEnvVar)
     # The root's value is the action's (`blessedPinVerdict`): compared before
     # anything below acts on this process's own.
@@ -3279,25 +3294,38 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # where the host never reads them: a loss, never a blessing.
     let depShm = getEnv("REPRO_MONITOR_DEP_SHM")
     let pinDir = pinDirFor(depShm, fragmentDir)
-    # NO BLESSING IS HONOURED YET: FAIL CLOSED (`blessed=refused-unpinned`).
-    # A pin found by path can be forged with links. On the shared-memory
-    # transport a step links the host's shard files into a directory of its
-    # own beside a pin of its own and names the link in
-    # REPRO_MONITOR_DEP_SHM; on the file transport it places a link at the
-    # fragment name its child will write (`writer.nim` opens fragments by
-    # path, following links). Either way its records land in the host's
-    # capture while the pin it reads is its own. The blessing returns when
-    # the pin travels inside the shared-memory set and fragments are opened
-    # through one directory descriptor with the pin. Until then only a
-    # test build (`-d:ioMonTrustBlessedPinOnFileTransport`, never reachable
-    # at run time) honours a pin, and only on the file transport, so the
-    # rest of the blessing can still be tested.
+    # ON THE SHARED-MEMORY TRANSPORT THE PIN TRAVELS IN THE SET
+    # (`io_mon/shm/blessed_pin_words`): two control words of shard0 that only
+    # the host writes, before the spawn. They are read here, once, through
+    # the producer mapping this process's records go into, and the verdict is
+    # cached for the life of this image: a later change is ignored (the host
+    # checks the words again after the run). A pin found by path is not
+    # consulted on this transport: links can forge it, since a step can link
+    # the host's shard files into a directory of its own beside a pin of its
+    # own, and its records still land in the host's set.
+    #
+    # ON THE FILE TRANSPORT NO BLESSING IS HONOURED YET (fail closed,
+    # `blessed=refused-unpinned`): a link placed at the fragment name a child
+    # will write carries its records into the host's directory under a pin of
+    # its own (`writer.nim` opens fragments by path, following links). It
+    # returns when fragments and the pin are opened through one directory
+    # descriptor. Until then only a test build
+    # (`-d:ioMonTrustBlessedPinOnFileTransport`, never reachable at run time)
+    # honours a pin there, so the rest of the blessing can still be tested.
     const trustFilePin = defined(ioMonTrustBlessedPinOnFileTransport)
     # A process without the variable blesses nothing whatever the pin says,
     # so it does not read it: no system call is added to an ordinary start.
     let pin =
       if blessedValue.len == 0: bpUnverified
-      elif not trustFilePin or depShm.endsWith(".shard0"): bpUnpinned
+      elif depShm.endsWith(".shard0"):
+        let have = depSetPinWords()
+        if have.ok:
+          gBlessedPinStamp = " " & PinStampToken & "=" & pinStamp(have)
+        let want = pinDigestWords(blessedPinContent(blessedValue))
+        if not have.ok: bpUnverified
+        elif have.w0 == want.w0 and have.w1 == want.w1: bpMatch
+        else: bpDiverged
+      elif not trustFilePin: bpUnpinned
       elif pinDir.len > 0:
         blessedPinVerdict(pinDir, blessedPinContent(blessedValue))
       else: bpUnverified
@@ -3369,14 +3397,6 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     uninjectableExecReportArmed =
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
-    # DEP-SHM-2 — attach the process to the edge's shared-memory dependency
-    # queue (the FAST PATH in front of the file fragments). The engine created
-    # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
-    # a failed attach silently leaves us on the file path (correctness never
-    # depends on the ring being present).
-    depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
-    if depShmPath.len > 0:
-      attachDepQueueForShim(depShmPath)
     # io-mon-Lossless-Event-Capture M3 — read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation

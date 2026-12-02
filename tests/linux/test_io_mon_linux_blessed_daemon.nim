@@ -34,6 +34,10 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 when defined(linux):
   import io_mon
   import io_mon/blessed_daemon
+  import io_mon/shm/dep_set_policy
+  import io_mon/shm/blessed_pin_words
+  import shm_gset
+  import shm_gset/transport
   from build_test_shim import buildPrivateLinuxShim,
     buildPrivateLinuxShimWithFlags
 
@@ -43,6 +47,36 @@ const
   testRunId = "io-mon-linux-blessed-daemon-test-run"
   BlessedVar = "REPRO_MONITOR_BLESSED_DAEMON"
   SomeClient = "/nix/store/x-agent-harbor-cli/lib/libah_command_trace_shim.so"
+
+  # A client that reads its blessing ONCE, at start (shim init), then waits
+  # for a go-file before it connects: what the set's words were when it
+  # started is what governs its connect, whatever they are by then. It first
+  # writes the set's shard0 path where the test can find it.
+  WaitClientSource = """
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc < 5) return 2;
+  const char *dep = getenv("REPRO_MONITOR_DEP_SHM");
+  FILE *f = fopen(argv[3], "w");
+  if (!f) return 3;
+  fputs(dep ? dep : "", f);
+  fclose(f);
+  for (int i = 0; i < 4000 && access(argv[4], F_OK) != 0; i++) usleep(5000);
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+  strncpy(a.sun_path, argv[1], sizeof(a.sun_path) - 1);
+  if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) return 1;
+  dprintf(s, "%s\n", argv[2]);
+  char buf[256]; while (read(s, buf, sizeof buf) > 0) {}
+  close(s);
+  return 0;
+}
+"""
 
 when defined(linux):
   proc cc(src, bin: string) =
@@ -134,6 +168,11 @@ suite "the blessed daemon connection on Linux":
     let clientBin = work / "client"
     cc(corpus / "daemon.c", daemonBin)
     cc(corpus / "client.c", clientBin)
+    let waitClientBin = work / "waitclient"
+    writeFile(work / "waitclient.c", WaitClientSource)
+    cc(work / "waitclient.c", waitClientBin)
+    # The production shim, for the cases about what it honours.
+    let productionShim = buildPrivateLinuxShim(repoRoot)
     let input = work / "input.txt"
     writeFile(input, "served-by-the-daemon\n")
 
@@ -281,42 +320,210 @@ suite "the blessed daemon connection on Linux":
       check not connects.anyIt("blessed=1" in it)
       check res.completeness != mcComplete
 
-    test "on the shared-memory transport no blessing is honoured yet":
-      # Through the monitor host, whose records travel the shared-memory set:
-      # a pin found by path can be forged there with links, so until the pin
-      # travels inside the set, even the root's own blessing is refused there,
-      # by a token of its own, and the connect stays a loss.
-      let sock = work / "st.sock"
-      let daemon = startDaemon(daemonBin, sock, work / "st.ready")
+    proc hostRun(command: seq[string]; extra: openArray[(string, string)];
+                 depfile: string): MonitorResult =
+      ## Through the monitor host, so the records travel the shared-memory
+      ## set and the pin is the host's, in the set's own words.
       let previousShim = getEnv("REPRO_MONITOR_SHIM_LIB")
-      putEnv("REPRO_MONITOR_SHIM_LIB", shim)
+      putEnv("REPRO_MONITOR_SHIM_LIB", productionShim)
       var env: seq[(string, string)] = @[]
       for k, v in cleanEnv().pairs:
         env.add((k, v))
-      env.add((BlessedVar, "endpoint=unix:" & sock & ";client=" & SomeClient))
-      var res: MonitorResult
+      for (k, v) in extra:
+        env.add((k, v))
       try:
-        res = runMonitored(FsSnoopRequest(
-          command: @[clientBin, sock, input],
-          depFilePath: work / "transport.iomon", env: env))
+        result = runMonitored(FsSnoopRequest(command: command,
+          depFilePath: depfile, env: env))
       finally:
         if previousShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", previousShim)
         else: delEnv("REPRO_MONITOR_SHIM_LIB")
+
+    test "on the shared-memory transport the host's pin is honoured":
+      # The production shim: the pin travels in the set, so the root's own
+      # blessing, which the host wrote into the set's words, is honoured.
+      let sock = work / "st.sock"
+      let daemon = startDaemon(daemonBin, sock, work / "st.ready")
+      var res: MonitorResult
+      try:
+        res = hostRun(@[clientBin, sock, input],
+          [(BlessedVar, "endpoint=unix:" & sock & ";client=" & SomeClient)],
+          work / "transport.iomon")
+      finally:
+        stopDaemon(daemon, clientBin, sock)
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      # The connect reached the host, so nothing below is vacuous.
+      require connects.anyIt(it.startsWith(sock))
+      check connects.filterIt(it.startsWith(sock)).allIt("blessed=1" in it)
+      check not res.depFile.records.anyIt(it.kind == mrProcessStart and
+        "blessed=" in it.detail)
+      check unmonitoredSubtreeLossCount(res.depFile.records) == 0
+      check res.completeness == mcComplete
+
+    test "a pin forged with links to the host's shards is refused":
+      # The child links the host's shard files into a directory of its own,
+      # writes a pin of its own beside them, and names its link: its records
+      # still land in the host's set, whose words hold the ROOT's pin.
+      let rootSock = work / "fr.sock"
+      let ownSock = work / "fo.sock"
+      let ownDir = work / "forged-shards"
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / "fo.ready")
+      let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
+      let script = "mkdir -p " & quoteShell(ownDir) & " && " &
+        "ln -s \"$(dirname \"$REPRO_MONITOR_DEP_SHM\")\"/*.shard* " &
+        quoteShell(ownDir) & "/ && printf %s " &
+        quoteShell(blessedPinContent(childValue)) & " > " &
+        quoteShell(ownDir / BlessedPinFile) & " && " &
+        "REPRO_MONITOR_DEP_SHM=" & quoteShell(ownDir) &
+        "/\"$(basename \"$REPRO_MONITOR_DEP_SHM\")\" " &
+        BlessedVar & "=" & quoteShell(childValue) & " " &
+        quoteShell(clientBin) & " " & quoteShell(ownSock) & " " &
+        quoteShell(input)
+      var res: MonitorResult
+      try:
+        res = hostRun(@["/bin/sh", "-c", script],
+          [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient)],
+          work / "forged.iomon")
+      finally:
+        stopDaemon(ownDaemon, clientBin, ownSock)
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      require connects.anyIt(it.startsWith(ownSock))
+      # Refused because the set's words are not its pin, not because the
+      # transport honours nothing (`refused-unpinned`).
+      check connects.filterIt(it.startsWith(ownSock)).allIt(
+        "blessed=refused" in it and "blessed=refused-unpinned" notin it)
+      check not connects.anyIt("blessed=1" in it)
+      check res.depFile.records.anyIt(it.kind == mrProcessStart and
+        "blessed=diverged" in it.detail)
+      check res.completeness != mcComplete
+
+    test "a producer built for the previous set layout is refused":
+      # io-mon's set carries the pin words under its own key policy, so a
+      # producer of the old layout cannot attach and misread them.
+      let dir = work / "layout"
+      createDir(dir)
+      var host = startHostT(dir, "layout-run", IoMonKey)
+      defer: host.finish()
+      require host.available
+      var old = attachProducer(host.path0)
+      check not old.available
+      check old.attachFailure == afKeyDisciplineSkew
+      var current = attachProducerT(host.path0, IoMonKey)
+      check current.available
+      current.detach()
+
+    test "words changed during the run are ignored by an attached shim and recorded as a loss":
+      # A process that writes the set's words through the library (a
+      # producer holds the set mapped writable) changes nothing for a shim
+      # that already read them at init, and the host, re-reading them after
+      # the run, records the change as a loss.
+      let sock = work / "wb.sock"
+      let daemon = startDaemon(daemonBin, sock, work / "wb.ready")
+      let pathFile = work / "wb.path"
+      let goFile = work / "wb.go"
+      removeFile(pathFile)
+      removeFile(goFile)
+      var res: MonitorResult
+      var bumper: Thread[(string, string)]
+      proc bump(args: (string, string)) {.thread.} =
+        {.cast(gcsafe).}:
+          let (pathFile, goFile) = args
+          for _ in 0 ..< 400:
+            if fileExists(pathFile) and readFile(pathFile).len > 0: break
+            sleep(25)
+          var s = attachSetT(readFile(pathFile), IoMonKey)
+          if s.available:
+            discard s.controlWordFetchAdd(1, 1)
+            s.detach()
+          writeFile(goFile, "go")
+      createThread(bumper, bump, (pathFile, goFile))
+      try:
+        res = hostRun(@[waitClientBin, sock, input, pathFile, goFile],
+          [(BlessedVar, "endpoint=unix:" & sock & ";client=" & SomeClient)],
+          work / "bumped.iomon")
+      finally:
+        joinThread(bumper)
         stopDaemon(daemon, clientBin, sock)
       let connects = connectDetails(res.depFile)
       checkpoint($connects)
       require connects.anyIt(it.startsWith(sock))
-      check connects.filterIt(it.startsWith(sock)).allIt(
-        "blessed=refused-unpinned" in it)
-      check res.depFile.records.anyIt(it.kind == mrProcessStart and
-        "blessed=refused-unpinned" in it.detail)
-      check res.completeness != mcComplete
+      # Read once, at init, before the change: still the host's pin.
+      check connects.filterIt(it.startsWith(sock)).allIt("blessed=1" in it)
+      check res.depFile.records.anyIt(it.kind == mrEventLoss and
+        "blessing pin words changed" in it.detail)
+      check res.completeness == mcIncomplete
+
+    test "words forged for a child and restored before the run ends are caught":
+      # A process that writes the set's words (same uid, the set mapped
+      # writable) sets them to the digest of a child's own blessing, lets the
+      # child start (its init reads and caches them), and restores the host's
+      # words before the run ends. The words then look intact; the stamp the
+      # child put on its process start does not.
+      let rootSock = work / "fx.sock"
+      let ownSock = work / "fo2.sock"
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / "fo2.ready")
+      let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
+      let pathFile = work / "fx.path"
+      let childPathFile = work / "fx.child"
+      let forgedFile = work / "fx.forged"
+      let goFile = work / "fx.go"
+      for f in [pathFile, childPathFile, forgedFile, goFile]: removeFile(f)
+      # The root records the set's path, waits until the words are forged,
+      # then starts the child with its own blessing.
+      let script = "printf %s \"$REPRO_MONITOR_DEP_SHM\" > " &
+        quoteShell(pathFile) & "; while [ ! -e " & quoteShell(forgedFile) &
+        " ]; do sleep 0.02; done; " & BlessedVar & "=" &
+        quoteShell(childValue) & " " & quoteShell(waitClientBin) & " " &
+        quoteShell(ownSock) & " " & quoteShell(input) & " " &
+        quoteShell(childPathFile) & " " & quoteShell(goFile)
+      proc waitFor(path: string) =
+        for _ in 0 ..< 800:
+          if fileExists(path) and readFile(path).len > 0: return
+          sleep(25)
+      proc forgeAndRestore(args: (string, string, string, string, string))
+          {.thread.} =
+        {.cast(gcsafe).}:
+          let (pathFile, childPathFile, forgedFile, goFile, childValue) = args
+          waitFor(pathFile)
+          var s = attachSetT(readFile(pathFile), IoMonKey)
+          let host = (s.controlWord(0), s.controlWord(1))
+          let child = pinDigestWords(blessedPinContent(childValue))
+          # Wrapping additions: to the child's digest, and back exactly.
+          discard s.controlWordFetchAdd(0, child.w0 - host[0])
+          discard s.controlWordFetchAdd(1, child.w1 - host[1])
+          writeFile(forgedFile, "forged")
+          waitFor(childPathFile)
+          discard s.controlWordFetchAdd(0, host[0] - child.w0)
+          discard s.controlWordFetchAdd(1, host[1] - child.w1)
+          s.detach()
+          writeFile(goFile, "go")
+      var forger: Thread[(string, string, string, string, string)]
+      createThread(forger, forgeAndRestore,
+        (pathFile, childPathFile, forgedFile, goFile, childValue))
+      var res: MonitorResult
+      try:
+        res = hostRun(@["/bin/sh", "-c", script],
+          [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient)],
+          work / "forged-restored.iomon")
+      finally:
+        joinThread(forger)
+        stopDaemon(ownDaemon, clientBin, ownSock)
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      require connects.anyIt(it.startsWith(ownSock))
+      # The words were restored, so they look intact ...
+      check not res.depFile.records.anyIt(it.kind == mrEventLoss and
+        "pin words changed" in it.detail)
+      # ... but the child's stamp says what it read, and the host catches it.
+      check res.depFile.records.anyIt(it.kind == mrEventLoss and
+        "pin words read by" in it.detail)
+      check res.completeness == mcIncomplete
 
     test "the production shim honours no blessing yet, on the file transport either":
       # Fail closed until the pin can be trusted (links can forge a pin
       # found by path on both transports): the root's own, matching blessing
       # is refused by a token of its own, and the connect stays a loss.
-      let productionShim = buildPrivateLinuxShim(repoRoot)
       let sock = work / "pp.sock"
       let dep = captureClient(productionShim, clientBin, sock, sock, input,
         work / "fp", "endpoint=unix:" & sock & ";client=" & SomeClient,

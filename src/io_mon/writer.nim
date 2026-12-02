@@ -15,6 +15,8 @@ import io_mon/shm/dep_queue
 # the legacy ring tests / any non-`.shard0` segment. We still reuse `dep_queue`'s
 # `encodeDepRecord` codec to turn a `MonitorRecord` into the opaque element bytes.
 import shm_gset/transport as shmset
+import io_mon/shm/dep_set_policy
+import io_mon/shm/blessed_pin_words
 
 const
   hostUsesFileFallback* = not defined(linux)
@@ -436,7 +438,7 @@ var
   # dormant `.iomon-frag` writer + DEP-FLUSH machinery below stay COMPILED but are
   # reachable only via the legacy ring path or REPRO_MONITOR_DEP_SHM_DISABLE (the
   # golden pure-file baseline). Their deletion is part 2b.
-  setProducer: shmset.SetProducer
+  setProducer: shmset.SetProducerT[IoMonKey]
   setProducerAttached = false
   # M3 part 2a — the per-process-INCARNATION identity appended to a SET element
   # (DA-1b: to every element EXCEPT a fact-scoped kind's — see
@@ -780,11 +782,19 @@ proc attachDepQueueForShim*(segmentPath: string) =
   if segmentPath.endsWith(".shard0"):
     if setProducerAttached and setProducer.available:
       return
-    setProducer = shmset.attachProducer(segmentPath)
+    setProducer = shmset.attachProducerT(segmentPath, IoMonKey)
     # Release order: `repro_dep_set_signal_loss` may run in a signal handler
     # and must see the whole producer once it sees the flag.
     atomicStoreN(addr setProducerAttached, true, ATOMIC_RELEASE)
     rebuildDepSetLossElem()
+
+proc depSetPinWords*(): PinWords =
+  ## The blessing pin's words as THIS process's producer sees them, through
+  ## the mapping its records go into (`io_mon/shm/blessed_pin_words`). `ok`
+  ## is false when no set is attached. Read-only.
+  if not setProducerAttached or not setProducer.available:
+    return PinWords(ok: false)
+  producerPinWords(setProducer)
 
 proc discardDepQueueAfterFork*(segmentPath: string) =
   ## A fork CHILD inherited the parent's dep-SET mapping COW. Detach it and (if a
