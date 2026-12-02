@@ -48,7 +48,8 @@ import io_mon/posix_connect
 import io_mon/writer
 import io_mon/blessed_daemon
 from std/options import isSome, get
-from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath
+from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath, Mode,
+  O_CREAT, O_EXCL, O_WRONLY, O_RDONLY, O_CLOEXEC, EEXIST, errno
 import io_mon/hooks/linux_preload_runtime
 import io_mon/inline_site_table
 import io_mon/shim/linux_pod_tables
@@ -633,6 +634,13 @@ var
   gBlessedRefused: bool
     ## `BlessedDaemonEnvVar` was set but did not parse: nothing is blessed,
     ## and every AF_UNIX connect says so (`blessed=refused`).
+  gBlessedNotPinned: bool
+    ## This process's `BlessedDaemonEnvVar` is not the one the action's root
+    ## pinned (`pinBlessedValue`): its blessing is ignored, and a connect to
+    ## the endpoint it named says so (`blessed=refused`).
+  gBlessedPinToken: string
+    ## " blessed=diverged" or " blessed=unverified" for the process-start
+    ## record when the pin did not match; "" when it did.
   # The consumer's event-interest set (REPRO_MONITOR_INTEREST). Set ONCE at init
   # and only read thereafter, so the concurrent reads in `emitRecord` need no
   # lock. `FullInterest` until init runs and if the var is absent, so a shim that
@@ -2384,7 +2392,7 @@ proc recordProcessStart() {.raises: [].} =
   else:
     markSelfInTreeLedger()
   var record = baseRecord(mrProcessStart, moProcessStart)
-  record.detail = "linux-preload-hooks"
+  record.detail = "linux-preload-hooks" & gBlessedPinToken
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -3210,6 +3218,66 @@ proc armUnclassifiedInlineLossReport(): bool {.raises: [].} =
   except CatchableError:
     result = false
 
+var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+  ## Not in std/posix: open(2) refuses a symlink as the final component.
+
+type BlessedPin = enum
+  bpMatch, bpDiverged, bpUnverified
+
+const
+  BlessedPinFile = "blessed-daemon"
+    ## In the fragment directory, which the monitor host creates fresh for
+    ## each action run, so a fixed name is that run's. Not named after the
+    ## run id: a descendant can change `REPRO_MONITOR_SESSION` as easily as
+    ## the blessing, and would then pin a file of its own.
+  BlessedPinMaxBytes = 4096
+
+proc pinBlessedValue(dir, mine: string): BlessedPin {.raises: [].} =
+  ## THE ROOT'S BLESSING IS THE ACTION'S. A build step can set
+  ## `BlessedDaemonEnvVar` for its own children, naming a socket it serves
+  ## as the same uid; the identity checks would pass, and its own work would
+  ## be elided. So the first shimmed process of the action run (its root:
+  ## no descendant exists before the root has run) records its value in
+  ## `BlessedPinFile`, created exclusively and without following a symlink;
+  ## every later process compares its own value with it, byte for byte, and
+  ## its blessing counts only when they match. `mine` is "set:<value>" or
+  ## "unset", so an absent variable never equals one whose value is "unset".
+  ## A file that cannot be created or read, or reads short or long, is
+  ## `bpUnverified`: the blessing is ignored (fail closed). Called muted.
+  let path = dir / BlessedPinFile
+  let created = posix.open(cstring(path),
+    O_CREAT or O_EXCL or O_WRONLY or O_NOFOLLOW or O_CLOEXEC, Mode(0o600))
+  if created >= 0:
+    var off = 0
+    while off < mine.len:
+      let n = posix.write(created, unsafeAddr mine[off], mine.len - off)
+      if n <= 0:
+        discard posix.close(created)
+        return bpUnverified
+      off += n
+    discard posix.close(created)
+    return bpMatch
+  if errno != EEXIST:
+    return bpUnverified
+  let fd = posix.open(cstring(path), O_RDONLY or O_NOFOLLOW or O_CLOEXEC)
+  if fd < 0:
+    return bpUnverified
+  var buf = newString(BlessedPinMaxBytes + 1)
+  var got = 0
+  while got < buf.len:
+    let n = posix.read(fd, addr buf[got], buf.len - got)
+    if n < 0:
+      discard posix.close(fd)
+      return bpUnverified
+    if n == 0:
+      break
+    got += n
+  discard posix.close(fd)
+  if got == 0 or got > BlessedPinMaxBytes:
+    return bpUnverified
+  buf.setLen(got)
+  if buf == mine: bpMatch else: bpDiverged
+
 proc repro_monitor_shim_init*(configPath: cstring): cint
     {.exportc, dynlib, raises: [].} =
   # A standing-down image never initialises, however it is reached: through
@@ -3234,9 +3302,27 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # unset variable blesses nothing; a set one that does not parse blesses
     # nothing either, and every connect it would have covered says so.
     let blessedValue = getEnv(BlessedDaemonEnvVar)
+    # The root's value is the action's (`pinBlessedValue`): compared before
+    # anything below acts on this process's own.
+    var pin = bpUnverified
+    if fragmentDir.len > 0:
+      createDir(extendedPath(fragmentDir))
+      pin = pinBlessedValue(fragmentDir,
+        if blessedValue.len > 0: "set:" & blessedValue else: "unset")
+    gBlessedPinToken =
+      case pin
+      of bpMatch: ""
+      of bpDiverged: " " & BlessedToken & "=diverged"
+      of bpUnverified: " " & BlessedToken & "=unverified"
     if blessedValue.len > 0:
       let parsed = parseBlessedDaemon(blessedValue)
-      if parsed.blessed.isSome:
+      if parsed.blessed.isSome and pin != bpMatch:
+        # Not the root's blessing: nothing is blessed, the depth is never
+        # read and no image is the client's. The endpoint is kept only so
+        # that a connect to it says it was refused.
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+        gBlessedNotPinned = true
+      elif parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
         # The clients' own images, by realpath and store prefix, for the
         # maps no depth covers; before the startup library scan below, which
@@ -4667,6 +4753,9 @@ proc blessedConnectToken(path: string; peerUid: clong): string
     return " " & BlessedToken & "=refused"
   if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
     return ""
+  if gBlessedNotPinned:
+    # This process named the endpoint, but not the root's blessing.
+    return " " & BlessedToken & "=refused"
   # Where a blessing outcome is reported, so is a refused busy depth: a
   # canonical `__STACKABLE_BUSY` exists but no client image defines it, so
   # nothing is elided by depth (`repro_busy_resolve`). No record and no

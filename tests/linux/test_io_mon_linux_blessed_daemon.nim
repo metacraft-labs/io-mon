@@ -198,6 +198,35 @@ suite "the blessed daemon connection on Linux":
       check unmonitoredSubtreeLossCount(dep.records) == 1
       check dep.completeness == mcIncomplete
 
+    test "a child that re-points the variable is not blessed (the root's value wins)":
+      # A build step can set the variable for its own children, naming a
+      # socket it reaches as the same uid: the identity checks would pass.
+      # The root (this shell) is blessed for one endpoint; its child names
+      # another, a daemon of its own. The child's blessing is not the
+      # root's, so its connect stays a loss, refused by name, and its
+      # process start says the blessing diverged.
+      let rootSock = work / "r.sock"
+      let ownSock = work / "o.sock"
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / "o.ready")
+      let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
+      let script = BlessedVar & "=" & quoteShell(childValue) & " " &
+        quoteShell(clientBin) & " " & quoteShell(ownSock) & " " &
+        quoteShell(input)
+      let dep = runUnderShim(shim, work / "fr",
+        "endpoint=unix:" & rootSock & ";client=" & SomeClient,
+        @["/bin/sh", "-c", script])
+      stopDaemon(ownDaemon, clientBin, ownSock)
+      let connects = connectDetails(dep)
+      checkpoint($connects)
+      check connects.anyIt(it.startsWith(ownSock) and "blessed=refused" in it)
+      check not connects.anyIt("blessed=1" in it)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=diverged" in it.detail)
+      # The root itself matched its own pin.
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=" notin it.detail)
+
     removeDir(work)
   else:
     test "the blessed daemon connection is graded here only on Linux (no-op on this platform)":
