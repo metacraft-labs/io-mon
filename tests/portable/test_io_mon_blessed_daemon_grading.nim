@@ -11,6 +11,8 @@
 ## NO MOCKS: `unmonitoredSubtreeLossDetails` is the production grading, fed
 ## records shaped as the shim writes them.
 
+import foreign_preload_isolation
+
 import std/[strutils, unittest]
 
 import io_mon/types

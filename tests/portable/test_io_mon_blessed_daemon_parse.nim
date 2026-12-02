@@ -14,6 +14,8 @@
 ##
 ## NO MOCKS: the parser is a pure function of the string.
 
+import foreign_preload_isolation
+
 import std/[options, strutils, unittest]
 
 import io_mon/blessed_daemon
