@@ -22,18 +22,21 @@
 ## what is under test is io-mon's reading of the depth, not the harness. The
 ## shim, the program, the compiler and the merge are all real.
 ##
-## NOT HONOURED YET. A variable that parses is refused until the shim checks
-## it against a pin the monitor's host writes for the action: any build step
-## can set the variable for its children and name its own library as a
-## client. So today the depth is never read and nothing is elided.
+## THE PIN. Any build step can set the variable for its children, naming its
+## own library as a client, so the shim honours it only when it equals the pin
+## the monitor's host writes in the fragment directory. These cases write that
+## pin the way the host does (`writeBlessedPinContent`), or leave it out.
 ##
 ## WHAT IS GRADED, with one program that does the same three things itself
 ## (environment read, path probe, entropy read, under its own names) and asks
 ## the participant to do three of its own:
-##   * a parsed variable, depth raised or at zero: every observation of both
-##     is recorded, every library load too, nothing is elided, and the
-##     process start carries `blessed=refused-unpinned`;
-##   * no variable, depth raised: the same;
+##   * blessed and pinned, depth raised: the participant's names are absent,
+##     three or more elisions are recorded with the elided kinds, and the
+##     program's own observations are all there;
+##   * blessed and pinned, depth zero: its names are recorded;
+##   * blessed with no pin, or a pin for another value: nothing is elided, and
+##     the process start says `blessed=unverified` / `blessed=diverged`;
+##   * not blessed, depth raised: nothing is elided;
 ##   * a connect made busy to a peer that is not the endpoint stays a loss;
 ##   * a depth from a participant that is not a named client elides nothing.
 ## macOS-only; a no-op pass elsewhere.
@@ -41,12 +44,15 @@ import std/[net, os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 when defined(macosx):
   import io_mon
+  import io_mon/blessed_daemon
   import macos_backend_toggle
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
   testRunId = "io-mon-participant-busy-test-run"
   BlessedVar = "REPRO_MONITOR_BLESSED_DAEMON"
+  PinAsHost = "\0as-host"
+    ## `capture`'s default: write the pin the host would write.
 
   ParticipantSource = """
 #include <dlfcn.h>
@@ -150,9 +156,14 @@ when defined(macosx):
 
   proc capture(shim, program, work, programProbe, participantProbe: string;
                raiseDepth: bool; blessed: string; tag: string;
-               sock = ""): MonitorDepFile =
+               sock = ""; pin = PinAsHost): MonitorDepFile =
+    ## `pin`: `PinAsHost` writes the pin the monitor's host would write for
+    ## `blessed`; "" writes none; anything else is written as the content.
     let frag = work / ("frag-" & tag)
     createDir(frag)
+    let content = if pin == PinAsHost: blessedPinContent(blessed) else: pin
+    if content.len > 0:
+      doAssert writeBlessedPinContent(frag, content)
     let env = newStringTable(modeCaseSensitive)
     for k, v in envPairs():
       # The harness this may run under has its own tracer, which is not this
@@ -214,32 +225,78 @@ suite "the participant-busy depth on macOS":
     let blessed = "endpoint=unix:" & work / "never.sock" & ";client=" &
       work / "libsynthpart.dylib"
 
-    test "a parsed variable with the depth raised elides nothing until pinned":
-      # The variable is in the environment, so a build step could set it,
-      # naming its own library as a client. Until the shim checks it against
-      # a host-written pin it is refused, and the depth is never read: the
-      # participant's own work is recorded like the program's.
+    test "blessed, depth raised: the participant's own work is elided and counted":
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = true, blessed, "a")
-      check dep.mentions("participant-own-probe")
-      check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
+      check not dep.mentions("participant-own-probe")
+      check not dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
+      let elided = dep.elisions()
+      checkpoint($elided.mapIt(it.flags))
+      check elided.len >= 3
+      check elided.anyIt(it.flags == uint32(ord(mrEnvRead)))
+      check elided.anyIt(it.flags == uint32(ord(mrPathProbe)))
+      check elided.anyIt(it.flags == uint32(ord(mrNonDeterministic)))
+      check elided.allIt(it.path.len == 0 and it.detail.len == 0)
+      # The ordinals are distinct, so the count survives the set transport.
+      check elided.mapIt(it.result).deduplicate().len == elided.len
+      # The program's own work is all still there, including the reads of the
+      # same name and source the participant had made (and had elided) first.
       check dep.mentions("program-own-probe")
       check dep.mentions("SYNTH_PROGRAM_OWN_VAR")
-      check dep.elisions().len == 0
-      for lib in ["libsynthpart", "libsynthdep", "libsynthshared",
-                  "libsynthlate"]:
-        checkpoint lib
-        check dep.records.anyIt(it.kind == mrLibraryLoad and
-          it.path.endsWith("/" & lib & ".dylib"))
-      check dep.records.anyIt(it.kind == mrProcessStart and
-        "blessed=refused-unpinned" in it.detail)
+      check dep.records.anyIt(it.kind == mrEnvRead and
+        "SYNTH_SHARED_VAR" in it.path & it.detail)
+      check dep.records.anyIt(it.kind == mrNonDeterministic and
+        "getentropy" in it.path & it.detail)
+      # The loader's maps, attributed by image only: the client image itself
+      # is the client's (elided, counted). A library only the client links,
+      # but outside the client's own package (no /nix/store root here), is
+      # recorded: the program may load it later, after the loader has
+      # reported it for the last time. The shared one is the program's too.
+      check not dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthpart.dylib"))
+      check dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthdep.dylib"))
+      check dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthshared.dylib"))
+      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) == 1
+      # A library the participant loaded first, busy, and the program loaded
+      # afterwards: the loader reports it once, and that once is the program's
+      # input. Library loads are never elided by depth.
+      check dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthlate.dylib"))
 
-    test "a parsed variable with the depth at zero elides nothing either":
+    test "blessed, depth zero: the participant's work is recorded":
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = false, blessed, "b")
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
+      # Its work at depth zero is not elided. Its loader-time maps still are:
+      # with a blessing, the client's own image and the library only it needs
+      # are the client's whatever the depth, because no depth can mark a map
+      # the loader made before the client's code ran.
+      check dep.elisions().allIt(it.flags == uint32(ord(mrLibraryLoad)))
+
+    test "blessed with no pin, depth raised: nothing is elided, unverified":
+      # No pin from the monitor's host: the variable could be a build step's
+      # own, so it is refused and the depth is never read.
+      let dep = capture(shim, work / "program", work, programProbe,
+        participantProbe, raiseDepth = true, blessed, "n", pin = "")
+      check dep.mentions("participant-own-probe")
+      check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
       check dep.elisions().len == 0
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=unverified" in it.detail)
+
+    test "a pin for another value, depth raised: nothing is elided, diverged":
+      # A child re-pointed the variable: the host's pin names the action's
+      # value, not this one.
+      let dep = capture(shim, work / "program", work, programProbe,
+        participantProbe, raiseDepth = true, blessed, "v",
+        pin = blessedPinContent(""))
+      check dep.mentions("participant-own-probe")
+      check dep.elisions().len == 0
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=diverged" in it.detail)
 
     test "not blessed, depth raised: nothing is elided":
       let dep = capture(shim, work / "program", work, programProbe,
@@ -279,7 +336,7 @@ suite "the participant-busy depth on macOS":
         participantProbe, raiseDepth = true, notUs, "e")
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
-      check dep.elisions().len == 0
+      check not dep.elisions().anyIt(it.flags != uint32(ord(mrLibraryLoad)))
 
     removeDir(work)
   else:

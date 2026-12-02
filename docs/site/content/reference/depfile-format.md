@@ -169,16 +169,22 @@ client outside `/nix/store` owns only its exact images). Every other library, ev
 recorded as the program's input. The depth is honoured only when the canonical `__STACKABLE_BUSY` is defined in a
 named client library; otherwise it is ignored, and connects to the named endpoint carry `busy=refused`.
 
-None of this is in effect yet. Any process can set `REPRO_MONITOR_BLESSED_DAEMON` for its children, so a build step
-could name a socket it serves and its own library as a client. Until the shim checks the variable against a pin the
-monitor's host writes for the action, a variable that parses is refused: nothing is blessed, the depth is never read,
-and the process start and every connect to the named endpoint carry `blessed=refused-unpinned`.
+Any process can set `REPRO_MONITOR_BLESSED_DAEMON` for its children, so a build step could name a socket it serves and
+its own library as a client. The monitor's host therefore writes the value the action was started with into the
+fragment directory, as the file `blessed-daemon` (`set:<value>`, `unset`, or `refused` for a nested host), and a shim
+honours its variable only when it equals that pin. On macOS the shim opens its fragment directory once, reads the pin
+through that handle, and writes every fragment through it, refusing a symlink or a hard link at a fragment's name: a
+pin a build step forged in a directory of its own can then only govern records that land beside it, never in the
+host's directory. A pin that differs marks the process start `blessed=diverged`; a missing or unreadable one,
+`blessed=unverified`. Either way nothing is blessed, the depth is never read, and connects to the named endpoint carry
+`blessed=refused`.
 
 On Linux's shared-memory transport (`REPRO_MONITOR_DEP_SHM`) the check exists: the host writes a digest of the pin
 into two control words of the dependency set before it spawns the root, the shim reads them once through the mapping
 its records go into, and a blessing that matches is honoured (one that does not carries `blessed=diverged`). Each
 blessed process stamps the words it read on its process start (`pin=`), and the host records a loss when its words, or
-any stamp, differ from what it wrote. On the file transport a blessing is still refused.
+any stamp, differ from what it wrote. On the Linux file transport a blessing is still refused
+(`blessed=refused-unpinned`).
 
 On Linux, once a blessing is honoured, three more rules hold. Every Linux record carries the run stamp in its
 `detail`, an elision included (it names nothing else). A raw inline system call the shim traps is classified later, at

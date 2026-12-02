@@ -12,17 +12,19 @@
 ## symlink, it is owned by the process's uid, and the peer's uid
 ## (`getpeereid`) is that uid too.
 ##
-## NOT HONOURED YET. The variable is in the environment, so any build step
-## can set it for its own children, naming a socket it serves and its own
-## library as a client. Until the shim checks it against a pin the monitor's
-## host writes for the action, it cannot tell the harness's value from a
-## step's, so it obeys neither: a variable that parses is refused, its
-## connects carry `blessed=refused-unpinned`, and so does every process start.
+## THE PIN. The variable is in the environment, so any build step can set it
+## for its own children, naming a socket it serves and its own library as a
+## client. The shim honours it only when it equals the pin the monitor's host
+## writes in the fragment directory. These cases write that pin the way the
+## host does (`writeBlessedPinContent`), or a different one, or none.
 ##
 ## WHAT IS GRADED, on the real shim against a real daemon outside the tree:
-##   * named, intact: NOT obeyed. The connect carries
-##     `blessed=refused-unpinned`, the process start says so too, and the IPC
-##     loss stands, exactly as a step's own variable must;
+##   * named, pinned, intact: the connect carries `blessed=1` and the capture
+##     has no IPC loss (`mcComplete`);
+##   * named, intact, but no pin: `blessed=unverified` at process start,
+##     `blessed=refused` on the connect, and the loss;
+##   * a pin for another value (a child re-pointed the variable), and a pin
+##     the host refused: `blessed=diverged`, and the loss;
 ##   * the same client with the variable unset: the loss, as before;
 ##   * the variable names another endpoint: the loss;
 ##   * the variable does not parse: `blessed=refused` and the loss;
@@ -36,6 +38,7 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 when defined(macosx):
   import io_mon
+  import io_mon/blessed_daemon
   import macos_backend_toggle
 
 const
@@ -44,6 +47,8 @@ const
   testRunId = "io-mon-blessed-daemon-test-run"
   BlessedVar = "REPRO_MONITOR_BLESSED_DAEMON"
   SomeClient = "/nix/store/x-agent-harbor-cli/lib/libah_command_trace_shim.dylib"
+  PinAsHost = "\0as-host"
+    ## `captureClient`'s default: write the pin the host would write.
 
 when defined(macosx):
   from build_test_shim import buildPrivateMacosShim
@@ -61,16 +66,22 @@ when defined(macosx):
     false
 
   proc captureClient(shim, clientBin, sock, connectPath, input, frag: string;
-                     blessed: string; daemonBin: string): MonitorDepFile =
+                     blessed: string; daemonBin: string;
+                     pin = PinAsHost): MonitorDepFile =
     ## Start the daemon outside the shim on `sock`, run the client under the
     ## shim against `connectPath` with `blessed` as the variable ("" = unset),
-    ## stop the daemon, and merge the capture.
+    ## stop the daemon, and merge the capture. `pin`: `PinAsHost` writes the
+    ## pin the monitor's host would write for `blessed`; "" writes none;
+    ## anything else is written as the pin's content.
     let ready = frag & ".ready"
     removeFile(ready)
     let daemon = startProcess(daemonBin, args = @[sock, ready],
       options = {poStdErrToStdOut})
     doAssert waitForFile(ready, daemon.processID), "daemon did not start"
     createDir(frag)
+    let content = if pin == PinAsHost: blessedPinContent(blessed) else: pin
+    if content.len > 0:
+      doAssert writeBlessedPinContent(frag, content)
     let env = newStringTable(modeCaseSensitive)
     for k, v in envPairs():
       # Run in an Agent Harbor session, this process carries the harness's
@@ -122,23 +133,55 @@ suite "the blessed daemon connection on macOS":
     let input = work / "input.txt"
     writeFile(input, "served-by-the-daemon\n")
 
-    test "a variable a step could have set is not obeyed: the loss stands":
-      # The identity checks all hold here (the endpoint is a real socket of
-      # this uid, served by a peer of this uid), which is exactly what a build
-      # step serving its own socket can arrange. Without a host-written pin
-      # the shim cannot tell this value from the harness's.
+    test "a connect to the named endpoint, pinned and intact, is no loss":
       let sock = work / "a.sock"
       let dep = captureClient(shim, clientBin, sock, sock, input, work / "fa",
         "endpoint=unix:" & sock & ";client=" & SomeClient, daemonBin)
       let connects = connectDetails(dep)
       checkpoint($connects)
       require connects.len >= 1
-      check connects.anyIt("blessed=refused-unpinned" in it)
+      check connects.anyIt("blessed=1" in it)
+      check unmonitoredSubtreeLossCount(dep.records) == 0
+      check dep.completeness == mcComplete
+      check not dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=" in it.detail)
+
+    test "a variable the host did not pin is not obeyed: unverified, the loss stands":
+      # The identity checks all hold (a real socket of this uid, served by a
+      # peer of this uid): exactly what a build step serving its own socket
+      # can arrange. With no pin from the monitor's host, it is refused.
+      let sock = work / "g.sock"
+      let dep = captureClient(shim, clientBin, sock, sock, input, work / "fg",
+        "endpoint=unix:" & sock & ";client=" & SomeClient, daemonBin, pin = "")
+      let connects = connectDetails(dep)
+      checkpoint($connects)
+      check connects.anyIt("blessed=refused" in it)
       check not connects.anyIt("blessed=1" in it)
       check dep.records.anyIt(it.kind == mrProcessStart and
-        "blessed=refused-unpinned" in it.detail)
+        "blessed=unverified" in it.detail)
       check unmonitoredSubtreeLossCount(dep.records) == 1
-      check dep.completeness == mcIncomplete
+
+    test "a variable a child re-pointed is not obeyed: diverged, the loss stands":
+      # The host pinned the action's value (here: no blessing at all); the
+      # child sets its own, naming a socket it serves.
+      let sock = work / "h.sock"
+      let dep = captureClient(shim, clientBin, sock, sock, input, work / "fh",
+        "endpoint=unix:" & sock & ";client=" & SomeClient, daemonBin,
+        pin = blessedPinContent(""))
+      check connectDetails(dep).anyIt("blessed=refused" in it)
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=diverged" in it.detail)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+
+    test "a pin the host refused blesses nothing":
+      let sock = work / "i.sock"
+      let dep = captureClient(shim, clientBin, sock, sock, input, work / "fi",
+        "endpoint=unix:" & sock & ";client=" & SomeClient, daemonBin,
+        pin = RefusedPinContent)
+      check connectDetails(dep).anyIt("blessed=refused" in it)
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=diverged" in it.detail)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
 
     test "the same client with the variable unset is still a loss":
       let sock = work / "b.sock"

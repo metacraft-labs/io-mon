@@ -1194,13 +1194,16 @@ var
     ## no assignment). Zero-initialised globals are written by no code.
   gBlessedRefused: bool
     ## `BlessedDaemonEnvVar` was set but did not parse.
-  gBlessedUnpinned: bool
-    ## `BlessedDaemonEnvVar` parsed, but nothing proves it is the value the
-    ## action was started with: any build step can set it for its children,
-    ## naming a socket it serves and its own library as a client. Until the
-    ## shim checks the value against a pin the monitor's host writes, a parsed
-    ## variable is refused: nothing is blessed, the depth is never read, and
-    ## the endpoint is kept only so its connects say why.
+  gBlessedVerdict: string
+    ## Why a `BlessedDaemonEnvVar` that parsed is NOT honoured, or "" when it
+    ## is (or is unset). Any build step can set the variable for its children,
+    ## naming a socket it serves and its own library as a client, so the
+    ## value counts only when it equals the pin the monitor's host wrote for
+    ## the action (`BlessedPinFile`, read through the pinned fragment
+    ## directory): "diverged" when the pin says otherwise (or `refused`),
+    ## "unverified" when there is no usable pin. Refused, nothing is blessed,
+    ## the depth is never read, and the endpoint is kept only so its connects
+    ## say why.
   gBusyRefused: bool
     ## A canonical busy-depth object exists but is not a blessed client's, so
     ## its depth is not honoured.
@@ -1218,11 +1221,11 @@ proc recordProcessStart() {.raises: [].} =
   # before `main`; the fork child's call runs before `fork` returns there).
   markTreeLedgerEntry(selfPid, selfStart)
   record.detail = "shim-loaded start=" & $selfStart & runIdToken()
-  # A parsed blessed-daemon variable this process refused because nothing
-  # pins it to the action (`gBlessedUnpinned`): said once per process, so a
+  # A parsed blessed-daemon variable this process refused because the host's
+  # pin does not confirm it (`gBlessedVerdict`): said once per process, so a
   # refusal is visible even when no connect to the named endpoint follows.
-  if gBlessedUnpinned:
-    record.detail.add " " & BlessedToken & "=refused-unpinned"
+  if gBlessedVerdict.len > 0:
+    record.detail.add " " & BlessedToken & "=" & gBlessedVerdict
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -1854,12 +1857,12 @@ proc recordRename(callResult: cint; fromPath, toPath: cstring; detail: string) {
     record.detail = d
   emitRecord(record)
 
-proc enableBlessedClients(clients: openArray[string]) {.used, raises: [].} =
+proc enableBlessedClients(clients: openArray[string]) {.raises: [].} =
   ## Turn on what a blessing covers beyond its endpoint: the clients' images
   ## (by realpath) and the participant-busy depth, honoured only when the
   ## canonical depth object is a client's own (otherwise `busy=refused`).
-  ## Called only once the variable is known to be the action's own, which
-  ## today nothing establishes (`gBlessedUnpinned`).
+  ## Called only once the variable is known to be the action's own: the
+  ## host's pin equals it (`gBlessedVerdict`).
   for c in clients:
     var buf: array[1024, char]
     if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
@@ -1892,8 +1895,8 @@ proc blessedConnectToken(fd: cint; path: string): string {.raises: [].} =
     return " " & BlessedToken & "=refused"
   if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
     return ""
-  if gBlessedUnpinned:
-    return " " & BlessedToken & "=refused-unpinned"
+  if gBlessedVerdict.len > 0:
+    return " " & BlessedToken & "=refused"
   let uid = getuid()
   var st: Stat
   var ok = false
@@ -2319,8 +2322,14 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
     # nothing". The shim has no way to refuse, and only one of the two readings
     # can be wrong in a direction the host filter cannot undo.
     gInterest = shimInterestFromEnv(getEnv("REPRO_MONITOR_INTEREST"))
+    # The fragment directory, pinned: the blessed daemon's pin is read
+    # through this handle and every fragment is written through it, so a
+    # forged pin can only govern records that land beside it, never in the
+    # host's directory (io_mon/writer, `openFragmentDirHandle`).
+    var fragDirFd: cint = -1
     if fragmentDir.len > 0:
       createDir(extendedPath(fragmentDir))
+      fragDirFd = openFragmentDirHandle(fragmentDir)
     # ROUND-2 R8 — capture the invocation run id for report authentication.
     runId = getEnv("REPRO_MONITOR_SESSION")
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
@@ -2331,10 +2340,17 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
       let parsed = parseBlessedDaemon(blessedValue)
       if parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
-        # FAIL CLOSED until the host-written pin is checked: the variable
-        # alone cannot show it is the action's and not a step's.
-        # `enableBlessedClients` is what a matching pin will turn on.
-        gBlessedUnpinned = true
+        # Honoured only when the host's pin, read through the pinned
+        # directory, is exactly this value. No usable pin fails closed.
+        let pin =
+          if fragDirFd >= 0: readBlessedPinAt(fragDirFd)
+          else: BlessedPinRead()
+        if not pin.ok:
+          gBlessedVerdict = "unverified"
+        elif pin.content != blessedPinContent(blessedValue):
+          gBlessedVerdict = "diverged"
+        else:
+          enableBlessedClients(parsed.blessed.get.clients)
       else:
         gBlessedRefused = true
     # ROUND-5 F — publish the run token to the fragment writer so the kill-before-

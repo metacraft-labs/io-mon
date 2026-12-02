@@ -221,14 +221,116 @@ when fragmentFileIsFd:
 
   proc getFileHandle(f: FragFile): cint {.inline, raises: [].} = cint(f)
 
+  # THE PINNED FRAGMENT DIRECTORY. A shim that reads a pin from its fragment
+  # directory (the blessed daemon's, `io_mon/blessed_daemon`) must write its
+  # records into the same directory, or the pin proves nothing: fragment names
+  # are predictable, so a build step could make a directory of its own with a
+  # matching pin and place, at its child's fragment names, a symlink into the
+  # host's directory or a hard link to one of the host's fragment files. So the
+  # shim opens its directory ONCE (`openFragmentDirHandle`), and every fragment
+  # in it is then opened relative to that handle with `O_NOFOLLOW` and accepted
+  # only as a regular file with a single link. With no handle open, fragments
+  # are opened by path as before.
+  #
+  # NO INITIALIZERS: the shim calls in from its dyld constructor, before this
+  # module's top-level statements have run, and an initializer would reset what
+  # it set. The handle is stored plus one, so the zero value means "none".
+  var
+    gFragDirFdPlus1: cint
+      ## The pinned directory's descriptor plus one; 0 when none is open.
+    gFragDirPath: string
+      ## The path it was opened by, as the writer's callers spell it.
+    gFragDirDev: posix.Dev
+    gFragDirIno: posix.Ino
+      ## Its identity, to tell it from whatever a program leaves at the same
+      ## descriptor number after closing it.
+
+  proc openatC(dirFd: cint; path: cstring; flags: cint; mode: posix.Mode): cint
+    {.importc: "openat", header: "<fcntl.h>", varargs.}
+
+  var O_DIRECTORY_C {.importc: "O_DIRECTORY", header: "<fcntl.h>".}: cint
+    ## Not in `std/posix` on every platform.
+  var O_NOFOLLOW_C {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+  template DirOpenFlags(): cint =
+    posix.O_RDONLY or O_DIRECTORY_C or O_NOFOLLOW_C or posix.O_CLOEXEC
+
+  proc closeFragmentDirHandle*() {.raises: [].} =
+    ## Forget the pinned directory; fragments are opened by path again.
+    if gFragDirFdPlus1 > 0:
+      discard posix.close(gFragDirFdPlus1 - 1)
+    gFragDirFdPlus1 = 0
+    gFragDirPath.setLen(0)
+
+  proc openFragmentDirHandle*(dir: string): cint {.raises: [].} =
+    ## Pin `dir` as the fragment directory and return its descriptor (for the
+    ## caller to read the blessed-daemon pin from with `readBlessedPinAt`), or
+    ## -1 when it cannot be opened as a directory, a symlink included. The
+    ## writer owns the descriptor; it is closed on exec (`O_CLOEXEC`).
+    closeFragmentDirHandle()
+    let fd = posix.open(cstring(dir), DirOpenFlags)
+    if fd < 0:
+      return -1
+    var st: posix.Stat
+    if posix.fstat(fd, st) != 0 or not posix.S_ISDIR(st.st_mode):
+      discard posix.close(fd)
+      return -1
+    gFragDirFdPlus1 = fd + 1
+    # As `fragmentPath`'s parent will spell it: no trailing separator.
+    gFragDirPath = dir
+    while gFragDirPath.len > 1 and gFragDirPath[^1] == '/':
+      gFragDirPath.setLen(gFragDirPath.len - 1)
+    gFragDirDev = st.st_dev
+    gFragDirIno = st.st_ino
+    fd
+
+  proc pinnedDirFd(): cint {.raises: [].} =
+    ## The pinned directory's descriptor, checked to still be that directory.
+    ## A program may close descriptors it does not know about, and the number
+    ## may then name something else; the directory is then reopened by its
+    ## path and accepted only if it is the same directory. -1 when it is gone.
+    var st: posix.Stat
+    let fd = gFragDirFdPlus1 - 1
+    if posix.fstat(fd, st) == 0 and st.st_dev == gFragDirDev and
+        st.st_ino == gFragDirIno:
+      return fd
+    let again = posix.open(cstring(gFragDirPath), DirOpenFlags)
+    if again < 0:
+      return -1
+    if posix.fstat(again, st) != 0 or st.st_dev != gFragDirDev or
+        st.st_ino != gFragDirIno:
+      discard posix.close(again)
+      return -1
+    # The old number is not closed: it may now be the program's.
+    gFragDirFdPlus1 = again + 1
+    again
+
   proc open(f: var FragFile; path: string; mode: FileMode): bool
       {.raises: [].} =
     ## Append-only open, matching `fopen(path, "a")` plus Nim's default of
-    ## not leaking the descriptor into exec'd children (O_CLOEXEC).
+    ## not leaking the descriptor into exec'd children (O_CLOEXEC). In the
+    ## pinned fragment directory, relative to its handle: no symlink is
+    ## followed, and only a regular file with one link is accepted.
     doAssert mode == fmAppend
-    let fd = posix.open(cstring(path),
-      posix.O_WRONLY or posix.O_CREAT or posix.O_APPEND or posix.O_CLOEXEC,
-      posix.Mode(0o666))
+    let Flags = posix.O_WRONLY or posix.O_CREAT or posix.O_APPEND or
+      posix.O_CLOEXEC
+    f = noFragFile()
+    if gFragDirFdPlus1 > 0 and parentDir(path) == gFragDirPath:
+      let dirFd = pinnedDirFd()
+      if dirFd < 0:
+        return false
+      let fd = openatC(dirFd, cstring(extractFilename(path)),
+        Flags or O_NOFOLLOW_C, posix.Mode(0o666))
+      if fd < 0:
+        return false
+      var st: posix.Stat
+      if posix.fstat(fd, st) != 0 or not posix.S_ISREG(st.st_mode) or
+          st.st_nlink != 1:
+        discard posix.close(fd)
+        return false
+      f = FragFile(fd)
+      return true
+    let fd = posix.open(cstring(path), Flags, posix.Mode(0o666))
     f = FragFile(fd)
     fd >= 0
 
@@ -259,6 +361,12 @@ when fragmentFileIsFd:
 else:
   type FragFile = File
   template noFragFile(): FragFile = nil
+
+  proc closeFragmentDirHandle*() {.raises: [].} = discard
+    ## Windows keeps opening fragments by path (see `fragmentFileIsFd`).
+
+  proc openFragmentDirHandle*(dir: string): cint {.raises: [].} = -1
+    ## No pinned directory on Windows: its shim reads no blessed-daemon pin.
 
 type
   FragmentSlot = object
