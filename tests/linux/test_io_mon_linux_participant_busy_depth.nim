@@ -46,6 +46,7 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 when defined(linux):
   import io_mon
+  import io_mon/blessed_daemon
   from build_test_shim import buildPrivateLinuxShim
 
 const
@@ -257,6 +258,9 @@ when defined(linux):
     ## it open on descriptor 3 from a shell that is NOT monitored, so the
     ## program's only record of it is its inherited-descriptor read.
     createDir(frag)
+    # What the monitor host does before it spawns the root: pin the root's
+    # blessing in the fragment directory (io_mon/blessed_daemon).
+    doAssert writeBlessedPin(frag, blessed)
     let env = cleanEnv()
     env["REPRO_MONITOR_SHIM_LIB"] = shim
     env["REPRO_MONITOR_FRAGMENT_DIR"] = frag

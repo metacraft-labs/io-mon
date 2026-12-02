@@ -48,8 +48,7 @@ import io_mon/posix_connect
 import io_mon/writer
 import io_mon/blessed_daemon
 from std/options import isSome, get
-from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath, Mode,
-  O_CREAT, O_EXCL, O_WRONLY, O_RDONLY, O_CLOEXEC, EEXIST, errno
+from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath
 import io_mon/hooks/linux_preload_runtime
 import io_mon/inline_site_table
 import io_mon/shim/linux_pod_tables
@@ -636,7 +635,7 @@ var
     ## and every AF_UNIX connect says so (`blessed=refused`).
   gBlessedNotPinned: bool
     ## This process's `BlessedDaemonEnvVar` is not the one the action's root
-    ## pinned (`pinBlessedValue`): its blessing is ignored, and a connect to
+    ## pinned (`blessedPinVerdict`): its blessing is ignored, and a connect to
     ## the endpoint it named says so (`blessed=refused`).
   gBlessedPinToken: string
     ## " blessed=diverged" or " blessed=unverified" for the process-start
@@ -3218,65 +3217,24 @@ proc armUnclassifiedInlineLossReport(): bool {.raises: [].} =
   except CatchableError:
     result = false
 
-var O_NOFOLLOW {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
-  ## Not in std/posix: open(2) refuses a symlink as the final component.
-
 type BlessedPin = enum
   bpMatch, bpDiverged, bpUnverified
 
-const
-  BlessedPinFile = "blessed-daemon"
-    ## In the fragment directory, which the monitor host creates fresh for
-    ## each action run, so a fixed name is that run's. Not named after the
-    ## run id: a descendant can change `REPRO_MONITOR_SESSION` as easily as
-    ## the blessing, and would then pin a file of its own.
-  BlessedPinMaxBytes = 4096
-
-proc pinBlessedValue(dir, mine: string): BlessedPin {.raises: [].} =
-  ## THE ROOT'S BLESSING IS THE ACTION'S. A build step can set
+proc blessedPinVerdict(dir, mine: string): BlessedPin {.raises: [].} =
+  ## THE ACTION'S BLESSING IS THE ONE THE HOST PINNED. A build step can set
   ## `BlessedDaemonEnvVar` for its own children, naming a socket it serves
   ## as the same uid; the identity checks would pass, and its own work would
-  ## be elided. So the first shimmed process of the action run (its root:
-  ## no descendant exists before the root has run) records its value in
-  ## `BlessedPinFile`, created exclusively and without following a symlink;
-  ## every later process compares its own value with it, byte for byte, and
-  ## its blessing counts only when they match. `mine` is "set:<value>" or
-  ## "unset", so an absent variable never equals one whose value is "unset".
-  ## A file that cannot be created or read, or reads short or long, is
+  ## be elided. So the monitor host writes the value it gives the action's
+  ## root into the fragment directory before the spawn (`BlessedPinFile`),
+  ## and this process's blessing counts only when its own value (`mine`,
+  ## `blessedPinContent`) matches it byte for byte. The shim never writes
+  ## the pin: a process that redirected its fragment directory finds none
+  ## there and blesses nothing. No pin to honour (`readBlessedPin`) is
   ## `bpUnverified`: the blessing is ignored (fail closed). Called muted.
-  let path = dir / BlessedPinFile
-  let created = posix.open(cstring(path),
-    O_CREAT or O_EXCL or O_WRONLY or O_NOFOLLOW or O_CLOEXEC, Mode(0o600))
-  if created >= 0:
-    var off = 0
-    while off < mine.len:
-      let n = posix.write(created, unsafeAddr mine[off], mine.len - off)
-      if n <= 0:
-        discard posix.close(created)
-        return bpUnverified
-      off += n
-    discard posix.close(created)
-    return bpMatch
-  if errno != EEXIST:
-    return bpUnverified
-  let fd = posix.open(cstring(path), O_RDONLY or O_NOFOLLOW or O_CLOEXEC)
-  if fd < 0:
-    return bpUnverified
-  var buf = newString(BlessedPinMaxBytes + 1)
-  var got = 0
-  while got < buf.len:
-    let n = posix.read(fd, addr buf[got], buf.len - got)
-    if n < 0:
-      discard posix.close(fd)
-      return bpUnverified
-    if n == 0:
-      break
-    got += n
-  discard posix.close(fd)
-  if got == 0 or got > BlessedPinMaxBytes:
-    return bpUnverified
-  buf.setLen(got)
-  if buf == mine: bpMatch else: bpDiverged
+  let pin = readBlessedPin(dir)
+  if not pin.ok: bpUnverified
+  elif pin.content == mine: bpMatch
+  else: bpDiverged
 
 proc repro_monitor_shim_init*(configPath: cstring): cint
     {.exportc, dynlib, raises: [].} =
@@ -3302,13 +3260,12 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # unset variable blesses nothing; a set one that does not parse blesses
     # nothing either, and every connect it would have covered says so.
     let blessedValue = getEnv(BlessedDaemonEnvVar)
-    # The root's value is the action's (`pinBlessedValue`): compared before
+    # The root's value is the action's (`blessedPinVerdict`): compared before
     # anything below acts on this process's own.
-    var pin = bpUnverified
-    if fragmentDir.len > 0:
-      createDir(extendedPath(fragmentDir))
-      pin = pinBlessedValue(fragmentDir,
-        if blessedValue.len > 0: "set:" & blessedValue else: "unset")
+    let pin =
+      if fragmentDir.len > 0:
+        blessedPinVerdict(fragmentDir, blessedPinContent(blessedValue))
+      else: bpUnverified
     gBlessedPinToken =
       case pin
       of bpMatch: ""

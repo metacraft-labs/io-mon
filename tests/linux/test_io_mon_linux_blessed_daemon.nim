@@ -33,6 +33,7 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 when defined(linux):
   import io_mon
+  import io_mon/blessed_daemon
   from build_test_shim import buildPrivateLinuxShim
 
 const
@@ -83,6 +84,9 @@ when defined(linux):
   proc runUnderShim(shim, frag: string; blessed: string;
                     cmd: seq[string]): MonitorDepFile =
     createDir(frag)
+    # What the monitor host does before it spawns the root: pin the root's
+    # blessing in the fragment directory (io_mon/blessed_daemon).
+    doAssert writeBlessedPin(frag, blessed)
     let env = cleanEnv()
     env["LD_PRELOAD"] = shim
     env["REPRO_MONITOR_SHIM_LIB"] = shim
@@ -226,6 +230,38 @@ suite "the blessed daemon connection on Linux":
       # The root itself matched its own pin.
       check dep.records.anyIt(it.kind == mrProcessStart and
         "blessed=" notin it.detail)
+
+    test "a child that redirects its fragment directory is not blessed":
+      # Through the monitor host (`runMonitored`), so the records travel the
+      # way they do in a build. The child points REPRO_MONITOR_FRAGMENT_DIR
+      # at a directory of its own and blesses a daemon of its own there: no
+      # pin of the host's is in that directory, so its blessing is ignored.
+      let rootSock = work / "rr.sock"
+      let ownSock = work / "ro.sock"
+      let ownDir = work / "own-fragments"
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / "ro.ready")
+      let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
+      let script = "mkdir -p " & quoteShell(ownDir) & " && " &
+        "REPRO_MONITOR_FRAGMENT_DIR=" & quoteShell(ownDir) & " " &
+        BlessedVar & "=" & quoteShell(childValue) & " " &
+        quoteShell(clientBin) & " " & quoteShell(ownSock) & " " &
+        quoteShell(input)
+      putEnv("REPRO_MONITOR_SHIM_LIB", shim)
+      var env: seq[(string, string)] = @[]
+      for k, v in cleanEnv().pairs:
+        env.add((k, v))
+      env.add((BlessedVar, "endpoint=unix:" & rootSock & ";client=" &
+        SomeClient))
+      let res = runMonitored(FsSnoopRequest(
+        command: @["/bin/sh", "-c", script],
+        depFilePath: work / "redirect.iomon", env: env))
+      stopDaemon(ownDaemon, clientBin, ownSock)
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      check not connects.anyIt("blessed=1" in it)
+      check connects.filterIt(it.startsWith(ownSock)).allIt(
+        "blessed=refused" in it)
+      check res.completeness != mcComplete
 
     removeDir(work)
   else:

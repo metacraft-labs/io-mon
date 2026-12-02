@@ -19,7 +19,7 @@
 ## blessing exempts evidence, so a partly honoured value would exempt
 ## something its author did not name.
 
-import std/[options, strutils]
+import std/[options, os, strutils]
 
 const
   BlessedDaemonEnvVar* = "REPRO_MONITOR_BLESSED_DAEMON"
@@ -29,6 +29,17 @@ const
     ## One per library the harness injects (Agent Harbor: its command-trace
     ## shim, its sandbox interpose shim and its file-system interpose shim).
   EndpointScheme = "unix:"
+  BlessedPinFile* = "blessed-daemon"
+    ## The action's blessing, in its fragment directory: written by the
+    ## monitor HOST, before it spawns the action's root, from the value the
+    ## root will see (`writeBlessedPin`); read by every shim, which honours its
+    ## own variable only when it matches. Never written by a shim: a process
+    ## that redirected its fragment directory could otherwise pin a blessing
+    ## of its own there, while its records still reach the host through the
+    ## shared-memory transport. The host creates the directory fresh for each
+    ## run, so a fixed name is that run's.
+  BlessedPinMaxBytes* = 4096
+    ## A pin longer than this is not one the host wrote: unverified.
 
 type
   BlessedDaemon* = object
@@ -41,6 +52,66 @@ type
     blessed*: Option[BlessedDaemon]
     refusal*: string
       ## Why nothing is blessed; "" when `blessed` is set.
+
+proc blessedPinContent*(value: string): string =
+  ## What the pin holds for a variable value: "set:<value>", or "unset" for an
+  ## absent or empty variable, so the two can never compare equal.
+  if value.len > 0: "set:" & value else: "unset"
+
+proc writeBlessedPin*(dir, value: string): bool =
+  ## Write the pin for `value` into `dir` (the HOST's call, before the spawn),
+  ## readable and writable by the owner only. False when it could not be
+  ## written; the shims then find no pin and bless nothing (fail closed).
+  try:
+    let path = dir / BlessedPinFile
+    writeFile(path, blessedPinContent(value))
+    setFilePermissions(path, {fpUserRead, fpUserWrite})
+    true
+  except CatchableError:
+    false
+
+type BlessedPinRead* = object
+  ok*: bool
+    ## False when there is no pin to honour: missing, not a regular file,
+    ## empty, longer than `BlessedPinMaxBytes`, or unreadable.
+  content*: string
+
+when defined(posix):
+  import std/posix
+  var O_NOFOLLOW_C {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+  var O_NONBLOCK_C {.importc: "O_NONBLOCK", header: "<fcntl.h>".}: cint
+
+proc readBlessedPin*(dir: string): BlessedPinRead =
+  ## The pin in `dir`, as the shims read it. Opened without following a
+  ## symlink and non-blocking, so a FIFO at the path cannot hang a process's
+  ## start; only a regular file counts. Never raises. POSIX only: elsewhere
+  ## there is no pin to read (`ok` false).
+  when defined(posix):
+    let fd = posix.open(cstring(dir / BlessedPinFile),
+      O_RDONLY or O_NOFOLLOW_C or O_NONBLOCK_C or O_CLOEXEC)
+    if fd < 0:
+      return
+    var st: Stat
+    if fstat(fd, st) != 0 or not S_ISREG(st.st_mode):
+      discard posix.close(fd)
+      return
+    var buf = newString(BlessedPinMaxBytes + 1)
+    var got = 0
+    while got < buf.len:
+      let n = posix.read(fd, addr buf[got], buf.len - got)
+      if n < 0:
+        discard posix.close(fd)
+        return
+      if n == 0:
+        break
+      got += n
+    discard posix.close(fd)
+    if got == 0 or got > BlessedPinMaxBytes:
+      return
+    buf.setLen(got)
+    BlessedPinRead(ok: true, content: buf)
+  else:
+    discard dir
 
 proc refuse(why: string): BlessedDaemonParse =
   BlessedDaemonParse(blessed: none(BlessedDaemon), refusal: why)

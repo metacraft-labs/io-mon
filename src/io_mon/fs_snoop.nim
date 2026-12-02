@@ -7,6 +7,7 @@ import io_mon/types
 import io_mon/writer
 import io_mon/shm/dep_queue
 import io_mon/shim_discovery
+import io_mon/blessed_daemon
 when defined(macosx) or defined(linux):
   import io_mon/nested_capture
 export shim_discovery  ## `findShimLibrary`/`ShimLibOverrideEnv` moved to their
@@ -2216,6 +2217,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The action's blessing, pinned by the host before the root exists
+    # (`io_mon/blessed_daemon`): the shims honour only this value.
+    discard writeBlessedPin(h.fragmentDir,
+      requestEnvValue(request, BlessedDaemonEnvVar))
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2303,6 +2308,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The action's blessing, pinned by the host before the root exists
+    # (`io_mon/blessed_daemon`): the shims honour only this value.
+    discard writeBlessedPin(h.fragmentDir,
+      requestEnvValue(request, BlessedDaemonEnvVar))
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2440,6 +2449,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The action's blessing, pinned by the host before the root exists
+    # (`io_mon/blessed_daemon`): the shims honour only this value.
+    discard writeBlessedPin(h.fragmentDir,
+      requestEnvValue(request, BlessedDaemonEnvVar))
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
