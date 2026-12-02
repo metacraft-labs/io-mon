@@ -168,4 +168,8 @@ named client libraries or lies under the client's own package root (`/nix/store/
 client outside `/nix/store` owns only its exact images). Every other library, even one only the client links, is
 recorded as the program's input. The depth is honoured only when the canonical `__STACKABLE_BUSY` is defined in a
 named client library; otherwise it is ignored, and connects to the named endpoint carry `busy=refused`.
-macOS is the first platform with this; the Linux and Windows shims record such work as the program's.
+
+None of this is in effect yet. Any process can set `REPRO_MONITOR_BLESSED_DAEMON` for its children, so a build step
+could name a socket it serves and its own library as a client. Until the shim checks the variable against a pin the
+monitor's host writes for the action, a variable that parses is refused: nothing is blessed, the depth is never read,
+and the process start and every connect to the named endpoint carry `blessed=refused-unpinned`.

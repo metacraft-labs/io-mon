@@ -1181,6 +1181,30 @@ proc markTreeLedgerEntry(pid: cint; startUsec: uint64) {.raises: [].} =
     withShimMuted:
       flushFragmentBatch()
 
+var
+  gBlessedEndpoint: string
+    ## The blessed daemon's socket path, "" when nothing is blessed. Written
+    ## once at init, single-threaded, and only read afterwards.
+    ##
+    ## NO INITIALIZER, deliberately, on both. Shim init runs from the dyld
+    ## constructor before this module's top-level statements have all run,
+    ## and an initializer is such a statement: `= ""` re-assigned the endpoint
+    ## after init had parsed it, so a valid variable blessed nothing (measured;
+    ## a refused one survived only because `false` is the zero value and emits
+    ## no assignment). Zero-initialised globals are written by no code.
+  gBlessedRefused: bool
+    ## `BlessedDaemonEnvVar` was set but did not parse.
+  gBlessedUnpinned: bool
+    ## `BlessedDaemonEnvVar` parsed, but nothing proves it is the value the
+    ## action was started with: any build step can set it for its children,
+    ## naming a socket it serves and its own library as a client. Until the
+    ## shim checks the value against a pin the monitor's host writes, a parsed
+    ## variable is refused: nothing is blessed, the depth is never read, and
+    ## the endpoint is kept only so its connects say why.
+  gBusyRefused: bool
+    ## A canonical busy-depth object exists but is not a blessed client's, so
+    ## its depth is not honoured.
+
 proc recordProcessStart() {.raises: [].} =
   var record = baseRecord(mrProcessStart, moProcessStart)
   # ROUND-2 R7/R8 — stamp this process's (pid, kernel-start-time) identity and the
@@ -1194,6 +1218,11 @@ proc recordProcessStart() {.raises: [].} =
   # before `main`; the fork child's call runs before `fork` returns there).
   markTreeLedgerEntry(selfPid, selfStart)
   record.detail = "shim-loaded start=" & $selfStart & runIdToken()
+  # A parsed blessed-daemon variable this process refused because nothing
+  # pins it to the action (`gBlessedUnpinned`): said once per process, so a
+  # refusal is visible even when no connect to the named endpoint follows.
+  if gBlessedUnpinned:
+    record.detail.add " " & BlessedToken & "=refused-unpinned"
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -1825,22 +1854,27 @@ proc recordRename(callResult: cint; fromPath, toPath: cstring; detail: string) {
     record.detail = d
   emitRecord(record)
 
-var
-  gBlessedEndpoint: string
-    ## The blessed daemon's socket path, "" when nothing is blessed. Written
-    ## once at init, single-threaded, and only read afterwards.
-    ##
-    ## NO INITIALIZER, deliberately, on both. Shim init runs from the dyld
-    ## constructor before this module's top-level statements have all run,
-    ## and an initializer is such a statement: `= ""` re-assigned the endpoint
-    ## after init had parsed it, so a valid variable blessed nothing (measured;
-    ## a refused one survived only because `false` is the zero value and emits
-    ## no assignment). Zero-initialised globals are written by no code.
-  gBlessedRefused: bool
-    ## `BlessedDaemonEnvVar` was set but did not parse.
-  gBusyRefused: bool
-    ## A canonical busy-depth object exists but is not a blessed client's, so
-    ## its depth is not honoured.
+proc enableBlessedClients(clients: openArray[string]) {.used, raises: [].} =
+  ## Turn on what a blessing covers beyond its endpoint: the clients' images
+  ## (by realpath) and the participant-busy depth, honoured only when the
+  ## canonical depth object is a client's own (otherwise `busy=refused`).
+  ## Called only once the variable is known to be the action's own, which
+  ## today nothing establishes (`gBlessedUnpinned`).
+  for c in clients:
+    var buf: array[1024, char]
+    if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
+      gClientImages.add($cast[cstring](addr buf[0]))
+  repro_busy_resolve()
+  let owner = $repro_busy_owner()
+  if owner.len > 0:
+    var obuf: array[1024, char]
+    let ownerReal =
+      if realpath(cstring(owner), cast[cstring](addr obuf[0])) != nil:
+        $cast[cstring](addr obuf[0])
+      else: owner
+    if ownerReal notin gClientImages:
+      repro_busy_disable()
+      gBusyRefused = true
 
 proc getpeereidC(fd: cint; euid: var Uid; egid: var Gid): cint
   {.importc: "getpeereid", header: "<unistd.h>".}
@@ -1858,6 +1892,8 @@ proc blessedConnectToken(fd: cint; path: string): string {.raises: [].} =
     return " " & BlessedToken & "=refused"
   if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
     return ""
+  if gBlessedUnpinned:
+    return " " & BlessedToken & "=refused-unpinned"
   let uid = getuid()
   var st: Stat
   var ok = false
@@ -2295,25 +2331,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
       let parsed = parseBlessedDaemon(blessedValue)
       if parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
-        for c in parsed.blessed.get.clients:
-          var buf: array[1024, char]
-          if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
-            gClientImages.add($cast[cstring](addr buf[0]))
-        # Only a named, parsed blessing turns the depth on, and only when the
-        # canonical depth object is a blessed client's own: a depth raised by
-        # any other library is not honoured (and is reported beside the
-        # endpoint's blessing as `busy=refused`).
-        repro_busy_resolve()
-        let owner = $repro_busy_owner()
-        if owner.len > 0:
-          var obuf: array[1024, char]
-          let ownerReal =
-            if realpath(cstring(owner), cast[cstring](addr obuf[0])) != nil:
-              $cast[cstring](addr obuf[0])
-            else: owner
-          if ownerReal notin gClientImages:
-            repro_busy_disable()
-            gBusyRefused = true
+        # FAIL CLOSED until the host-written pin is checked: the variable
+        # alone cannot show it is the action's and not a step's.
+        # `enableBlessedClients` is what a matching pin will turn on.
+        gBlessedUnpinned = true
       else:
         gBlessedRefused = true
     # ROUND-5 F — publish the run token to the fragment writer so the kill-before-

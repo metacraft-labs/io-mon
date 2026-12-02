@@ -12,9 +12,17 @@
 ## symlink, it is owned by the process's uid, and the peer's uid
 ## (`getpeereid`) is that uid too.
 ##
+## NOT HONOURED YET. The variable is in the environment, so any build step
+## can set it for its own children, naming a socket it serves and its own
+## library as a client. Until the shim checks it against a pin the monitor's
+## host writes for the action, it cannot tell the harness's value from a
+## step's, so it obeys neither: a variable that parses is refused, its
+## connects carry `blessed=refused-unpinned`, and so does every process start.
+##
 ## WHAT IS GRADED, on the real shim against a real daemon outside the tree:
-##   * named, intact: the connect carries `blessed=1` and the capture has no
-##     IPC loss (`mcComplete`);
+##   * named, intact: NOT obeyed. The connect carries
+##     `blessed=refused-unpinned`, the process start says so too, and the IPC
+##     loss stands, exactly as a step's own variable must;
 ##   * the same client with the variable unset: the loss, as before;
 ##   * the variable names another endpoint: the loss;
 ##   * the variable does not parse: `blessed=refused` and the loss;
@@ -114,16 +122,23 @@ suite "the blessed daemon connection on macOS":
     let input = work / "input.txt"
     writeFile(input, "served-by-the-daemon\n")
 
-    test "a connect to the named endpoint, identity intact, is no loss":
+    test "a variable a step could have set is not obeyed: the loss stands":
+      # The identity checks all hold here (the endpoint is a real socket of
+      # this uid, served by a peer of this uid), which is exactly what a build
+      # step serving its own socket can arrange. Without a host-written pin
+      # the shim cannot tell this value from the harness's.
       let sock = work / "a.sock"
       let dep = captureClient(shim, clientBin, sock, sock, input, work / "fa",
         "endpoint=unix:" & sock & ";client=" & SomeClient, daemonBin)
       let connects = connectDetails(dep)
       checkpoint($connects)
       require connects.len >= 1
-      check connects.anyIt("blessed=1" in it)
-      check unmonitoredSubtreeLossCount(dep.records) == 0
-      check dep.completeness == mcComplete
+      check connects.anyIt("blessed=refused-unpinned" in it)
+      check not connects.anyIt("blessed=1" in it)
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=refused-unpinned" in it.detail)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+      check dep.completeness == mcIncomplete
 
     test "the same client with the variable unset is still a loss":
       let sock = work / "b.sock"

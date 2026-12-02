@@ -22,15 +22,20 @@
 ## what is under test is io-mon's reading of the depth, not the harness. The
 ## shim, the program, the compiler and the merge are all real.
 ##
+## NOT HONOURED YET. A variable that parses is refused until the shim checks
+## it against a pin the monitor's host writes for the action: any build step
+## can set the variable for its children and name its own library as a
+## client. So today the depth is never read and nothing is elided.
+##
 ## WHAT IS GRADED, with one program that does the same three things itself
 ## (environment read, path probe, entropy read, under its own names) and asks
 ## the participant to do three of its own:
-##   * blessed, depth raised: the participant's names are absent from the
-##     capture, three or more elisions are recorded with the elided kinds, and
-##     the program's own three observations are all there;
-##   * blessed, the participant's work at depth zero: its names are recorded;
-##   * not blessed, depth raised: its names are recorded and nothing is
-##     elided.
+##   * a parsed variable, depth raised or at zero: every observation of both
+##     is recorded, every library load too, nothing is elided, and the
+##     process start carries `blessed=refused-unpinned`;
+##   * no variable, depth raised: the same;
+##   * a connect made busy to a peer that is not the endpoint stays a loss;
+##   * a depth from a participant that is not a named client elides nothing.
 ## macOS-only; a no-op pass elsewhere.
 import std/[net, os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
@@ -209,56 +214,32 @@ suite "the participant-busy depth on macOS":
     let blessed = "endpoint=unix:" & work / "never.sock" & ";client=" &
       work / "libsynthpart.dylib"
 
-    test "blessed, depth raised: the participant's own work is elided and counted":
+    test "a parsed variable with the depth raised elides nothing until pinned":
+      # The variable is in the environment, so a build step could set it,
+      # naming its own library as a client. Until the shim checks it against
+      # a host-written pin it is refused, and the depth is never read: the
+      # participant's own work is recorded like the program's.
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = true, blessed, "a")
-      check not dep.mentions("participant-own-probe")
-      check not dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
-      let elided = dep.elisions()
-      checkpoint($elided.mapIt(it.flags))
-      check elided.len >= 3
-      check elided.anyIt(it.flags == uint32(ord(mrEnvRead)))
-      check elided.anyIt(it.flags == uint32(ord(mrPathProbe)))
-      check elided.anyIt(it.flags == uint32(ord(mrNonDeterministic)))
-      check elided.allIt(it.path.len == 0 and it.detail.len == 0)
-      # The ordinals are distinct, so the count survives the set transport.
-      check elided.mapIt(it.result).deduplicate().len == elided.len
-      # The program's own work is all still there, including the reads of the
-      # same name and source the participant had made (and had elided) first.
+      check dep.mentions("participant-own-probe")
+      check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
       check dep.mentions("program-own-probe")
       check dep.mentions("SYNTH_PROGRAM_OWN_VAR")
-      check dep.records.anyIt(it.kind == mrEnvRead and
-        "SYNTH_SHARED_VAR" in it.path & it.detail)
-      check dep.records.anyIt(it.kind == mrNonDeterministic and
-        "getentropy" in it.path & it.detail)
-      # The loader's maps, attributed by image only: the client image itself
-      # is the client's (elided, counted). A library only the client links,
-      # but outside the client's own package (no /nix/store root here), is
-      # recorded: the program may load it later, after the loader has
-      # reported it for the last time. The shared one is the program's too.
-      check not dep.records.anyIt(it.kind == mrLibraryLoad and
-        it.path.endsWith("/libsynthpart.dylib"))
-      check dep.records.anyIt(it.kind == mrLibraryLoad and
-        it.path.endsWith("/libsynthdep.dylib"))
-      check dep.records.anyIt(it.kind == mrLibraryLoad and
-        it.path.endsWith("/libsynthshared.dylib"))
-      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) == 1
-      # A library the participant loaded first, busy, and the program loaded
-      # afterwards: the loader reports it once, and that once is the program's
-      # input. Library loads are never elided by depth.
-      check dep.records.anyIt(it.kind == mrLibraryLoad and
-        it.path.endsWith("/libsynthlate.dylib"))
+      check dep.elisions().len == 0
+      for lib in ["libsynthpart", "libsynthdep", "libsynthshared",
+                  "libsynthlate"]:
+        checkpoint lib
+        check dep.records.anyIt(it.kind == mrLibraryLoad and
+          it.path.endsWith("/" & lib & ".dylib"))
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=refused-unpinned" in it.detail)
 
-    test "blessed, depth zero: the participant's work is recorded":
+    test "a parsed variable with the depth at zero elides nothing either":
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = false, blessed, "b")
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
-      # Its work at depth zero is not elided. Its loader-time maps still are:
-      # with a blessing, the client's own image and the library only it needs
-      # are the client's whatever the depth, because no depth can mark a map
-      # the loader made before the client's code ran.
-      check dep.elisions().allIt(it.flags == uint32(ord(mrLibraryLoad)))
+      check dep.elisions().len == 0
 
     test "not blessed, depth raised: nothing is elided":
       let dep = capture(shim, work / "program", work, programProbe,
@@ -298,7 +279,7 @@ suite "the participant-busy depth on macOS":
         participantProbe, raiseDepth = true, notUs, "e")
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
-      check not dep.elisions().anyIt(it.flags != uint32(ord(mrLibraryLoad)))
+      check dep.elisions().len == 0
 
     removeDir(work)
   else:
