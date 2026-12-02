@@ -173,3 +173,10 @@ None of this is in effect yet. Any process can set `REPRO_MONITOR_BLESSED_DAEMON
 could name a socket it serves and its own library as a client. Until the shim checks the variable against a pin the
 monitor's host writes for the action, a variable that parses is refused: nothing is blessed, the depth is never read,
 and the process start and every connect to the named endpoint carry `blessed=refused-unpinned`.
+
+On Linux, once a blessing is honoured, three more rules hold. Every Linux record carries the run stamp in its
+`detail`, an elision included (it names nothing else). A raw inline system call the shim traps is classified later, at
+exit or before an exec, by whichever thread drains it, so such a deferred observation is never elided by depth: the
+draining thread's depth says nothing about the thread that made the call. And an elided read never marks a
+descriptor as read, nor an elided path resolution as resolved, so the program's own later read or resolution is still
+recorded.
