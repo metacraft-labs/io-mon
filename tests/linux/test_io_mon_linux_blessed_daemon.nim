@@ -231,37 +231,56 @@ suite "the blessed daemon connection on Linux":
       check dep.records.anyIt(it.kind == mrProcessStart and
         "blessed=" notin it.detail)
 
-    test "a child that redirects its fragment directory is not blessed":
-      # Through the monitor host (`runMonitored`), so the records travel the
-      # way they do in a build. The child points REPRO_MONITOR_FRAGMENT_DIR
-      # at a directory of its own and blesses a daemon of its own there: no
-      # pin of the host's is in that directory, so its blessing is ignored.
-      let rootSock = work / "rr.sock"
-      let ownSock = work / "ro.sock"
-      let ownDir = work / "own-fragments"
-      let ownDaemon = startDaemon(daemonBin, ownSock, work / "ro.ready")
+    template redirectCase(tag: string; forgePin: bool) =
+      ## Through the monitor host (`runMonitored`), so the records travel the
+      ## way they do in a build: the shared-memory set the host names. The
+      ## child points REPRO_MONITOR_FRAGMENT_DIR at a directory of its own
+      ## and blesses a daemon of its own there; with `forgePin` it also
+      ## writes a pin matching its own value into that directory.
+      let rootSock = work / (tag & "r.sock")
+      let ownSock = work / (tag & "o.sock")
+      let ownDir = work / (tag & "-own-fragments")
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / (tag & "o.ready"))
       let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
-      let script = "mkdir -p " & quoteShell(ownDir) & " && " &
-        "REPRO_MONITOR_FRAGMENT_DIR=" & quoteShell(ownDir) & " " &
+      var script = "mkdir -p " & quoteShell(ownDir) & " && "
+      if forgePin:
+        script.add "printf %s " & quoteShell(blessedPinContent(childValue)) &
+          " > " & quoteShell(ownDir / BlessedPinFile) & " && "
+      script.add "REPRO_MONITOR_FRAGMENT_DIR=" & quoteShell(ownDir) & " " &
         BlessedVar & "=" & quoteShell(childValue) & " " &
         quoteShell(clientBin) & " " & quoteShell(ownSock) & " " &
         quoteShell(input)
+      let previousShim = getEnv("REPRO_MONITOR_SHIM_LIB")
       putEnv("REPRO_MONITOR_SHIM_LIB", shim)
       var env: seq[(string, string)] = @[]
       for k, v in cleanEnv().pairs:
         env.add((k, v))
       env.add((BlessedVar, "endpoint=unix:" & rootSock & ";client=" &
         SomeClient))
-      let res = runMonitored(FsSnoopRequest(
-        command: @["/bin/sh", "-c", script],
-        depFilePath: work / "redirect.iomon", env: env))
-      stopDaemon(ownDaemon, clientBin, ownSock)
+      var res: MonitorResult
+      try:
+        res = runMonitored(FsSnoopRequest(
+          command: @["/bin/sh", "-c", script],
+          depFilePath: work / (tag & "-redirect.iomon"), env: env))
+      finally:
+        if previousShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", previousShim)
+        else: delEnv("REPRO_MONITOR_SHIM_LIB")
+        stopDaemon(ownDaemon, clientBin, ownSock)
       let connects = connectDetails(res.depFile)
       checkpoint($connects)
-      check not connects.anyIt("blessed=1" in it)
+      # The child's connect reached the host (so nothing below is vacuous),
+      # and it is refused by name, not blessed.
+      require connects.anyIt(it.startsWith(ownSock))
       check connects.filterIt(it.startsWith(ownSock)).allIt(
         "blessed=refused" in it)
+      check not connects.anyIt("blessed=1" in it)
       check res.completeness != mcComplete
+
+    test "a child that redirects its fragment directory is not blessed":
+      redirectCase("ra", forgePin = false)
+
+    test "a child that redirects its fragment directory and writes its own pin is not blessed":
+      redirectCase("rb", forgePin = true)
 
     removeDir(work)
   else:

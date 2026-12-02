@@ -3262,9 +3262,16 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     let blessedValue = getEnv(BlessedDaemonEnvVar)
     # The root's value is the action's (`blessedPinVerdict`): compared before
     # anything below acts on this process's own.
+    # WHERE THE PIN IS READ is where this process's records go: beside the
+    # host's shared-memory set when it publishes there (the set's shards
+    # live in the host's fragment directory), else in the fragment
+    # directory. A descendant that points either variable at a directory of
+    # its own, holding a pin of its own, publishes its records there too,
+    # where the host never reads them: a loss, never a blessing.
+    let pinDir = pinDirFor(getEnv("REPRO_MONITOR_DEP_SHM"), fragmentDir)
     let pin =
-      if fragmentDir.len > 0:
-        blessedPinVerdict(fragmentDir, blessedPinContent(blessedValue))
+      if pinDir.len > 0:
+        blessedPinVerdict(pinDir, blessedPinContent(blessedValue))
       else: bpUnverified
     gBlessedPinToken =
       case pin

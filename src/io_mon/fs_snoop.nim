@@ -2219,8 +2219,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
-    discard writeBlessedPin(h.fragmentDir,
-      requestEnvValue(request, BlessedDaemonEnvVar))
+    discard writeBlessedPinContent(h.fragmentDir, hostPinContent(
+      requestEnvValue(request, BlessedDaemonEnvVar),
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR")))
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2310,8 +2311,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
-    discard writeBlessedPin(h.fragmentDir,
-      requestEnvValue(request, BlessedDaemonEnvVar))
+    discard writeBlessedPinContent(h.fragmentDir, hostPinContent(
+      requestEnvValue(request, BlessedDaemonEnvVar),
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR")))
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2451,8 +2453,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
-    discard writeBlessedPin(h.fragmentDir,
-      requestEnvValue(request, BlessedDaemonEnvVar))
+    discard writeBlessedPinContent(h.fragmentDir, hostPinContent(
+      requestEnvValue(request, BlessedDaemonEnvVar),
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR")))
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)

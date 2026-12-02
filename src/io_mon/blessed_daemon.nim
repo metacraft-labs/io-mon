@@ -58,13 +58,19 @@ proc blessedPinContent*(value: string): string =
   ## absent or empty variable, so the two can never compare equal.
   if value.len > 0: "set:" & value else: "unset"
 
-proc writeBlessedPin*(dir, value: string): bool =
-  ## Write the pin for `value` into `dir` (the HOST's call, before the spawn),
-  ## readable and writable by the owner only. False when it could not be
-  ## written; the shims then find no pin and bless nothing (fail closed).
+const RefusedPinContent* = "refused"
+  ## A pin no value matches (neither "set:..." nor "unset"): what a host
+  ## running inside another capture pins when the blessing it was asked to
+  ## give differs from the enclosing capture's (`hostPinContent`).
+
+proc writeBlessedPinContent*(dir, content: string): bool =
+  ## Write `content` as the pin in `dir` (the HOST's call, before the
+  ## spawn), readable and writable by the owner only. False when it could
+  ## not be written; the shims then find no pin and bless nothing (fail
+  ## closed).
   try:
     let path = dir / BlessedPinFile
-    writeFile(path, blessedPinContent(value))
+    writeFile(path, content)
     setFilePermissions(path, {fpUserRead, fpUserWrite})
     true
   except CatchableError:
@@ -112,6 +118,35 @@ proc readBlessedPin*(dir: string): BlessedPinRead =
     BlessedPinRead(ok: true, content: buf)
   else:
     discard dir
+
+proc writeBlessedPin*(dir, value: string): bool =
+  ## Write the pin for the variable value `value` into `dir`.
+  writeBlessedPinContent(dir, blessedPinContent(value))
+
+proc pinDirFor*(depShm, fragmentDir: string): string =
+  ## Where a process finds its action's pin: beside the host's
+  ## shared-memory set when it publishes there (the set's shards live in the
+  ## host's fragment directory), else in its fragment directory. Either way
+  ## the place its records go, so a process that redirects it to a pin of
+  ## its own redirects its records away from the host too.
+  if depShm.endsWith(".shard0"): parentDir(depShm) else: fragmentDir
+
+proc hostPinContent*(requested, enclosingDepShm,
+                     enclosingFragmentDir: string): string =
+  ## The pin a monitor host writes for a root given the variable value
+  ## `requested`. A host that is itself inside a capture (its own
+  ## environment names one) passes the blessing down only when it is the
+  ## enclosing capture's: otherwise a descendant could start a host of its
+  ## own with a blessing of its own, and its records, folded into the
+  ## enclosing capture, would carry `blessed=1` there. On a mismatch, or an
+  ## enclosing pin that cannot be read, it pins `RefusedPinContent`, and
+  ## nothing below it is blessed.
+  let wanted = blessedPinContent(requested)
+  let enclosing = pinDirFor(enclosingDepShm, enclosingFragmentDir)
+  if enclosing.len == 0:
+    return wanted
+  let outer = readBlessedPin(enclosing)
+  if outer.ok and outer.content == wanted: wanted else: RefusedPinContent
 
 proc refuse(why: string): BlessedDaemonParse =
   BlessedDaemonParse(blessed: none(BlessedDaemon), refusal: why)
