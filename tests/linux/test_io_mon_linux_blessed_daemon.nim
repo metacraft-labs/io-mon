@@ -1,0 +1,200 @@
+## test_io_mon_linux_blessed_daemon — the one daemon an agent harness names
+## in `REPRO_MONITOR_BLESSED_DAEMON` is not an out-of-tree IPC loss on Linux,
+## and nothing else is excused.
+##
+## WHY. An agent harness (Agent Harbor) injects a tracer into every process of
+## a build action, and the tracer talks to the harness's daemon over one Unix
+## socket. A connect to a daemon outside the monitored tree is a monitor loss,
+## so under such a harness no action was ever published. The harness names its
+## endpoint, and the shim, inside the monitored process, blesses a connect to
+## exactly that endpoint when its identity holds: the dialled path matches
+## byte for byte, it is a socket and not a symlink, it is owned by the
+## process's uid, and the peer's uid (`SO_PEERCRED`) is that uid too. The
+## macOS shim does the same with `getpeereid`
+## (tests/macos/test_io_mon_macos_blessed_daemon.nim); this is the Linux side.
+##
+## WHAT IS GRADED, on the real shim against a real daemon outside the tree:
+##   * named, intact: the connect carries `blessed=1` and the capture has no
+##     IPC loss (`mcComplete`);
+##   * the same client with the variable unset: the loss, as before;
+##   * the variable names another endpoint: the loss;
+##   * the variable does not parse: `blessed=refused` and the loss;
+##   * the client reaches the real socket through a symlink the variable
+##     names: the identity check refuses it, and the loss stands;
+##   * a blessed connect and an unblessed one in the same action: the blessed
+##     one does not excuse the other.
+##
+## No mocks: the daemon, socket, client, compiler and shim are all real. The
+## daemon is the adversarial corpus's `daemon.c`, started outside the shim.
+## Linux-only; a no-op pass elsewhere.
+import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
+
+when defined(linux):
+  import io_mon
+  from build_test_shim import buildPrivateLinuxShim
+
+const
+  repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
+  corpus = repoRoot / "research" / "adversarial-2026-06" / "adv_proctree"
+  testRunId = "io-mon-linux-blessed-daemon-test-run"
+  BlessedVar = "REPRO_MONITOR_BLESSED_DAEMON"
+  SomeClient = "/nix/store/x-agent-harbor-cli/lib/libah_command_trace_shim.so"
+
+when defined(linux):
+  proc cc(src, bin: string) =
+    let (output, code) = execCmdEx(quoteShell(getEnv("CC", "cc")) & " " &
+      quoteShell(src) & " -o " & quoteShell(bin))
+    doAssert code == 0, "cc failed (" & src & "): " & output
+
+  proc waitForFile(path: string; expectedPid: int): bool =
+    for _ in 0 ..< 200:
+      if fileExists(path) and readFile(path).strip() == $expectedPid:
+        return true
+      sleep(25)
+    false
+
+  proc cleanEnv(): StringTableRef =
+    ## This process's environment without a harness's own tracer: run in an
+    ## Agent Harbor session, `LD_PRELOAD` carries the harness's shim and the
+    ## `AH_*` variables name its socket, and that shim would connect to its
+    ## daemon from every process here, one more out-of-tree peer in every
+    ## case and not this test's subject.
+    result = newStringTable(modeCaseSensitive)
+    for k, v in envPairs():
+      if not k.startsWith("AH_"):
+        result[k] = v
+    result.del("LD_PRELOAD")
+    result.del(BlessedVar)
+
+  proc startDaemon(daemonBin, sock, ready: string): Process =
+    removeFile(ready)
+    result = startProcess(daemonBin, args = @[sock, ready], env = cleanEnv(),
+      options = {poStdErrToStdOut})
+    doAssert waitForFile(ready, result.processID), "daemon did not start"
+
+  proc stopDaemon(daemon: Process; clientBin, sock: string) =
+    discard execCmdEx(quoteShell(clientBin) & " " & quoteShell(sock) &
+      " __QUIT__")
+    discard daemon.waitForExit()
+    daemon.close()
+
+  proc runUnderShim(shim, frag: string; blessed: string;
+                    cmd: seq[string]): MonitorDepFile =
+    createDir(frag)
+    let env = cleanEnv()
+    env["LD_PRELOAD"] = shim
+    env["REPRO_MONITOR_SHIM_LIB"] = shim
+    env["REPRO_MONITOR_FRAGMENT_DIR"] = frag
+    env["REPRO_MONITOR_SESSION"] = testRunId
+    if blessed.len > 0:
+      env[BlessedVar] = blessed
+    let p = startProcess(cmd[0], args = cmd[1 .. ^1], env = env,
+      options = {poStdErrToStdOut})
+    let outText = p.outputStream.readAll()
+    let code = p.waitForExit()
+    p.close()
+    checkpoint("under the shim: " & outText)
+    doAssert code == 0, "the command under the shim should exit 0"
+    mergeFragments(frag, frag & ".iomon", currentRunId = testRunId)
+
+  proc captureClient(shim, clientBin, sock, connectPath, input, frag: string;
+                     blessed: string; daemonBin: string): MonitorDepFile =
+    ## Start the daemon outside the shim on `sock`, run the client under the
+    ## shim against `connectPath` with `blessed` as the variable ("" = unset),
+    ## stop the daemon, and merge the capture.
+    let daemon = startDaemon(daemonBin, sock, frag & ".ready")
+    result = runUnderShim(shim, frag, blessed,
+      @[clientBin, connectPath, input])
+    stopDaemon(daemon, clientBin, sock)
+
+  proc connectDetails(dep: MonitorDepFile): seq[string] =
+    for r in dep.records:
+      if r.kind == mrIpcConnect:
+        result.add(r.path & " | " & r.detail)
+
+suite "the blessed daemon connection on Linux":
+  when defined(linux):
+    let shim = buildPrivateLinuxShim(repoRoot)
+    # Short: an AF_UNIX path is capped at 108 bytes on Linux.
+    let work = "/tmp" / ("iomlb-" & $getCurrentProcessId())
+    removeDir(work)
+    createDir(work)
+    let daemonBin = work / "daemon"
+    let clientBin = work / "client"
+    cc(corpus / "daemon.c", daemonBin)
+    cc(corpus / "client.c", clientBin)
+    let input = work / "input.txt"
+    writeFile(input, "served-by-the-daemon\n")
+
+    test "a connect to the named endpoint, identity intact, is no loss":
+      let sock = work / "a.sock"
+      let dep = captureClient(shim, clientBin, sock, sock, input, work / "fa",
+        "endpoint=unix:" & sock & ";client=" & SomeClient, daemonBin)
+      let connects = connectDetails(dep)
+      checkpoint($connects)
+      require connects.len >= 1
+      check connects.anyIt("blessed=1" in it)
+      check unmonitoredSubtreeLossCount(dep.records) == 0
+      check dep.completeness == mcComplete
+
+    test "the same client with the variable unset is still a loss":
+      let sock = work / "b.sock"
+      let dep = captureClient(shim, clientBin, sock, sock, input, work / "fb",
+        "", daemonBin)
+      checkpoint($connectDetails(dep))
+      check not connectDetails(dep).anyIt("blessed=" in it)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+      check dep.completeness == mcIncomplete
+
+    test "a variable naming another endpoint excuses nothing":
+      let sock = work / "c.sock"
+      let dep = captureClient(shim, clientBin, sock, sock, input, work / "fc",
+        "endpoint=unix:" & work / "other.sock" & ";client=" & SomeClient,
+        daemonBin)
+      checkpoint($connectDetails(dep))
+      check not connectDetails(dep).anyIt("blessed=1" in it)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+
+    test "a variable that does not parse is refused and excuses nothing":
+      let sock = work / "d.sock"
+      let dep = captureClient(shim, clientBin, sock, sock, input, work / "fd",
+        "endpoint=unix:" & sock, daemonBin) # no client: refused whole
+      checkpoint($connectDetails(dep))
+      check connectDetails(dep).anyIt("blessed=refused" in it)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+
+    test "the named path reached through a symlink fails the identity check":
+      let sock = work / "e.sock"
+      let link = work / "e-link.sock"
+      removeFile(link)
+      createSymlink(sock, link)
+      let dep = captureClient(shim, clientBin, sock, link, input, work / "fe",
+        "endpoint=unix:" & link & ";client=" & SomeClient, daemonBin)
+      checkpoint($connectDetails(dep))
+      check connectDetails(dep).anyIt("blessed=refused" in it)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+
+    test "a blessed connect does not excuse another daemon in the same action":
+      let blessedSock = work / "g.sock"
+      let otherSock = work / "h.sock"
+      let blessedDaemon = startDaemon(daemonBin, blessedSock, work / "g.ready")
+      let otherDaemon = startDaemon(daemonBin, otherSock, work / "h.ready")
+      let script = quoteShell(clientBin) & " " & quoteShell(blessedSock) &
+        " " & quoteShell(input) & " && " & quoteShell(clientBin) & " " &
+        quoteShell(otherSock) & " " & quoteShell(input)
+      let dep = runUnderShim(shim, work / "fg",
+        "endpoint=unix:" & blessedSock & ";client=" & SomeClient,
+        @["/bin/sh", "-c", script])
+      stopDaemon(blessedDaemon, clientBin, blessedSock)
+      stopDaemon(otherDaemon, clientBin, otherSock)
+      let connects = connectDetails(dep)
+      checkpoint($connects)
+      check connects.anyIt(it.startsWith(blessedSock) and "blessed=1" in it)
+      check connects.anyIt(it.startsWith(otherSock) and "blessed=" notin it)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+      check dep.completeness == mcIncomplete
+
+    removeDir(work)
+  else:
+    test "the blessed daemon connection is graded here only on Linux (no-op on this platform)":
+      check true

@@ -46,6 +46,9 @@ import io_mon/linker_flag_probe
 import io_mon/tree_ledger
 import io_mon/posix_connect
 import io_mon/writer
+import io_mon/blessed_daemon
+from std/options import isSome, get
+from std/posix import Stat, lstat, S_ISSOCK, getuid
 import io_mon/hooks/linux_preload_runtime
 import io_mon/inline_site_table
 import io_mon/shim/linux_pod_tables
@@ -622,6 +625,14 @@ var
   # module; the accessor procs below just forward to it.
   fragmentDir: string
   runId: string
+  gBlessedEndpoint: string
+    ## The blessed daemon's socket path (io_mon/blessed_daemon), "" when
+    ## nothing is blessed. Written once at init and only read afterwards.
+    ## No initializer, as in the macOS shim: an initializer is a module
+    ## statement, and one that ran after init would erase the parsed value.
+  gBlessedRefused: bool
+    ## `BlessedDaemonEnvVar` was set but did not parse: nothing is blessed,
+    ## and every AF_UNIX connect says so (`blessed=refused`).
   # The consumer's event-interest set (REPRO_MONITOR_INTEREST). Set ONCE at init
   # and only read thereafter, so the concurrent reads in `emitRecord` need no
   # lock. `FullInterest` until init runs and if the var is absent, so a shim that
@@ -3021,6 +3032,16 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   withShimMuted:
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
+    # The blessed daemon connection (io_mon/blessed_daemon), read once. An
+    # unset variable blesses nothing; a set one that does not parse blesses
+    # nothing either, and every connect it would have covered says so.
+    let blessedValue = getEnv(BlessedDaemonEnvVar)
+    if blessedValue.len > 0:
+      let parsed = parseBlessedDaemon(blessedValue)
+      if parsed.blessed.isSome:
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+      else:
+        gBlessedRefused = true
     # `shimInterestFromEnv`, not `parseInterestTokens`: a value naming nothing
     # this build knows is read as "capture everything" rather than "capture
     # nothing". The shim has no way to refuse, and only one of the two readings
@@ -4411,6 +4432,31 @@ proc repro_hook_fclose*(ctx: var FcloseContext) {.raises: [].} =
     removeFdPath(fd)
   c_set_errno(savedErrno)
 
+proc blessedConnectToken(path: string; peerUid: clong): string
+    {.raises: [].} =
+  ## The `blessed=` token for an AF_UNIX connect that dialled `path`, or ""
+  ## when the variable is unset or names another endpoint. `blessed=1` only
+  ## when every identity check holds, read in THIS process, so in its own
+  ## user namespace: the dialled path is the endpoint byte for byte; it is a
+  ## socket and not a symlink (`lstat`); it is owned by `getuid()`; and the
+  ## connected peer's uid (`SO_PEERCRED`, read by the caller) is `getuid()`
+  ## too. Any failed check, and a refused variable, is `blessed=refused`,
+  ## which the writer grades as the loss it always was. An abstract-namespace
+  ## address ("@name") never matches: a blessed endpoint is an absolute path.
+  if gBlessedRefused:
+    return " " & BlessedToken & "=refused"
+  if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
+    return ""
+  let uid = getuid()
+  var ok = false
+  # The check's own lstat must not be recorded as the program's probe.
+  withShimMuted:
+    var st: Stat
+    if lstat(cstring(path), st) == 0:
+      ok = S_ISSOCK(st.st_mode) and st.st_uid == uid
+  ok = ok and peerUid >= 0 and peerUid == clong(uid)
+  " " & BlessedToken & "=" & (if ok: "1" else: "refused")
+
 proc recordIpcConnect(fd: cint; address: pointer;
                       addrLen: uint32): bool {.raises: [].} =
   ## Records the connect and returns whether it did: false when the address
@@ -4464,6 +4510,8 @@ proc recordIpcConnect(fd: cint; address: pointer;
   record.detail = "connect " & familyName &
     (if peerPid == 0: " peer=unknown" else: " peer=" & $peerPid) &
     (if peerUid >= 0: " peeruid=" & $peerUid else: "")
+  if family == 1:
+    record.detail.add blessedConnectToken(endpoint, peerUid)
   emitRecord(record)
   true
 
