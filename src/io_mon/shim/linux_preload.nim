@@ -2052,6 +2052,77 @@ proc stampRunId(record: var MonitorRecord) {.raises: [].} =
     record.detail.add " "
   record.detail.add "run=" & runId
 
+# The participant-busy depth of the stackable-hooks coordination ABI v1
+# (§3a). Every participant exports `__STACKABLE_BUSY`, a
+# `{pthread_once_t; pthread_key_t}` whose canonical instance is the one
+# `dlsym(RTLD_DEFAULT, ...)` returns; the depth of the current thread is
+# `(uintptr_t) pthread_getspecific(key)` after `pthread_once` has created the
+# key. A participant raises the depth around its OWN work and runs every call
+# it forwards for the program at depth zero, so a non-zero depth means "this
+# observation is the participant's, not the program's". A process with no
+# participant has no symbol and reads as depth zero. The same reading as the
+# macOS shim's (`macos_interpose`).
+#
+# `dlsym` here is the shim's own export, which forwards `RTLD_DEFAULT` to the
+# loader unchanged (see the Monitor-Hook-Shim note on pseudo-handles), so the
+# lookup searches the global scope exactly as a participant's own lookup does.
+{.emit: """
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+typedef struct { pthread_once_t once; pthread_key_t key; } repro_stackable_busy_t;
+static repro_stackable_busy_t *repro_busy_canon = 0;
+static void repro_busy_create_key(void) {
+  (void)pthread_key_create(&repro_busy_canon->key, 0);
+}
+static void repro_busy_resolve(void) {
+  repro_busy_canon = (repro_stackable_busy_t *)dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
+}
+static uintptr_t repro_busy_depth(void) {
+  if (repro_busy_canon == 0) return 0;
+  (void)pthread_once(&repro_busy_canon->once, repro_busy_create_key);
+  return (uintptr_t)pthread_getspecific(repro_busy_canon->key);
+}
+""".}
+proc repro_busy_resolve() {.importc, nodecl, raises: [].}
+proc repro_busy_depth(): uint {.importc, nodecl, raises: [].}
+
+var gParticipantElisions: int
+  ## How many observations this process elided at a non-zero depth; each
+  ## one's ordinal goes into its `mrParticipantElision` record, so two
+  ## elisions of one kind stay two set elements. Incremented atomically: any
+  ## host thread may be doing a participant's work. Zero-initialised, like
+  ## `gBlessedEndpoint`.
+
+const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
+  mrFileWrite, mrDirectoryEnumerate, mrPathMutation, mrLibraryLoad,
+  mrEnvRead, mrSysctlRead, mrTimeRead, mrNonDeterministic, mrIpcConnect,
+  mrConnectAttempt, mrExternalContent}
+  ## What a participant's own work can produce in a program's process. Not the
+  ## process tree (a participant forwards every exec at depth zero, and a
+  ## process's existence is never "its own work"), and never a META or loss
+  ## record. The same set as the macOS shim's.
+
+proc participantBusy(kind: MonitorRecordKind): bool {.inline, raises: [].} =
+  ## Whether an observation of `kind` made now is a coordination participant's
+  ## own work. Always false unless a blessed daemon was named and parsed: the
+  ## depth is resolved only then (`repro_monitor_shim_init`).
+  kind in ParticipantElidableKinds and repro_busy_depth() > 0
+
+proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
+  ## The record written in place of `record` when a participant was busy: its
+  ## process and thread, the elided kind in `flags`, and its ordinal in this
+  ## process in `result`. No path and no detail: the observation is not an
+  ## input of the program, and what it named is the participant's business.
+  let ordinal = atomicInc(gParticipantElisions)
+  MonitorRecord(kind: mrParticipantElision,
+    observationKind: moParticipantElision,
+    seq: record.seq,
+    osPid: record.osPid, parentOsPid: record.parentOsPid,
+    threadId: record.threadId, result: int64(ordinal),
+    flags: uint32(ord(record.kind)),
+    probeResult: prUnknown)
+
 proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   ## `emitRecord`, answering whether the record was handed to the transport
   ## (true), or a gate below dropped it (false). A transport failure past the
@@ -2067,6 +2138,12 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # (LF-1: that would risk a false `mcComplete`).
   if not recordWanted(gInterest, record.kind):
     return false
+  # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
+  # not the program's input: it is written as a counted `mrParticipantElision`
+  # instead. The depth is resolved only when a blessed daemon is named, so
+  # without one this is a zero test and nothing changes.
+  if participantBusy(record.kind):
+    return publishRecord(participantElision(record))
   # DA-1i — evidence-scope gate, RIGHT HERE and not at the host, because the
   # whole point of `--evidence=reads-only` is to MEASURE what the records cost:
   # a mode that publishes the record and filters it later saves nothing and
@@ -3040,6 +3117,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       let parsed = parseBlessedDaemon(blessedValue)
       if parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
+        # Only a named, parsed blessing turns the depth on: with nothing
+        # blessed, a participant's work is recorded as it always was.
+        repro_busy_resolve()
       else:
         gBlessedRefused = true
     # `shimInterestFromEnv`, not `parseInterestTokens`: a value naming nothing
@@ -4904,6 +4984,16 @@ proc recordObservedNonFile(kind: MonitorRecordKind;
                            path, detail: string) {.raises: [].} =
   if path.len == 0:
     return
+  if participantBusy(kind):
+    # A participant's own read is elided (`publishRecord`) and must NOT mark
+    # the key as seen: a later read of the same name by the program would
+    # otherwise be the repeat that returns below, and the program's input
+    # would be lost.
+    var record = baseRecord(kind, observationKind)
+    record.path = path
+    record.detail = detail
+    emitRecord(record)
+    return
   let key = $ord(kind) & ":" & path
   if not podObservedInsertIsNew(cstring(key)):
     return
@@ -5805,7 +5895,10 @@ proc emitResolutionProbe(path: string; exists: bool; detail = "")
   record.probeResult = probeFromResult(callResult)
   record.path = path
   record.detail = detail
-  if publishRecord(record):
+  # A participant's resolution is elided and not remembered, so the program's
+  # own later resolution of the same path is still recorded.
+  let elided = participantBusy(mrPathProbe)
+  if publishRecord(record) and not elided:
     podResolutionRemember(cstring(key))
 
 proc repro_linux_observe_resolution(dirfd: cint; path: cstring;
