@@ -1874,11 +1874,12 @@ type
     when defined(linux) or defined(macosx):
       process: Process
       nestedCapture: NestedCapture
+    pinContent: string
+      ## The pin the host wrote for the root (`hostPinContent`): the file in
+      ## the fragment directory on every platform, and on Linux the set's
+      ## control words too, checked again after the run.
     when defined(linux):
       depSet: SetHostT[IoMonKey]
-      pinContent: string
-        ## The pin the host wrote for the root (`hostPinContent`), file and
-        ## set alike; checked again in the set after the run.
       depSetLive: bool
       rootStartTicks: uint64   ## The monitored ROOT's own start time (field 22
                                ## of `/proc/<rootPid>/stat`, USER_HZ ticks since
