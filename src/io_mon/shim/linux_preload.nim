@@ -637,6 +637,12 @@ var
     ## This process's `BlessedDaemonEnvVar` is not the one the action's root
     ## pinned (`blessedPinVerdict`): its blessing is ignored, and a connect to
     ## the endpoint it named says so (`blessed=refused`).
+  gBlessedNotPinnedValue: string
+    ## The `blessed=` value a connect to the named endpoint carries when
+    ## `gBlessedNotPinned`: "refused-unpinned" when no pin could be trusted
+    ## (as on macOS), "refused" when the pin did not match or could not be
+    ## read, so a depfile reader can tell the two from a failed identity
+    ## check. The writer grades both as the loss.
   gBlessedPinToken: string
     ## " blessed=diverged" or " blessed=unverified" for the process-start
     ## record when the pin did not match; "" when it did.
@@ -3218,7 +3224,10 @@ proc armUnclassifiedInlineLossReport(): bool {.raises: [].} =
     result = false
 
 type BlessedPin = enum
-  bpMatch, bpDiverged, bpUnverified
+  bpMatch, bpDiverged, bpUnverified,
+  bpUnpinned
+    ## No pin can be trusted yet on this process's transport, so no blessing
+    ## is honoured: see `repro_monitor_shim_init`.
 
 proc blessedPinVerdict(dir, mine: string): BlessedPin {.raises: [].} =
   ## THE ACTION'S BLESSING IS THE ONE THE HOST PINNED. A build step can set
@@ -3268,16 +3277,42 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # directory. A descendant that points either variable at a directory of
     # its own, holding a pin of its own, publishes its records there too,
     # where the host never reads them: a loss, never a blessing.
-    let pinDir = pinDirFor(getEnv("REPRO_MONITOR_DEP_SHM"), fragmentDir)
+    let depShm = getEnv("REPRO_MONITOR_DEP_SHM")
+    let pinDir = pinDirFor(depShm, fragmentDir)
+    # NO BLESSING IS HONOURED YET: FAIL CLOSED (`blessed=refused-unpinned`).
+    # A pin found by path can be forged with links. On the shared-memory
+    # transport a step links the host's shard files into a directory of its
+    # own beside a pin of its own and names the link in
+    # REPRO_MONITOR_DEP_SHM; on the file transport it places a link at the
+    # fragment name its child will write (`writer.nim` opens fragments by
+    # path, following links). Either way its records land in the host's
+    # capture while the pin it reads is its own. The blessing returns when
+    # the pin travels inside the shared-memory set and fragments are opened
+    # through one directory descriptor with the pin. Until then only a
+    # test build (`-d:ioMonTrustBlessedPinOnFileTransport`, never reachable
+    # at run time) honours a pin, and only on the file transport, so the
+    # rest of the blessing can still be tested.
+    const trustFilePin = defined(ioMonTrustBlessedPinOnFileTransport)
+    # A process without the variable blesses nothing whatever the pin says,
+    # so it does not read it: no system call is added to an ordinary start.
     let pin =
-      if pinDir.len > 0:
+      if blessedValue.len == 0: bpUnverified
+      elif not trustFilePin or depShm.endsWith(".shard0"): bpUnpinned
+      elif pinDir.len > 0:
         blessedPinVerdict(pinDir, blessedPinContent(blessedValue))
       else: bpUnverified
+    # Stamped only when this process asks for a blessing: one without the
+    # variable blesses nothing, so a missing or different pin changes
+    # nothing for it, and a stamp would only be noise (a shim used without
+    # the io-mon host has no pin at all).
     gBlessedPinToken =
-      case pin
-      of bpMatch: ""
-      of bpDiverged: " " & BlessedToken & "=diverged"
-      of bpUnverified: " " & BlessedToken & "=unverified"
+      if blessedValue.len == 0: ""
+      else:
+        case pin
+        of bpMatch: ""
+        of bpDiverged: " " & BlessedToken & "=diverged"
+        of bpUnverified: " " & BlessedToken & "=unverified"
+        of bpUnpinned: " " & BlessedToken & "=refused-unpinned"
     if blessedValue.len > 0:
       let parsed = parseBlessedDaemon(blessedValue)
       if parsed.blessed.isSome and pin != bpMatch:
@@ -3286,6 +3321,8 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
         # that a connect to it says it was refused.
         gBlessedEndpoint = parsed.blessed.get.endpoint
         gBlessedNotPinned = true
+        gBlessedNotPinnedValue =
+          if pin == bpUnpinned: "refused-unpinned" else: "refused"
       elif parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
         # The clients' own images, by realpath and store prefix, for the
@@ -4718,8 +4755,8 @@ proc blessedConnectToken(path: string; peerUid: clong): string
   if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
     return ""
   if gBlessedNotPinned:
-    # This process named the endpoint, but not the root's blessing.
-    return " " & BlessedToken & "=refused"
+    # This process named the endpoint, but no blessing it may honour.
+    return " " & BlessedToken & "=" & gBlessedNotPinnedValue
   # Where a blessing outcome is reported, so is a refused busy depth: a
   # canonical `__STACKABLE_BUSY` exists but no client image defines it, so
   # nothing is elided by depth (`repro_busy_resolve`). No record and no

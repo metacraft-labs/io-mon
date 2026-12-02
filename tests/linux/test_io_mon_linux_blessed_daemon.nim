@@ -34,7 +34,8 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 when defined(linux):
   import io_mon
   import io_mon/blessed_daemon
-  from build_test_shim import buildPrivateLinuxShim
+  from build_test_shim import buildPrivateLinuxShim,
+    buildPrivateLinuxShimWithFlags
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -120,7 +121,11 @@ when defined(linux):
 
 suite "the blessed daemon connection on Linux":
   when defined(linux):
-    let shim = buildPrivateLinuxShim(repoRoot)
+    # The blessing is refused by the production shim until the pin can be
+    # trusted on every transport (see the shim); the machinery it governs
+    # is tested with the test build that trusts a pin on the file transport.
+    let shim = buildPrivateLinuxShimWithFlags(repoRoot,
+      ["-d:ioMonTrustBlessedPinOnFileTransport"])
     # Short: an AF_UNIX path is capped at 108 bytes on Linux.
     let work = "/tmp" / ("iomlb-" & $getCurrentProcessId())
     removeDir(work)
@@ -275,6 +280,56 @@ suite "the blessed daemon connection on Linux":
         "blessed=refused" in it)
       check not connects.anyIt("blessed=1" in it)
       check res.completeness != mcComplete
+
+    test "on the shared-memory transport no blessing is honoured yet":
+      # Through the monitor host, whose records travel the shared-memory set:
+      # a pin found by path can be forged there with links, so until the pin
+      # travels inside the set, even the root's own blessing is refused there,
+      # by a token of its own, and the connect stays a loss.
+      let sock = work / "st.sock"
+      let daemon = startDaemon(daemonBin, sock, work / "st.ready")
+      let previousShim = getEnv("REPRO_MONITOR_SHIM_LIB")
+      putEnv("REPRO_MONITOR_SHIM_LIB", shim)
+      var env: seq[(string, string)] = @[]
+      for k, v in cleanEnv().pairs:
+        env.add((k, v))
+      env.add((BlessedVar, "endpoint=unix:" & sock & ";client=" & SomeClient))
+      var res: MonitorResult
+      try:
+        res = runMonitored(FsSnoopRequest(
+          command: @[clientBin, sock, input],
+          depFilePath: work / "transport.iomon", env: env))
+      finally:
+        if previousShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", previousShim)
+        else: delEnv("REPRO_MONITOR_SHIM_LIB")
+        stopDaemon(daemon, clientBin, sock)
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      require connects.anyIt(it.startsWith(sock))
+      check connects.filterIt(it.startsWith(sock)).allIt(
+        "blessed=refused-unpinned" in it)
+      check res.depFile.records.anyIt(it.kind == mrProcessStart and
+        "blessed=refused-unpinned" in it.detail)
+      check res.completeness != mcComplete
+
+    test "the production shim honours no blessing yet, on the file transport either":
+      # Fail closed until the pin can be trusted (links can forge a pin
+      # found by path on both transports): the root's own, matching blessing
+      # is refused by a token of its own, and the connect stays a loss.
+      let productionShim = buildPrivateLinuxShim(repoRoot)
+      let sock = work / "pp.sock"
+      let dep = captureClient(productionShim, clientBin, sock, sock, input,
+        work / "fp", "endpoint=unix:" & sock & ";client=" & SomeClient,
+        daemonBin)
+      let connects = connectDetails(dep)
+      checkpoint($connects)
+      require connects.anyIt(it.startsWith(sock))
+      check connects.allIt("blessed=1" notin it)
+      check connects.filterIt(it.startsWith(sock)).allIt(
+        "blessed=refused-unpinned" in it)
+      check dep.records.anyIt(it.kind == mrProcessStart and
+        "blessed=refused-unpinned" in it.detail)
+      check unmonitoredSubtreeLossCount(dep.records) == 1
 
     test "a child that redirects its fragment directory is not blessed":
       redirectCase("ra", forgePin = false)

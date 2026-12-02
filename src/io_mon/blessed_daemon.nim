@@ -86,6 +86,41 @@ when defined(posix):
   import std/posix
   var O_NOFOLLOW_C {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
   var O_NONBLOCK_C {.importc: "O_NONBLOCK", header: "<fcntl.h>".}: cint
+  proc openatC(dirFd: cint; path: cstring; flags: cint): cint
+    {.importc: "openat", header: "<fcntl.h>", varargs.}
+    ## Not in std/posix.
+
+proc readBlessedPinAt*(dirFd: cint): BlessedPinRead =
+  ## The pin in the directory open as `dirFd` (`openat`), for a reader that
+  ## opened its fragment directory once and opens its fragments through the
+  ## same descriptor, so the pin and the records share one directory. Same
+  ## rules as `readBlessedPin`. POSIX only.
+  when defined(posix):
+    let fd = openatC(dirFd, cstring(BlessedPinFile),
+      O_RDONLY or O_NOFOLLOW_C or O_NONBLOCK_C or O_CLOEXEC)
+    if fd < 0:
+      return
+    var st: Stat
+    if fstat(fd, st) != 0 or not S_ISREG(st.st_mode):
+      discard posix.close(fd)
+      return
+    var buf = newString(BlessedPinMaxBytes + 1)
+    var got = 0
+    while got < buf.len:
+      let n = posix.read(fd, addr buf[got], buf.len - got)
+      if n < 0:
+        discard posix.close(fd)
+        return
+      if n == 0:
+        break
+      got += n
+    discard posix.close(fd)
+    if got == 0 or got > BlessedPinMaxBytes:
+      return
+    buf.setLen(got)
+    BlessedPinRead(ok: true, content: buf)
+  else:
+    discard dirFd
 
 proc readBlessedPin*(dir: string): BlessedPinRead =
   ## The pin in `dir`, as the shims read it. Opened without following a

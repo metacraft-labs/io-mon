@@ -47,7 +47,8 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 when defined(linux):
   import io_mon
   import io_mon/blessed_daemon
-  from build_test_shim import buildPrivateLinuxShim
+  from build_test_shim import buildPrivateLinuxShim,
+    buildPrivateLinuxShimWithFlags
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -311,7 +312,11 @@ when defined(linux):
 
 suite "the participant-busy depth on Linux":
   when defined(linux):
-    let shim = buildPrivateLinuxShim(repoRoot)
+    # The blessing is refused by the production shim until the pin can be
+    # trusted on every transport (see the shim); the machinery it governs
+    # is tested with the test build that trusts a pin on the file transport.
+    let shim = buildPrivateLinuxShimWithFlags(repoRoot,
+      ["-d:ioMonTrustBlessedPinOnFileTransport"])
     let work = "/tmp" / ("iomlpb-" & $getCurrentProcessId())
     removeDir(work)
     createDir(work)
