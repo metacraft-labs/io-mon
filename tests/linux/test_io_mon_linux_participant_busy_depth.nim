@@ -33,7 +33,11 @@
 ##     including the reads of the name and source the participant made first;
 ##   * blessed, the participant's work at depth zero: its names are recorded;
 ##   * not blessed, depth raised: its names are recorded and nothing is
-##     elided.
+##     elided;
+##   * the loader's maps, which no depth can mark: with a blessing, the
+##     participant's own image and the library only it needs are elided and
+##     counted, while a library the program also links stays the program's
+##     input; with nothing blessed, all three are recorded.
 ## Linux-only; a no-op pass elsewhere.
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
@@ -207,18 +211,35 @@ suite "the participant-busy depth on Linux":
         "SYNTH_SHARED_VAR" in it.path & it.detail)
       check dep.records.anyIt(it.kind == mrNonDeterministic and
         "getentropy" in it.path & it.detail)
+      # The loader's maps: the participant and the library only it needs are
+      # its own (elided, counted as library loads); the one the program also
+      # links is the program's input and stays.
+      check not dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthpart.so"))
+      check not dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthdep.so"))
+      check dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthshared.so"))
+      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) >= 2
 
     test "blessed, depth zero: the participant's work is recorded":
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = false, blessed, "b")
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
-      # Nothing done at depth zero is elided.
+      # Its work at depth zero is not elided. Its loader-time maps still are:
+      # with a blessing, the client's own image and the library only it needs
+      # are the client's whatever the depth, because no depth can mark a map
+      # the loader made before the client's code ran.
       check dep.elisions().allIt(it.flags == uint32(ord(mrLibraryLoad)))
 
     test "not blessed, depth raised: nothing is elided":
       let dep = capture(shim, work / "program", work, programProbe,
         participantProbe, raiseDepth = true, "", "c")
+      for lib in ["libsynthpart", "libsynthdep", "libsynthshared"]:
+        checkpoint lib
+        check dep.records.anyIt(it.kind == mrLibraryLoad and
+          it.path.endsWith("/" & lib & ".so"))
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
       check dep.elisions().len == 0

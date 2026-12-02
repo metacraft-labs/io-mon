@@ -48,7 +48,7 @@ import io_mon/posix_connect
 import io_mon/writer
 import io_mon/blessed_daemon
 from std/options import isSome, get
-from std/posix import Stat, lstat, S_ISSOCK, getuid
+from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath
 import io_mon/hooks/linux_preload_runtime
 import io_mon/inline_site_table
 import io_mon/shim/linux_pod_tables
@@ -2087,6 +2087,155 @@ static uintptr_t repro_busy_depth(void) {
 proc repro_busy_resolve() {.importc, nodecl, raises: [].}
 proc repro_busy_depth(): uint {.importc, nodecl, raises: [].}
 
+# The client closure: the images a blessed client library brought into the
+# process. The loader maps a client and the libraries it needs before any of
+# the client's code runs, so the busy depth cannot cover those maps; they are
+# attributed by image instead, as on macOS. The closure is the client images,
+# plus every loaded object all of whose dependents are already in the closure
+# (iterated to a fixpoint): a library the program, or any other non-client
+# object, also needs is the program's input too and is never attributed. The
+# main executable is never in it but counts as a dependent, and a `DT_NEEDED`
+# name that matches no loaded object is not followed. Computed once, at init,
+# from `dl_iterate_phdr` (each object's `PT_DYNAMIC`: its `DT_SONAME` and its
+# `DT_NEEDED` entries, https://refspecs.linuxfoundation.org/elf/gabi4+/ch5.dynamic.html).
+#
+# A `DT_NEEDED` name matches a loaded object by that object's `DT_SONAME`, or,
+# for an object without one (the loader then records the name it was asked
+# for), by the file name of its path, or by its full path for an absolute
+# `DT_NEEDED`. String-table addresses in the dynamic section are relocated by
+# glibc on most architectures and not on others (a read-only dynamic
+# section), so a `DT_STRTAB` below the object's load base is taken as an
+# offset from it.
+{.emit: """
+#include <link.h>
+#include <elf.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  char raw[PATH_MAX];      /* dlpi_name, as the loader names the object */
+  char real[PATH_MAX];     /* its realpath, or "" */
+  const char *base_name;   /* file name of `raw`, or "" */
+  const char *soname;      /* DT_SONAME, or 0 */
+  const char *strtab;
+  const ElfW(Dyn) *dyn;
+  int is_main;
+} repro_obj_t;
+
+typedef struct { repro_obj_t *objs; int n; int cap; } repro_obj_list_t;
+
+static int repro_closure_collect(struct dl_phdr_info *info, size_t size, void *data) {
+  (void)size;
+  repro_obj_list_t *list = (repro_obj_list_t *)data;
+  if (list->n >= list->cap) return 1;
+  repro_obj_t *o = &list->objs[list->n];
+  memset(o, 0, sizeof *o);
+  const char *name = info->dlpi_name ? info->dlpi_name : "";
+  o->is_main = (list->n == 0);
+  /* The vDSO (and anything else the loader names relatively) is neither a
+     client nor a file a record can name; it is still a dependent below. */
+  if (name[0] == '/') {
+    strncpy(o->raw, name, PATH_MAX - 1);
+    if (realpath(name, o->real) == 0) o->real[0] = 0;
+    const char *slash = strrchr(o->raw, '/');
+    o->base_name = slash ? slash + 1 : o->raw;
+  } else {
+    o->base_name = "";
+  }
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+      o->dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+      break;
+    }
+  }
+  if (o->dyn != 0) {
+    ElfW(Addr) strtab = 0;
+    ElfW(Xword) soname_off = (ElfW(Xword))-1;
+    for (const ElfW(Dyn) *d = o->dyn; d->d_tag != DT_NULL; d++) {
+      if (d->d_tag == DT_STRTAB) strtab = d->d_un.d_ptr;
+      else if (d->d_tag == DT_SONAME) soname_off = d->d_un.d_val;
+    }
+    if (strtab != 0 && strtab < info->dlpi_addr) strtab += info->dlpi_addr;
+    o->strtab = (const char *)strtab;
+    if (o->strtab != 0 && soname_off != (ElfW(Xword))-1)
+      o->soname = o->strtab + soname_off;
+  }
+  list->n++;
+  return 0;
+}
+
+/* Does object u name object v among its DT_NEEDED entries? */
+static int repro_obj_needs(const repro_obj_t *u, const repro_obj_t *v) {
+  if (u->dyn == 0 || u->strtab == 0) return 0;
+  for (const ElfW(Dyn) *d = u->dyn; d->d_tag != DT_NULL; d++) {
+    if (d->d_tag != DT_NEEDED) continue;
+    const char *need = u->strtab + d->d_un.d_val;
+    if (v->soname != 0 && strcmp(need, v->soname) == 0) return 1;
+    if (v->soname == 0 && v->base_name[0] != 0 && strcmp(need, v->base_name) == 0) return 1;
+    if (need[0] == '/' && (strcmp(need, v->raw) == 0 ||
+        (v->real[0] != 0 && strcmp(need, v->real) == 0))) return 1;
+  }
+  return 0;
+}
+
+typedef void (*repro_closure_sink)(char *raw, char *real);
+
+/* clients are realpath-canonical. Calls sink with the raw path and realpath
+   of every object in the closure. Returns the closure's size. */
+static int repro_linux_client_closure(const char **clients, int nclients,
+                                      repro_closure_sink sink) {
+  if (nclients <= 0) return 0;
+  repro_obj_list_t list;
+  list.cap = 1024;
+  list.n = 0;
+  list.objs = calloc((size_t)list.cap, sizeof(repro_obj_t));
+  unsigned char *in = calloc((size_t)list.cap, 1);
+  if (list.objs == 0 || in == 0) { free(list.objs); free(in); return 0; }
+  dl_iterate_phdr(repro_closure_collect, &list);
+  int n = list.n;
+  for (int i = 0; i < n; i++) {
+    repro_obj_t *o = &list.objs[i];
+    if (o->is_main || o->real[0] == 0) continue;
+    for (int k = 0; k < nclients; k++)
+      if (strcmp(o->real, clients[k]) == 0) in[i] = 1;
+  }
+  int changed = 1;
+  while (changed) {
+    changed = 0;
+    for (int v = 0; v < n; v++) {
+      if (in[v] || list.objs[v].is_main || list.objs[v].raw[0] == 0) continue;
+      int byIn = 0, byOut = 0;
+      for (int u = 0; u < n && !byOut; u++) {
+        if (u == v || !repro_obj_needs(&list.objs[u], &list.objs[v])) continue;
+        if (in[u]) byIn = 1; else byOut = 1;
+      }
+      if (byIn && !byOut) { in[v] = 1; changed = 1; }
+    }
+  }
+  int count = 0;
+  for (int i = 0; i < n; i++)
+    if (in[i]) { sink(list.objs[i].raw, list.objs[i].real); count++; }
+  free(list.objs); free(in);
+  return count;
+}
+""".}
+type ReproClosureSink = proc (raw, real: cstring) {.cdecl, raises: [].}
+proc repro_linux_client_closure(clients: cstringArray; nclients: cint;
+                                sink: ReproClosureSink): cint
+  {.importc, nodecl, raises: [].}
+
+var gClientImagePaths: seq[string]
+  ## The client closure's paths, as the loader names them and as realpaths
+  ## (see above); empty when nothing is blessed. Written once at init, on the
+  ## initialising thread, and only read afterwards, so no other thread
+  ## allocates or frees it. Zero-initialised, like `gBlessedEndpoint`.
+
+proc collectClientImage(raw, real: cstring) {.cdecl, raises: [].} =
+  gClientImagePaths.add($raw)
+  if real != nil and real[0] != '\0' and $real != $raw:
+    gClientImagePaths.add($real)
+
 var gParticipantElisions: int
   ## How many observations this process elided at a non-zero depth; each
   ## one's ordinal goes into its `mrParticipantElision` record, so two
@@ -2143,6 +2292,11 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # instead. The depth is resolved only when a blessed daemon is named, so
   # without one this is a zero test and nothing changes.
   if participantBusy(record.kind):
+    return publishRecord(participantElision(record))
+  if record.kind == mrLibraryLoad and gClientImagePaths.len > 0 and
+      record.path in gClientImagePaths:
+    # A map of a blessed client or of a library only it needs: the client's,
+    # though no depth could mark it.
     return publishRecord(participantElision(record))
   # DA-1i — evidence-scope gate, RIGHT HERE and not at the host, because the
   # whole point of `--evidence=reads-only` is to MEASURE what the records cost:
@@ -3120,6 +3274,18 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
         # Only a named, parsed blessing turns the depth on: with nothing
         # blessed, a participant's work is recorded as it always was.
         repro_busy_resolve()
+        # And the client closure, by image, for the maps no depth covers.
+        # Before the startup library scan below, which records those maps.
+        var canon: seq[string]
+        for c in parsed.blessed.get.clients:
+          var buf: array[4096, char]
+          if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
+            canon.add($cast[cstring](addr buf[0]))
+        if canon.len > 0:
+          let arr = allocCStringArray(canon)
+          discard repro_linux_client_closure(arr, cint(canon.len),
+            collectClientImage)
+          deallocCStringArray(arr)
       else:
         gBlessedRefused = true
     # `shimInterestFromEnv`, not `parseInterestTokens`: a value naming nothing
