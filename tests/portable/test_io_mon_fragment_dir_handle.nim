@@ -117,6 +117,37 @@ when defined(posix):
       check fileExists(fragmentPath(moved, 103, 200))
       check not fileExists(fragmentPath(other, 103, 200))
 
+    test "the pinned directory spelled differently still refuses a link":
+      # `a//b`, `a/./b` and `b/.` name the pinned directory but do not
+      # compare equal to it as strings; none may fall back to an open by
+      # path, which would follow the link.
+      for spelling in ["//", "/./", "/x/../"]:
+        let base = createTempDir("io_mon_dirhandle_spell_", "")
+        let host = createTempDir("io_mon_dirhandle_host_", "")
+        defer:
+          removeDir(base)
+          removeDir(host)
+        createDir(base / "x")
+        createDir(base / "frag")
+        let spelled = base & spelling & "frag"
+        let target = host / "stolen.iomon-frag"
+        createSymlink(target, fragmentPath(base / "frag", 104, 200))
+        check openFragmentDirHandle(spelled) >= 0
+        appendRefused(spelled, writeRecord(1, 104, 200, spelled / "e"))
+        check not fileExists(target)
+        closeFragmentSlot()
+        closeFragmentDirHandle()
+
+    test "a fragment outside the pinned directory is refused, not opened by path":
+      let dir = createTempDir("io_mon_dirhandle_out_", "")
+      let other = createTempDir("io_mon_dirhandle_other_", "")
+      defer:
+        removeDir(dir)
+        removeDir(other)
+      check openFragmentDirHandle(dir) >= 0
+      appendRefused(other, writeRecord(1, 105, 200, other / "f"))
+      check not fileExists(fragmentPath(other, 105, 200))
+
     test "a directory path that is a symlink cannot be pinned":
       let base = createTempDir("io_mon_dirhandle_link_", "")
       defer: removeDir(base)

@@ -109,6 +109,30 @@ suite "Linux actual cooperating nested capture":
     check observed.records.anyIt(it.kind == mrFileRead and it.path == input)
     check observed.records.anyIt(it.kind == mrFileWrite and it.path == output)
     check not observed.records.anyIt(it.kind == mrEventLoss)
+  test "an honest inner host under a blessing on the file transport adds no loss":
+    # The enclosing capture names a blessing (no process connects to it) and
+    # runs on the file transport, so an inner host passes none down: it pins
+    # `refused`, and its processes, which inherit the variable, stamp that
+    # pin on their process starts. Those records are folded into the
+    # enclosing capture. A pin read is not a blessing acted on, so they are
+    # not graded (`blessingPinStampLossCount`), and the capture is complete.
+    var request: FsSnoopRequest
+    request.command = @[getAppFilename(), "inner-finish", reader, routeDriver, work]
+    request.depFilePath = work / "outer-blessed-file.iomon"
+    request.streamMode = fsoNone
+    request.env = @[("REPRO_MONITOR_DEP_SHM_DISABLE", "1"),
+      ("REPRO_MONITOR_BLESSED_DAEMON", "endpoint=unix:" & work / "nobody.sock" &
+        ";client=/nix/store/x-agent-harbor-cli/lib/libah_command_trace_shim.so")]
+    let observed = runMonitored(request)
+    checkpoint($observed.records.filterIt(it.kind == mrEventLoss or
+      it.kind == mrProcessStart).mapIt(it.detail))
+    check observed.exitCode == 0
+    # Not vacuous: the inner processes did stamp the inner host's pin.
+    check observed.records.anyIt(it.kind == mrProcessStart and
+      "pin=" in it.detail)
+    check not observed.records.anyIt(it.kind == mrEventLoss and
+      BlessingPinLossDetail in it.detail)
+    check observed.completeness == mcComplete
   for forged in [false, true]:
     test "an inner host cannot bless what the enclosing capture does not" &
         (if forged: ", even beside a pin forged with links" else: ""):

@@ -47,8 +47,8 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 when defined(linux):
   import io_mon
   import io_mon/blessed_daemon
-  from build_test_shim import buildPrivateLinuxShim,
-    buildPrivateLinuxShimWithFlags
+  import io_mon/shm/blessed_pin_words
+  from build_test_shim import buildPrivateLinuxShim
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -288,7 +288,10 @@ when defined(linux):
     p.close()
     checkpoint("program: " & outText)
     doAssert code == 0
-    mergeFragments(frag, frag & ".iomon", currentRunId = testRunId)
+    # As the Linux host merges: every record a blessing changed must carry
+    # the stamp of the pin written above.
+    mergeFragments(frag, frag & ".iomon", currentRunId = testRunId,
+      expectedPinStamp = pinStamp(pinDigestWords(blessedPinContent(blessed))))
 
   proc mentions(dep: MonitorDepFile; needle: string): bool =
     dep.records.anyIt(needle in it.path or needle in it.detail)
@@ -296,9 +299,12 @@ when defined(linux):
   proc elisions(dep: MonitorDepFile): seq[MonitorRecord] =
     dep.records.filterIt(it.kind == mrParticipantElision)
 
-  proc onlyRunStamp(detail: string): bool =
-    ## An elision names nothing: its detail is empty, or only the run stamp.
-    detail.splitWhitespace().allIt(it.startsWith("run="))
+  proc onlyStamps(detail: string): bool =
+    ## An elision names nothing: its detail is the run stamp and the stamp of
+    ## the pin its blessing was honoured under, which it must carry.
+    let tokens = detail.splitWhitespace()
+    tokens.anyIt(it.startsWith("pin=")) and
+      tokens.allIt(it.startsWith("run=") or it.startsWith("pin="))
 
   proc loads(dep: MonitorDepFile; name: string): bool =
     dep.records.anyIt(it.kind == mrLibraryLoad and it.path.endsWith("/" & name))
@@ -312,11 +318,7 @@ when defined(linux):
 
 suite "the participant-busy depth on Linux":
   when defined(linux):
-    # The blessing is refused by the production shim until the pin can be
-    # trusted on every transport (see the shim); the machinery it governs
-    # is tested with the test build that trusts a pin on the file transport.
-    let shim = buildPrivateLinuxShimWithFlags(repoRoot,
-      ["-d:ioMonTrustBlessedPinOnFileTransport"])
+    let shim = buildPrivateLinuxShim(repoRoot)
     let work = "/tmp" / ("iomlpb-" & $getCurrentProcessId())
     removeDir(work)
     createDir(work)
@@ -399,7 +401,7 @@ suite "the participant-busy depth on Linux":
       check elided.anyIt(it.flags == uint32(ord(mrEnvRead)))
       check elided.anyIt(it.flags == uint32(ord(mrPathProbe)))
       check elided.anyIt(it.flags == uint32(ord(mrNonDeterministic)))
-      check elided.allIt(it.path.len == 0 and onlyRunStamp(it.detail))
+      check elided.allIt(it.path.len == 0 and onlyStamps(it.detail))
       # The ordinals are distinct, so the count survives the set transport.
       check elided.mapIt(it.result).deduplicate().len == elided.len
       # The program's own work is all still there, including the reads of the
