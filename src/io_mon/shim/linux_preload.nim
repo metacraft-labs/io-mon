@@ -2106,8 +2106,11 @@ static void repro_busy_create_key(void) {
 /* The canonical object is honoured only when it is defined in one of the
    named client images (realpath-canonical). Returns 1 when honoured, 0 when
    there is no such object, -1 when one exists outside every client image
-   (refused: the depth then reads as zero). */
-static int repro_busy_resolve(const char **clients, int nclients) {
+   (refused: the depth then reads as zero). `clients` is only read; it is
+   `char **` because that is what Nim's `cstringArray` passes, and a
+   `const char **` parameter makes the call an incompatible-pointer-types
+   error under GCC 14 (C does not convert `char **` to `const char **`). */
+static int repro_busy_resolve(char **clients, int nclients) {
   repro_busy_canon = 0;
   void *sym = dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
   if (sym == 0) return 0;
