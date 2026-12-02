@@ -32,7 +32,7 @@
 ##   * not blessed, depth raised: its names are recorded and nothing is
 ##     elided.
 ## macOS-only; a no-op pass elsewhere.
-import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
+import std/[net, os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 when defined(macosx):
   import io_mon
@@ -44,11 +44,16 @@ const
   BlessedVar = "REPRO_MONITOR_BLESSED_DAEMON"
 
   ParticipantSource = """
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/random.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 typedef struct { pthread_once_t once; pthread_key_t key; } StackableBusy;
 __attribute__((visibility("default")))
@@ -69,7 +74,8 @@ static void set_depth(uintptr_t d) {
 __attribute__((visibility("default")))
 int synth_dep_value(void);
 int synth_shared_value(void);
-void participant_own_work(const char *probe, int raise) {
+void participant_own_work(const char *probe, int raise, const char *late,
+                          const char *sock) {
   (void)synth_dep_value();
   (void)synth_shared_value();
   uintptr_t saved = depth();
@@ -82,6 +88,18 @@ void participant_own_work(const char *probe, int raise) {
      is not folded into an observation of the same source already made. */
   unsigned char b[8];
   (void)getentropy(b, sizeof b);
+  /* A library the program will load too, later: loaded here first, busy. */
+  (void)dlopen(late, RTLD_NOW);
+  /* A connect, busy, to a peer that is NOT the blessed endpoint. */
+  if (sock[0] != 0) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, sock, sizeof a.sun_path - 1);
+    (void)connect(fd, (struct sockaddr *)&a, sizeof a);
+    close(fd);
+  }
   set_depth(saved);
 }
 """
@@ -95,14 +113,18 @@ void participant_own_work(const char *probe, int raise) {
 #include <string.h>
 #include <sys/random.h>
 #include <sys/stat.h>
-void participant_own_work(const char *probe, int raise);
+#include <dlfcn.h>
+void participant_own_work(const char *probe, int raise, const char *late,
+                          const char *sock);
 int synth_shared_value(void);
 int main(int argc, char **argv) {
   (void)synth_shared_value();
   struct stat st;
   /* The participant's work FIRST: what it reads must not hide the same read
      made by the program afterwards. */
-  participant_own_work(argv[2], strcmp(argv[3], "raise") == 0);
+  participant_own_work(argv[2], strcmp(argv[3], "raise") == 0, argv[4], argv[5]);
+  /* The program's own load of the library the participant loaded first. */
+  (void)dlopen(argv[4], RTLD_NOW);
   /* The program's own work, at depth zero. */
   (void)getenv("SYNTH_PROGRAM_OWN_VAR");
   (void)getenv("SYNTH_SHARED_VAR");
@@ -122,7 +144,8 @@ when defined(macosx):
     doAssert code == 0, cmd & "\n" & output
 
   proc capture(shim, program, work, programProbe, participantProbe: string;
-               raiseDepth: bool; blessed: string; tag: string): MonitorDepFile =
+               raiseDepth: bool; blessed: string; tag: string;
+               sock = ""): MonitorDepFile =
     let frag = work / ("frag-" & tag)
     createDir(frag)
     let env = newStringTable(modeCaseSensitive)
@@ -142,7 +165,8 @@ when defined(macosx):
       env[BlessedVar] = blessed
     applyMacosBackendToggle(env, "both")
     let p = startProcess(program,
-      args = @[programProbe, participantProbe, (if raiseDepth: "raise" else: "zero")],
+      args = @[programProbe, participantProbe,
+        (if raiseDepth: "raise" else: "zero"), work / "libsynthlate.dylib", sock],
       env = env, options = {poStdErrToStdOut})
     let outText = p.outputStream.readAll()
     let code = p.waitForExit()
@@ -167,8 +191,9 @@ suite "the participant-busy depth on macOS":
     writeFile(work / "program.c", ProgramSource)
     writeFile(work / "dep.c", DepSource)
     writeFile(work / "shared.c", SharedSource)
+    writeFile(work / "late.c", "int synth_late_value(void) { return 3; }\n")
     let cc = quoteShell(getEnv("CC", "cc"))
-    for lib in ["dep", "shared"]:
+    for lib in ["dep", "shared", "late"]:
       sh(cc & " -arch arm64 -dynamiclib -install_name @rpath/libsynth" & lib &
         ".dylib " & quoteShell(work / (lib & ".c")) & " -o " &
         quoteShell(work / ("libsynth" & lib & ".dylib")))
@@ -206,16 +231,23 @@ suite "the participant-busy depth on macOS":
         "SYNTH_SHARED_VAR" in it.path & it.detail)
       check dep.records.anyIt(it.kind == mrNonDeterministic and
         "getentropy" in it.path & it.detail)
-      # The loader's maps: the participant and the library only it needs are
-      # its own (elided, counted as library loads); the one the program also
-      # links is the program's input and stays.
+      # The loader's maps, attributed by image only: the client image itself
+      # is the client's (elided, counted). A library only the client links,
+      # but outside the client's own package (no /nix/store root here), is
+      # recorded: the program may load it later, after the loader has
+      # reported it for the last time. The shared one is the program's too.
       check not dep.records.anyIt(it.kind == mrLibraryLoad and
         it.path.endsWith("/libsynthpart.dylib"))
-      check not dep.records.anyIt(it.kind == mrLibraryLoad and
+      check dep.records.anyIt(it.kind == mrLibraryLoad and
         it.path.endsWith("/libsynthdep.dylib"))
       check dep.records.anyIt(it.kind == mrLibraryLoad and
         it.path.endsWith("/libsynthshared.dylib"))
-      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) >= 2
+      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) == 1
+      # A library the participant loaded first, busy, and the program loaded
+      # afterwards: the loader reports it once, and that once is the program's
+      # input. Library loads are never elided by depth.
+      check dep.records.anyIt(it.kind == mrLibraryLoad and
+        it.path.endsWith("/libsynthlate.dylib"))
 
     test "blessed, depth zero: the participant's work is recorded":
       let dep = capture(shim, work / "program", work, programProbe,
@@ -238,6 +270,35 @@ suite "the participant-busy depth on macOS":
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
       check dep.elisions().len == 0
+
+    test "a connect made busy to an unblessed peer stays a loss":
+      # Only the identity-checked endpoint blessing exempts a connect; the
+      # depth never does. The peer here is a listener this test holds, not
+      # the blessed endpoint and outside the monitored tree.
+      let sockPath = work / "peer.sock"
+      removeFile(sockPath)
+      let listener = newSocket(Domain.AF_UNIX, SockType.SOCK_STREAM,
+        Protocol.IPPROTO_IP)
+      listener.bindUnix(sockPath)
+      listener.listen()
+      defer: listener.close()
+      let dep = capture(shim, work / "program", work, programProbe,
+        participantProbe, raiseDepth = true, blessed, "d", sock = sockPath)
+      check dep.records.anyIt(it.kind == mrIpcConnect and it.path == sockPath)
+      check not dep.elisions().anyIt(it.flags == uint32(ord(mrIpcConnect)))
+      check unmonitoredSubtreeLossDetails(dep.records).anyIt(sockPath in it)
+
+    test "a depth from a non-client participant elides nothing":
+      # The blessing names another client library, so the canonical
+      # __STACKABLE_BUSY (in libsynthpart) is not a client's: its depth is not
+      # honoured, and the participant's own reads are recorded.
+      let notUs = "endpoint=unix:" & work / "never.sock" & ";client=" &
+        work / "libsynthshared.dylib"
+      let dep = capture(shim, work / "program", work, programProbe,
+        participantProbe, raiseDepth = true, notUs, "e")
+      check dep.mentions("participant-own-probe")
+      check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
+      check not dep.elisions().anyIt(it.flags != uint32(ord(mrLibraryLoad)))
 
     removeDir(work)
   else:

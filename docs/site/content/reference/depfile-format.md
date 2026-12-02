@@ -160,9 +160,12 @@ elided record's kind in `flags`, and its ordinal in its process in `result`, so 
 observation is never an input of the program, and it does not stand in for a later observation of the same name by
 the program, which is recorded as usual. With no blessed daemon named, the depth is never read and nothing is elided.
 
-The loader maps a client library and the libraries it needs before any of its code runs, so no depth can mark those
-maps. They are attributed by image instead. The client closure is the named client libraries, plus every loaded
-library that only the closure depends on (its install name named by no other loaded image), computed once when the
-monitor starts. Library loads of the closure are written as `mrParticipantElision` too. A library the program, or any
-other image, also links is the program's input and stays recorded, and the main executable is never in the closure.
+Two kinds are never elided by depth. A connect is exempted only by the identity-checked blessing of the named
+endpoint, so a participant's connect to any other peer stays a monitor loss. A library load is never elided by depth,
+because the loader reports an image once and a load elided as a participant's would hide the program's own later load
+of the same library. Library loads are attributed by image only: a load is the client's when its realpath is one of the
+named client libraries or lies under the client's own package root (`/nix/store/<first component>/` of its realpath; a
+client outside `/nix/store` owns only its exact images). Every other library, even one only the client links, is
+recorded as the program's input. The depth is honoured only when the canonical `__STACKABLE_BUSY` is defined in a
+named client library; otherwise it is ignored, and connects to the named endpoint carry `busy=refused`.
 macOS is the first platform with this; the Linux and Windows shims record such work as the program's.

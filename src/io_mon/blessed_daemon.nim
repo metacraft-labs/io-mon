@@ -98,3 +98,31 @@ proc parseBlessedDaemon*(value: string): BlessedDaemonParse =
   BlessedDaemonParse(
     blessed: some(BlessedDaemon(endpoint: endpoint, clients: clients)),
     refusal: "")
+
+const StorePrefix = "/nix/store/"
+
+proc clientPackageRoot*(realpath: string): string =
+  ## The package a blessed client library belongs to, as a path prefix: for a
+  ## library under the Nix store, `/nix/store/<first component>/` of its
+  ## realpath. Anywhere else there is no package boundary that can be trusted,
+  ## so "" (the client owns only its exact image).
+  if not realpath.startsWith(StorePrefix):
+    return ""
+  let rest = realpath[StorePrefix.len .. ^1]
+  let slash = rest.find('/')
+  if slash <= 0:
+    return ""
+  StorePrefix & rest[0 ..< slash] & "/"
+
+proc isClientImage*(imageRealpath: string; clients: openArray[string]): bool =
+  ## Whether a loaded image is a blessed client's own: one of the client
+  ## images exactly, or under one's package root (`clientPackageRoot`). Both
+  ## sides are realpaths. Anything else the program may load too, and its
+  ## load is the program's input.
+  for c in clients:
+    if imageRealpath == c:
+      return true
+    let root = clientPackageRoot(c)
+    if root.len > 0 and imageRealpath.startsWith(root):
+      return true
+  false

@@ -801,6 +801,15 @@ static void repro_busy_create_key(void) {
 static void repro_busy_resolve(void) {
   repro_busy_canon = (repro_stackable_busy_t *)dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
 }
+/* The image that defines the canonical object; "" when none. */
+static const char *repro_busy_owner(void) {
+  Dl_info info;
+  if (repro_busy_canon == 0 || dladdr((const void *)repro_busy_canon, &info) == 0 ||
+      info.dli_fname == 0) return "";
+  return info.dli_fname;
+}
+/* Stop honouring the depth (its object is not a blessed client's). */
+static void repro_busy_disable(void) { repro_busy_canon = 0; }
 static uintptr_t repro_busy_depth(void) {
   if (repro_busy_canon == 0) return 0;
   (void)pthread_once(&repro_busy_canon->once, repro_busy_create_key);
@@ -809,103 +818,14 @@ static uintptr_t repro_busy_depth(void) {
 """.}
 proc repro_busy_resolve() {.importc, nodecl.}
 proc repro_busy_depth(): uint {.importc, nodecl.}
+proc repro_busy_owner(): cstring {.importc, nodecl.}
+proc repro_busy_disable() {.importc, nodecl.}
 
-# The client closure: the images a blessed client library brought into the
-# process. The loader maps a client and the libraries it needs before any of
-# the client's code runs, so the busy depth cannot cover those maps; they are
-# attributed by image instead. The closure is the client images, plus every
-# image all of whose dependents are already in the closure (iterated to a
-# fixpoint): a library the program, or any other non-client image, also
-# depends on is the program's input too and is never attributed. The main
-# executable is never in it, and a dependency name that matches no loaded
-# image's install name is not followed. Computed once, at init, in the
-# constructor (where dyld's static image set is complete and the image walk is
-# safe; the add-image callback must not walk it).
-{.emit: """
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <limits.h>
-#include <stdlib.h>
-#include <string.h>
-
-static const char *repro_image_install_name(const struct mach_header *mh) {
-  if (mh == 0 || mh->magic != MH_MAGIC_64) return 0;
-  const struct load_command *lc =
-    (const struct load_command *)((const char *)mh + sizeof(struct mach_header_64));
-  for (uint32_t i = 0; i < mh->ncmds; i++) {
-    if (lc->cmd == LC_ID_DYLIB)
-      return (const char *)lc + ((const struct dylib_command *)lc)->dylib.name.offset;
-    lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
-  }
-  return 0;
-}
-
-/* Does image u name vname among its dependencies? */
-static int repro_image_depends_on(const struct mach_header *mh, const char *vname) {
-  if (mh == 0 || vname == 0 || mh->magic != MH_MAGIC_64) return 0;
-  const struct load_command *lc =
-    (const struct load_command *)((const char *)mh + sizeof(struct mach_header_64));
-  for (uint32_t i = 0; i < mh->ncmds; i++) {
-    uint32_t c = lc->cmd;
-    if (c == LC_LOAD_DYLIB || c == LC_LOAD_WEAK_DYLIB || c == LC_REEXPORT_DYLIB ||
-        c == LC_LOAD_UPWARD_DYLIB || c == LC_LAZY_LOAD_DYLIB) {
-      const char *dep = (const char *)lc + ((const struct dylib_command *)lc)->dylib.name.offset;
-      if (strcmp(dep, vname) == 0) return 1;
-    }
-    lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
-  }
-  return 0;
-}
-
-typedef void (*repro_closure_sink)(char *path);
-
-/* clients are realpath-canonical. Calls sink with the realpath of every
-   image in the closure. Returns the closure's size. */
-static int repro_client_closure(const char **clients, int nclients, repro_closure_sink sink) {
-  uint32_t n = _dyld_image_count();
-  if (n == 0 || n > 4096 || nclients <= 0) return 0;
-  char (*paths)[PATH_MAX] = calloc(n, PATH_MAX);
-  unsigned char *in = calloc(n, 1);
-  if (paths == 0 || in == 0) { free(paths); free(in); return 0; }
-  for (uint32_t i = 0; i < n; i++) {
-    const char *name = _dyld_get_image_name(i);
-    if (name == 0 || realpath(name, paths[i]) == 0) paths[i][0] = 0;
-    for (int k = 0; k < nclients && i != 0; k++)
-      if (paths[i][0] != 0 && strcmp(paths[i], clients[k]) == 0) in[i] = 1;
-  }
-  int changed = 1;
-  while (changed) {
-    changed = 0;
-    for (uint32_t v = 1; v < n; v++) {
-      if (in[v]) continue;
-      const char *vname = repro_image_install_name(_dyld_get_image_header(v));
-      if (vname == 0) continue;
-      int byIn = 0, byOut = 0;
-      for (uint32_t u = 0; u < n && !byOut; u++) {
-        if (u == v || !repro_image_depends_on(_dyld_get_image_header(u), vname)) continue;
-        if (in[u]) byIn = 1; else byOut = 1;
-      }
-      if (byIn && !byOut) { in[v] = 1; changed = 1; }
-    }
-  }
-  int count = 0;
-  for (uint32_t i = 0; i < n; i++)
-    if (in[i] && paths[i][0] != 0) { sink(paths[i]); count++; }
-  free(paths); free(in);
-  return count;
-}
-""".}
-type ReproClosureSink = proc (path: cstring) {.cdecl.}
-proc repro_client_closure(clients: cstringArray; nclients: cint;
-                          sink: ReproClosureSink): cint {.importc, nodecl.}
-
-var gClientImagePaths: seq[string]
-  ## The client closure's realpaths (see above); empty when nothing is blessed.
-  ## Written once at init, read afterwards (zero-initialised: see
+var gClientImages: seq[string]
+  ## The blessed client libraries' realpaths; empty when nothing is blessed.
+  ## A library load is the client's own when `isClientImage` places it under
+  ## one of them (written once at init, zero-initialised: see
   ## `gBlessedEndpoint`).
-
-proc collectClientImage(path: cstring) {.cdecl.} =
-  gClientImagePaths.add($path)
 
 var gParticipantElisions: int64
   ## How many observations this process elided at a non-zero depth; each one's
@@ -913,13 +833,16 @@ var gParticipantElisions: int64
   ## see `gBlessedEndpoint`).
 
 const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
-  mrFileWrite, mrDirectoryEnumerate, mrPathMutation, mrLibraryLoad,
-  mrEnvRead, mrSysctlRead, mrTimeRead, mrNonDeterministic, mrIpcConnect,
-  mrConnectAttempt, mrExternalContent}
+  mrFileWrite, mrDirectoryEnumerate, mrPathMutation, mrEnvRead,
+  mrSysctlRead, mrTimeRead, mrNonDeterministic, mrExternalContent}
   ## What a participant's own work can produce in a program's process. Not the
   ## process tree (a participant forwards every exec at depth zero, and a
   ## process's existence is never "its own work"), and never a META or loss
-  ## record.
+  ## record. Never a connect: only the identity-checked endpoint blessing
+  ## exempts one, so a participant's connect to any other peer stays a loss.
+  ## Never a library load: the loader reports an image once, so a load
+  ## elided because a participant made it first would hide the program's own
+  ## later load of the same library; loads are attributed by image only.
 
 proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
   ## The record written in place of `record` when a participant was busy: its
@@ -949,10 +872,10 @@ proc emitRecord(record: MonitorRecord) {.raises: [].} =
   let written =
     if record.kind in ParticipantElidableKinds and repro_busy_depth() > 0:
       participantElision(record)
-    elif record.kind == mrLibraryLoad and gClientImagePaths.len > 0 and
-        record.path in gClientImagePaths:
-      # A map of a blessed client or of a library only it needs: the
-      # client's, though no depth could mark it.
+    elif record.kind == mrLibraryLoad and gClientImages.len > 0 and
+        isClientImage(record.path, gClientImages):
+      # A map of a blessed client image, or of a library in the client's own
+      # package: the client's, though no depth could mark it.
       participantElision(record)
     else:
       record
@@ -1915,6 +1838,9 @@ var
     ## no assignment). Zero-initialised globals are written by no code.
   gBlessedRefused: bool
     ## `BlessedDaemonEnvVar` was set but did not parse.
+  gBusyRefused: bool
+    ## A canonical busy-depth object exists but is not a blessed client's, so
+    ## its depth is not honoured.
 
 proc getpeereidC(fd: cint; euid: var Uid; egid: var Gid): cint
   {.importc: "getpeereid", header: "<unistd.h>".}
@@ -1944,7 +1870,8 @@ proc blessedConnectToken(fd: cint; path: string): string {.raises: [].} =
     var euid: Uid
     var egid: Gid
     ok = getpeereidC(fd, euid, egid) == 0 and euid == uid
-  " " & BlessedToken & "=" & (if ok: "1" else: "refused")
+  " " & BlessedToken & "=" & (if ok: "1" else: "refused") &
+    (if gBusyRefused: " busy=refused" else: "")
 
 proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     callResult: cint) {.raises: [].} =
@@ -2368,19 +2295,25 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
       let parsed = parseBlessedDaemon(blessedValue)
       if parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
-        # Only a named, parsed blessing turns the depth on: with nothing
-        # blessed, a participant's work is recorded as it always was.
-        repro_busy_resolve()
-        # And the client closure, by image, for the maps no depth covers.
-        var canon: seq[string]
         for c in parsed.blessed.get.clients:
           var buf: array[1024, char]
           if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
-            canon.add($cast[cstring](addr buf[0]))
-        if canon.len > 0:
-          let arr = allocCStringArray(canon)
-          discard repro_client_closure(arr, cint(canon.len), collectClientImage)
-          deallocCStringArray(arr)
+            gClientImages.add($cast[cstring](addr buf[0]))
+        # Only a named, parsed blessing turns the depth on, and only when the
+        # canonical depth object is a blessed client's own: a depth raised by
+        # any other library is not honoured (and is reported beside the
+        # endpoint's blessing as `busy=refused`).
+        repro_busy_resolve()
+        let owner = $repro_busy_owner()
+        if owner.len > 0:
+          var obuf: array[1024, char]
+          let ownerReal =
+            if realpath(cstring(owner), cast[cstring](addr obuf[0])) != nil:
+              $cast[cstring](addr obuf[0])
+            else: owner
+          if ownerReal notin gClientImages:
+            repro_busy_disable()
+            gBusyRefused = true
       else:
         gBlessedRefused = true
     # ROUND-5 F — publish the run token to the fragment writer so the kill-before-

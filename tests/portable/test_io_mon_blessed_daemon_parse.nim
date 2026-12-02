@@ -87,3 +87,26 @@ suite "the blessed daemon variable":
                  "/var/folders/[ab]/c.sock"]:
       checkpoint wild
       check refusal("endpoint=unix:" & wild & ";client=" & ShimA).len > 0
+
+suite "a blessed client's package root":
+  test "a client under /nix/store owns its store path, and only that":
+    check clientPackageRoot("/nix/store/abc123-agent-harbor-cli-0.6.17/lib/libah.dylib") ==
+      "/nix/store/abc123-agent-harbor-cli-0.6.17/"
+
+  test "a client anywhere else owns no prefix, only its exact image":
+    check clientPackageRoot("/opt/homebrew/lib/libah.dylib") == ""
+    check clientPackageRoot("/tmp/x/libsynthpart.dylib") == ""
+
+  test "the store directory itself, or a malformed store path, owns nothing":
+    check clientPackageRoot("/nix/store/") == ""
+    check clientPackageRoot("/nix/store/abc") == ""
+    check clientPackageRoot("/nix/storefoo/abc/lib.dylib") == ""
+
+  test "an image belongs to the client by exact path or under its root":
+    let images = @["/nix/store/abc-ah/lib/libah.dylib", "/tmp/x/libother.dylib"]
+    check isClientImage("/nix/store/abc-ah/lib/libah.dylib", images)
+    check isClientImage("/nix/store/abc-ah/lib/libgcc_s.dylib", images)
+    check isClientImage("/tmp/x/libother.dylib", images)
+    check not isClientImage("/tmp/x/libneighbour.dylib", images)
+    check not isClientImage("/nix/store/def-gcc/lib/libgcc_s.dylib", images)
+    check not isClientImage("/nix/store/abc-ahx/lib/libz.dylib", images)
