@@ -2068,15 +2068,35 @@ proc stampRunId(record: var MonitorRecord) {.raises: [].} =
 # lookup searches the global scope exactly as a participant's own lookup does.
 {.emit: """
 #include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 typedef struct { pthread_once_t once; pthread_key_t key; } repro_stackable_busy_t;
 static repro_stackable_busy_t *repro_busy_canon = 0;
 static void repro_busy_create_key(void) {
   (void)pthread_key_create(&repro_busy_canon->key, 0);
 }
-static void repro_busy_resolve(void) {
-  repro_busy_canon = (repro_stackable_busy_t *)dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
+/* The canonical object is honoured only when it is defined in one of the
+   named client images (realpath-canonical). Returns 1 when honoured, 0 when
+   there is no such object, -1 when one exists outside every client image
+   (refused: the depth then reads as zero). */
+static int repro_busy_resolve(const char **clients, int nclients) {
+  repro_busy_canon = 0;
+  void *sym = dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
+  if (sym == 0) return 0;
+  Dl_info info;
+  char real[PATH_MAX];
+  if (dladdr(sym, &info) == 0 || info.dli_fname == 0 ||
+      realpath(info.dli_fname, real) == 0) return -1;
+  for (int k = 0; k < nclients; k++) {
+    if (strcmp(real, clients[k]) == 0) {
+      repro_busy_canon = (repro_stackable_busy_t *)sym;
+      return 1;
+    }
+  }
+  return -1;
 }
 static uintptr_t repro_busy_depth(void) {
   if (repro_busy_canon == 0) return 0;
@@ -2084,157 +2104,66 @@ static uintptr_t repro_busy_depth(void) {
   return (uintptr_t)pthread_getspecific(repro_busy_canon->key);
 }
 """.}
-proc repro_busy_resolve() {.importc, nodecl, raises: [].}
+proc repro_busy_resolve(clients: cstringArray; nclients: cint): cint
+  {.importc, nodecl, raises: [].}
 proc repro_busy_depth(): uint {.importc, nodecl, raises: [].}
 
-# The client closure: the images a blessed client library brought into the
-# process. The loader maps a client and the libraries it needs before any of
-# the client's code runs, so the busy depth cannot cover those maps; they are
-# attributed by image instead, as on macOS. The closure is the client images,
-# plus every loaded object all of whose dependents are already in the closure
-# (iterated to a fixpoint): a library the program, or any other non-client
-# object, also needs is the program's input too and is never attributed. The
-# main executable is never in it but counts as a dependent, and a `DT_NEEDED`
-# name that matches no loaded object is not followed. Computed once, at init,
-# from `dl_iterate_phdr` (each object's `PT_DYNAMIC`: its `DT_SONAME` and its
-# `DT_NEEDED` entries, https://refspecs.linuxfoundation.org/elf/gabi4+/ch5.dynamic.html).
-#
-# A `DT_NEEDED` name matches a loaded object by that object's `DT_SONAME`, or,
-# for an object without one (the loader then records the name it was asked
-# for), by the file name of its path, or by its full path for an absolute
-# `DT_NEEDED`. String-table addresses in the dynamic section are relocated by
-# glibc on most architectures and not on others (a read-only dynamic
-# section), so a `DT_STRTAB` below the object's load base is taken as an
-# offset from it.
-{.emit: """
-#include <link.h>
-#include <elf.h>
-#include <limits.h>
-#include <stdlib.h>
-#include <string.h>
+# The client's own images: the named `client=` libraries, and every library
+# under a client's own Nix store directory (`/nix/store/<hash>-<name>/`). The
+# loader maps a client and its libraries before any of its code runs, so no
+# busy depth can mark those maps; they are attributed by image instead, and
+# only these are. A client outside `/nix/store` covers its exact image only. A
+# library from any other prefix, even one only a client needs (a `libgcc_s`
+# from the toolchain's prefix), is recorded as the program's input: the
+# program may use it later, already mapped, without any new load to record.
+# The same rule as the macOS shim's.
+var
+  gClientImagePaths: seq[string]
+    ## The clients' realpaths. Written once at init, on the initialising
+    ## thread, and only read afterwards. Zero-initialised, like
+    ## `gBlessedEndpoint`.
+  gClientStorePrefixes: seq[string]
+    ## `/nix/store/<hash>-<name>/` of each client in the store, with the
+    ## trailing slash. Written and read like `gClientImagePaths`.
+  gBusyRefused: bool
+    ## A canonical `__STACKABLE_BUSY` exists but is defined in no client
+    ## image, so the depth is not read (`repro_busy_resolve`).
 
-typedef struct {
-  char raw[PATH_MAX];      /* dlpi_name, as the loader names the object */
-  char real[PATH_MAX];     /* its realpath, or "" */
-  const char *base_name;   /* file name of `raw`, or "" */
-  const char *soname;      /* DT_SONAME, or 0 */
-  const char *strtab;
-  const ElfW(Dyn) *dyn;
-  int is_main;
-} repro_obj_t;
+const NixStorePrefix = "/nix/store/"
 
-typedef struct { repro_obj_t *objs; int n; int cap; } repro_obj_list_t;
+proc clientStorePrefix(real: string): string =
+  ## `/nix/store/<hash>-<name>/` for a realpath in the store, else "".
+  if not real.startsWith(NixStorePrefix):
+    return ""
+  let slash = real.find('/', NixStorePrefix.len)
+  if slash <= NixStorePrefix.len:
+    return ""
+  real[0 .. slash]
 
-static int repro_closure_collect(struct dl_phdr_info *info, size_t size, void *data) {
-  (void)size;
-  repro_obj_list_t *list = (repro_obj_list_t *)data;
-  if (list->n >= list->cap) return 1;
-  repro_obj_t *o = &list->objs[list->n];
-  memset(o, 0, sizeof *o);
-  const char *name = info->dlpi_name ? info->dlpi_name : "";
-  o->is_main = (list->n == 0);
-  /* The vDSO (and anything else the loader names relatively) is neither a
-     client nor a file a record can name; it is still a dependent below. */
-  if (name[0] == '/') {
-    strncpy(o->raw, name, PATH_MAX - 1);
-    if (realpath(name, o->real) == 0) o->real[0] = 0;
-    const char *slash = strrchr(o->raw, '/');
-    o->base_name = slash ? slash + 1 : o->raw;
-  } else {
-    o->base_name = "";
-  }
-  for (int i = 0; i < info->dlpi_phnum; i++) {
-    if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-      o->dyn = (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
-      break;
-    }
-  }
-  if (o->dyn != 0) {
-    ElfW(Addr) strtab = 0;
-    ElfW(Xword) soname_off = (ElfW(Xword))-1;
-    for (const ElfW(Dyn) *d = o->dyn; d->d_tag != DT_NULL; d++) {
-      if (d->d_tag == DT_STRTAB) strtab = d->d_un.d_ptr;
-      else if (d->d_tag == DT_SONAME) soname_off = d->d_un.d_val;
-    }
-    if (strtab != 0 && strtab < info->dlpi_addr) strtab += info->dlpi_addr;
-    o->strtab = (const char *)strtab;
-    if (o->strtab != 0 && soname_off != (ElfW(Xword))-1)
-      o->soname = o->strtab + soname_off;
-  }
-  list->n++;
-  return 0;
-}
+proc pathIsClientImage(path: string): bool {.raises: [].} =
+  for image in gClientImagePaths:
+    if path == image:
+      return true
+  for prefix in gClientStorePrefixes:
+    if path.startsWith(prefix):
+      return true
+  false
 
-/* Does object u name object v among its DT_NEEDED entries? */
-static int repro_obj_needs(const repro_obj_t *u, const repro_obj_t *v) {
-  if (u->dyn == 0 || u->strtab == 0) return 0;
-  for (const ElfW(Dyn) *d = u->dyn; d->d_tag != DT_NULL; d++) {
-    if (d->d_tag != DT_NEEDED) continue;
-    const char *need = u->strtab + d->d_un.d_val;
-    if (v->soname != 0 && strcmp(need, v->soname) == 0) return 1;
-    if (v->soname == 0 && v->base_name[0] != 0 && strcmp(need, v->base_name) == 0) return 1;
-    if (need[0] == '/' && (strcmp(need, v->raw) == 0 ||
-        (v->real[0] != 0 && strcmp(need, v->real) == 0))) return 1;
-  }
-  return 0;
-}
-
-typedef void (*repro_closure_sink)(char *raw, char *real);
-
-/* clients are realpath-canonical. Calls sink with the raw path and realpath
-   of every object in the closure. Returns the closure's size. */
-static int repro_linux_client_closure(const char **clients, int nclients,
-                                      repro_closure_sink sink) {
-  if (nclients <= 0) return 0;
-  repro_obj_list_t list;
-  list.cap = 1024;
-  list.n = 0;
-  list.objs = calloc((size_t)list.cap, sizeof(repro_obj_t));
-  unsigned char *in = calloc((size_t)list.cap, 1);
-  if (list.objs == 0 || in == 0) { free(list.objs); free(in); return 0; }
-  dl_iterate_phdr(repro_closure_collect, &list);
-  int n = list.n;
-  for (int i = 0; i < n; i++) {
-    repro_obj_t *o = &list.objs[i];
-    if (o->is_main || o->real[0] == 0) continue;
-    for (int k = 0; k < nclients; k++)
-      if (strcmp(o->real, clients[k]) == 0) in[i] = 1;
-  }
-  int changed = 1;
-  while (changed) {
-    changed = 0;
-    for (int v = 0; v < n; v++) {
-      if (in[v] || list.objs[v].is_main || list.objs[v].raw[0] == 0) continue;
-      int byIn = 0, byOut = 0;
-      for (int u = 0; u < n && !byOut; u++) {
-        if (u == v || !repro_obj_needs(&list.objs[u], &list.objs[v])) continue;
-        if (in[u]) byIn = 1; else byOut = 1;
-      }
-      if (byIn && !byOut) { in[v] = 1; changed = 1; }
-    }
-  }
-  int count = 0;
-  for (int i = 0; i < n; i++)
-    if (in[i]) { sink(list.objs[i].raw, list.objs[i].real); count++; }
-  free(list.objs); free(in);
-  return count;
-}
-""".}
-type ReproClosureSink = proc (raw, real: cstring) {.cdecl, raises: [].}
-proc repro_linux_client_closure(clients: cstringArray; nclients: cint;
-                                sink: ReproClosureSink): cint
-  {.importc, nodecl, raises: [].}
-
-var gClientImagePaths: seq[string]
-  ## The client closure's paths, as the loader names them and as realpaths
-  ## (see above); empty when nothing is blessed. Written once at init, on the
-  ## initialising thread, and only read afterwards, so no other thread
-  ## allocates or frees it. Zero-initialised, like `gBlessedEndpoint`.
-
-proc collectClientImage(raw, real: cstring) {.cdecl, raises: [].} =
-  gClientImagePaths.add($raw)
-  if real != nil and real[0] != '\0' and $real != $raw:
-    gClientImagePaths.add($real)
+proc libraryIsClients(path: string): bool {.raises: [].} =
+  ## Whether a loaded library is a client's own image (see above), by its
+  ## REALPATH only, read muted so the resolution is not recorded as the
+  ## program's. Not by the loader's path: a symlink inside a client's store
+  ## directory that points into another package names that package's
+  ## library, which is the program's input. A library whose realpath cannot
+  ## be read is recorded.
+  if gClientImagePaths.len == 0 or path.len == 0:
+    return false
+  var resolved = ""
+  withShimMuted:
+    var buf: array[4096, char]
+    if realpath(cstring(path), cast[cstring](addr buf[0])) != nil:
+      resolved = $cast[cstring](addr buf[0])
+  resolved.len > 0 and pathIsClientImage(resolved)
 
 var gParticipantElisions: int
   ## How many observations this process elided at a non-zero depth; each
@@ -2244,13 +2173,25 @@ var gParticipantElisions: int
   ## `gBlessedEndpoint`.
 
 const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
-  mrFileWrite, mrDirectoryEnumerate, mrPathMutation, mrLibraryLoad,
-  mrEnvRead, mrSysctlRead, mrTimeRead, mrNonDeterministic, mrIpcConnect,
-  mrConnectAttempt, mrExternalContent}
-  ## What a participant's own work can produce in a program's process. Not the
-  ## process tree (a participant forwards every exec at depth zero, and a
-  ## process's existence is never "its own work"), and never a META or loss
-  ## record. The same set as the macOS shim's.
+  mrFileWrite, mrDirectoryEnumerate, mrPathMutation,
+  mrEnvRead, mrSysctlRead, mrTimeRead, mrNonDeterministic, mrExternalContent}
+  ## What a participant's own work can produce in a program's process, and
+  ## may be elided by depth. Not the process tree (a participant forwards
+  ## every exec at depth zero, and a process's existence is never "its own
+  ## work"), and never a META or loss record. The same set as the macOS shim's.
+  ##
+  ## NOT LIBRARY LOADS: they are attributed by image only (the client's own
+  ## images, below). A Linux library-load record comes from a scan of the
+  ## loader's link map, and a scan records every object new since the
+  ## previous one, whoever loaded it, so a scan a busy participant triggered
+  ## would elide libraries the program loaded through calls no hook sees
+  ## (glibc's internal `__libc_dlopen`, for NSS modules); and a participant's
+  ## `dlopen` of a library the program `dlopen`s later would leave the
+  ## program's load nothing new to record.
+  ##
+  ## NOT CONNECTS: a connect is exempt only through the identity-checked
+  ## blessed endpoint (`blessedConnectToken`). Elided by depth, a connect to
+  ## any peer, blessed or not, would be excused unchecked.
 
 proc participantBusy(kind: MonitorRecordKind): bool {.inline, raises: [].} =
   ## Whether an observation of `kind` made now is a coordination participant's
@@ -2271,6 +2212,13 @@ proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
     threadId: record.threadId, result: int64(ordinal),
     flags: uint32(ord(record.kind)),
     probeResult: prUnknown)
+
+proc readMarkIsNew(fd: cint): bool {.inline, raises: [].} =
+  ## `podFileReadMarkIsNew`, except while a participant is busy: its read is
+  ## elided (`publishRecord`) and must NOT mark the descriptor as read, or the
+  ## program's own later read of it would be the repeat that records nothing.
+  if participantBusy(mrFileRead): true
+  else: podFileReadMarkIsNew(fd)
 
 proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   ## `emitRecord`, answering whether the record was handed to the transport
@@ -2293,10 +2241,9 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # without one this is a zero test and nothing changes.
   if participantBusy(record.kind):
     return publishRecord(participantElision(record))
-  if record.kind == mrLibraryLoad and gClientImagePaths.len > 0 and
-      record.path in gClientImagePaths:
-    # A map of a blessed client or of a library only it needs: the client's,
-    # though no depth could mark it.
+  if record.kind == mrLibraryLoad and libraryIsClients(record.path):
+    # A map of a blessed client's own image: the client's, though no depth
+    # could mark it.
     return publishRecord(participantElision(record))
   # DA-1i — evidence-scope gate, RIGHT HERE and not at the host, because the
   # whole point of `--evidence=reads-only` is to MEASURE what the records cost:
@@ -2948,7 +2895,10 @@ proc recoverNamedFdRead(fd: cint; kind: FdKind): bool {.raises: [].} =
   record.result = 0
   record.flags = uint32(fd)
   record.detail = "inherited-fd"
-  discard podFileReadMarkIsNew(fd)
+  # Not marked when a participant made the read: its record is elided, and
+  # this is the descriptor's only record of the file (see `readMarkIsNew`).
+  if not participantBusy(mrFileRead):
+    discard podFileReadMarkIsNew(fd)
   emitRecord(record)
   true
 
@@ -2981,14 +2931,20 @@ proc classifyEmptyFdRead(fd: cint): bool {.raises: [].} =
       return false
     recordExternalContent("opaque", "read",
       localFdChannelKey(fd, dev, ino, kind), fd, channelPeerPid(fd, kind))
-    markEmptyFdClassified(fd)
+    # Not classified when a participant made the read: its record is elided,
+    # and the program's own later read must still be recorded.
+    if not participantBusy(mrExternalContent):
+      markEmptyFdClassified(fd)
   else:
     if not inheritedFd(fd):
       markEmptyFdClassified(fd)  # FUP-K — see the fifo/socket branch above.
       return false
     recordExternalContent("opaque", "read",
       localFdChannelKey(fd, dev, ino, kind), fd, channelPeerPid(fd, kind))
-    markEmptyFdClassified(fd)
+    # Not classified when a participant made the read: its record is elided,
+    # and the program's own later read must still be recorded.
+    if not participantBusy(mrExternalContent):
+      markEmptyFdClassified(fd)
   false
 
 proc kernelPathForFd(fd: cint): string {.raises: [].} =
@@ -3271,20 +3227,24 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       let parsed = parseBlessedDaemon(blessedValue)
       if parsed.blessed.isSome:
         gBlessedEndpoint = parsed.blessed.get.endpoint
-        # Only a named, parsed blessing turns the depth on: with nothing
-        # blessed, a participant's work is recorded as it always was.
-        repro_busy_resolve()
-        # And the client closure, by image, for the maps no depth covers.
-        # Before the startup library scan below, which records those maps.
-        var canon: seq[string]
+        # The clients' own images, by realpath and store prefix, for the
+        # maps no depth covers; before the startup library scan below, which
+        # records those maps. A client that does not resolve names nothing.
         for c in parsed.blessed.get.clients:
           var buf: array[4096, char]
           if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
-            canon.add($cast[cstring](addr buf[0]))
-        if canon.len > 0:
-          let arr = allocCStringArray(canon)
-          discard repro_linux_client_closure(arr, cint(canon.len),
-            collectClientImage)
+            let real = $cast[cstring](addr buf[0])
+            gClientImagePaths.add(real)
+            let prefix = clientStorePrefix(real)
+            if prefix.len > 0:
+              gClientStorePrefixes.add(prefix)
+        # Only a named, parsed blessing turns the depth on, and only when the
+        # canonical busy object is a client's own: a depth any other library
+        # could raise would let it elide the program's inputs.
+        if gClientImagePaths.len > 0:
+          let arr = allocCStringArray(gClientImagePaths)
+          gBusyRefused = repro_busy_resolve(arr,
+            cint(gClientImagePaths.len)) < 0
           deallocCStringArray(arr)
       else:
         gBlessedRefused = true
@@ -3544,7 +3504,7 @@ proc recordFdRead(fd: cint; bytes: clong) {.raises: [].} =
     let path = pathForFd(fd)
     if path.len == 0:
       discard classifyEmptyFdRead(fd)
-    elif podFileReadMarkIsNew(fd):
+    elif readMarkIsNew(fd):
       var record = baseRecord(mrFileRead, moFileRead)
       record.path = path
       record.result = bytes.int64
@@ -3759,7 +3719,7 @@ proc recordRawRead(fd: cint; callResult: clong;
   let path = rawFdPath(fd, paths)
   if path.len == 0:
     return false
-  if not paths.overridden(fd) and not podFileReadMarkIsNew(fd):
+  if not paths.overridden(fd) and not readMarkIsNew(fd):
     return true
   var record = baseRecord(mrFileRead, moFileRead)
   record.path = path
@@ -3826,7 +3786,7 @@ proc recordRawSplice(fdIn, fdOut: cint; callResult: clong;
     let inPath = rawFdPath(fdIn, paths)
     if inPath.len > 0:
       recorded = true
-      if paths.overridden(fdIn) or podFileReadMarkIsNew(fdIn):
+      if paths.overridden(fdIn) or readMarkIsNew(fdIn):
         var record = baseRecord(mrFileRead, moFileRead)
         record.path = inPath
         record.result = callResult.int64
@@ -4693,6 +4653,11 @@ proc blessedConnectToken(path: string; peerUid: clong): string
     return " " & BlessedToken & "=refused"
   if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
     return ""
+  # Where a blessing outcome is reported, so is a refused busy depth: a
+  # canonical `__STACKABLE_BUSY` exists but no client image defines it, so
+  # nothing is elided by depth (`repro_busy_resolve`). No record and no
+  # grade: the elision simply does not happen.
+  let busyToken = if gBusyRefused: " busy=refused" else: ""
   let uid = getuid()
   var ok = false
   # The check's own lstat must not be recorded as the program's probe.
@@ -4701,7 +4666,7 @@ proc blessedConnectToken(path: string; peerUid: clong): string
     if lstat(cstring(path), st) == 0:
       ok = S_ISSOCK(st.st_mode) and st.st_uid == uid
   ok = ok and peerUid >= 0 and peerUid == clong(uid)
-  " " & BlessedToken & "=" & (if ok: "1" else: "refused")
+  " " & BlessedToken & "=" & (if ok: "1" else: "refused") & busyToken
 
 proc recordIpcConnect(fd: cint; address: pointer;
                       addrLen: uint32): bool {.raises: [].} =

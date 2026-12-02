@@ -27,6 +27,8 @@
 ## No mocks: the daemon, socket, client, compiler and shim are all real. The
 ## daemon is the adversarial corpus's `daemon.c`, started outside the shim.
 ## Linux-only; a no-op pass elsewhere.
+import foreign_preload_isolation
+
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 when defined(linux):
@@ -136,6 +138,8 @@ suite "the blessed daemon connection on Linux":
       check connects.anyIt("blessed=1" in it)
       check unmonitoredSubtreeLossCount(dep.records) == 0
       check dep.completeness == mcComplete
+      # The identity check's own lstat is muted: no probe of the socket.
+      check not dep.records.anyIt(it.kind == mrPathProbe and it.path == sock)
 
     test "the same client with the variable unset is still a loss":
       let sock = work / "b.sock"

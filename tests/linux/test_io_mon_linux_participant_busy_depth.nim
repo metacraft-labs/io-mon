@@ -1,7 +1,7 @@
 ## test_io_mon_linux_participant_busy_depth — what a stackable-hooks
 ## coordination participant does for ITSELF inside a monitored program is not
-## the program's input on Linux, and is counted; everything else is recorded
-## as before.
+## the program's input on Linux, and is counted; everything else, and every
+## later use of the same inputs by the program, is recorded as before.
 ##
 ## WHY. An agent harness's tracer (Agent Harbor) runs inside every process of a
 ## build action and does work of its own there: it reads its `AH_*`
@@ -18,27 +18,30 @@
 ## only the run stamp every Linux record carries, which scopes it to its run.
 ## The macOS shim does the same (test_io_mon_macos_participant_busy_depth).
 ##
+## WHAT MUST NEVER BE ELIDED. Eliding an observation is only sound when it
+## cannot be the program's. So:
+##   * the depth is honoured only when the canonical `__STACKABLE_BUSY` is
+##     defined in a named client image; one defined elsewhere is refused
+##     (`busy=refused` on the blessed connect) and elides nothing;
+##   * library loads are never elided by depth, and are elided by image only
+##     when they are a client's own (its exact image, or a library under its
+##     own `/nix/store/<hash>-<name>/` directory): a library from another
+##     prefix that only the client needs is the program's input too;
+##   * a connect is never elided by depth: a connect to an unblessed peer made
+##     at a non-zero depth is still a loss;
+##   * an elided read never stands in for the program's later use of the same
+##     input: the same environment name, entropy source, resolved path,
+##     inherited descriptor or `dlopen`ed library.
+##
 ## THE PARTICIPANT IS SYNTHETIC, and follows §3a exactly: it exports
 ## `__STACKABLE_BUSY` (`{pthread_once_t; pthread_key_t}`), creates the key
 ## through `pthread_once`, raises the depth around its own work and restores
 ## it. What is under test is io-mon's reading of the depth, not the harness.
-## The shim, the program, the compiler and the merge are all real.
-##
-## WHAT IS GRADED, with one program that does the same things itself
-## (environment read, path probe, entropy read, under its own names) and asks
-## the participant to do its own first:
-##   * blessed, depth raised: the participant's names are absent from the
-##     capture, three or more elisions are recorded with the elided kinds and
-##     distinct ordinals, and the program's own observations are all there,
-##     including the reads of the name and source the participant made first;
-##   * blessed, the participant's work at depth zero: its names are recorded;
-##   * not blessed, depth raised: its names are recorded and nothing is
-##     elided;
-##   * the loader's maps, which no depth can mark: with a blessing, the
-##     participant's own image and the library only it needs are elided and
-##     counted, while a library the program also links stays the program's
-##     input; with nothing blessed, all three are recorded.
+## The shim, the program, the compiler, the daemon, the Nix store and the
+## merge are all real.
 ## Linux-only; a no-op pass elsewhere.
+import foreign_preload_isolation
+
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 when defined(linux):
@@ -47,22 +50,33 @@ when defined(linux):
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
+  corpus = repoRoot / "research" / "adversarial-2026-06" / "adv_proctree"
   testRunId = "io-mon-linux-participant-busy-test-run"
   BlessedVar = "REPRO_MONITOR_BLESSED_DAEMON"
 
+  # `PARTICIPANT_EXTERN_BUSY` builds a participant that uses a canonical
+  # object defined in ANOTHER library (`libsynthbusy.so`), not in itself.
   ParticipantSource = """
+#include <dlfcn.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 typedef struct { pthread_once_t once; pthread_key_t key; } StackableBusy;
+#ifdef PARTICIPANT_EXTERN_BUSY
+extern StackableBusy __STACKABLE_BUSY;
+#else
 __attribute__((visibility("default")))
 StackableBusy __STACKABLE_BUSY = { PTHREAD_ONCE_INIT, 0 };
+#endif
 
 static void create_key(void) { pthread_key_create(&__STACKABLE_BUSY.key, 0); }
-
 static uintptr_t depth(void) {
   pthread_once(&__STACKABLE_BUSY.once, create_key);
   return (uintptr_t)pthread_getspecific(__STACKABLE_BUSY.key);
@@ -71,45 +85,104 @@ static void set_depth(uintptr_t d) {
   pthread_once(&__STACKABLE_BUSY.once, create_key);
   pthread_setspecific(__STACKABLE_BUSY.key, (void *)d);
 }
+#define OWN_WORK_BEGIN uintptr_t saved = depth(); if (raise) set_depth(saved + 1);
+#define OWN_WORK_END set_depth(saved);
 
 int synth_dep_value(void);
 int synth_shared_value(void);
-/* The participant's own work: raise the depth unless told to work at zero. */
+
 __attribute__((visibility("default")))
 void participant_own_work(const char *probe, int raise) {
   (void)synth_dep_value();
   (void)synth_shared_value();
-  uintptr_t saved = depth();
-  if (raise) set_depth(saved + 1);
+  OWN_WORK_BEGIN
   struct stat st;
   (void)getenv("SYNTH_PARTICIPANT_OWN_VAR");
   (void)getenv("SYNTH_SHARED_VAR");  /* the program reads it too, later */
   (void)stat(probe, &st);
-  /* A different entropy source from the program's, so the participant's read
-     is not folded into an observation of the same source already made. */
   unsigned char b[8];
   (void)getentropy(b, sizeof b);
-  set_depth(saved);
+  OWN_WORK_END
 }
+__attribute__((visibility("default")))
+void participant_resolve(const char *path, int raise) {
+  OWN_WORK_BEGIN
+  char out[PATH_MAX];
+  (void)realpath(path, out);
+  OWN_WORK_END
+}
+__attribute__((visibility("default")))
+void participant_read_fd(int fd, int raise) {
+  OWN_WORK_BEGIN
+  char b[4];
+  /* Twice: the first read of an inherited descriptor names its file (the
+     inherited-descriptor record); the second goes through the ordinary
+     read path, which must not mark the descriptor read either. */
+  (void)pread(fd, b, sizeof b, 0);
+  (void)pread(fd, b, sizeof b, 0);
+  OWN_WORK_END
+}
+__attribute__((visibility("default")))
+void participant_dlopen(const char *lib, int raise) {
+  OWN_WORK_BEGIN
+  (void)dlopen(lib, RTLD_NOW);
+  OWN_WORK_END
+}
+__attribute__((visibility("default")))
+void participant_connect(const char *sock, int raise) {
+  OWN_WORK_BEGIN
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un a; memset(&a, 0, sizeof a); a.sun_family = AF_UNIX;
+  strncpy(a.sun_path, sock, sizeof(a.sun_path) - 1);
+  if (connect(s, (struct sockaddr *)&a, sizeof a) == 0) {
+    (void)write(s, "/dev/null\n", 10);
+    char b[16]; while (read(s, b, sizeof b) > 0) {}
+  }
+  close(s);
+  OWN_WORK_END
+}
+"""
+
+  BusySource = """
+#include <pthread.h>
+typedef struct { pthread_once_t once; pthread_key_t key; } StackableBusy;
+__attribute__((visibility("default")))
+StackableBusy __STACKABLE_BUSY = { PTHREAD_ONCE_INIT, 0 };
 """
 
   # The participant's own dependency, and one it shares with the program.
   DepSource = "int synth_dep_value(void) { return 1; }\n"
   SharedSource = "int synth_shared_value(void) { return 2; }\n"
+  ExtraSource = "int synth_extra_value(void) { return 3; }\n"
 
   ProgramSource = """
+#include <dlfcn.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 void participant_own_work(const char *probe, int raise);
+void participant_resolve(const char *path, int raise);
+void participant_read_fd(int fd, int raise);
+void participant_dlopen(const char *lib, int raise);
+void participant_connect(const char *sock, int raise);
 int synth_shared_value(void);
 int main(int argc, char **argv) {
   (void)synth_shared_value();
+  int raise = strcmp(argv[3], "raise") == 0;
   struct stat st;
-  /* The participant's work FIRST: what it reads must not hide the same read
+  /* The participant's work FIRST: what it uses must not hide the same use
      made by the program afterwards. */
-  participant_own_work(argv[2], strcmp(argv[3], "raise") == 0);
+  participant_own_work(argv[2], raise);
+  const char *resolve = getenv("SYNTH_RESOLVE");
+  const char *fdText = getenv("SYNTH_FD");
+  const char *lib = getenv("SYNTH_DLOPEN");
+  const char *sock = getenv("SYNTH_CONNECT");
+  if (resolve) participant_resolve(resolve, raise);
+  if (fdText) participant_read_fd(atoi(fdText), raise);
+  if (lib) participant_dlopen(lib, raise);
+  if (sock) participant_connect(sock, raise);
   /* The program's own work, at depth zero. */
   (void)getenv("SYNTH_PROGRAM_OWN_VAR");
   (void)getenv("SYNTH_SHARED_VAR");
@@ -117,36 +190,58 @@ int main(int argc, char **argv) {
   unsigned char b[8];
   arc4random_buf(b, sizeof b);
   (void)getentropy(b, sizeof b);  /* the participant's source, read again */
+  if (resolve) { char out[PATH_MAX]; (void)realpath(resolve, out); }
+  if (fdText) { char c[4]; (void)read(atoi(fdText), c, sizeof c); }
+  if (lib) (void)dlopen(lib, RTLD_NOW);
   return 0;
 }
 """
 
 when defined(linux):
-  proc sh(cmd: string) =
+  proc sh(cmd: string): string =
     let (output, code) = execCmdEx(cmd)
     doAssert code == 0, cmd & "\n" & output
+    output.strip()
 
-  proc capture(shim, program, work, programProbe, participantProbe: string;
-               raiseDepth: bool; blessed: string; tag: string): MonitorDepFile =
-    let frag = work / ("frag-" & tag)
-    createDir(frag)
-    let env = newStringTable(modeCaseSensitive)
+  proc cleanEnv(): StringTableRef =
+    ## The harness this may run under has its own tracer, which is not this
+    ## test's subject (see test_io_mon_linux_blessed_daemon).
+    result = newStringTable(modeCaseSensitive)
     for k, v in envPairs():
-      # The harness this may run under has its own tracer, which is not this
-      # test's subject (see test_io_mon_linux_blessed_daemon).
       if not k.startsWith("AH_"):
-        env[k] = v
-    env.del(BlessedVar)
-    env["LD_PRELOAD"] = shim
+        result[k] = v
+    result.del("LD_PRELOAD")
+    result.del(BlessedVar)
+
+  proc capture(shim, program, programProbe, participantProbe: string;
+               raiseDepth: bool; blessed, frag: string;
+               extra: openArray[(string, string)] = [];
+               inheritFile = ""): MonitorDepFile =
+    ## Run `program` under the shim. With `inheritFile`, the program inherits
+    ## it open on descriptor 3 from a shell that is NOT monitored, so the
+    ## program's only record of it is its inherited-descriptor read.
+    createDir(frag)
+    let env = cleanEnv()
     env["REPRO_MONITOR_SHIM_LIB"] = shim
     env["REPRO_MONITOR_FRAGMENT_DIR"] = frag
     env["REPRO_MONITOR_SESSION"] = testRunId
     if blessed.len > 0:
       env[BlessedVar] = blessed
-    let p = startProcess(program,
-      args = @[programProbe, participantProbe,
-               (if raiseDepth: "raise" else: "zero")],
-      env = env, options = {poStdErrToStdOut})
+    for (k, v) in extra:
+      env[k] = v
+    let mode = if raiseDepth: "raise" else: "zero"
+    let p =
+      if inheritFile.len > 0:
+        env["SYNTH_SHIM"] = shim
+        env["SYNTH_FD"] = "3"
+        startProcess("/bin/sh", args = @["-c",
+          "exec 3< \"$1\"; LD_PRELOAD=\"$SYNTH_SHIM\" exec \"$2\" \"$3\" \"$4\" \"$5\"",
+          "sh", inheritFile, program, programProbe, participantProbe, mode],
+          env = env, options = {poStdErrToStdOut})
+      else:
+        env["LD_PRELOAD"] = shim
+        startProcess(program, args = @[programProbe, participantProbe, mode],
+          env = env, options = {poStdErrToStdOut})
     let outText = p.outputStream.readAll()
     let code = p.waitForExit()
     p.close()
@@ -164,6 +259,16 @@ when defined(linux):
     ## An elision names nothing: its detail is empty, or only the run stamp.
     detail.splitWhitespace().allIt(it.startsWith("run="))
 
+  proc loads(dep: MonitorDepFile; name: string): bool =
+    dep.records.anyIt(it.kind == mrLibraryLoad and it.path.endsWith("/" & name))
+
+  proc waitForFile(path: string; expectedPid: int): bool =
+    for _ in 0 ..< 200:
+      if fileExists(path) and readFile(path).strip() == $expectedPid:
+        return true
+      sleep(25)
+    false
+
 suite "the participant-busy depth on Linux":
   when defined(linux):
     let shim = buildPrivateLinuxShim(repoRoot)
@@ -171,27 +276,76 @@ suite "the participant-busy depth on Linux":
     removeDir(work)
     createDir(work)
     writeFile(work / "participant.c", ParticipantSource)
+    writeFile(work / "busy.c", BusySource)
     writeFile(work / "program.c", ProgramSource)
     writeFile(work / "dep.c", DepSource)
     writeFile(work / "shared.c", SharedSource)
+    writeFile(work / "extra.c", ExtraSource)
     let cc = quoteShell(getEnv("CC", "cc"))
-    for lib in ["dep", "shared"]:
-      sh(cc & " -shared -fPIC " & quoteShell(work / (lib & ".c")) & " -o " &
-        quoteShell(work / ("libsynth" & lib & ".so")))
-    sh(cc & " -shared -fPIC " & quoteShell(work / "participant.c") & " -L" &
-      quoteShell(work) & " -lsynthdep -lsynthshared -Wl,-rpath," &
-      quoteShell(work) & " -o " & quoteShell(work / "libsynthpart.so"))
-    sh(cc & " " & quoteShell(work / "program.c") & " -L" & quoteShell(work) &
-      " -lsynthpart -lsynthshared -Wl,-rpath," & quoteShell(work) & " -o " &
+    let w = quoteShell(work)
+    # The adversarial corpus's daemon (started outside the shim) and client.
+    discard sh(cc & " " & quoteShell(corpus / "daemon.c") & " -o " &
+      quoteShell(work / "daemon"))
+    discard sh(cc & " " & quoteShell(corpus / "client.c") & " -o " &
+      quoteShell(work / "client"))
+    for lib in ["dep", "shared", "extra", "busy"]:
+      discard sh(cc & " -shared -fPIC " & quoteShell(work / (lib & ".c")) &
+        " -o " & quoteShell(work / ("libsynth" & lib & ".so")))
+    # The participant, defining the canonical object itself.
+    discard sh(cc & " -shared -fPIC " & quoteShell(work / "participant.c") &
+      " -L" & w & " -lsynthdep -lsynthshared -ldl -Wl,-rpath," & w & " -o " &
+      quoteShell(work / "libsynthpart.so"))
+    discard sh(cc & " " & quoteShell(work / "program.c") & " -L" & w &
+      " -lsynthpart -lsynthshared -ldl -Wl,-rpath," & w & " -o " &
       quoteShell(work / "program"))
+    # A participant whose canonical object is defined in ANOTHER library.
+    createDir(work / "ext")
+    discard sh(cc & " -shared -fPIC -DPARTICIPANT_EXTERN_BUSY " &
+      quoteShell(work / "participant.c") & " -L" & w &
+      " -lsynthbusy -lsynthdep -lsynthshared -ldl -Wl,-rpath," & w & " -o " &
+      quoteShell(work / "ext" / "libsynthpart.so"))
+    discard sh(cc & " " & quoteShell(work / "program.c") & " -L" &
+      quoteShell(work / "ext") & " -L" & w &
+      " -lsynthpart -lsynthbusy -lsynthshared -ldl -Wl,-rpath," &
+      quoteShell(work / "ext") & " -Wl,-rpath," & w & " -o " &
+      quoteShell(work / "ext" / "program"))
+    # A participant IN THE NIX STORE with a library of its own beside it: the
+    # store directory is the client's own prefix.
+    let pkg = work / "pkg"
+    createDir(pkg / "lib")
+    discard sh(cc & " -shared -fPIC " & quoteShell(work / "dep.c") &
+      " -o " & quoteShell(pkg / "lib" / "libsynthown.so"))
+    discard sh(cc & " -shared -fPIC " &
+      quoteShell(work / "participant.c") & " -L" & quoteShell(pkg / "lib") &
+      " -L" & w & " -lsynthown -lsynthshared -ldl" &
+      " -Wl,-rpath,'$ORIGIN' -Wl,-rpath," & w & " -o " &
+      quoteShell(pkg / "lib" / "libsynthpart.so"))
+    # A symlink in the client's own store directory that points OUT of it:
+    # what it names is another package's library, matched by realpath.
+    createSymlink(work / "libsynthextra.so", pkg / "lib" / "libsynthlinked.so")
+    let added = execCmdEx("nix --extra-experimental-features nix-command " &
+      "store add-path --name iomon-test-participant " & quoteShell(pkg))
+    let storePkg =
+      if added.exitCode == 0 and added.output.strip().startsWith("/nix/store/"):
+        added.output.strip()
+      else: ""
+    let storeSkipReason = "no Nix store to add the participant to: " &
+      added.output.strip()
+    if storePkg.len > 0:
+      discard sh(cc & " " & quoteShell(work / "program.c") & " -L" &
+        quoteShell(storePkg / "lib") & " -L" & w &
+        " -lsynthpart -lsynthshared -ldl -Wl,-rpath," &
+        quoteShell(storePkg / "lib") & " -Wl,-rpath," & w & " -o " &
+        quoteShell(work / "program-store"))
+
     let programProbe = work / "program-own-probe"
     let participantProbe = work / "participant-own-probe"
     let blessed = "endpoint=unix:" & work / "never.sock" & ";client=" &
       work / "libsynthpart.so"
 
     test "blessed, depth raised: the participant's own work is elided and counted":
-      let dep = capture(shim, work / "program", work, programProbe,
-        participantProbe, raiseDepth = true, blessed, "a")
+      let dep = capture(shim, work / "program", programProbe,
+        participantProbe, raiseDepth = true, blessed, work / "frag-a")
       check not dep.mentions("participant-own-probe")
       check not dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
       let elided = dep.elisions()
@@ -211,38 +365,126 @@ suite "the participant-busy depth on Linux":
         "SYNTH_SHARED_VAR" in it.path & it.detail)
       check dep.records.anyIt(it.kind == mrNonDeterministic and
         "getentropy" in it.path & it.detail)
-      # The loader's maps: the participant and the library only it needs are
-      # its own (elided, counted as library loads); the one the program also
-      # links is the program's input and stays.
-      check not dep.records.anyIt(it.kind == mrLibraryLoad and
-        it.path.endsWith("/libsynthpart.so"))
-      check not dep.records.anyIt(it.kind == mrLibraryLoad and
-        it.path.endsWith("/libsynthdep.so"))
-      check dep.records.anyIt(it.kind == mrLibraryLoad and
-        it.path.endsWith("/libsynthshared.so"))
-      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) >= 2
+      # The loader's maps: the participant's own image is its own (elided,
+      # counted as a library load); the library only it needs comes from
+      # another prefix and is recorded, as is the one the program links too.
+      check not dep.loads("libsynthpart.so")
+      check dep.loads("libsynthdep.so")
+      check dep.loads("libsynthshared.so")
+      check elided.countIt(it.flags == uint32(ord(mrLibraryLoad))) >= 1
 
     test "blessed, depth zero: the participant's work is recorded":
-      let dep = capture(shim, work / "program", work, programProbe,
-        participantProbe, raiseDepth = false, blessed, "b")
+      let dep = capture(shim, work / "program", programProbe,
+        participantProbe, raiseDepth = false, blessed, work / "frag-b")
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
-      # Its work at depth zero is not elided. Its loader-time maps still are:
-      # with a blessing, the client's own image and the library only it needs
-      # are the client's whatever the depth, because no depth can mark a map
-      # the loader made before the client's code ran.
+      # Its work at depth zero is not elided. Its own image still is: the
+      # loader mapped it before any of its code ran, so no depth could.
       check dep.elisions().allIt(it.flags == uint32(ord(mrLibraryLoad)))
 
     test "not blessed, depth raised: nothing is elided":
-      let dep = capture(shim, work / "program", work, programProbe,
-        participantProbe, raiseDepth = true, "", "c")
-      for lib in ["libsynthpart", "libsynthdep", "libsynthshared"]:
+      let dep = capture(shim, work / "program", programProbe,
+        participantProbe, raiseDepth = true, "", work / "frag-c")
+      for lib in ["libsynthpart.so", "libsynthdep.so", "libsynthshared.so"]:
         checkpoint lib
-        check dep.records.anyIt(it.kind == mrLibraryLoad and
-          it.path.endsWith("/" & lib & ".so"))
+        check dep.loads(lib)
       check dep.mentions("participant-own-probe")
       check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
       check dep.elisions().len == 0
+
+    test "a client in the Nix store: only its own directory's libraries are its own":
+      if storePkg.len == 0:
+        checkpoint storeSkipReason
+        skip()
+      else:
+        let storeBlessed = "endpoint=unix:" & work / "never.sock" &
+          ";client=" & storePkg / "lib" / "libsynthpart.so"
+        let dep = capture(shim, work / "program-store", programProbe,
+          participantProbe, raiseDepth = true, storeBlessed, work / "frag-d",
+          extra = [("SYNTH_DLOPEN", storePkg / "lib" / "libsynthlinked.so")])
+        checkpoint storePkg
+        check not dep.loads("libsynthpart.so")
+        check not dep.loads("libsynthown.so")
+        check dep.loads("libsynthshared.so")
+        check dep.elisions().countIt(it.flags == uint32(ord(mrLibraryLoad))) >= 2
+        # Libraries of OTHER store paths stay the program's: libc among them
+        # (a prefix rule that matched all of /nix/store would elide it).
+        check dep.records.anyIt(it.kind == mrLibraryLoad and
+          "/libc.so" in it.path)
+        # The symlink in the client's directory names another package's
+        # library: matched by its realpath, it is the program's input.
+        check dep.records.anyIt(it.kind == mrLibraryLoad and
+          (it.path.endsWith("/libsynthlinked.so") or
+           it.path.endsWith("/libsynthextra.so")))
+
+    test "a canonical object defined outside every client image elides nothing":
+      # The blessed client is the participant in `ext/`; the object it raises
+      # lives in libsynthbusy.so, which is not named, so the depth is refused.
+      let sock = work / "busy.sock"
+      let ready = work / "busy.ready"
+      let daemon = startProcess(work / "daemon", args = @[sock, ready],
+        env = cleanEnv(), options = {poStdErrToStdOut})
+      doAssert waitForFile(ready, daemon.processID), "daemon did not start"
+      let extBlessed = "endpoint=unix:" & sock & ";client=" &
+        work / "ext" / "libsynthpart.so"
+      let dep = capture(shim, work / "ext" / "program", programProbe,
+        participantProbe, raiseDepth = true, extBlessed, work / "frag-e",
+        extra = [("SYNTH_CONNECT", sock)])
+      discard execCmdEx(quoteShell(work / "client") & " " & quoteShell(sock) &
+        " __QUIT__")
+      discard daemon.waitForExit()
+      daemon.close()
+      check dep.mentions("participant-own-probe")
+      check dep.mentions("SYNTH_PARTICIPANT_OWN_VAR")
+      check dep.elisions().allIt(it.flags == uint32(ord(mrLibraryLoad)))
+      check dep.records.anyIt(it.kind == mrIpcConnect and
+        "busy=refused" in it.detail)
+
+    test "a connect at depth raised to an unblessed peer is still a loss":
+      let sock = work / "peer.sock"
+      let ready = work / "peer.ready"
+      let daemon = startProcess(work / "daemon", args = @[sock, ready],
+        env = cleanEnv(), options = {poStdErrToStdOut})
+      doAssert waitForFile(ready, daemon.processID), "daemon did not start"
+      let dep = capture(shim, work / "program", programProbe,
+        participantProbe, raiseDepth = true, blessed, work / "frag-f",
+        extra = [("SYNTH_CONNECT", sock)])
+      discard execCmdEx(quoteShell(work / "client") & " " & quoteShell(sock) &
+        " __QUIT__")
+      discard daemon.waitForExit()
+      daemon.close()
+      checkpoint($dep.records.filterIt(it.kind == mrIpcConnect).mapIt(
+        it.path & " | " & it.detail))
+      check dep.records.anyIt(it.kind == mrIpcConnect and it.path == sock)
+      check not dep.elisions().anyIt(it.flags == uint32(ord(mrIpcConnect)))
+      check unmonitoredSubtreeLossCount(dep.records) == 1
+
+    test "an elided use never hides the program's later use of the same input":
+      writeFile(work / "inherited.txt", "inherited\n")
+      writeFile(work / "resolved.txt", "resolved\n")
+      # Resolved through a symlink: its record carries the link's target,
+      # and only such a record is remembered per process, so it is what a
+      # dedup that remembered the participant's resolution would lose.
+      removeFile(work / "resolve-link")
+      createSymlink(work / "resolved.txt", work / "resolve-link")
+      let dep = capture(shim, work / "program", programProbe,
+        participantProbe, raiseDepth = true, blessed, work / "frag-g",
+        extra = [("SYNTH_RESOLVE", work / "resolve-link"),
+                 ("SYNTH_DLOPEN", work / "libsynthextra.so")],
+        inheritFile = work / "inherited.txt")
+      # The inherited descriptor: the participant read it first (elided);
+      # the program's own read is its only record of the file.
+      check dep.records.anyIt(it.kind == mrFileRead and
+        it.path.endsWith("/inherited.txt"))
+      # The resolved symlink: the participant resolved it first (elided);
+      # the program's own resolution records the link and its target.
+      checkpoint($dep.records.filterIt(it.kind == mrPathProbe and
+        "resolve-link" in it.path).mapIt(it.path & " | " & it.detail))
+      check dep.records.anyIt(it.kind == mrPathProbe and
+        it.path.endsWith("/resolve-link") and "symlink target=" in it.detail)
+      # The `dlopen`ed library: the participant loaded it first, at depth;
+      # library loads are never elided by depth, so it is recorded.
+      check dep.loads("libsynthextra.so")
 
     removeDir(work)
   else:
