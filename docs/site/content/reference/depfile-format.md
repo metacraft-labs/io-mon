@@ -155,8 +155,8 @@ the exported `__STACKABLE_BUSY` object (`{pthread_once_t; pthread_key_t}`), the 
 `pthread_getspecific` value.
 
 When a blessed daemon is named (`REPRO_MONITOR_BLESSED_DAEMON`, see the usage guide), the shim writes an observation
-made at a non-zero depth as an `mrParticipantElision` record instead of the observation: no path and no detail, the
-elided record's kind in `flags`, and its ordinal in its process in `result`, so every elision is counted. An elided
+made at a non-zero depth as an `mrParticipantElision` record instead of the observation: no path, no detail beyond the
+stamps described below, the elided record's kind in `flags`, and its ordinal in its process in `result`, so every elision is counted. An elided
 observation is never an input of the program, and it does not stand in for a later observation of the same name by
 the program, which is recorded as usual. With no blessed daemon named, the depth is never read and nothing is elided.
 
@@ -172,22 +172,29 @@ named client library; otherwise it is ignored, and connects to the named endpoin
 Any process can set `REPRO_MONITOR_BLESSED_DAEMON` for its children, so a build step could name a socket it serves and
 its own library as a client. The monitor's host therefore writes the value the action was started with into the
 fragment directory, as the file `blessed-daemon` (`set:<value>`, `unset`, or `refused` for a nested host), and a shim
-honours its variable only when it equals that pin. On macOS the shim opens its fragment directory once, reads the pin
-through that handle, and writes every fragment through it, refusing a symlink or a hard link at a fragment's name: a
-pin a build step forged in a directory of its own can then only govern records that land beside it, never in the
-host's directory. A pin that differs marks the process start `blessed=diverged`; a missing or unreadable one,
+honours its variable only when it equals that pin. On macOS, and on Linux's file transport, the shim opens its fragment
+directory once, reads the pin through that handle, and writes every fragment through it, refusing a symlink or a hard
+link at a fragment's name, and any fragment outside that directory: a pin a build step forged in a directory of its own
+then governs only the records written beside it. Records linked or moved from there into the host's directory
+afterwards are caught on Linux by their pin stamps (below); macOS does not stamp them yet. A pin that differs marks the process start `blessed=diverged`; a missing or unreadable one,
 `blessed=unverified`. Either way nothing is blessed, the depth is never read, and connects to the named endpoint carry
 `blessed=refused`.
 
-On Linux's shared-memory transport (`REPRO_MONITOR_DEP_SHM`) the check exists: the host writes a digest of the pin
-into two control words of the dependency set before it spawns the root, the shim reads them once through the mapping
-its records go into, and a blessing that matches is honoured (one that does not carries `blessed=diverged`). Each
-blessed process stamps the words it read on its process start (`pin=`), and the host records a loss when its words, or
-any stamp, differ from what it wrote. On the Linux file transport a blessing is still refused
-(`blessed=refused-unpinned`).
+On Linux's shared-memory transport (`REPRO_MONITOR_DEP_SHM`) the pin travels in the dependency set instead: the host
+writes a digest of it into two control words of the set before it spawns the root, the shim reads them once through
+the mapping its records go into, and a blessing that matches is honoured (one that does not carries
+`blessed=diverged`). The host records a loss when the words differ, after the run, from what it wrote.
+
+On both Linux transports a process that asks for a blessing stamps the pin it read, as `pin=<32 hex digits>` (the first
+128 bits of the pin's SHA-256), on its process start and on every record its blessing changes: a `blessed=1` connect
+and a participant elision. The host records a loss, with the count, when any such record carries a stamp that is not
+the pin it wrote, or none. A process start's stamp is not graded: a pin read is not a blessing acted on, and an honest
+nested host pins `refused` for its own action. That catches a pin changed during the run, and records written under a pin of a build step's own and then
+linked or moved into the host's directory. A monitor host that is itself inside a capture on the Linux file transport
+passes no blessing down to the action it starts.
 
 On Linux, once a blessing is honoured, three more rules hold. Every Linux record carries the run stamp in its
-`detail`, an elision included (it names nothing else). A raw inline system call the shim traps is classified later, at
+`detail`, an elision included (beside the pin stamp, it names nothing else). A raw inline system call the shim traps is classified later, at
 exit or before an exec, by whichever thread drains it, so such a deferred observation is never elided by depth: the
 draining thread's depth says nothing about the thread that made the call. And an elided read never marks a
 descriptor as read, nor an elided path resolution as resolved, so the program's own later read or resolution is still

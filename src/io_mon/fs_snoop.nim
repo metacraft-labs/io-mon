@@ -2700,26 +2700,14 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
         for i in 0 ..< m:
           if a[i] != b[i]: return cmp(a[i], b[i])
         cmp(a.len, b.len))
-      # Every process that asked for a blessing stamped the words it read on
-      # its process start; each must be the words the host wrote. Words
-      # changed and then restored before the run ended pass the check above
-      # and are caught here.
-      let wantStamp = pinStamp(pinDigestWords(h.pinContent))
-      var forgedPinReads = 0
+      # Words changed and then restored before the run ended pass the check
+      # above; the stamps every blessed process put on its records catch them
+      # in the merge (`expectedPinStamp` below).
       for elem in elems:
         var ok = false
         let rec = decodeDepRecord(elem, ok)
         if ok:
-          if rec.kind == mrProcessStart:
-            let stamp = detailToken(rec.detail, PinStampToken)
-            if stamp.len > 0 and stamp != wantStamp:
-              inc forgedPinReads
           depDrained.add rec
-      if forgedPinReads > 0:
-        depDrained.add MonitorRecord(kind: mrEventLoss,
-          observationKind: moEventLoss,
-          detail: "dep-set blessing pin words read by " & $forgedPinReads &
-            " process(es) differ from the host's")
       # A SIGNALLED growth failure is never a silent drop: the set lacks an
       # element a producer had. It is an OOM growth failure, or an element a
       # producer published with `emitNoGrow` (the shim's descriptor-free loss
@@ -2737,7 +2725,10 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       setRecords = depDrained,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
-      acceptedSiteTable = h.siteTableIdentity)
+      acceptedSiteTable = h.siteTableIdentity,
+      # On both Linux transports every record a blessing changed carries the
+      # pin its process read; each must be the pin this host wrote.
+      expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
   elif defined(windows):
     var launcherRecords: seq[MonitorRecord] = @[]
     if h.injection.monitoringSkipped:

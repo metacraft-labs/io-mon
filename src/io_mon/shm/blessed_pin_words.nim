@@ -91,9 +91,11 @@ proc hostPinContentFromWords*(requested, enclosingDepShm,
   ## blessing down only when it is the enclosing capture's, judged against the
   ## enclosing set's WORDS, read through a producer attachment of the set the
   ## host's own records go into, never against a pin found by path (which
-  ## links can forge). An enclosing capture on the file transport honours no
-  ## blessing yet, so neither does a host inside it. Otherwise, and on any
-  ## failure to read the words, `RefusedPinContent`.
+  ## links can forge). A host inside a capture on the file transport passes
+  ## no blessing down: it would have to judge by the enclosing pin file, and
+  ## the host process reads that by path, not through the handle its shim
+  ## writes its records through. Otherwise, and on any failure to read the
+  ## words, `RefusedPinContent`.
   let wanted = blessedPinContent(requested)
   if enclosingDepShm.endsWith(".shard0"):
     var p = attachProducerT(enclosingDepShm, IoMonKey)

@@ -229,8 +229,11 @@ when fragmentFileIsFd:
   # host's directory or a hard link to one of the host's fragment files. So the
   # shim opens its directory ONCE (`openFragmentDirHandle`), and every fragment
   # in it is then opened relative to that handle with `O_NOFOLLOW` and accepted
-  # only as a regular file with a single link. With no handle open, fragments
-  # are opened by path as before.
+  # only as a regular file with a single link. While a handle is open, a
+  # fragment anywhere else is refused, never opened by path: the same directory
+  # spelled differently (`a//b`, `a/./b`, `x/../b`) would otherwise compare
+  # unequal and fall back to an open that follows links. With no handle open,
+  # fragments are opened by path as before.
   #
   # NO INITIALIZERS: the shim calls in from its dyld constructor, before this
   # module's top-level statements have run, and an initializer would reset what
@@ -239,7 +242,11 @@ when fragmentFileIsFd:
     gFragDirFdPlus1: cint
       ## The pinned directory's descriptor plus one; 0 when none is open.
     gFragDirPath: string
-      ## The path it was opened by, as the writer's callers spell it.
+      ## The path it was opened by, normalised as `fragmentPath` joins it, so
+      ## that the parent of every fragment path built from it compares equal.
+    gFragDirOpenPath: string
+      ## The path exactly as it was opened, to reopen it by (`pinnedDirFd`):
+      ## the kernel resolves `x/..` through `x`, the lexical form does not.
     gFragDirDev: posix.Dev
     gFragDirIno: posix.Ino
       ## Its identity, to tell it from whatever a program leaves at the same
@@ -261,6 +268,7 @@ when fragmentFileIsFd:
       discard posix.close(gFragDirFdPlus1 - 1)
     gFragDirFdPlus1 = 0
     gFragDirPath.setLen(0)
+    gFragDirOpenPath.setLen(0)
 
   proc openFragmentDirHandle*(dir: string): cint {.raises: [].} =
     ## Pin `dir` as the fragment directory and return its descriptor (for the
@@ -276,10 +284,9 @@ when fragmentFileIsFd:
       discard posix.close(fd)
       return -1
     gFragDirFdPlus1 = fd + 1
-    # As `fragmentPath`'s parent will spell it: no trailing separator.
-    gFragDirPath = dir
-    while gFragDirPath.len > 1 and gFragDirPath[^1] == '/':
-      gFragDirPath.setLen(gFragDirPath.len - 1)
+    # As `fragmentPath`'s parent will spell it: joined, then the parent.
+    gFragDirPath = parentDir(dir / "f")
+    gFragDirOpenPath = dir
     gFragDirDev = st.st_dev
     gFragDirIno = st.st_ino
     fd
@@ -294,7 +301,7 @@ when fragmentFileIsFd:
     if posix.fstat(fd, st) == 0 and st.st_dev == gFragDirDev and
         st.st_ino == gFragDirIno:
       return fd
-    let again = posix.open(cstring(gFragDirPath), DirOpenFlags)
+    let again = posix.open(cstring(gFragDirOpenPath), DirOpenFlags)
     if again < 0:
       return -1
     if posix.fstat(again, st) != 0 or st.st_dev != gFragDirDev or
@@ -308,14 +315,17 @@ when fragmentFileIsFd:
   proc open(f: var FragFile; path: string; mode: FileMode): bool
       {.raises: [].} =
     ## Append-only open, matching `fopen(path, "a")` plus Nim's default of
-    ## not leaking the descriptor into exec'd children (O_CLOEXEC). In the
-    ## pinned fragment directory, relative to its handle: no symlink is
-    ## followed, and only a regular file with one link is accepted.
+    ## not leaking the descriptor into exec'd children (O_CLOEXEC). While a
+    ## fragment directory is pinned, only a fragment in it is opened, relative
+    ## to its handle: no symlink is followed, only a regular file with one
+    ## link is accepted, and a path anywhere else is refused.
     doAssert mode == fmAppend
     let Flags = posix.O_WRONLY or posix.O_CREAT or posix.O_APPEND or
       posix.O_CLOEXEC
     f = noFragFile()
-    if gFragDirFdPlus1 > 0 and parentDir(path) == gFragDirPath:
+    if gFragDirFdPlus1 > 0:
+      if parentDir(path) != gFragDirPath:
+        return false
       let dirFd = pinnedDirFd()
       if dirFd < 0:
         return false
@@ -2500,6 +2510,45 @@ proc trustedDetailToken(detail, key: string): string =
   else:
     detailToken(detail, key)
 
+const BlessingPinLossDetail* = "blessing pin read by"
+  ## The prefix of the loss `blessingPinStampLossCount` grades.
+
+proc blessingPinStampLossCount*(records: openArray[MonitorRecord];
+                                expectedPinStamp: string): int =
+  ## How many records carry a blessing the monitor's host did not pin. Every
+  ## record a blessing changes, a `blessed=1` connect and a participant
+  ## elision, carries the pin its process read (`pin=<32 hex>`,
+  ## `blessed_pin_words.pinStamp`); it must carry exactly one, and it must be
+  ## the host's (`expectedPinStamp`).
+  ##
+  ## ONLY THOSE RECORDS. A process start carries a stamp too, but a pin its
+  ## process read is evidence of nothing until the process acts on it, and
+  ## every act of a blessing is one of the records above. An honest nested
+  ## host pins `refused` for its own action (`hostPinContentFromWords`), and
+  ## its processes' starts, folded into the enclosing capture, carry that
+  ## pin's stamp: grading them would make every such capture incomplete.
+  ##
+  ## WHY A STAMP ON EVERY SUCH RECORD. On the file transport a record's place
+  ## in the host's directory says nothing about where it was written: a step
+  ## can run a child under a pin of its own in a directory of its own and
+  ## then link or move that child's fragments into the host's directory. The
+  ## records are genuine, so only what they say about the pin they were
+  ## blessed under gives them away. On the shared-memory transport the same
+  ## stamp catches pin words changed for a child and restored before the run
+  ## ended.
+  ##
+  ## Empty `expectedPinStamp` checks nothing: a host whose shims do not stamp
+  ## (macOS, for now) passes none.
+  if expectedPinStamp.len == 0:
+    return 0
+  for r in records:
+    let dependent =
+      r.kind == mrParticipantElision or
+      (r.kind == mrIpcConnect and detailToken(r.detail, BlessedToken) == "1")
+    if dependent and (detailTokenDuplicate(r.detail, PinStampToken) or
+        detailToken(r.detail, PinStampToken) != expectedPinStamp):
+      inc result
+
 proc hasDuplicateIdentityToken(detail: string): bool =
   for key in [RunIdToken, StartTimeToken, ChildStartTimeToken,
       PeerStartTimeToken, NonceToken]:
@@ -3538,7 +3587,13 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     setRecords: openArray[MonitorRecord] = @[];
     observedInterest: set[EventCategory] = {};
     observedEvidenceScope: EvidenceScope = esFull;
-    acceptedSiteTable = ""): MonitorDepFile =
+    acceptedSiteTable = "";
+    expectedPinStamp = ""): MonitorDepFile =
+  ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
+  ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
+  ## is graded as one loss (`blessingPinStampLossCount`). Empty checks
+  ## nothing.
+  ##
   ## `acceptedSiteTable` is the `<dev>:<ino>` of the sealed inline site table
   ## this capture's host issued (`FsSnoopRequest.inlineSiteTables`). A shim
   ## that patched a mapping from a table reports it with an event-loss record
@@ -3677,6 +3732,13 @@ proc mergeFragments*(fragmentDir, outputPath: string;
           detailToken(r.detail, "table") == acceptedSiteTable):
         kept.add r
     records = move(kept)
+  # After the stale-run drop, so a previous run's stamps in a reused directory
+  # are not this run's evidence.
+  let forgedPinReads = blessingPinStampLossCount(records, expectedPinStamp)
+  if forgedPinReads > 0:
+    records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+      detail: BlessingPinLossDetail & " " & $forgedPinReads &
+        " record(s) differ from the host's")
   # DA-10 — FOLD THE FACT-SCOPED OBSERVATIONS, whichever transport carried them.
   # The `.iomon-frag` writer has no dedup step at all, so every backend without a
   # set producer wrote one record per observing process; `foldObservationIdentity`

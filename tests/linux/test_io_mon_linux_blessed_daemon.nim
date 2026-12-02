@@ -22,7 +22,12 @@
 ##   * the client reaches the real socket through a symlink the variable
 ##     names: the identity check refuses it, and the loss stands;
 ##   * a blessed connect and an unblessed one in the same action: the blessed
-##     one does not excuse the other.
+##     one does not excuse the other;
+##   * on either transport, only the pin the monitor's host wrote counts: in
+##     the shared-memory set's words, or in the fragment directory, read
+##     through the handle every fragment is written through, so a pin a step
+##     forges in a directory of its own cannot bless records that a symlink
+##     or a hard link at a fragment's name would carry to the host.
 ##
 ## No mocks: the daemon, socket, client, compiler and shim are all real. The
 ## daemon is the adversarial corpus's `daemon.c`, started outside the shim.
@@ -38,8 +43,7 @@ when defined(linux):
   import io_mon/shm/blessed_pin_words
   import shm_gset
   import shm_gset/transport
-  from build_test_shim import buildPrivateLinuxShim,
-    buildPrivateLinuxShimWithFlags
+  from build_test_shim import buildPrivateLinuxShim
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -155,11 +159,7 @@ when defined(linux):
 
 suite "the blessed daemon connection on Linux":
   when defined(linux):
-    # The blessing is refused by the production shim until the pin can be
-    # trusted on every transport (see the shim); the machinery it governs
-    # is tested with the test build that trusts a pin on the file transport.
-    let shim = buildPrivateLinuxShimWithFlags(repoRoot,
-      ["-d:ioMonTrustBlessedPinOnFileTransport"])
+    let shim = buildPrivateLinuxShim(repoRoot)
     # Short: an AF_UNIX path is capped at 108 bytes on Linux.
     let work = "/tmp" / ("iomlb-" & $getCurrentProcessId())
     removeDir(work)
@@ -171,8 +171,6 @@ suite "the blessed daemon connection on Linux":
     let waitClientBin = work / "waitclient"
     writeFile(work / "waitclient.c", WaitClientSource)
     cc(work / "waitclient.c", waitClientBin)
-    # The production shim, for the cases about what it honours.
-    let productionShim = buildPrivateLinuxShim(repoRoot)
     let input = work / "input.txt"
     writeFile(input, "served-by-the-daemon\n")
 
@@ -322,10 +320,12 @@ suite "the blessed daemon connection on Linux":
 
     proc hostRun(command: seq[string]; extra: openArray[(string, string)];
                  depfile: string): MonitorResult =
-      ## Through the monitor host, so the records travel the shared-memory
-      ## set and the pin is the host's, in the set's own words.
+      ## Through the monitor host, so the records travel the way they do in a
+      ## build and the pin is the host's: in the set's own words, or, with
+      ## `REPRO_MONITOR_DEP_SHM_DISABLE` among `extra`, in the fragment
+      ## directory as the file `blessed-daemon`.
       let previousShim = getEnv("REPRO_MONITOR_SHIM_LIB")
-      putEnv("REPRO_MONITOR_SHIM_LIB", productionShim)
+      putEnv("REPRO_MONITOR_SHIM_LIB", shim)
       var env: seq[(string, string)] = @[]
       for k, v in cleanEnv().pairs:
         env.add((k, v))
@@ -389,10 +389,9 @@ suite "the blessed daemon connection on Linux":
       let connects = connectDetails(res.depFile)
       checkpoint($connects)
       require connects.anyIt(it.startsWith(ownSock))
-      # Refused because the set's words are not its pin, not because the
-      # transport honours nothing (`refused-unpinned`).
+      # Refused because the set's words are not its pin.
       check connects.filterIt(it.startsWith(ownSock)).allIt(
-        "blessed=refused" in it and "blessed=refused-unpinned" notin it)
+        "blessed=refused" in it)
       check not connects.anyIt("blessed=1" in it)
       check res.depFile.records.anyIt(it.kind == mrProcessStart and
         "blessed=diverged" in it.detail)
@@ -517,26 +516,183 @@ suite "the blessed daemon connection on Linux":
         "pin words changed" in it.detail)
       # ... but the child's stamp says what it read, and the host catches it.
       check res.depFile.records.anyIt(it.kind == mrEventLoss and
-        "pin words read by" in it.detail)
+        BlessingPinLossDetail in it.detail)
       check res.completeness == mcIncomplete
 
-    test "the production shim honours no blessing yet, on the file transport either":
-      # Fail closed until the pin can be trusted (links can forge a pin
-      # found by path on both transports): the root's own, matching blessing
-      # is refused by a token of its own, and the connect stays a loss.
-      let sock = work / "pp.sock"
-      let dep = captureClient(productionShim, clientBin, sock, sock, input,
-        work / "fp", "endpoint=unix:" & sock & ";client=" & SomeClient,
-        daemonBin)
-      let connects = connectDetails(dep)
+    test "on the file transport the host's pin is honoured":
+      # Through the monitor host with the set disabled: the host writes the
+      # pin into its fragment directory, and the shim reads it through the
+      # handle it writes its records through.
+      let sock = work / "ft.sock"
+      let daemon = startDaemon(daemonBin, sock, work / "ft.ready")
+      var res: MonitorResult
+      try:
+        res = hostRun(@[clientBin, sock, input],
+          [(BlessedVar, "endpoint=unix:" & sock & ";client=" & SomeClient),
+           ("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
+          work / "file-transport.iomon")
+      finally:
+        stopDaemon(daemon, clientBin, sock)
+      let connects = connectDetails(res.depFile)
       checkpoint($connects)
       require connects.anyIt(it.startsWith(sock))
-      check connects.allIt("blessed=1" notin it)
-      check connects.filterIt(it.startsWith(sock)).allIt(
-        "blessed=refused-unpinned" in it)
-      check dep.records.anyIt(it.kind == mrProcessStart and
-        "blessed=refused-unpinned" in it.detail)
-      check unmonitoredSubtreeLossCount(dep.records) == 1
+      check connects.filterIt(it.startsWith(sock)).allIt("blessed=1" in it)
+      check not res.depFile.records.anyIt(it.kind == mrProcessStart and
+        "blessed=" in it.detail)
+      check unmonitoredSubtreeLossCount(res.depFile.records) == 0
+      check res.completeness == mcComplete
+
+    proc linkForgeRun(tag: string; hard, respell: bool):
+        tuple[res: MonitorResult; ownDir: string] =
+      ## The root shell, on the file transport, makes a directory of its own
+      ## with a pin matching a blessing of its own, and places at its OWN
+      ## fragment name there (pid and main thread id `$$`) a link to the
+      ## same name in the host's directory: a symlink, or a hard link to the
+      ## file the shell has been writing. Then it execs, keeping its pid, a
+      ## client that names that directory and that blessing and connects to
+      ## a daemon of its own. A shim that read the pin and opened its
+      ## fragments by path would find a matching pin and write `blessed=1`
+      ## records, through the link, where the host merges them. With
+      ## `respell`, the directory is named `<parent>//<name>`: the same
+      ## directory, spelled so that it does not compare equal to the
+      ## fragment paths built from it.
+      let rootSock = work / (tag & "r.sock")
+      let ownSock = work / (tag & "o.sock")
+      let ownDir = work / (tag & "-own")
+      let spelled =
+        if respell: work & "//" & (tag & "-own") else: ownDir
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / (tag & "o.ready"))
+      let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
+      let name = "repro-monitor-$$-$$.iomon-frag"
+      var script = "H=\"$REPRO_MONITOR_FRAGMENT_DIR\"; mkdir -p " &
+        quoteShell(ownDir) & " && printf %s " &
+        quoteShell(blessedPinContent(childValue)) & " > " &
+        quoteShell(ownDir / BlessedPinFile) & " && "
+      if hard:
+        script.add "{ [ -e \"$H/" & name & "\" ] || : >> \"$H/" & name &
+          "\"; } && ln \"$H/" & name & "\" " & quoteShell(ownDir) & "/" &
+          name & " && "
+      else:
+        script.add "ln -s \"$H/" & name & "\" " & quoteShell(ownDir) & "/" &
+          name & " && "
+      # The marker says the link was in place, of the kind asked for, when
+      # the shell reached the exec. Checked here: the host consumes its own
+      # fragments when it merges, so a hard link's count is gone afterwards.
+      if hard:
+        script.add "[ \"$(stat -c %h " & quoteShell(ownDir) & "/" & name &
+          ")\" = 2 ] && "
+      else:
+        script.add "[ -L " & quoteShell(ownDir) & "/" & name & " ] && "
+      script.add ": > " & quoteShell(ownDir / "reached") & " && " &
+        "export REPRO_MONITOR_FRAGMENT_DIR=" & quoteShell(spelled) & " " &
+        BlessedVar & "=" & quoteShell(childValue) & " && exec " &
+        quoteShell(clientBin) & " " & quoteShell(ownSock) & " " &
+        quoteShell(input)
+      result.ownDir = ownDir
+      try:
+        result.res = hostRun(@["/bin/sh", "-c", script],
+          [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient),
+           ("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
+          work / (tag & "-linkforge.iomon"))
+      finally:
+        stopDaemon(ownDaemon, clientBin, ownSock)
+
+    template checkLinkForgeRefused(run: tuple[res: MonitorResult;
+                                              ownDir: string]) =
+      let forged = run # evaluated once: `run` starts a capture
+      let res = forged.res
+      # The forge was in place (the link was there, of the kind asked for,
+      # when the shell reached the exec) and the client ran to completion.
+      checkpoint("exit " & $res.exitCode)
+      check res.exitCode == 0
+      check fileExists(forged.ownDir / "reached")
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      checkpoint($res.depFile.records.filterIt(it.kind == mrProcessStart or
+        it.kind == mrEventLoss).mapIt($it.kind & " " & it.detail))
+      # Nothing the forged pin blessed reaches the host's capture, and the
+      # capture is not complete: the client's own records never arrived.
+      check not connects.anyIt("blessed=1" in it)
+      check not res.depFile.records.anyIt("busy=" in it.detail or
+        it.kind == mrParticipantElision)
+      check res.completeness != mcComplete
+
+    test "a symlink at a fragment's name does not carry a forged pin's records to the host":
+      checkLinkForgeRefused(linkForgeRun("ls", hard = false, respell = false))
+
+    test "a hard link at a fragment's name does not carry a forged pin's records to the host":
+      checkLinkForgeRefused(linkForgeRun("lh", hard = true, respell = false))
+
+    test "the same directory spelled differently does not reopen the link route (symlink)":
+      checkLinkForgeRefused(linkForgeRun("ss", hard = false, respell = true))
+
+    test "the same directory spelled differently does not reopen the link route (hard link)":
+      checkLinkForgeRefused(linkForgeRun("sh", hard = true, respell = true))
+
+    template checkForgedStampCaught(res: MonitorResult) =
+      ## The forged blessing's records DID reach the host (so nothing below is
+      ## vacuous), each says which pin it was blessed under, and the host
+      ## grades every one whose pin is not its own as a loss.
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      checkpoint($res.depFile.records.filterIt(it.kind == mrEventLoss).mapIt(
+        it.detail))
+      require connects.anyIt("blessed=1" in it)
+      check res.depFile.records.anyIt(it.kind == mrEventLoss and
+        BlessingPinLossDetail in it.detail)
+      check res.completeness == mcIncomplete
+
+    test "records written under a step's own pin and moved to the host afterwards are a loss":
+      # Nothing is linked at an open: the child writes its records, honestly,
+      # in the step's directory beside the step's pin, and the step moves its
+      # fragments into the host's directory after the child has exited.
+      let rootSock = work / "mvr.sock"
+      let ownSock = work / "mvo.sock"
+      let ownDir = work / "mv-own"
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / "mvo.ready")
+      let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
+      let script = "H=\"$REPRO_MONITOR_FRAGMENT_DIR\"; mkdir -p " &
+        quoteShell(ownDir) & " && printf %s " &
+        quoteShell(blessedPinContent(childValue)) & " > " &
+        quoteShell(ownDir / BlessedPinFile) & " && REPRO_MONITOR_FRAGMENT_DIR=" &
+        quoteShell(ownDir) & " " & BlessedVar & "=" & quoteShell(childValue) &
+        " " & quoteShell(clientBin) & " " & quoteShell(ownSock) & " " &
+        quoteShell(input) & " && mv " & quoteShell(ownDir) &
+        "/*.iomon-frag \"$H/\""
+      var res: MonitorResult
+      try:
+        res = hostRun(@["/bin/sh", "-c", script],
+          [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient),
+           ("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
+          work / "moved.iomon")
+      finally:
+        stopDaemon(ownDaemon, clientBin, ownSock)
+      check res.exitCode == 0
+      checkForgedStampCaught(res)
+
+    test "a pin file rewritten during the run is a loss":
+      # The step overwrites the host's own pin with a value of its own, then
+      # starts a child carrying that value in the host's directory: the
+      # child reads the rewritten pin through the genuine handle.
+      let rootSock = work / "rwr.sock"
+      let ownSock = work / "rwo.sock"
+      let ownDaemon = startDaemon(daemonBin, ownSock, work / "rwo.ready")
+      let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
+      let script = "printf %s " & quoteShell(blessedPinContent(childValue)) &
+        " > \"$REPRO_MONITOR_FRAGMENT_DIR/" & BlessedPinFile & "\" && " &
+        BlessedVar & "=" & quoteShell(childValue) & " " &
+        quoteShell(clientBin) & " " & quoteShell(ownSock) & " " &
+        quoteShell(input)
+      var res: MonitorResult
+      try:
+        res = hostRun(@["/bin/sh", "-c", script],
+          [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient),
+           ("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
+          work / "rewritten.iomon")
+      finally:
+        stopDaemon(ownDaemon, clientBin, ownSock)
+      check res.exitCode == 0
+      checkForgedStampCaught(res)
 
     test "a child that redirects its fragment directory is not blessed":
       redirectCase("ra", forgePin = false)
