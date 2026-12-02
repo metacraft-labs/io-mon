@@ -677,6 +677,11 @@ var
 
 var
   disabled {.threadvar.}: int
+  inDeferredDrain {.threadvar.}: bool
+    ## This thread is classifying deferred inline raw-syscall events
+    ## (`drainInlineRawSyscallEvents`). Those events were made by whatever
+    ## thread trapped them, often not this one, so this thread's
+    ## participant-busy depth says nothing about them: none is elided.
   inForkChild {.threadvar.}: bool
   # Set by the pthread_atfork child handler: no parent thread held any shim
   # lock at the fork, so every shim table is in a state some complete update
@@ -2196,8 +2201,14 @@ const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
 proc participantBusy(kind: MonitorRecordKind): bool {.inline, raises: [].} =
   ## Whether an observation of `kind` made now is a coordination participant's
   ## own work. Always false unless a blessed daemon was named and parsed: the
-  ## depth is resolved only then (`repro_monitor_shim_init`).
-  kind in ParticipantElidableKinds and repro_busy_depth() > 0
+  ## depth is resolved only then (`repro_monitor_shim_init`). Always false
+  ## while a deferred event is classified (`inDeferredDrain`): the depth of
+  ## the draining thread is not the depth of the thread that made the call,
+  ## and an event drained at a participant's depth would otherwise be elided
+  ## although the program made it. A participant's own raw inline syscalls
+  ## are recorded instead, which over-records and is sound.
+  kind in ParticipantElidableKinds and not inDeferredDrain and
+    repro_busy_depth() > 0
 
 proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
   ## The record written in place of `record` when a participant was busy: its
@@ -4337,6 +4348,9 @@ proc drainInlineRawSyscallEvents() {.raises: [].} =
   # a claimed event no longer shows as pending, so a concurrent drain must not
   # withdraw the armed loss while this one has not emitted its record yet.
   ctInlineClassifyBegin()
+  let wasDraining = inDeferredDrain
+  inDeferredDrain = true
+  defer: inDeferredDrain = wasDraining
   if rawSyscallEventOverflowed():
     emitEventLoss("inline raw syscall event buffer overflow")
   let pid = rawCurrentPid()

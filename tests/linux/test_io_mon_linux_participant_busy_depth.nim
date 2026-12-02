@@ -128,6 +128,13 @@ void participant_dlopen(const char *lib, int raise) {
   (void)dlopen(lib, RTLD_NOW);
   OWN_WORK_END
 }
+/* The participant ends the process from its own code, at its depth: the
+   exit-time drain of deferred raw-syscall events then runs on this thread. */
+__attribute__((visibility("default")))
+void participant_exit(int raise) {
+  OWN_WORK_BEGIN
+  exit(0);
+}
 __attribute__((visibility("default")))
 void participant_connect(const char *sock, int raise) {
   OWN_WORK_BEGIN
@@ -167,7 +174,29 @@ void participant_resolve(const char *path, int raise);
 void participant_read_fd(int fd, int raise);
 void participant_dlopen(const char *lib, int raise);
 void participant_connect(const char *sock, int raise);
+void participant_exit(int raise);
 int synth_shared_value(void);
+
+#if defined(__x86_64__)
+/* A raw inline system call, as a program that bypasses libc makes it: the
+   shim traps it and classifies the event later, at exit or exec. */
+static long raw_syscall3(long n, long a, long b, long c) {
+  long ret;
+  register long r10 __asm__("r10") = 0;
+  __asm__ volatile("syscall" : "=a"(ret)
+                   : "0"(n), "D"(a), "S"(b), "d"(c), "r"(r10)
+                   : "rcx", "r11", "memory");
+  return ret;
+}
+static void raw_read_file(const char *path) {
+  long fd = raw_syscall3(257 /* openat */, -100 /* AT_FDCWD */, (long)path, 0);
+  if (fd >= 0) {
+    char b[16];
+    (void)raw_syscall3(0 /* read */, fd, (long)b, sizeof b);
+    (void)raw_syscall3(3 /* close */, fd, 0, 0);
+  }
+}
+#endif
 int main(int argc, char **argv) {
   (void)synth_shared_value();
   int raise = strcmp(argv[3], "raise") == 0;
@@ -193,6 +222,13 @@ int main(int argc, char **argv) {
   if (resolve) { char out[PATH_MAX]; (void)realpath(resolve, out); }
   if (fdText) { char c[4]; (void)read(atoi(fdText), c, sizeof c); }
   if (lib) (void)dlopen(lib, RTLD_NOW);
+#if defined(__x86_64__)
+  /* Last: the program reads a file with raw inline system calls, then the
+     participant ends the process at its depth, so the drain that classifies
+     the program's read runs at a non-zero depth. */
+  const char *rawRead = getenv("SYNTH_RAW_READ");
+  if (rawRead) { raw_read_file(rawRead); participant_exit(raise); }
+#endif
   return 0;
 }
 """
@@ -485,6 +521,23 @@ suite "the participant-busy depth on Linux":
       # The `dlopen`ed library: the participant loaded it first, at depth;
       # library loads are never elided by depth, so it is recorded.
       check dep.loads("libsynthextra.so")
+
+    test "a deferred raw-syscall read drained at a participant's depth is recorded":
+      when defined(amd64):
+        # The program's raw inline `openat`/`read` is trapped and classified
+        # later, by the exit-time drain; the participant calls `exit` at its
+        # depth, so the drain runs on a thread at a non-zero depth. The depth
+        # of the draining thread says nothing about who made the call.
+        writeFile(work / "raw-input.txt", "raw\n")
+        let dep = capture(shim, work / "program", programProbe,
+          participantProbe, raiseDepth = true, blessed, work / "frag-h",
+          extra = [("SYNTH_RAW_READ", work / "raw-input.txt")])
+        checkpoint($dep.records.filterIt("raw-input" in it.path).mapIt(
+          $it.kind & " " & it.detail))
+        check dep.records.anyIt(it.kind in {mrFileOpen, mrFileRead} and
+          it.path.endsWith("/raw-input.txt"))
+      else:
+        skip()
 
     removeDir(work)
   else:
