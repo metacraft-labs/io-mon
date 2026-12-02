@@ -196,6 +196,14 @@ type
     # (nothing answered), and recording every failed local-socket probe would
     # flood captures with daemon-discovery noise no consumer reads.
     mrConnectAttempt = 20
+    # An observation the shim ELIDED because a stackable-hooks coordination
+    # participant was doing its own work when it happened (the
+    # participant-busy depth, io_mon/participant_busy), while a blessed daemon
+    # was named (io_mon/blessed_daemon). It carries the elided record's kind
+    # in `flags` and nothing else: no path, no detail. It is never an input of
+    # the action; it exists so every elision is COUNTED, and it survives the
+    # exec, fork or kill that would lose an in-memory counter.
+    mrParticipantElision = 21
 
   MonitorObservationKind* = enum
     moProcessStart = 1
@@ -235,6 +243,7 @@ type
     # wire-compat, see mrConnectAttempt). Not a file observation and not a
     # completeness signal: a connection that was never made.
     moConnectAttempt = 18
+    moParticipantElision = 19
 
   EventCategory* = enum
     ## The classes of observation a consumer can opt in / out of. See
@@ -881,7 +890,7 @@ type
     evidenceScope*: EvidenceScope
 
 const
-  IomonVersion* = 2'u16
+  IomonVersion* = 3'u16
     ## The `.iomon` envelope version this build WRITES.
     ##
     ## THE RULE: bump it whenever a writer can emit bytes a reader built
@@ -908,6 +917,8 @@ const
     ##       of them rejects a v1 file that carries it as a semantic error.
     ##   2 — adds `mrConnectAttempt` (20) / `moConnectAttempt` (18), the
     ##       failed AF_INET/AF_INET6 connect.
+    ##   3 — adds `mrParticipantElision` (21) / `moParticipantElision` (19),
+    ##       an observation elided while a coordination participant was busy.
     ##
     ## Not bumps, by the rule above: `mrProcessStart`'s `path`, empty until
     ## then, carries the process image's resolved physical path (and its
@@ -1017,6 +1028,8 @@ func iomonVersionIntroducing*(kind: MonitorRecordKind): uint16 =
     1'u16
   of mrConnectAttempt:
     2'u16
+  of mrParticipantElision:
+    3'u16
 
 func iomonVersionIntroducing*(kind: MonitorObservationKind): uint16 =
   ## The observation-kind counterpart of the record-kind table above.
@@ -1028,6 +1041,8 @@ func iomonVersionIntroducing*(kind: MonitorObservationKind): uint16 =
     1'u16
   of moConnectAttempt:
     2'u16
+  of moParticipantElision:
+    3'u16
 
 static:
   # A kind introduced by a version newer than the one this build writes would
@@ -1095,6 +1110,12 @@ func categoryOf*(kind: MonitorRecordKind): Option[EventCategory] =
     some(ecEntropy)
   of mrTimeRead, mrSysctlRead:
     some(ecAmbientReads)
+  of mrParticipantElision:
+    # UNGATE-ABLE: the count of what was elided. An interest set that could
+    # switch it off would make an elision silent, and an elision that leaves
+    # no trace turns a missed dependency into an invisible one. One record per
+    # elided observation.
+    none(EventCategory)
   of mrConnectAttempt:
     # UNGATE-ABLE, and for a third reason: DETECTION-BEARING. It derives no
     # loss marker (a failed connect reached nobody), but it is the only
@@ -1305,7 +1326,7 @@ func recordIsFailedExistenceLookup*(record: MonitorRecord): bool =
     false
   of mrProcessStart, mrProcessExec, mrProcessSpawn, mrLibraryLoad,
      mrNonDeterministic, mrTimeRead, mrEnvRead, mrSysctlRead,
-     mrExternalContent, mrIpcConnect, mrConnectAttempt:
+     mrExternalContent, mrIpcConnect, mrConnectAttempt, mrParticipantElision:
     # Not lookups at all. `mrIpcConnect` and `mrExternalContent` are also
     # COMPLETENESS-BEARING (`mergeFragments` derives a synthetic `mrEventLoss`
     # from them), so dropping either would move the grade — which this axis must

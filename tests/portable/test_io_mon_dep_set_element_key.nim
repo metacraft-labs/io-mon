@@ -72,7 +72,8 @@ const
   KeepsIncarnationKinds = {mrFileOpen, mrFileRead, mrPathProbe,
     mrDirectoryEnumerate, mrProcessStart, mrProcessExec, mrProcessSpawn,
     mrFileWrite, mrEventLoss, mrBackendProfile, mrCapabilityGap, mrIpcConnect,
-    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt}
+    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt,
+    mrParticipantElision}
   DropsIncarnationKinds = {mrLibraryLoad, mrEnvRead, mrSysctlRead, mrTimeRead}
 
   # DA-1d — the result/flags normalisation decision table, likewise restated.
@@ -83,7 +84,8 @@ const
   OutcomeVerbatimKinds = {mrDirectoryEnumerate, mrLibraryLoad, mrEnvRead,
     mrSysctlRead, mrTimeRead, mrProcessStart, mrProcessExec, mrProcessSpawn,
     mrEventLoss, mrBackendProfile, mrCapabilityGap, mrIpcConnect,
-    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt}
+    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt,
+    mrParticipantElision}
 
 proc sampleRecord(kind: MonitorRecordKind): MonitorRecord =
   ## One representative record per kind, with every identity-bearing field

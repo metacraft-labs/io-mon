@@ -3,7 +3,7 @@
 ## dropping the handle must keep the parent loss marker, not forge completion.
 import foreign_preload_isolation
 
-import std/[os, sequtils, sets, strutils, unittest]
+import std/[os, osproc, sequtils, sets, strutils, unittest]
 import io_mon
 import ../helpers/capture_control_fixtures
 
@@ -34,6 +34,18 @@ if mode.startsWith("inner-"):
   request.depFilePath = work / "inner.iomon"
   request.streamMode = fsoNone
   request.interest = {ecFileReads}
+  if mode == "inner-bless":
+    # A descendant that starts a monitor host of its own and asks it to bless
+    # a daemon socket of its own for its root. The enclosing capture blesses
+    # nothing, so the inner host must not either (io_mon/blessed_daemon
+    # `hostPinContent`).
+    let sock = getEnv("INNER_BLESS_SOCK")
+    request.command = @[getEnv("INNER_BLESS_CLIENT"), sock, input]
+    request.interest = FullInterest
+    request.env = @[("REPRO_MONITOR_BLESSED_DAEMON", "endpoint=unix:" & sock &
+      ";client=/nix/store/x-agent-harbor-cli/lib/libah_command_trace_shim.so")]
+    discard runMonitored(request)
+    quit(0)
   if mode == "inner-abandon":
     block:
       var handle = startMonitor(request)
@@ -97,6 +109,62 @@ suite "Linux actual cooperating nested capture":
     check observed.records.anyIt(it.kind == mrFileRead and it.path == input)
     check observed.records.anyIt(it.kind == mrFileWrite and it.path == output)
     check not observed.records.anyIt(it.kind == mrEventLoss)
+  for forged in [false, true]:
+    test "an inner host cannot bless what the enclosing capture does not" &
+        (if forged: ", even beside a pin forged with links" else: ""):
+      # With `forged`, the outer root links the enclosing set's shards into
+      # a directory of its own beside a pin it forged for the inner blessing,
+      # and starts the inner host with REPRO_MONITOR_DEP_SHM naming the link:
+      # the inner host judges the enclosing blessing by the enclosing set's
+      # words, which the link reaches, so it still refuses.
+      let tag = if forged: "-forged" else: ""
+      let corpus = currentSourcePath().parentDir().parentDir().parentDir() /
+        "research" / "adversarial-2026-06" / "adv_proctree"
+      let daemonBin = work / "bless-daemon"
+      let clientBin = work / "bless-client"
+      for (src, bin) in [(corpus / "daemon.c", daemonBin),
+                         (corpus / "client.c", clientBin)]:
+        let built = execShellCmd(quoteShell(getEnv("CC", "cc")) & " " &
+          quoteShell(src) & " -o " & quoteShell(bin))
+        require built == 0
+      let sock = work / ("bless" & tag & ".sock")
+      let ready = work / ("bless" & tag & ".ready")
+      removeFile(ready)
+      let daemon = startProcess(daemonBin, args = @[sock, ready],
+        options = {poStdErrToStdOut})
+      for _ in 0 ..< 200:
+        if fileExists(ready): break
+        sleep(25)
+      var request: FsSnoopRequest
+      let inner = @[getAppFilename(), "inner-bless", reader, routeDriver, work]
+      if forged:
+        let own = work / "forged-outer"
+        let innerValue = "endpoint=unix:" & sock &
+          ";client=/nix/store/x-agent-harbor-cli/lib/libah_command_trace_shim.so"
+        request.command = @["/bin/sh", "-c",
+          "mkdir -p " & quoteShell(own) & " && ln -s \"$(dirname " &
+          "\"$REPRO_MONITOR_DEP_SHM\")\"/*.shard* " & quoteShell(own) &
+          "/ && printf %s " & quoteShell("set:" & innerValue) & " > " &
+          quoteShell(own / "blessed-daemon") & " && REPRO_MONITOR_DEP_SHM=" &
+          quoteShell(own) & "/\"$(basename \"$REPRO_MONITOR_DEP_SHM\")\" exec " &
+          inner.mapIt(quoteShell(it)).join(" ")]
+      else:
+        request.command = inner
+      request.depFilePath = work / ("outer-bless" & tag & ".iomon")
+      request.streamMode = fsoNone
+      request.env = @[("INNER_BLESS_SOCK", sock), ("INNER_BLESS_CLIENT", clientBin),
+        ("REPRO_MONITOR_BLESSED_DAEMON", "")]
+      let observed = runMonitored(request)
+      discard execShellCmd(quoteShell(clientBin) & " " & quoteShell(sock) &
+        " __QUIT__")
+      discard daemon.waitForExit()
+      daemon.close()
+      let connects = observed.records.filterIt(it.kind == mrIpcConnect)
+      checkpoint($connects.mapIt(it.path & " | " & it.detail))
+      # The inner client's connect reached the enclosing capture, unblessed.
+      require connects.anyIt(it.path == sock)
+      check not connects.anyIt("blessed=1" in it.detail)
+      check observed.completeness == mcIncomplete
   for nestedMode in ["inner-abandon", "inner-loss", "inner-finish-failure"]:
     test nestedMode & " remains incomplete in parent":
       var request: FsSnoopRequest

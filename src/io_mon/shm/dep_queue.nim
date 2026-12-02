@@ -256,9 +256,10 @@ func depIdentityScope*(kind: MonitorRecordKind): DepIdentityScope =
     disFactScoped
   of mrProcessStart, mrProcessExec, mrProcessSpawn, mrFileWrite, mrEventLoss,
      mrBackendProfile, mrCapabilityGap, mrIpcConnect, mrNonDeterministic,
-     mrExternalContent, mrPathMutation, mrConnectAttempt:
+     mrExternalContent, mrPathMutation, mrConnectAttempt, mrParticipantElision:
     # `mrConnectAttempt`: the pid is evidence, because a consumer judging
     # network use names the process that tried the connection.
+    # `mrParticipantElision`: a count, per process; see the next function.
     disProcessScoped
 
 func depIdentityKeepsIncarnation*(kind: MonitorRecordKind): bool =
@@ -374,6 +375,11 @@ func identityNormalizedOutcome*(kind: MonitorRecordKind; rawResult: int64;
      mrProcessStart, mrProcessExec, mrProcessSpawn, mrEventLoss,
      mrBackendProfile, mrCapabilityGap, mrIpcConnect, mrNonDeterministic,
      mrExternalContent, mrPathMutation, mrConnectAttempt:
+    (rawResult, rawFlags)
+  of mrParticipantElision:
+    # Verbatim, and that is what keeps the COUNT exact: `result` is the
+    # elision's ordinal in its process and `flags` the elided kind, so two
+    # elisions of one kind stay two set elements instead of folding into one.
     (rawResult, rawFlags)
 
 proc encodeDepRecordWithSeq(record: MonitorRecord; buf: var openArray[byte];

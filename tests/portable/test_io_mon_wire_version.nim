@@ -95,6 +95,38 @@ suite "io-mon: the iomon envelope version":
     check dep.version == IomonVersion
     check dep.records.len == records.len
 
+  test "a capture carrying mrParticipantElision claims version 3":
+    # The record a shim writes in place of an observation it elided because a
+    # coordination participant was doing its own work (the participant-busy
+    # depth). It carries the elided observation's kind and nothing else.
+    let records = @[MonitorRecord(kind: mrProcessStart,
+        observationKind: moProcessStart, osPid: 4242, threadId: 1,
+        detail: "test"),
+      MonitorRecord(kind: mrParticipantElision,
+        observationKind: moParticipantElision, osPid: 4242, threadId: 1,
+        flags: uint32(ord(mrEnvRead)))]
+    check iomonVersionIntroducing(mrParticipantElision) == 3'u16
+    check iomonVersionIntroducing(moParticipantElision) == 3'u16
+    let buffered = encodeCanonical(records)
+    check headerVersion(buffered) >= 3'u16
+    check headerVersion(buffered) == IomonVersion
+    let path = work / "elision.iomon"
+    var owned = records
+    writeCanonicalInPlace(path, owned)
+    let dep = readMonitorDepFile(path)
+    check dep.version == IomonVersion
+    require dep.records.len == 2
+    check dep.records[1].kind == mrParticipantElision
+    check dep.records[1].flags == uint32(ord(mrEnvRead))
+
+  test "a version-2 file still reads":
+    let path = work / "v2.iomon"
+    let bytes = withVersion(encodeCanonical(attemptRecords()), 2'u16)
+    writeBytes(path, bytes)
+    let dep = readMonitorDepFile(path)
+    check dep.version == 2'u16
+    check dep.records.len == 2
+
   test "every kind is introduced by a version no newer than the one written":
     for kind in MonitorRecordKind:
       check iomonVersionIntroducing(kind) <= IomonVersion

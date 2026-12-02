@@ -136,9 +136,10 @@ func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   # The three META kinds belonged to no category in EITHER vocabulary.
   result.incl({mrEventLoss, mrBackendProfile, mrCapabilityGap})
 
-const KindsNoLegacyShimHasAHookFor = {mrConnectAttempt}
+const KindsNoLegacyShimHasAHookFor = {mrConnectAttempt, mrParticipantElision}
   ## Kinds added after DA-5 whose HOOK a pre-DA-5 shim does not have at all
-  ## (`mrConnectAttempt`: the failed-connect arm). No interest value
+  ## (`mrConnectAttempt`: the failed-connect arm; `mrParticipantElision`: the
+  ## count of a blessed participant's elided work, `.iomon` version 3). No interest value
   ## can make an old shim emit them, so their absence from its output is
   ## version skew, not the narrowing this file grades; they are ungate-able,
   ## so a current shim always emits them.

@@ -54,7 +54,8 @@ const
   FactScopedKinds = {mrLibraryLoad, mrEnvRead, mrSysctlRead, mrTimeRead}
   ProcessScopedKinds = {mrProcessStart, mrProcessExec, mrProcessSpawn,
     mrFileWrite, mrEventLoss, mrBackendProfile, mrCapabilityGap, mrIpcConnect,
-    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt}
+    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt,
+    mrParticipantElision}
 
 proc representativeRecords(): seq[MonitorRecord] =
   result = @[

@@ -33,6 +33,9 @@ import io_mon/types
 import io_mon/writer
 import io_mon/tree_ledger
 import io_mon/posix_connect
+import io_mon/blessed_daemon
+from std/options import isSome, get
+from std/posix import Stat, lstat, S_ISSOCK, getuid, Uid, Gid, realpath
 
 {.emit: """
 #include <copyfile.h>
@@ -777,6 +780,82 @@ proc baseRecord(kind: MonitorRecordKind; observationKind: MonitorObservationKind
     threadId: currentThreadId(),
     probeResult: prUnknown)
 
+# The participant-busy depth of the stackable-hooks coordination ABI v1
+# (§3a). Every participant exports `__STACKABLE_BUSY`, a
+# `{pthread_once_t; pthread_key_t}` whose canonical instance is the one
+# `dlsym(RTLD_DEFAULT, ...)` returns; the depth of the current thread is
+# `(uintptr_t) pthread_getspecific(key)` after `pthread_once` has created the
+# key. A participant raises the depth around its OWN work and runs every call
+# it forwards for the program at depth zero, so a non-zero depth means "this
+# observation is the participant's, not the program's". A process with no
+# participant has no symbol and reads as depth zero.
+{.emit: """
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+typedef struct { pthread_once_t once; pthread_key_t key; } repro_stackable_busy_t;
+static repro_stackable_busy_t *repro_busy_canon = 0;
+static void repro_busy_create_key(void) {
+  (void)pthread_key_create(&repro_busy_canon->key, 0);
+}
+static void repro_busy_resolve(void) {
+  repro_busy_canon = (repro_stackable_busy_t *)dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
+}
+/* The image that defines the canonical object; "" when none. */
+static const char *repro_busy_owner(void) {
+  Dl_info info;
+  if (repro_busy_canon == 0 || dladdr((const void *)repro_busy_canon, &info) == 0 ||
+      info.dli_fname == 0) return "";
+  return info.dli_fname;
+}
+/* Stop honouring the depth (its object is not a blessed client's). */
+static void repro_busy_disable(void) { repro_busy_canon = 0; }
+static uintptr_t repro_busy_depth(void) {
+  if (repro_busy_canon == 0) return 0;
+  (void)pthread_once(&repro_busy_canon->once, repro_busy_create_key);
+  return (uintptr_t)pthread_getspecific(repro_busy_canon->key);
+}
+""".}
+proc repro_busy_resolve() {.importc, nodecl.}
+proc repro_busy_depth(): uint {.importc, nodecl.}
+proc repro_busy_owner(): cstring {.importc, nodecl.}
+proc repro_busy_disable() {.importc, nodecl.}
+
+var gClientImages: seq[string]
+  ## The blessed client libraries' realpaths; empty when nothing is blessed.
+  ## A library load is the client's own when `isClientImage` places it under
+  ## one of them (written once at init, zero-initialised: see
+  ## `gBlessedEndpoint`).
+
+var gParticipantElisions: int64
+  ## How many observations this process elided at a non-zero depth; each one's
+  ## ordinal goes into its `mrParticipantElision` record (zero-initialised:
+  ## see `gBlessedEndpoint`).
+
+const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
+  mrFileWrite, mrDirectoryEnumerate, mrPathMutation, mrEnvRead,
+  mrSysctlRead, mrTimeRead, mrNonDeterministic, mrExternalContent}
+  ## What a participant's own work can produce in a program's process. Not the
+  ## process tree (a participant forwards every exec at depth zero, and a
+  ## process's existence is never "its own work"), and never a META or loss
+  ## record. Never a connect: only the identity-checked endpoint blessing
+  ## exempts one, so a participant's connect to any other peer stays a loss.
+  ## Never a library load: the loader reports an image once, so a load
+  ## elided because a participant made it first would hide the program's own
+  ## later load of the same library; loads are attributed by image only.
+
+proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
+  ## The record written in place of `record` when a participant was busy: its
+  ## process and thread, the elided kind in `flags`, and its ordinal in this
+  ## process in `result`. No path and no detail: the observation is not an
+  ## input of the program, and what it named is the participant's business.
+  inc gParticipantElisions
+  MonitorRecord(kind: mrParticipantElision,
+    observationKind: moParticipantElision,
+    osPid: record.osPid, parentOsPid: record.parentOsPid,
+    threadId: record.threadId, result: gParticipantElisions,
+    flags: uint32(ord(record.kind)))
+
 proc emitRecord(record: MonitorRecord) {.raises: [].} =
   if not initialized or fragmentDir.len == 0 or disabled > 0:
     return
@@ -786,8 +865,22 @@ proc emitRecord(record: MonitorRecord) {.raises: [].} =
   # docs/contributors/event-interest-filter.md §4.1.
   if not recordWanted(gInterest, record.kind):
     return
+  # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
+  # not the program's input: it is written as a counted `mrParticipantElision`
+  # instead. The depth is resolved only when a blessed daemon is named, so
+  # without one this is a zero test and nothing changes.
+  let written =
+    if record.kind in ParticipantElidableKinds and repro_busy_depth() > 0:
+      participantElision(record)
+    elif record.kind == mrLibraryLoad and gClientImages.len > 0 and
+        isClientImage(record.path, gClientImages):
+      # A map of a blessed client image, or of a library in the client's own
+      # package: the client's, though no depth could mark it.
+      participantElision(record)
+    else:
+      record
   withShimMuted:
-    appendFragmentRecord(fragmentDir, record)
+    appendFragmentRecord(fragmentDir, written)
     # Threaded-write capture fix: if this record was emitted from a WORKER thread
     # (not the main/constructor thread), flush and close its fragment slot
     # synchronously. The batch is otherwise flushed only on overflow / 100 ms age
@@ -1088,6 +1181,33 @@ proc markTreeLedgerEntry(pid: cint; startUsec: uint64) {.raises: [].} =
     withShimMuted:
       flushFragmentBatch()
 
+var
+  gBlessedEndpoint: string
+    ## The blessed daemon's socket path, "" when nothing is blessed. Written
+    ## once at init, single-threaded, and only read afterwards.
+    ##
+    ## NO INITIALIZER, deliberately, on both. Shim init runs from the dyld
+    ## constructor before this module's top-level statements have all run,
+    ## and an initializer is such a statement: `= ""` re-assigned the endpoint
+    ## after init had parsed it, so a valid variable blessed nothing (measured;
+    ## a refused one survived only because `false` is the zero value and emits
+    ## no assignment). Zero-initialised globals are written by no code.
+  gBlessedRefused: bool
+    ## `BlessedDaemonEnvVar` was set but did not parse.
+  gBlessedVerdict: string
+    ## Why a `BlessedDaemonEnvVar` that parsed is NOT honoured, or "" when it
+    ## is (or is unset). Any build step can set the variable for its children,
+    ## naming a socket it serves and its own library as a client, so the
+    ## value counts only when it equals the pin the monitor's host wrote for
+    ## the action (`BlessedPinFile`, read through the pinned fragment
+    ## directory): "diverged" when the pin says otherwise (or `refused`),
+    ## "unverified" when there is no usable pin. Refused, nothing is blessed,
+    ## the depth is never read, and the endpoint is kept only so its connects
+    ## say why.
+  gBusyRefused: bool
+    ## A canonical busy-depth object exists but is not a blessed client's, so
+    ## its depth is not honoured.
+
 proc recordProcessStart() {.raises: [].} =
   var record = baseRecord(mrProcessStart, moProcessStart)
   # ROUND-2 R7/R8 — stamp this process's (pid, kernel-start-time) identity and the
@@ -1101,6 +1221,11 @@ proc recordProcessStart() {.raises: [].} =
   # before `main`; the fork child's call runs before `fork` returns there).
   markTreeLedgerEntry(selfPid, selfStart)
   record.detail = "shim-loaded start=" & $selfStart & runIdToken()
+  # A parsed blessed-daemon variable this process refused because the host's
+  # pin does not confirm it (`gBlessedVerdict`): said once per process, so a
+  # refusal is visible even when no connect to the named endpoint follows.
+  if gBlessedVerdict.len > 0:
+    record.detail.add " " & BlessedToken & "=" & gBlessedVerdict
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -1732,6 +1857,61 @@ proc recordRename(callResult: cint; fromPath, toPath: cstring; detail: string) {
     record.detail = d
   emitRecord(record)
 
+proc enableBlessedClients(clients: openArray[string]) {.raises: [].} =
+  ## Turn on what a blessing covers beyond its endpoint: the clients' images
+  ## (by realpath) and the participant-busy depth, honoured only when the
+  ## canonical depth object is a client's own (otherwise `busy=refused`).
+  ## Called only once the variable is known to be the action's own: the
+  ## host's pin equals it (`gBlessedVerdict`).
+  for c in clients:
+    var buf: array[1024, char]
+    if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
+      gClientImages.add($cast[cstring](addr buf[0]))
+  repro_busy_resolve()
+  let owner = $repro_busy_owner()
+  if owner.len > 0:
+    var obuf: array[1024, char]
+    let ownerReal =
+      if realpath(cstring(owner), cast[cstring](addr obuf[0])) != nil:
+        $cast[cstring](addr obuf[0])
+      else: owner
+    if ownerReal notin gClientImages:
+      repro_busy_disable()
+      gBusyRefused = true
+
+proc getpeereidC(fd: cint; euid: var Uid; egid: var Gid): cint
+  {.importc: "getpeereid", header: "<unistd.h>".}
+
+proc blessedConnectToken(fd: cint; path: string): string {.raises: [].} =
+  ## The `blessed=` token for an AF_UNIX connect to `path`, or "" when the
+  ## variable is unset or names another endpoint. `blessed=1` only when every
+  ## identity check holds, read in THIS process (so in its own user
+  ## namespace): the path is the endpoint byte for byte; it is a socket and
+  ## not a symlink; it is owned by `getuid()`; and the connected peer's
+  ## effective uid (`getpeereid`, macOS's LOCAL_PEERCRED) is `getuid()` too.
+  ## Any failed check, and a refused variable, is `blessed=refused`, which the
+  ## writer grades as the loss it always was.
+  if gBlessedRefused:
+    return " " & BlessedToken & "=refused"
+  if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
+    return ""
+  if gBlessedVerdict.len > 0:
+    return " " & BlessedToken & "=refused"
+  let uid = getuid()
+  var st: Stat
+  var ok = false
+  # The check's own lstat must not be recorded as the program's probe.
+  muteBegin()
+  if lstat(cstring(path), st) == 0:
+    ok = S_ISSOCK(st.st_mode) and st.st_uid == uid
+  muteEnd()
+  if ok:
+    var euid: Uid
+    var egid: Gid
+    ok = getpeereidC(fd, euid, egid) == 0 and euid == uid
+  " " & BlessedToken & "=" & (if ok: "1" else: "refused") &
+    (if gBusyRefused: " busy=refused" else: "")
+
 proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     callResult: cint) {.raises: [].} =
   ## Record a successful (or in-flight non-blocking) connect(2) to an
@@ -1784,6 +1964,8 @@ proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     if peerStart != 0:
       d.add " peerstart=" & $peerStart
   d.add runIdToken()
+  if family == AfUnix:
+    d.add blessedConnectToken(fd, record.path)
   # ROUND-2 R-D — the shim's OWN nonce randomness must NEVER be recorded as the
   # program's non-determinism (it would self-downgrade this capture — the cardinal
   # sin). repro_macos_random_u64 already resolves the genuine arc4random_buf
@@ -2140,10 +2322,37 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
     # nothing". The shim has no way to refuse, and only one of the two readings
     # can be wrong in a direction the host filter cannot undo.
     gInterest = shimInterestFromEnv(getEnv("REPRO_MONITOR_INTEREST"))
+    # The fragment directory, pinned: the blessed daemon's pin is read
+    # through this handle and every fragment is written through it, so a
+    # forged pin can only govern records that land beside it, never in the
+    # host's directory (io_mon/writer, `openFragmentDirHandle`).
+    var fragDirFd: cint = -1
     if fragmentDir.len > 0:
       createDir(extendedPath(fragmentDir))
+      fragDirFd = openFragmentDirHandle(fragmentDir)
     # ROUND-2 R8 — capture the invocation run id for report authentication.
     runId = getEnv("REPRO_MONITOR_SESSION")
+    # The blessed daemon connection (io_mon/blessed_daemon), read once. An
+    # unset variable blesses nothing; a set one that does not parse blesses
+    # nothing either, and every connect it would have covered says so.
+    let blessedValue = getEnv(BlessedDaemonEnvVar)
+    if blessedValue.len > 0:
+      let parsed = parseBlessedDaemon(blessedValue)
+      if parsed.blessed.isSome:
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+        # Honoured only when the host's pin, read through the pinned
+        # directory, is exactly this value. No usable pin fails closed.
+        let pin =
+          if fragDirFd >= 0: readBlessedPinAt(fragDirFd)
+          else: BlessedPinRead()
+        if not pin.ok:
+          gBlessedVerdict = "unverified"
+        elif pin.content != blessedPinContent(blessedValue):
+          gBlessedVerdict = "diverged"
+        else:
+          enableBlessedClients(parsed.blessed.get.clients)
+      else:
+        gBlessedRefused = true
     # ROUND-5 F — publish the run token to the fragment writer so the kill-before-
     # flush markers are run-scoped (dropStaleRunRecords drops a stale run's markers
     # in a reused fragment dir, so a prior killed run cannot false-downgrade this one).
@@ -2959,6 +3168,16 @@ proc recordObservedOnce(kind: MonitorRecordKind; obs: MonitorObservationKind;
   ## emit so the emit's own muting does not interfere.
   if not initialized or fragmentDir.len == 0 or disabled > 0:
     return
+  if kind in ParticipantElidableKinds and repro_busy_depth() > 0:
+    # A participant's own read is elided (see `emitRecord`) and must NOT mark
+    # the key as seen: a later read of the same name by the program would
+    # otherwise be the repeat that bails here, and the program's input would
+    # be lost.
+    var record = baseRecord(kind, obs)
+    record.path = namePath
+    record.detail = detail
+    emitRecord(record)
+    return
   var fresh = false
   shimAcquire(observedLock)
   if dedupKey notin seenObservedInputs:
@@ -3026,7 +3245,9 @@ template timeHook(source: TimeSource; call: untyped): untyped =
   result = forward call
   let savedErrno = getErrno()
   recordTimeRead($source)
-  if fragmentDir.len > 0:
+  # Not when a participant made the read: it was elided, and the program's own
+  # first read of this source must still be recorded.
+  if fragmentDir.len > 0 and repro_busy_depth() == 0:
     timeReadRecorded[source] = true
   setErrno(savedErrno)
 

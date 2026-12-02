@@ -46,6 +46,10 @@ import io_mon/linker_flag_probe
 import io_mon/tree_ledger
 import io_mon/posix_connect
 import io_mon/writer
+import io_mon/blessed_daemon
+import io_mon/shm/blessed_pin_words
+from std/options import isSome, get
+from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath
 import io_mon/hooks/linux_preload_runtime
 import io_mon/inline_site_table
 import io_mon/shim/linux_pod_tables
@@ -622,6 +626,32 @@ var
   # module; the accessor procs below just forward to it.
   fragmentDir: string
   runId: string
+  gBlessedEndpoint: string
+    ## The blessed daemon's socket path (io_mon/blessed_daemon), "" when
+    ## nothing is blessed. Written once at init and only read afterwards.
+    ## No initializer, as in the macOS shim: an initializer is a module
+    ## statement, and one that ran after init would erase the parsed value.
+  gBlessedRefused: bool
+    ## `BlessedDaemonEnvVar` was set but did not parse: nothing is blessed,
+    ## and every AF_UNIX connect says so (`blessed=refused`).
+  gBlessedNotPinned: bool
+    ## This process's `BlessedDaemonEnvVar` is not the one the action's root
+    ## pinned (`blessedPinVerdict`): its blessing is ignored, and a connect to
+    ## the endpoint it named says so (`blessed=refused`).
+  gBlessedNotPinnedValue: string
+    ## The `blessed=` value a connect to the named endpoint carries when
+    ## `gBlessedNotPinned`: "refused-unpinned" when no pin could be trusted
+    ## (as on macOS), "refused" when the pin did not match or could not be
+    ## read, so a depfile reader can tell the two from a failed identity
+    ## check. The writer grades both as the loss.
+  gBlessedPinToken: string
+  gBlessedPinStamp: string
+    ## " pin=<32 hex>": the set's pin words as this process read them, on its
+    ## process-start record, so the host can check them against the words it
+    ## wrote (a forger that changes the words and restores them before the
+    ## run ends is caught by the stamp, not by the words).
+    ## " blessed=diverged" or " blessed=unverified" for the process-start
+    ## record when the pin did not match; "" when it did.
   # The consumer's event-interest set (REPRO_MONITOR_INTEREST). Set ONCE at init
   # and only read thereafter, so the concurrent reads in `emitRecord` need no
   # lock. `FullInterest` until init runs and if the var is absent, so a shim that
@@ -666,6 +696,11 @@ var
 
 var
   disabled {.threadvar.}: int
+  inDeferredDrain {.threadvar.}: bool
+    ## This thread is classifying deferred inline raw-syscall events
+    ## (`drainInlineRawSyscallEvents`). Those events were made by whatever
+    ## thread trapped them, often not this one, so this thread's
+    ## participant-busy depth says nothing about them: none is elided.
   inForkChild {.threadvar.}: bool
   # Set by the pthread_atfork child handler: no parent thread held any shim
   # lock at the fork, so every shim table is in a state some complete update
@@ -2082,6 +2117,180 @@ proc stampRunId(record: var MonitorRecord) {.raises: [].} =
     record.detail.add " "
   record.detail.add "run=" & runId
 
+# The participant-busy depth of the stackable-hooks coordination ABI v1
+# (§3a). Every participant exports `__STACKABLE_BUSY`, a
+# `{pthread_once_t; pthread_key_t}` whose canonical instance is the one
+# `dlsym(RTLD_DEFAULT, ...)` returns; the depth of the current thread is
+# `(uintptr_t) pthread_getspecific(key)` after `pthread_once` has created the
+# key. A participant raises the depth around its OWN work and runs every call
+# it forwards for the program at depth zero, so a non-zero depth means "this
+# observation is the participant's, not the program's". A process with no
+# participant has no symbol and reads as depth zero. The same reading as the
+# macOS shim's (`macos_interpose`).
+#
+# `dlsym` here is the shim's own export, which forwards `RTLD_DEFAULT` to the
+# loader unchanged (see the Monitor-Hook-Shim note on pseudo-handles), so the
+# lookup searches the global scope exactly as a participant's own lookup does.
+{.emit: """
+#include <dlfcn.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct { pthread_once_t once; pthread_key_t key; } repro_stackable_busy_t;
+static repro_stackable_busy_t *repro_busy_canon = 0;
+static void repro_busy_create_key(void) {
+  (void)pthread_key_create(&repro_busy_canon->key, 0);
+}
+/* The canonical object is honoured only when it is defined in one of the
+   named client images (realpath-canonical). Returns 1 when honoured, 0 when
+   there is no such object, -1 when one exists outside every client image
+   (refused: the depth then reads as zero). */
+static int repro_busy_resolve(const char **clients, int nclients) {
+  repro_busy_canon = 0;
+  void *sym = dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
+  if (sym == 0) return 0;
+  Dl_info info;
+  char real[PATH_MAX];
+  if (dladdr(sym, &info) == 0 || info.dli_fname == 0 ||
+      realpath(info.dli_fname, real) == 0) return -1;
+  for (int k = 0; k < nclients; k++) {
+    if (strcmp(real, clients[k]) == 0) {
+      repro_busy_canon = (repro_stackable_busy_t *)sym;
+      return 1;
+    }
+  }
+  return -1;
+}
+static uintptr_t repro_busy_depth(void) {
+  if (repro_busy_canon == 0) return 0;
+  (void)pthread_once(&repro_busy_canon->once, repro_busy_create_key);
+  return (uintptr_t)pthread_getspecific(repro_busy_canon->key);
+}
+""".}
+proc repro_busy_resolve(clients: cstringArray; nclients: cint): cint
+  {.importc, nodecl, raises: [].}
+proc repro_busy_depth(): uint {.importc, nodecl, raises: [].}
+
+# The client's own images: the named `client=` libraries, and every library
+# under a client's own Nix store directory (`/nix/store/<hash>-<name>/`). The
+# loader maps a client and its libraries before any of its code runs, so no
+# busy depth can mark those maps; they are attributed by image instead, and
+# only these are. A client outside `/nix/store` covers its exact image only. A
+# library from any other prefix, even one only a client needs (a `libgcc_s`
+# from the toolchain's prefix), is recorded as the program's input: the
+# program may use it later, already mapped, without any new load to record.
+# The same rule as the macOS shim's.
+var
+  gClientImagePaths: seq[string]
+    ## The clients' realpaths. Written once at init, on the initialising
+    ## thread, and only read afterwards. Zero-initialised, like
+    ## `gBlessedEndpoint`.
+  gClientStorePrefixes: seq[string]
+    ## `/nix/store/<hash>-<name>/` of each client in the store, with the
+    ## trailing slash. Written and read like `gClientImagePaths`.
+  gBusyRefused: bool
+    ## A canonical `__STACKABLE_BUSY` exists but is defined in no client
+    ## image, so the depth is not read (`repro_busy_resolve`).
+
+const NixStorePrefix = "/nix/store/"
+
+proc clientStorePrefix(real: string): string =
+  ## `/nix/store/<hash>-<name>/` for a realpath in the store, else "".
+  if not real.startsWith(NixStorePrefix):
+    return ""
+  let slash = real.find('/', NixStorePrefix.len)
+  if slash <= NixStorePrefix.len:
+    return ""
+  real[0 .. slash]
+
+proc pathIsClientImage(path: string): bool {.raises: [].} =
+  for image in gClientImagePaths:
+    if path == image:
+      return true
+  for prefix in gClientStorePrefixes:
+    if path.startsWith(prefix):
+      return true
+  false
+
+proc libraryIsClients(path: string): bool {.raises: [].} =
+  ## Whether a loaded library is a client's own image (see above), by its
+  ## REALPATH only, read muted so the resolution is not recorded as the
+  ## program's. Not by the loader's path: a symlink inside a client's store
+  ## directory that points into another package names that package's
+  ## library, which is the program's input. A library whose realpath cannot
+  ## be read is recorded.
+  if gClientImagePaths.len == 0 or path.len == 0:
+    return false
+  var resolved = ""
+  withShimMuted:
+    var buf: array[4096, char]
+    if realpath(cstring(path), cast[cstring](addr buf[0])) != nil:
+      resolved = $cast[cstring](addr buf[0])
+  resolved.len > 0 and pathIsClientImage(resolved)
+
+var gParticipantElisions: int
+  ## How many observations this process elided at a non-zero depth; each
+  ## one's ordinal goes into its `mrParticipantElision` record, so two
+  ## elisions of one kind stay two set elements. Incremented atomically: any
+  ## host thread may be doing a participant's work. Zero-initialised, like
+  ## `gBlessedEndpoint`.
+
+const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
+  mrFileWrite, mrDirectoryEnumerate, mrPathMutation,
+  mrEnvRead, mrSysctlRead, mrTimeRead, mrNonDeterministic, mrExternalContent}
+  ## What a participant's own work can produce in a program's process, and
+  ## may be elided by depth. Not the process tree (a participant forwards
+  ## every exec at depth zero, and a process's existence is never "its own
+  ## work"), and never a META or loss record. The same set as the macOS shim's.
+  ##
+  ## NOT LIBRARY LOADS: they are attributed by image only (the client's own
+  ## images, below). A Linux library-load record comes from a scan of the
+  ## loader's link map, and a scan records every object new since the
+  ## previous one, whoever loaded it, so a scan a busy participant triggered
+  ## would elide libraries the program loaded through calls no hook sees
+  ## (glibc's internal `__libc_dlopen`, for NSS modules); and a participant's
+  ## `dlopen` of a library the program `dlopen`s later would leave the
+  ## program's load nothing new to record.
+  ##
+  ## NOT CONNECTS: a connect is exempt only through the identity-checked
+  ## blessed endpoint (`blessedConnectToken`). Elided by depth, a connect to
+  ## any peer, blessed or not, would be excused unchecked.
+
+proc participantBusy(kind: MonitorRecordKind): bool {.inline, raises: [].} =
+  ## Whether an observation of `kind` made now is a coordination participant's
+  ## own work. Always false unless a blessed daemon was named and parsed: the
+  ## depth is resolved only then (`repro_monitor_shim_init`). Always false
+  ## while a deferred event is classified (`inDeferredDrain`): the depth of
+  ## the draining thread is not the depth of the thread that made the call,
+  ## and an event drained at a participant's depth would otherwise be elided
+  ## although the program made it. A participant's own raw inline syscalls
+  ## are recorded instead, which over-records and is sound.
+  kind in ParticipantElidableKinds and not inDeferredDrain and
+    repro_busy_depth() > 0
+
+proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
+  ## The record written in place of `record` when a participant was busy: its
+  ## process and thread, the elided kind in `flags`, and its ordinal in this
+  ## process in `result`. No path and no detail: the observation is not an
+  ## input of the program, and what it named is the participant's business.
+  let ordinal = atomicInc(gParticipantElisions)
+  MonitorRecord(kind: mrParticipantElision,
+    observationKind: moParticipantElision,
+    seq: record.seq,
+    osPid: record.osPid, parentOsPid: record.parentOsPid,
+    threadId: record.threadId, result: int64(ordinal),
+    flags: uint32(ord(record.kind)),
+    probeResult: prUnknown)
+
+proc readMarkIsNew(fd: cint): bool {.inline, raises: [].} =
+  ## `podFileReadMarkIsNew`, except while a participant is busy: its read is
+  ## elided (`publishRecord`) and must NOT mark the descriptor as read, or the
+  ## program's own later read of it would be the repeat that records nothing.
+  if participantBusy(mrFileRead): true
+  else: podFileReadMarkIsNew(fd)
+
 proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   ## `emitRecord`, answering whether the record was handed to the transport
   ## (true), or a gate below dropped it (false). A transport failure past the
@@ -2097,6 +2306,16 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # (LF-1: that would risk a false `mcComplete`).
   if not recordWanted(gInterest, record.kind):
     return false
+  # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
+  # not the program's input: it is written as a counted `mrParticipantElision`
+  # instead. The depth is resolved only when a blessed daemon is named, so
+  # without one this is a zero test and nothing changes.
+  if participantBusy(record.kind):
+    return publishRecord(participantElision(record))
+  if record.kind == mrLibraryLoad and libraryIsClients(record.path):
+    # A map of a blessed client's own image: the client's, though no depth
+    # could mark it.
+    return publishRecord(participantElision(record))
   # DA-1i — evidence-scope gate, RIGHT HERE and not at the host, because the
   # whole point of `--evidence=reads-only` is to MEASURE what the records cost:
   # a mode that publishes the record and filters it later saves nothing and
@@ -2225,7 +2444,7 @@ proc recordProcessStart() {.raises: [].} =
   else:
     markSelfInTreeLedger()
   var record = baseRecord(mrProcessStart, moProcessStart)
-  record.detail = "linux-preload-hooks"
+  record.detail = "linux-preload-hooks" & gBlessedPinToken & gBlessedPinStamp
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -2747,7 +2966,10 @@ proc recoverNamedFdRead(fd: cint; kind: FdKind): bool {.raises: [].} =
   record.result = 0
   record.flags = uint32(fd)
   record.detail = "inherited-fd"
-  discard podFileReadMarkIsNew(fd)
+  # Not marked when a participant made the read: its record is elided, and
+  # this is the descriptor's only record of the file (see `readMarkIsNew`).
+  if not participantBusy(mrFileRead):
+    discard podFileReadMarkIsNew(fd)
   emitRecord(record)
   true
 
@@ -2780,14 +3002,20 @@ proc classifyEmptyFdRead(fd: cint): bool {.raises: [].} =
       return false
     recordExternalContent("opaque", "read",
       localFdChannelKey(fd, dev, ino, kind), fd, channelPeerPid(fd, kind))
-    markEmptyFdClassified(fd)
+    # Not classified when a participant made the read: its record is elided,
+    # and the program's own later read must still be recorded.
+    if not participantBusy(mrExternalContent):
+      markEmptyFdClassified(fd)
   else:
     if not inheritedFd(fd):
       markEmptyFdClassified(fd)  # FUP-K — see the fifo/socket branch above.
       return false
     recordExternalContent("opaque", "read",
       localFdChannelKey(fd, dev, ino, kind), fd, channelPeerPid(fd, kind))
-    markEmptyFdClassified(fd)
+    # Not classified when a participant made the read: its record is elided,
+    # and the program's own later read must still be recorded.
+    if not participantBusy(mrExternalContent):
+      markEmptyFdClassified(fd)
   false
 
 proc kernelPathForFd(fd: cint): string {.raises: [].} =
@@ -3042,6 +3270,28 @@ proc armUnclassifiedInlineLossReport(): bool {.raises: [].} =
   except CatchableError:
     result = false
 
+type BlessedPin = enum
+  bpMatch, bpDiverged, bpUnverified,
+  bpUnpinned
+    ## No pin can be trusted yet on this process's transport, so no blessing
+    ## is honoured: see `repro_monitor_shim_init`.
+
+proc blessedPinVerdict(dir, mine: string): BlessedPin {.raises: [].} =
+  ## THE ACTION'S BLESSING IS THE ONE THE HOST PINNED. A build step can set
+  ## `BlessedDaemonEnvVar` for its own children, naming a socket it serves
+  ## as the same uid; the identity checks would pass, and its own work would
+  ## be elided. So the monitor host writes the value it gives the action's
+  ## root into the fragment directory before the spawn (`BlessedPinFile`),
+  ## and this process's blessing counts only when its own value (`mine`,
+  ## `blessedPinContent`) matches it byte for byte. The shim never writes
+  ## the pin: a process that redirected its fragment directory finds none
+  ## there and blesses nothing. No pin to honour (`readBlessedPin`) is
+  ## `bpUnverified`: the blessing is ignored (fail closed). Called muted.
+  let pin = readBlessedPin(dir)
+  if not pin.ok: bpUnverified
+  elif pin.content == mine: bpMatch
+  else: bpDiverged
+
 proc repro_monitor_shim_init*(configPath: cstring): cint
     {.exportc, dynlib, raises: [].} =
   # A standing-down image never initialises, however it is reached: through
@@ -3062,6 +3312,109 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   withShimMuted:
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
+    # The blessed daemon connection (io_mon/blessed_daemon), read once. An
+    # unset variable blesses nothing; a set one that does not parse blesses
+    # nothing either, and every connect it would have covered says so.
+    # DEP-SHM-2 — attach the process to the edge's shared-memory dependency
+    # queue (the FAST PATH in front of the file fragments). The engine created
+    # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
+    # a failed attach silently leaves us on the file path (correctness never
+    # depends on the ring being present). Attached BEFORE the blessing below,
+    # which reads the action's pin through this very mapping.
+    depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
+    if depShmPath.len > 0:
+      attachDepQueueForShim(depShmPath)
+    let blessedValue = getEnv(BlessedDaemonEnvVar)
+    # The root's value is the action's (`blessedPinVerdict`): compared before
+    # anything below acts on this process's own.
+    # WHERE THE PIN IS READ is where this process's records go: beside the
+    # host's shared-memory set when it publishes there (the set's shards
+    # live in the host's fragment directory), else in the fragment
+    # directory. A descendant that points either variable at a directory of
+    # its own, holding a pin of its own, publishes its records there too,
+    # where the host never reads them: a loss, never a blessing.
+    let depShm = getEnv("REPRO_MONITOR_DEP_SHM")
+    let pinDir = pinDirFor(depShm, fragmentDir)
+    # ON THE SHARED-MEMORY TRANSPORT THE PIN TRAVELS IN THE SET
+    # (`io_mon/shm/blessed_pin_words`): two control words of shard0 that only
+    # the host writes, before the spawn. They are read here, once, through
+    # the producer mapping this process's records go into, and the verdict is
+    # cached for the life of this image: a later change is ignored (the host
+    # checks the words again after the run). A pin found by path is not
+    # consulted on this transport: links can forge it, since a step can link
+    # the host's shard files into a directory of its own beside a pin of its
+    # own, and its records still land in the host's set.
+    #
+    # ON THE FILE TRANSPORT NO BLESSING IS HONOURED YET (fail closed,
+    # `blessed=refused-unpinned`): a link placed at the fragment name a child
+    # will write carries its records into the host's directory under a pin of
+    # its own (`writer.nim` opens fragments by path, following links). It
+    # returns when fragments and the pin are opened through one directory
+    # descriptor. Until then only a test build
+    # (`-d:ioMonTrustBlessedPinOnFileTransport`, never reachable at run time)
+    # honours a pin there, so the rest of the blessing can still be tested.
+    const trustFilePin = defined(ioMonTrustBlessedPinOnFileTransport)
+    # A process without the variable blesses nothing whatever the pin says,
+    # so it does not read it: no system call is added to an ordinary start.
+    let pin =
+      if blessedValue.len == 0: bpUnverified
+      elif depShm.endsWith(".shard0"):
+        let have = depSetPinWords()
+        if have.ok:
+          gBlessedPinStamp = " " & PinStampToken & "=" & pinStamp(have)
+        let want = pinDigestWords(blessedPinContent(blessedValue))
+        if not have.ok: bpUnverified
+        elif have.w0 == want.w0 and have.w1 == want.w1: bpMatch
+        else: bpDiverged
+      elif not trustFilePin: bpUnpinned
+      elif pinDir.len > 0:
+        blessedPinVerdict(pinDir, blessedPinContent(blessedValue))
+      else: bpUnverified
+    # Stamped only when this process asks for a blessing: one without the
+    # variable blesses nothing, so a missing or different pin changes
+    # nothing for it, and a stamp would only be noise (a shim used without
+    # the io-mon host has no pin at all).
+    gBlessedPinToken =
+      if blessedValue.len == 0: ""
+      else:
+        case pin
+        of bpMatch: ""
+        of bpDiverged: " " & BlessedToken & "=diverged"
+        of bpUnverified: " " & BlessedToken & "=unverified"
+        of bpUnpinned: " " & BlessedToken & "=refused-unpinned"
+    if blessedValue.len > 0:
+      let parsed = parseBlessedDaemon(blessedValue)
+      if parsed.blessed.isSome and pin != bpMatch:
+        # Not the root's blessing: nothing is blessed, the depth is never
+        # read and no image is the client's. The endpoint is kept only so
+        # that a connect to it says it was refused.
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+        gBlessedNotPinned = true
+        gBlessedNotPinnedValue =
+          if pin == bpUnpinned: "refused-unpinned" else: "refused"
+      elif parsed.blessed.isSome:
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+        # The clients' own images, by realpath and store prefix, for the
+        # maps no depth covers; before the startup library scan below, which
+        # records those maps. A client that does not resolve names nothing.
+        for c in parsed.blessed.get.clients:
+          var buf: array[4096, char]
+          if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
+            let real = $cast[cstring](addr buf[0])
+            gClientImagePaths.add(real)
+            let prefix = clientStorePrefix(real)
+            if prefix.len > 0:
+              gClientStorePrefixes.add(prefix)
+        # Only a named, parsed blessing turns the depth on, and only when the
+        # canonical busy object is a client's own: a depth any other library
+        # could raise would let it elide the program's inputs.
+        if gClientImagePaths.len > 0:
+          let arr = allocCStringArray(gClientImagePaths)
+          gBusyRefused = repro_busy_resolve(arr,
+            cint(gClientImagePaths.len)) < 0
+          deallocCStringArray(arr)
+      else:
+        gBlessedRefused = true
     # `shimInterestFromEnv`, not `parseInterestTokens`: a value naming nothing
     # this build knows is read as "capture everything" rather than "capture
     # nothing". The shim has no way to refuse, and only one of the two readings
@@ -3085,14 +3438,6 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     uninjectableExecReportArmed =
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
-    # DEP-SHM-2 — attach the process to the edge's shared-memory dependency
-    # queue (the FAST PATH in front of the file fragments). The engine created
-    # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
-    # a failed attach silently leaves us on the file path (correctness never
-    # depends on the ring being present).
-    depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
-    if depShmPath.len > 0:
-      attachDepQueueForShim(depShmPath)
     # io-mon-Lossless-Event-Capture M3 — read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -3318,7 +3663,7 @@ proc recordFdRead(fd: cint; bytes: clong) {.raises: [].} =
     let path = pathForFd(fd)
     if path.len == 0:
       discard classifyEmptyFdRead(fd)
-    elif podFileReadMarkIsNew(fd):
+    elif readMarkIsNew(fd):
       var record = baseRecord(mrFileRead, moFileRead)
       record.path = path
       record.result = bytes.int64
@@ -3533,7 +3878,7 @@ proc recordRawRead(fd: cint; callResult: clong;
   let path = rawFdPath(fd, paths)
   if path.len == 0:
     return false
-  if not paths.overridden(fd) and not podFileReadMarkIsNew(fd):
+  if not paths.overridden(fd) and not readMarkIsNew(fd):
     return true
   var record = baseRecord(mrFileRead, moFileRead)
   record.path = path
@@ -3600,7 +3945,7 @@ proc recordRawSplice(fdIn, fdOut: cint; callResult: clong;
     let inPath = rawFdPath(fdIn, paths)
     if inPath.len > 0:
       recorded = true
-      if paths.overridden(fdIn) or podFileReadMarkIsNew(fdIn):
+      if paths.overridden(fdIn) or readMarkIsNew(fdIn):
         var record = baseRecord(mrFileRead, moFileRead)
         record.path = inPath
         record.result = callResult.int64
@@ -4151,6 +4496,9 @@ proc drainInlineRawSyscallEvents() {.raises: [].} =
   # a claimed event no longer shows as pending, so a concurrent drain must not
   # withdraw the armed loss while this one has not emitted its record yet.
   ctInlineClassifyBegin()
+  let wasDraining = inDeferredDrain
+  inDeferredDrain = true
+  defer: inDeferredDrain = wasDraining
   if rawSyscallEventOverflowed():
     emitEventLoss("inline raw syscall event buffer overflow")
   let pid = rawCurrentPid()
@@ -4452,6 +4800,39 @@ proc repro_hook_fclose*(ctx: var FcloseContext) {.raises: [].} =
     removeFdPath(fd)
   c_set_errno(savedErrno)
 
+proc blessedConnectToken(path: string; peerUid: clong): string
+    {.raises: [].} =
+  ## The `blessed=` token for an AF_UNIX connect that dialled `path`, or ""
+  ## when the variable is unset or names another endpoint. `blessed=1` only
+  ## when every identity check holds, read in THIS process, so in its own
+  ## user namespace: the dialled path is the endpoint byte for byte; it is a
+  ## socket and not a symlink (`lstat`); it is owned by `getuid()`; and the
+  ## connected peer's uid (`SO_PEERCRED`, read by the caller) is `getuid()`
+  ## too. Any failed check, and a refused variable, is `blessed=refused`,
+  ## which the writer grades as the loss it always was. An abstract-namespace
+  ## address ("@name") never matches: a blessed endpoint is an absolute path.
+  if gBlessedRefused:
+    return " " & BlessedToken & "=refused"
+  if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
+    return ""
+  if gBlessedNotPinned:
+    # This process named the endpoint, but no blessing it may honour.
+    return " " & BlessedToken & "=" & gBlessedNotPinnedValue
+  # Where a blessing outcome is reported, so is a refused busy depth: a
+  # canonical `__STACKABLE_BUSY` exists but no client image defines it, so
+  # nothing is elided by depth (`repro_busy_resolve`). No record and no
+  # grade: the elision simply does not happen.
+  let busyToken = if gBusyRefused: " busy=refused" else: ""
+  let uid = getuid()
+  var ok = false
+  # The check's own lstat must not be recorded as the program's probe.
+  withShimMuted:
+    var st: Stat
+    if lstat(cstring(path), st) == 0:
+      ok = S_ISSOCK(st.st_mode) and st.st_uid == uid
+  ok = ok and peerUid >= 0 and peerUid == clong(uid)
+  " " & BlessedToken & "=" & (if ok: "1" else: "refused") & busyToken
+
 proc recordIpcConnect(fd: cint; address: pointer;
                       addrLen: uint32): bool {.raises: [].} =
   ## Records the connect and returns whether it did: false when the address
@@ -4505,6 +4886,8 @@ proc recordIpcConnect(fd: cint; address: pointer;
   record.detail = "connect " & familyName &
     (if peerPid == 0: " peer=unknown" else: " peer=" & $peerPid) &
     (if peerUid >= 0: " peeruid=" & $peerUid else: "")
+  if family == 1:
+    record.detail.add blessedConnectToken(endpoint, peerUid)
   emitRecord(record)
   true
 
@@ -4896,6 +5279,16 @@ proc recordObservedNonFile(kind: MonitorRecordKind;
                            observationKind: MonitorObservationKind;
                            path, detail: string) {.raises: [].} =
   if path.len == 0:
+    return
+  if participantBusy(kind):
+    # A participant's own read is elided (`publishRecord`) and must NOT mark
+    # the key as seen: a later read of the same name by the program would
+    # otherwise be the repeat that returns below, and the program's input
+    # would be lost.
+    var record = baseRecord(kind, observationKind)
+    record.path = path
+    record.detail = detail
+    emitRecord(record)
     return
   let key = $ord(kind) & ":" & path
   if not podObservedInsertIsNew(cstring(key)):
@@ -5798,7 +6191,10 @@ proc emitResolutionProbe(path: string; exists: bool; detail = "")
   record.probeResult = probeFromResult(callResult)
   record.path = path
   record.detail = detail
-  if publishRecord(record):
+  # A participant's resolution is elided and not remembered, so the program's
+  # own later resolution of the same path is still recorded.
+  let elided = participantBusy(mrPathProbe)
+  if publishRecord(record) and not elided:
     podResolutionRemember(cstring(key))
 
 proc repro_linux_observe_resolution(dirfd: cint; path: cstring;

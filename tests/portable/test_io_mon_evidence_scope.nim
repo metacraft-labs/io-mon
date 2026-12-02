@@ -51,7 +51,7 @@ const
     ## statement of what META means rather than a tautology over the
     ## implementation it is grading.
   UngateableKinds = MetaKinds + {mrIpcConnect, mrExternalContent,
-                                 mrConnectAttempt}
+                                 mrConnectAttempt, mrParticipantElision}
     ## Every kind `categoryOf` answers `none` for. DA-5 added the two
     ## COMPLETENESS-BEARING kinds to that answer: `mergeFragments` derives a
     ## synthetic `mrEventLoss` from them after the shim's gate has run, so a
@@ -59,7 +59,9 @@ const
     ## before it existed. This axis inherits their protection from the same
     ## `categoryOf` guard that protects META. The
     ## DETECTION-BEARING `mrConnectAttempt` (a failed connect, the only
-    ## evidence of a denied attempt) is equally never gated.
+    ## evidence of a denied attempt) is equally never gated, and so is
+    ## `mrParticipantElision`: the count of work a blessed participant did
+    ## while busy, which an interest set must never be able to make silent.
 
 proc lookupRecord(kind: MonitorRecordKind; obs: MonitorObservationKind;
                   path: string; res: int64;
