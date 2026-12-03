@@ -145,7 +145,9 @@ package io_mon:
       "patchelf"
       # tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim builds
       # a cgo Go program, the host whose SIGTRAP handler the trap-signal
-      # rules were written for.
+      # rules were written for, and
+      # tests/linux/test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim
+      # builds cgo Go programs that start subprocesses.
       "go"
       # The Linux tests that need an unprivileged user namespace run
       # `unshare` and, inside the namespace, `mount`
@@ -441,7 +443,11 @@ package io_mon:
           # with a run under its private shim, and measures the alternate
           # stack the shim's trap paths add; an outer shim would be loaded
           # into the unmonitored controls too.
-          "test_io_mon_linux_trap_signal_stays_the_shims.nim"]) or
+          "test_io_mon_linux_trap_signal_stays_the_shims.nim",
+          # Compares C hosts and cgo Go programs unmonitored with runs under
+          # its private shim, and preloads that shim directly; an outer shim
+          # would be loaded into the unmonitored controls too.
+          "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim"]) or
         (defined(windows) and source.extractFilename in [
         "test_io_mon_cli_exit_status.nim",
         "test_io_mon_windows_exit_status.nim",
@@ -546,7 +552,8 @@ package io_mon:
               ["io-mon-test-i686-sh"])
         if stem == "test_io_mon_shim_static_tls_small_stack_threads":
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["node"])
-        if stem == "test_io_mon_linux_trap_signal_stays_the_shims":
+        if stem in ["test_io_mon_linux_trap_signal_stays_the_shims",
+                    "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack"]:
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["go"])
         when defined(amd64) or defined(arm64):
           if stem == "test_io_mon_linux_shim_refuses_non_glibc":

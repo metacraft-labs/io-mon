@@ -438,8 +438,10 @@
               pkgs.stdenv.cc
               pkgs.clang
               pkgs.strace
-              # The cgo host of the trap-signal gate
-              # (tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim):
+              # The cgo hosts of the trap-signal gate
+              # (tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim)
+              # and of
+              # tests/linux/test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim:
               # the Go repro.nim's `uses: "go"` realizes (see the
               # nixpkgs-repro-go input).
               inputs.nixpkgs-repro-go.legacyPackages.${system}.go

@@ -3138,23 +3138,45 @@ static int ct_raw_process_is_single_threaded(void) {
 }
 
 #if defined(__x86_64__)
-/* A TRAPPED CLONE THAT NAMES A CHILD STACK RUNS OUTSIDE THE HANDLER.
+/* A TRAPPED CLONE THAT NAMES A CHILD STACK, OR SHARES THE CALLER'S, RUNS
+ * OUTSIDE THE HANDLER.
  *
- * Every other trapped call is replayed inside the SIGTRAP handler. A
- * `clone` / `clone3` that names a child stack cannot be: the kernel starts
- * the child at the instruction after the system call, which would be inside
- * the handler, on the stack the program passed, where none of the handler's
- * frames are; the child crashed as soon as the handler returned. (A clone
- * without a child stack is not affected: its child continues on a copy of
- * the handler's stack, as a fork child does.)
+ * Every other trapped call is replayed inside the SIGTRAP handler. Two kinds
+ * of child cannot be created there:
+ *
+ *   - A `clone` / `clone3` that names a child stack: the kernel starts the
+ *     child at the instruction after the system call, which would be inside
+ *     the handler, on the stack the program passed, where none of the
+ *     handler's frames are; the child crashed as soon as the handler
+ *     returned.
+ *   - A child that shares the caller's memory AND its stack: `vfork`, or a
+ *     `clone` / `clone3` with CLONE_VM and no child stack (Go's
+ *     syscall.forkExec issues clone(CLONE_VM | CLONE_VFORK) with stack 0
+ *     from a raw `syscall` in its own text). Created inside the handler, the
+ *     child runs on the very memory that holds the suspended parent's signal
+ *     frame and handler frames. Whatever it does next writes over them: its
+ *     own function calls when that frame is on the program stack, and its
+ *     next trapped call's signal frame, which the kernel puts at the top of
+ *     the same alternate stack, when the handler runs there (SA_ONSTACK; a
+ *     CLONE_VFORK child keeps its parent's sigaltstack). When the child
+ *     execs, the parent resumes through the overwritten frames and returns
+ *     from the signal into the CHILD's saved context: a cgo Go program that
+ *     started a subprocess carried on along the child's path and exited 0
+ *     without finishing its work. (Without CLONE_VM the child has a private
+ *     copy of the handler's stack, as a fork child does, and is replayed in
+ *     place.)
  *
  * So the handler does not replay such a call. It does the bookkeeping that
  * precedes the call, then returns from the signal to a RESUME STUB that
  * belongs to the trapped site: `syscall; int3`. The kernel restores the
  * program's complete state on the way (every register, the FPU/SIMD state,
  * the signal mask), the stub's `syscall` issues the call with it, and both
- * the parent and the child (the child on its new stack, with the program's
- * registers, as unmonitored) stop at the stub's `int3`. That second trap
+ * the parent and the child (the child on its new stack, or on the caller's
+ * stack with the parent suspended, with the program's registers, as
+ * unmonitored) stop at the stub's `int3`. No handler frame is live while
+ * the child runs: a suspended vfork parent waits in the kernel, not in the
+ * handler, so the child's traps may use the stack and the alternate stack
+ * the parent will use again. That second trap
  * (ct_inline_clone_stub_trap) finishes the call: the parent records it and,
  * for a CLONE_VM process, writes the child's tree-ledger entry; a fork-like
  * child reclaims the shim state it inherited; a child that shares the
@@ -3168,11 +3190,13 @@ static int ct_raw_process_is_single_threaded(void) {
  * shares memory the parent reuses at once), and a clone3's flags live in
  * program memory that a child sharing it may already have changed. Only the
  * address the stub trapped at survives. So there is one stub per site, call
- * (clone, clone3) and class of child (below), at index
+ * (clone, clone3, vfork) and class of child (below), at index
  * CT_INLINE_CLONE_STUBS_PER_SITE * site + CT_INLINE_CLONE_CLASSES * kind +
- * class, CT_INLINE_CLONE_STUB_SIZE bytes each. The table is part of the
- * shim's own text, which the inline scanner never patches (the image that
- * contains this file's trap handler: OwnImage / isOwnImageMapping).
+ * class, CT_INLINE_CLONE_STUB_SIZE bytes each, and after them the site's
+ * sigaltstack stub, at slot CT_INLINE_SIGALTSTACK_STUB_SLOT. The table is
+ * part of the shim's own text, which the inline scanner never patches (the
+ * image that contains this file's trap handler: OwnImage /
+ * isOwnImageMapping).
  *
  * The child's stop at the stub's `int3` runs this file's SIGTRAP handler in
  * the child. A clone3 with CLONE_CLEAR_SIGHAND resets the child's handlers to
@@ -3183,12 +3207,18 @@ static int ct_raw_process_is_single_threaded(void) {
 #define CT_INLINE_CLONE_STUB_TRAP_OFFSET 3 /* after `syscall` (2) + `int3` */
 #define CT_INLINE_CLONE_KIND_CLONE 0
 #define CT_INLINE_CLONE_KIND_CLONE3 1
+#define CT_INLINE_CLONE_KIND_VFORK 2 /* always CT_INLINE_CLONE_VM_SHARED */
+#define CT_INLINE_CLONE_KINDS 3
 /* The class of child, decided from the flags before the call runs: */
 #define CT_INLINE_CLONE_FORK 0       /* no CLONE_VM: a private copy */
 #define CT_INLINE_CLONE_VM_PROCESS 1 /* ct_clone_flags_make_vm_process */
 #define CT_INLINE_CLONE_VM_SHARED 2  /* a CLONE_VM thread or vfork child */
 #define CT_INLINE_CLONE_CLASSES 3
-#define CT_INLINE_CLONE_STUBS_PER_SITE (2 * CT_INLINE_CLONE_CLASSES)
+/* After the clone stubs, each site has one stub for `sigaltstack` (see "A
+ * TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER" below). */
+#define CT_INLINE_SIGALTSTACK_STUB_SLOT \
+  (CT_INLINE_CLONE_KINDS * CT_INLINE_CLONE_CLASSES)
+#define CT_INLINE_CLONE_STUBS_PER_SITE (CT_INLINE_SIGALTSTACK_STUB_SLOT + 1)
 #define CT_INLINE_CLONE_STUB_COUNT \
   (CT_INLINE_CLONE_STUBS_PER_SITE * CT_INLINE_SYSCALL_SITE_CAP)
 #define CT_STR2(x) #x
@@ -3202,14 +3232,14 @@ __asm__(
   ".hidden ct_inline_clone_stubs\n"
   ".type ct_inline_clone_stubs, @function\n"
   "ct_inline_clone_stubs:\n"
-  ".rept 6 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
+  ".rept 10 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
   "  syscall\n"
   "  int3\n"
   "  int3\n"
   ".endr\n"
   ".size ct_inline_clone_stubs, .-ct_inline_clone_stubs\n"
   ".popsection\n");
-_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 6,
+_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 10,
                "the .rept count above spells CT_INLINE_CLONE_STUBS_PER_SITE");
 
 /* Per site and kind, the tid of the thread that last sent a fork-like clone
@@ -3218,27 +3248,40 @@ _Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 6,
  * equals the child's getppid() only when the parent was single-threaded (its
  * only thread's tid is its pid), so any other value (a sibling's write, a
  * CLONE_PARENT child) takes the conservative multi-threaded path. */
-static volatile long ct_inline_clone_single_tid[2 * CT_INLINE_SYSCALL_SITE_CAP];
+static volatile long
+    ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * CT_INLINE_SYSCALL_SITE_CAP];
 
 /* `struct clone_args` (clone(2)): the fields this file reads. */
 #define CT_CLONE3_ARGS_SIZE_VER0 64
 #define CT_CLONE3_FLAGS_OFFSET 0
 #define CT_CLONE3_STACK_OFFSET 40
 
-/* Whether this trapped call is a clone that names a child stack, and its
- * kind and class of child, read before the call as the kernel reads them.
- * A clone3 whose argument block is smaller than the first version the
- * kernel accepts is replayed in place: the kernel refuses it (EINVAL), and
- * its stack field may not be part of it. */
-static int ct_inline_clone_names_child_stack(long nr, const long *args,
-                                             int *kind, int *child_class) {
+/* Whether this trapped call creates a child that cannot be created inside
+ * the handler (see above): a clone that names a child stack, or a child that
+ * shares the caller's memory and stack (vfork, or CLONE_VM without a child
+ * stack). Sets its kind and class of child, read before the call as the
+ * kernel reads them. A clone3 whose argument block is smaller than the first
+ * version the kernel accepts is replayed in place: the kernel refuses it
+ * (EINVAL), and its stack field may not be part of it. */
+static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
+                                                int *kind, int *child_class) {
   unsigned long long flags = 0;
   int named = 0;
+  int known = 0;
+#ifdef SYS_vfork
+  if (nr == SYS_vfork) {
+    /* vfork(2) is clone(CLONE_VM | CLONE_VFORK | SIGCHLD) with no stack. */
+    *kind = CT_INLINE_CLONE_KIND_VFORK;
+    *child_class = CT_INLINE_CLONE_VM_SHARED;
+    return 1;
+  }
+#endif
 #ifdef SYS_clone
   if (nr == SYS_clone) {
     *kind = CT_INLINE_CLONE_KIND_CLONE;
     flags = (unsigned long)args[0];
     named = args[1] != 0;
+    known = 1;
   }
 #endif
 #ifdef SYS_clone3
@@ -3251,9 +3294,12 @@ static int ct_inline_clone_names_child_stack(long nr, const long *args,
            sizeof(stack));
     *kind = CT_INLINE_CLONE_KIND_CLONE3;
     named = stack != 0;
+    known = 1;
   }
 #endif
-  if (!named) return 0;
+  /* A child with neither its own stack nor CLONE_VM gets a private copy of
+   * the handler's frames and is replayed in place. */
+  if (!known || (!named && (flags & CLONE_VM) == 0)) return 0;
   *child_class = (flags & CLONE_VM) == 0 ? CT_INLINE_CLONE_FORK
                  : ct_clone_flags_make_vm_process(flags)
                      ? CT_INLINE_CLONE_VM_PROCESS
@@ -3272,6 +3318,53 @@ static long ct_inline_clone_stub_index(unsigned long trap_rip) {
   return (long)index;
 }
 
+/* A TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER.
+ *
+ * The alternate signal stack is per-thread kernel state that a signal
+ * handler cannot change for the code it interrupted:
+ *
+ *   - rt_sigreturn restores the stack saved in the signal frame (uc_stack,
+ *     the kernel's restore_altstack()), so a sigaltstack replayed inside
+ *     this handler is undone on the way out (measured on Linux 6.18 on
+ *     every thread but the main one);
+ *   - this handler runs ON the alternate stack when the thread has one
+ *     (SA_ONSTACK), where the kernel refuses to change or disable it
+ *     (EPERM), and a query made there reports SS_ONSTACK for a program that
+ *     was not on it.
+ *
+ * Go's runtime installs each thread's signal stack (minitSignalStack) and
+ * disables it when a locked thread exits (unminitSignals), both with a raw
+ * `sigaltstack` from its own text. In-handler replay left every thread of a
+ * cgo Go program without a signal stack, and the first signal Go received
+ * there (a SIGCHLD from a subprocess, a preemption SIGURG, a SIGSEGV it
+ * turns into a panic) killed the process with "signal N received on thread
+ * with no signal stack" / "fatal error: non-Go code disabled sigaltstack";
+ * the disable failed with EPERM, on which Go's runtime crashes on purpose.
+ *
+ * So a trapped sigaltstack, a query included, is issued from the site's
+ * sigaltstack stub as a clone is (above): the kernel restores the program's
+ * own stack pointer and registers, the stub's `syscall` runs with exactly the
+ * semantics it has without the shim, and the stub's `int3` (whose signal
+ * frame now saves the new state, so its rt_sigreturn keeps it) records the
+ * call and resumes after the site's `syscall`. */
+static void ct_inline_sigaltstack_stub_trap(
+    const struct stackable_linux_syscall_regs *stub_regs, long site,
+    void *ucontext) {
+  long result = stub_regs->nr;
+  long args[6];
+  memcpy(args, stub_regs->args, sizeof(args));
+  unsigned long site_address = ct_inline_syscall_sites[site];
+  ct_record_raw_syscall_event(SYS_sigaltstack, args, result,
+                              CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
+  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  if (stackable_linux_write_syscall_result_to_ucontext(
+          ucontext, result, site_address + 2) == 0) {
+    ct_inline_syscall_trap_count_value++;
+  } else {
+    ct_inline_syscall_failure_count_value++;
+  }
+}
+
 /* The second trap of a clone sent through its site's stub (see above).
  * `stub_regs` was captured at the stub: its `nr` is the call's result (rax),
  * and its arguments are the call's own, which `syscall` preserves. */
@@ -3279,10 +3372,14 @@ static void ct_inline_clone_stub_trap(
     const struct stackable_linux_syscall_regs *stub_regs, long index,
     void *ucontext) {
   long site = index / CT_INLINE_CLONE_STUBS_PER_SITE;
-  int kind = (int)(index % CT_INLINE_CLONE_STUBS_PER_SITE) /
-             CT_INLINE_CLONE_CLASSES;
-  int child_class = (int)(index % CT_INLINE_CLONE_CLASSES);
-  long nr = kind == CT_INLINE_CLONE_KIND_CLONE3 ? SYS_clone3 : SYS_clone;
+  int slot = (int)(index % CT_INLINE_CLONE_STUBS_PER_SITE);
+  int kind = slot / CT_INLINE_CLONE_CLASSES;
+  int child_class = slot % CT_INLINE_CLONE_CLASSES;
+  long nr = kind == CT_INLINE_CLONE_KIND_CLONE3 ? SYS_clone3
+#ifdef SYS_vfork
+            : kind == CT_INLINE_CLONE_KIND_VFORK ? SYS_vfork
+#endif
+                                                 : SYS_clone;
   long result = stub_regs->nr;
   unsigned long site_address = ct_inline_syscall_sites[site];
   unsigned long resume = site_address + 2; /* past the `0f 05` it replaced */
@@ -3302,7 +3399,8 @@ static void ct_inline_clone_stub_trap(
      * ct_raw_owner_after_raw_fork reads are the ones the call used. */
     long ppid = ct_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
     int parent_single =
-        ppid > 0 && ct_inline_clone_single_tid[2 * site + kind] == ppid;
+        ppid > 0 &&
+        ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + kind] == ppid;
     ct_raw_owner_after_raw_fork(nr, stub_regs->args[0], 0);
     if (ct_raw_fork_child != NULL) ct_raw_fork_child(parent_single);
     /* This thread, still in flight, is the only one: drop the counts the
@@ -3337,7 +3435,12 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     long stub = ct_inline_clone_stub_index(regs.trap_rip);
     if (stub >= 0 && stub / CT_INLINE_CLONE_STUBS_PER_SITE <
                          (long)ct_inline_syscall_site_count_value) {
-      ct_inline_clone_stub_trap(&regs, stub, ucontext);
+      if (stub % CT_INLINE_CLONE_STUBS_PER_SITE ==
+          CT_INLINE_SIGALTSTACK_STUB_SLOT)
+        ct_inline_sigaltstack_stub_trap(
+            &regs, stub / CT_INLINE_CLONE_STUBS_PER_SITE, ucontext);
+      else
+        ct_inline_clone_stub_trap(&regs, stub, ucontext);
       return;
     }
   }
@@ -3459,17 +3562,18 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     exec_starttime = ct_inline_exec_arm(trap_pid);
   }
 #if defined(__x86_64__)
-  /* A clone that names a child stack is issued from the site's resume stub,
-   * outside this handler (see "A TRAPPED CLONE THAT NAMES A CHILD STACK RUNS
-   * OUTSIDE THE HANDLER"). It stays in flight and armed until the stub's
-   * trap finishes it. rax still holds the call's number. */
+  /* A clone that names a child stack, or whose child shares this stack, is
+   * issued from the site's resume stub, outside this handler (see "A TRAPPED
+   * CLONE THAT NAMES A CHILD STACK, OR SHARES THE CALLER'S, RUNS OUTSIDE THE
+   * HANDLER"). It stays in flight and armed until the stub's trap finishes
+   * it. rax still holds the call's number. */
   int clone_kind = 0, clone_class = 0;
-  if (!read_only && ct_inline_clone_names_child_stack(
+  if (!read_only && ct_inline_clone_runs_outside_handler(
                         regs.nr, regs.args, &clone_kind, &clone_class)) {
     long site = ct_inline_syscall_site_index(regs.syscall_address);
     long stub = CT_INLINE_CLONE_STUBS_PER_SITE * site +
                 CT_INLINE_CLONE_CLASSES * clone_kind + clone_class;
-    ct_inline_clone_single_tid[2 * site + clone_kind] =
+    ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + clone_kind] =
         forks && parent_single
             ? ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0)
             : 0;
@@ -3477,6 +3581,19 @@ static void ct_linux_inline_syscall_sigtrap_handler(
         ucontext, regs.nr,
         (unsigned long)ct_inline_clone_stubs +
             (unsigned long)stub * CT_INLINE_CLONE_STUB_SIZE);
+    if (rc != 0) ct_inline_syscall_failure_count_value++;
+    return;
+  }
+  /* So is every sigaltstack (see "A TRAPPED sigaltstack RUNS OUTSIDE THE
+   * HANDLER"): in flight and armed until the stub's trap records it. */
+  if (regs.nr == SYS_sigaltstack) {
+    long site = ct_inline_syscall_site_index(regs.syscall_address);
+    rc = stackable_linux_write_syscall_result_to_ucontext(
+        ucontext, regs.nr,
+        (unsigned long)ct_inline_clone_stubs +
+            (unsigned long)(CT_INLINE_CLONE_STUBS_PER_SITE * site +
+                            CT_INLINE_SIGALTSTACK_STUB_SLOT) *
+                CT_INLINE_CLONE_STUB_SIZE);
     if (rc != 0) ct_inline_syscall_failure_count_value++;
     return;
   }
