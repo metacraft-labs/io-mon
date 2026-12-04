@@ -61,7 +61,6 @@ proc checkFor(project, cpu: string; extra: openArray[string]):
     "--threads:on",
     "--path:" & (repoRoot / "src"),
     "--path:" & siblingSrc("STACKABLE_HOOKS_SRC", "nim-stackable-hooks"),
-    "--path:" & siblingSrc("SHM_QUEUE_SRC", "nim-shm-queue"),
     "--path:" & siblingSrc("SHM_GSET_SRC", "nim-shm-gset"),
     "--path:" & siblingSrc("CLI_SPEC_SRC", "nim-cli-spec")]
   for a in extra: args.add a

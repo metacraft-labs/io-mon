@@ -90,7 +90,6 @@ proc compileProbe(name, source: string): tuple[output: string; code: int] =
     "--nimcache:" & (dir / "cache"),
     "--path:" & (repoRoot / "src"),
     "--path:" & siblingPath("STACKABLE_HOOKS_SRC", "../nim-stackable-hooks/src"),
-    "--path:" & siblingPath("SHM_QUEUE_SRC", "../nim-shm-queue/src"),
     "--path:" & siblingPath("SHM_GSET_SRC", "../nim-shm-gset/src"),
     path
   ]

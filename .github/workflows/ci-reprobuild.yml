@@ -116,11 +116,12 @@ jobs:
 
       - name: Setup dev env (reprobuild flavor)
         # setup-dev-env clones the siblings listed in .github/sibling-repos
-        # (nim-stackable-hooks, nim-shm-queue, and nim-shm-gset at the explicit
-        # pin that file gives) at the revisions this commit's committed
-        # repro.lock pins before materialising the env. The first two are io-mon's
-        # `uses:` library producers in repro.nim; reprobuild builds each
-        # from source and threads their `src/` roots onto io-mon's compile.
+        # (nim-stackable-hooks, and nim-shm-gset and nim-cli-spec at the
+        # explicit pins that file gives) at the revisions this commit's
+        # committed repro.lock pins before materialising the env.
+        # nim-stackable-hooks and nim-cli-spec are io-mon's `uses:` library
+        # producers in repro.nim; reprobuild builds each from source and
+        # threads their `src/` roots onto io-mon's compile.
         id: dev-env
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
@@ -160,11 +161,12 @@ jobs:
         # nim-stackable-hooks pin, not its own: at 327e7ab that pin lacks
         # stackable_hooks/platform/linux_image_code_ranges. Name the checkouts
         # setup-dev-env cloned at this commit's lock, as the dev shell does.
+        # io-mon reads no SHM_QUEUE_SRC: it does not use nim-shm-queue.
         if: matrix.os != 'windows'
         shell: bash
         run: |
           parent="$(cd .. && pwd)"
-          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-queue:SHM_QUEUE_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
+          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
             dir="$parent/${pair%%:*}/src"
             test -d "$dir"
             echo "${pair##*:}=$dir" >> "$GITHUB_ENV"

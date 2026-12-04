@@ -201,11 +201,12 @@ jobs:
         # nim-stackable-hooks pin, not its own: at 327e7ab that pin lacks
         # stackable_hooks/platform/linux_image_code_ranges. Name the checkouts
         # setup-dev-env cloned at this commit's lock, as the dev shell does.
+        # io-mon reads no SHM_QUEUE_SRC: it does not use nim-shm-queue.
         if: matrix.env == 'reprobuild'
         shell: bash
         run: |
           parent="$(cd .. && pwd)"
-          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-queue:SHM_QUEUE_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
+          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
             dir="$parent/${pair%%:*}/src"
             test -d "$dir"
             echo "${pair##*:}=$dir" >> "$GITHUB_ENV"
@@ -337,12 +338,6 @@ jobs:
           # Keep in lockstep with stackable-hooks-src in flake.nix.
           ref: ec6b02d45180735d08611c5cece842d57f941966
           path: nim-stackable-hooks
-          token: ${{ steps.app-token.outputs.token }}
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-shm-queue
-          ref: dev
-          path: nim-shm-queue
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
         with:

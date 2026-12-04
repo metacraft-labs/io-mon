@@ -49,7 +49,6 @@ suite "the preload runtime without the shim":
       "--path:" & (repoRoot / "src"),
       "--path:" & siblingPath("STACKABLE_HOOKS_SRC",
                               "../nim-stackable-hooks/src"),
-      "--path:" & siblingPath("SHM_QUEUE_SRC", "../nim-shm-queue/src"),
       "--path:" & siblingPath("SHM_GSET_SRC", "../nim-shm-gset/src"),
       "--passL:-Wl,--version-script=" & versionScript,
       "--out:" & library, source]), workingDir = repoRoot)

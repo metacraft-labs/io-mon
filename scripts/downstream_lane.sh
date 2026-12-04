@@ -33,7 +33,7 @@
 #
 # What is replaced is io-mon as it would arrive in the consumer: io-mon itself
 # and the shared source dependencies io-mon builds against (nim-shm-gset,
-# nim-shm-queue, nim-stackable-hooks), at io-mon's pins. A consumer cannot take
+# nim-stackable-hooks), at io-mon's pins. A consumer cannot take
 # an io-mon revision without those: on 2026-11-27 io-mon 7555b00 called
 # `emitNoGrow`, which nim-shm-gset gained after the revision reprobuild `dev`
 # pins, so replacing io-mon alone failed in io-mon's own writer.nim, before

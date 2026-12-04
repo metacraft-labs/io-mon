@@ -145,8 +145,6 @@ suite "io-mon evidence-scope filter on the host (DA-1i, older shim)":
     shimEnv["IO_MON_SHIM_OUT_DIR"] = work / "lib"
     shimEnv["STACKABLE_HOOKS_SRC"] = getEnv("STACKABLE_HOOKS_SRC",
       workspaceRoot / "nim-stackable-hooks" / "src")
-    shimEnv["SHM_QUEUE_SRC"] = getEnv("SHM_QUEUE_SRC",
-      workspaceRoot / "nim-shm-queue" / "src")
     shimEnv["SHM_GSET_SRC"] = getEnv("SHM_GSET_SRC",
       workspaceRoot / "nim-shm-gset" / "src")
     let shimBuild = run("bash", @[repoCopy / "scripts" / "build_shim.sh"],

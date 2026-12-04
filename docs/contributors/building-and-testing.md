@@ -16,13 +16,12 @@ Without Nix, a build needs these tools:
 - [`just`](https://github.com/casey/just), which runs the build recipes;
 - `bash`, which runs `scripts/build_shim.sh`.
 
-`io-mon` compiles against four Nim source trees. Each is found through its
+`io-mon` compiles against three Nim source trees. Each is found through its
 environment variable, or, when the variable is unset, in a sibling checkout:
 
 | Source tree           | Variable              | Default path                  |
 | --------------------- | --------------------- | ----------------------------- |
 | `nim-stackable-hooks` | `STACKABLE_HOOKS_SRC` | `../nim-stackable-hooks/src/` |
-| `nim-shm-queue`       | `SHM_QUEUE_SRC`       | `../nim-shm-queue/src/`       |
 | `nim-shm-gset`        | `SHM_GSET_SRC`        | `../nim-shm-gset/src/`        |
 | `nim-cli-spec`        | `CLI_SPEC_SRC`        | `../nim-cli-spec/src/`        |
 
@@ -332,7 +331,7 @@ their own CI sees an io-mon change only when someone moves the pin. The
 downstream lane tests them against an io-mon commit before that happens.
 `.github/downstream-consumers` lists the consumers, the ref tested (`dev`), the
 flake input that pins io-mon in each, and the consumer inputs that pin io-mon's
-own source dependencies (nim-shm-gset, nim-shm-queue, nim-stackable-hooks).
+own source dependencies (nim-shm-gset, nim-stackable-hooks).
 `scripts/downstream_lane.sh`:
 
 1. refuses an io-mon or consumer checkout with uncommitted changes to tracked

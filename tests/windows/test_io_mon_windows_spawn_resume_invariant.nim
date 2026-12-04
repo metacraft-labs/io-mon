@@ -232,8 +232,6 @@ proc buildEscapeShim(): bool =
   ## being monitored.
   let hooksSrc = getEnv("STACKABLE_HOOKS_SRC",
     RepoRoot.parentDir / "nim-stackable-hooks" / "src")
-  let queueSrc = getEnv("SHM_QUEUE_SRC",
-    RepoRoot.parentDir / "nim-shm-queue" / "src")
   let gsetSrc = getEnv("SHM_GSET_SRC",
     RepoRoot.parentDir / "nim-shm-gset" / "src")
   try:
@@ -246,7 +244,6 @@ proc buildEscapeShim(): bool =
       "--hints:off", "--warnings:off",
       "--path:" & RepoRoot / "src",
       "--path:" & hooksSrc,
-      "--path:" & queueSrc,
       "--path:" & gsetSrc,
       "--nimcache:" & RepoRoot / "build" / "nimcache" /
         "io-mon-shim-spawnescape",

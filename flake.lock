@@ -4953,7 +4953,6 @@
         ],
         "nixpkgs-repro-go": "nixpkgs-repro-go",
         "shm-gset-src": "shm-gset-src",
-        "shm-queue-src": "shm-queue-src",
         "stackable-hooks-macos-tools": "stackable-hooks-macos-tools_2",
         "stackable-hooks-src": "stackable-hooks-src"
       }
@@ -5153,23 +5152,6 @@
         "owner": "metacraft-labs",
         "repo": "nim-shm-gset",
         "rev": "fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7",
-        "type": "github"
-      }
-    },
-    "shm-queue-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1794707477,
-        "narHash": "sha256-ckJ89lDK6nUyRuw1wbgHIJvwQe1PRnbSEFWTu820kao=",
-        "owner": "metacraft-labs",
-        "repo": "nim-shm-queue",
-        "rev": "0d6049997d77421b6e4748f819657cf6042e9508",
-        "type": "github"
-      },
-      "original": {
-        "owner": "metacraft-labs",
-        "repo": "nim-shm-queue",
-        "rev": "0d6049997d77421b6e4748f819657cf6042e9508",
         "type": "github"
       }
     },

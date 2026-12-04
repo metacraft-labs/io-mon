@@ -15,7 +15,7 @@ name: Downstream (consumers)
 # the consumer at its `dev` head beside this checkout and runs
 # `just test-downstream <consumer>`: scripts/downstream_lane.sh relocks the
 # consumer's io-mon flake input to this commit, and the consumer's inputs for
-# io-mon's own source dependencies (nim-shm-gset, nim-shm-queue,
+# io-mon's own source dependencies (nim-shm-gset,
 # nim-stackable-hooks) to the revisions this commit's flake.lock pins -- every
 # other consumer input stays at the consumer's pin -- verifies the lock took,
 # and runs the consumer's leg

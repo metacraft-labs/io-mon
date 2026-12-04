@@ -37,18 +37,6 @@ if [ ! -d "$stackable_hooks_src" ]; then
   exit 2
 fi
 
-# The shim's dep queue (io_mon/shm/dep_queue) imports the extracted
-# `shm_queue/ring` MPSC ring (metacraft-labs/nim-shm-queue). Layer 1 is pure
-# std/posix — NO serialization dependency — so the shim stays serialization-free.
-# Sibling at ../nim-shm-queue/src in the workspace; override with $SHM_QUEUE_SRC
-# when building from a read-only store path (Nix flake input), same discipline
-# as STACKABLE_HOOKS_SRC.
-shm_queue_src="${SHM_QUEUE_SRC:-../nim-shm-queue/src}"
-if [ ! -d "$shm_queue_src" ]; then
-  echo "missing nim-shm-queue at $shm_queue_src; set SHM_QUEUE_SRC" >&2
-  exit 2
-fi
-
 # io-mon-Lossless-Event-Capture M3 (part 1) — the shim's dependency producer now
 # publishes into the nim-shm-gset SET transport (io_mon/writer attaches it when
 # REPRO_MONITOR_DEP_SHM names a `.shard0` path). Pure std/posix on the insert hot
@@ -231,7 +219,6 @@ case "${io_mon_host_platform_name}" in
       --threads:on \
       --path:src \
       --path:"${stackable_hooks_src}" \
-      --path:"${shm_queue_src}" \
       --path:"${shm_gset_src}" \
       --nimcache:"${nimcache_dir}/io-mon-shim-dylib" \
       --out:"${out_dir}/librepro_monitor_shim.dylib" \
@@ -334,7 +321,6 @@ case "${io_mon_host_platform_name}" in
       --threads:on \
       --path:src \
       --path:"${stackable_hooks_src}" \
-      --path:"${shm_queue_src}" \
       --path:"${shm_gset_src}" \
       --nimcache:"${linux_private_cache}" \
       --out:"${linux_publish_dir}/librepro_monitor_shim.so" \
@@ -378,7 +364,6 @@ case "${io_mon_host_platform_name}" in
       --passL:"-static-libgcc" \
       --path:src \
       --path:"${stackable_hooks_src}" \
-      --path:"${shm_queue_src}" \
       --path:"${shm_gset_src}" \
       --nimcache:"${nimcache_dir}/io-mon-shim-dll" \
       --out:"${out_dir}/librepro_monitor_shim.dll" \
@@ -456,7 +441,6 @@ case "${io_mon_host_platform_name}" in
         --passL:"-Wl,--kill-at" \
         --path:src \
         --path:"${stackable_hooks_src}" \
-        --path:"${shm_queue_src}" \
         --path:"${shm_gset_src}" \
         --nimcache:"${nimcache_dir}/io-mon-shim-dll32" \
         --out:"${out_dir}/librepro_monitor_shim32.dll" \

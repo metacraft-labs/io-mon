@@ -79,7 +79,6 @@ suite "the Linux shim refuses a libc other than glibc":
         "--cc:gcc",
         "--path:" & (repoRoot / "src"),
         "--path:" & siblingPath("STACKABLE_HOOKS_SRC", "../nim-stackable-hooks/src"),
-        "--path:" & siblingPath("SHM_QUEUE_SRC", "../nim-shm-queue/src"),
         "--path:" & siblingPath("SHM_GSET_SRC", "../nim-shm-gset/src"),
         repoRoot / "src" / "io_mon" / "shim" / "linux_preload.nim"])
       checkpoint(genOutput)

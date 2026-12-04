@@ -25,7 +25,6 @@
 # stopped there. The override was then kept while the committed `repro.lock`
 # pinned bb01d793, a descendant of a043a07, rather than the flake's revision.
 nim-stackable-hooks
-nim-shm-queue
 
 # nim-shm-gset is required by `src/io_mon/writer.nim` (`import
 # shm_gset/transport`) and by scripts/build_shim.sh, but it was missing from
@@ -37,7 +36,7 @@ nim-shm-queue
 #
 # Pinned to an explicit revision rather than resolved from the lock: the lock
 # CI reads, this commit's committed `repro.lock` (see above), pins only
-# io-mon, nim-shm-queue and nim-stackable-hooks — its `deps` are io-mon's
+# io-mon, nim-stackable-hooks and nim-cli-spec — its `deps` are io-mon's
 # develop set, and nim-shm-gset is not in it — so a bare `nim-shm-gset` entry
 # would be a named refusal instead of a clone. (The io-mon records published
 # to metacraft-manifests, 8b6d0b9b and ea5fa77a, which CI read before, had the

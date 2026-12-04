@@ -57,13 +57,6 @@
       url = "github:metacraft-labs/nim-stackable-hooks/cbcc1399a25a4b23486dd1bd5eef3079cdefbe1f";
       flake = false;
     };
-    shm-queue-src = {
-      # Bumped a3564c13 -> 84fd76b (2026-10-30, `agents`): a new segment file is
-      # preallocated, so a full filesystem is ENOSPC at creation instead of
-      # SIGBUS at the first header store.
-      url = "github:metacraft-labs/nim-shm-queue/0d6049997d77421b6e4748f819657cf6042e9508";
-      flake = false;
-    };
     shm-gset-src = {
       # Bumped 43a61120 -> 6333cc9 (2026-10-30, `agents`): shard files are backed
       # with storage at creation (`posix_fallocate`), so a full tmpfs fragment
@@ -281,7 +274,6 @@
                 else
                   "";
               STACKABLE_HOOKS_SRC = "${inputs.stackable-hooks-src}/src";
-              SHM_QUEUE_SRC = "${inputs.shm-queue-src}/src";
               SHM_GSET_SRC = "${inputs.shm-gset-src}/src";
               CLI_SPEC_SRC = "${inputs.cli-spec-src}/src";
 
@@ -335,7 +327,6 @@
               else
                 "";
             RELEASE_STACKABLE_HOOKS_SRC = "${inputs.stackable-hooks-src}/src";
-            RELEASE_SHM_QUEUE_SRC = "${inputs.shm-queue-src}/src";
             RELEASE_SHM_GSET_SRC = "${inputs.shm-gset-src}/src";
             RELEASE_CLI_SPEC_SRC = "${inputs.cli-spec-src}/src";
             # A dynamically linked 32-bit (i686) shell. glibc's loader refuses a
@@ -359,13 +350,6 @@
                   export STACKABLE_HOOKS_SRC="$(cd ../nim-stackable-hooks/src && pwd)"
                 else
                   export STACKABLE_HOOKS_SRC="$RELEASE_STACKABLE_HOOKS_SRC"
-                fi
-              fi
-              if [ -z "''${SHM_QUEUE_SRC:-}" ]; then
-                if [ -d ../nim-shm-queue/src ]; then
-                  export SHM_QUEUE_SRC="$(cd ../nim-shm-queue/src && pwd)"
-                else
-                  export SHM_QUEUE_SRC="$RELEASE_SHM_QUEUE_SRC"
                 fi
               fi
               if [ -z "''${SHM_GSET_SRC:-}" ]; then

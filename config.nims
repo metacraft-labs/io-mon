@@ -4,21 +4,19 @@ switch("path", "src")
 switch("path", getEnv("STACKABLE_HOOKS_SRC", "../nim-stackable-hooks/src"))
 switch("path", "tests/helpers")
 
-# io-mon's shared-memory dependency queue (io_mon/shm/dep_queue) now sits on the
-# extracted `shm_queue/ring` MPSC ring (metacraft-labs/nim-shm-queue). In this
-# `repo`-managed workspace the sibling lives at ../nim-shm-queue/src; a consumer
-# building io-mon from a read-only store path (Nix flake input) overrides that
-# with $SHM_QUEUE_SRC — mirrors how scripts/build_shim.sh resolves
-# STACKABLE_HOOKS_SRC. The path is added even when the dir is absent so a clear
-# "cannot open file: shm_queue/ring" surfaces rather than a silent wrong build.
-let shmQueueSrc = getEnv("SHM_QUEUE_SRC", "../nim-shm-queue/src")
-switch("path", shmQueueSrc)
-
 # io-mon-Lossless-Event-Capture M3 (part 1): the SET transport (metacraft-labs/
 # nim-shm-gset) is the new PRIMARY Linux dependency channel (Candidate C, the M1
 # winner), replacing the DEP-SHM ring as the producer→consumer fast path while
-# the `.rmdf-frag` file fallback stays in place (its deletion is part 2). Same
-# sibling-checkout / $SHM_GSET_SRC override discipline as $SHM_QUEUE_SRC above.
+# the `.rmdf-frag` file fallback stays in place (its deletion is part 2). In
+# this `repro`-managed workspace the sibling lives at ../nim-shm-gset/src; a
+# consumer building io-mon from a read-only store path (Nix flake input)
+# overrides that with $SHM_GSET_SRC — mirrors how scripts/build_shim.sh resolves
+# STACKABLE_HOOKS_SRC. The path is added even when the dir is absent so a clear
+# "cannot open file" surfaces rather than a silent wrong build.
+#
+# io-mon does not use nim-shm-queue: the DEP-SHM ring that imported
+# `shm_queue/ring` was removed in io-mon dd13f68, and nothing puts that library
+# on the path (tests/posix/test_io_mon_builds_without_nim_shm_queue.nim).
 let shmGSetSrc = getEnv("SHM_GSET_SRC", "../nim-shm-gset/src")
 switch("path", shmGSetSrc)
 
@@ -26,7 +24,7 @@ switch("path", shmGSetSrc)
 # clispec (metacraft-labs/nim-cli-spec, a leaf library that depends on nothing
 # but the standard library, so io-mon's one-way dependency rule holds: io-mon
 # depends on neither reprobuild nor codetracer). Same sibling-checkout /
-# $CLI_SPEC_SRC override discipline as $SHM_QUEUE_SRC above. The library API
+# $CLI_SPEC_SRC override discipline as $SHM_GSET_SRC above. The library API
 # (`import io_mon`) does not import it; only `io_mon/cli` and the binary do.
 let cliSpecSrc = getEnv("CLI_SPEC_SRC", "../nim-cli-spec/src")
 switch("path", cliSpecSrc)
@@ -106,7 +104,7 @@ block worktreeLocalNimcache:
   switch("nimcache", cacheDir & "/" & project & suffix)
 
 ## 32-bit ARM: 64-bit atomics (`__atomic_*_8` on the shared-memory headers of
-## nim-shm-gset / nim-shm-queue) compile to out-of-line libatomic calls with
+## nim-shm-gset) compile to out-of-line libatomic calls with
 ## GCC's ARMv6 baseline, which is what Raspberry Pi OS's native `gcc` targets;
 ## without the library every native link of the shim, the CLI or a test ends
 ## in `undefined reference to __atomic_load_8`. clang -march=armv7-a inlines

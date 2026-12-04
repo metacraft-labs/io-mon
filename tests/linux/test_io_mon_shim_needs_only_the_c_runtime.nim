@@ -88,7 +88,6 @@ proc plainCompile(work, cc: string; extra: openArray[string] = []):
     "--app:lib", "--threads:on",
     "--path:src",
     "--path:" & siblingSrc("STACKABLE_HOOKS_SRC", "nim-stackable-hooks"),
-    "--path:" & siblingSrc("SHM_QUEUE_SRC", "nim-shm-queue"),
     "--path:" & siblingSrc("SHM_GSET_SRC", "nim-shm-gset"),
     "--nimcache:" & (outDir / "nimcache"),
     "--out:" & result.shim]

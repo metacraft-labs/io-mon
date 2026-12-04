@@ -171,17 +171,14 @@ package io_mon:
     # Sibling Nim-library producers (SC-11 develop-mode from-source
     # consumption — the same shape ``nim-agents`` uses for its
     # ``nim-acp`` / ``nim-agent-harbor`` siblings). ``src`` imports
-    # ``stackable_hooks/*`` (the interpose framework) and
-    # ``src/io_mon/shm/dep_queue`` imports ``shm_queue/ring`` (the MPSC ring).
-    # Naming the two workspace repos here makes reprobuild build each from
-    # source (their ``library stackable_hooks`` / ``library shm_queue``) and
-    # thread their ``src/`` roots onto this repo's ``nim c --path:`` via the
-    # ``nimPathDirs`` aux channel. The engine restores these selected roots
-    # ahead of fallback paths configured by ``config.nims``, which Nim also
+    # ``stackable_hooks/*`` (the interpose framework). Naming the workspace
+    # repo here makes reprobuild build it from source (its
+    # ``library stackable_hooks``) and thread its ``src/`` root onto this
+    # repo's ``nim c --path:`` via the ``nimPathDirs`` aux channel. The engine
+    # restores the selected roots ahead of fallback paths configured by ``config.nims``, which Nim also
     # reads for engine-driven compiles. The scripted
     # shim edge still resolves ``$STACKABLE_HOOKS_SRC`` itself.
     "nim-stackable-hooks"
-    "nim-shm-queue"
     # The clispec library (its ``library clispec``): ``src/io_mon/cli.nim``
     # generates the ``io-mon`` binary's parser and help from the description
     # in ``src/io_mon/cli_description.nim``. A leaf library that depends on
@@ -282,9 +279,8 @@ package io_mon:
       binary = cliOutput,
       threadsOn = true,
       # Keep the consumer's own source path explicit. The sibling
-      # ``stackable_hooks`` / ``shm_queue`` roots take precedence over
-      # configured fallbacks and ride in automatically
-      # via the ``uses:`` ``nimPathDirs`` channel.
+      # ``stackable_hooks`` root takes precedence over configured fallbacks
+      # and rides in automatically via the ``uses:`` ``nimPathDirs`` channel.
       paths = @["src"],
       extraInputs = @["src", "io_mon.nimble"],
       actionId = "io-mon.cli.build_snoop")
@@ -325,9 +321,8 @@ package io_mon:
         source = source,
         binary = binary,
         # ``src`` + ``tests/helpers`` reproduce ``config.nims``'s path
-        # switches for the engine compile; the sibling ``stackable_hooks`` /
-        # ``shm_queue`` ``src`` roots ride in via the ``uses:`` ``nimPathDirs``
-        # channel.
+        # switches for the engine compile; the sibling ``stackable_hooks``
+        # ``src`` root rides in via the ``uses:`` ``nimPathDirs`` channel.
         paths = @["src", "tests/helpers"],
         extraInputs = @["src", "tests/helpers", "io_mon.nimble"],
         actionId = "io-mon.test_build." & stem)
