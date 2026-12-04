@@ -93,15 +93,17 @@
 ##     handler reaches the patched site;
 ##   - pidfd-blocked / pidfdp-blocked / pidfd-setmask: the same as
 ##     spawn-blocked and spawn-setmask through pidfd_spawn / pidfd_spawnp;
-##   - settls-clone / settls-inline / settls-vfork / settls-vfork-inline: the
-##     host blocks SIGTRAP, then starts a task sharing its memory on a TLS
-##     block of its own (CLONE_SETTLS: a zeroed static-TLS area under a TCB
-##     that copies the creator's DTV and guards, as a runtime that manages
-##     its own threads lays one out). It is a thread made by glibc's
-##     clone(3) / by a raw clone at a second patched site (through its resume
-##     stub), or a vfork child made by glibc's clone(3) / a raw clone at that
-##     site. The task reads SIGTRAP blocked through syscall(2), a SIGTRAP it
-##     sends itself stays pending, and unblocking runs the handler once;
+##   - settls-clone / settls-inline / settls-syscall / settls-syscall3 /
+##     settls-vfork / settls-vfork-inline: the host blocks SIGTRAP, then
+##     starts a task sharing its memory on a TLS block of its own
+##     (CLONE_SETTLS: a zeroed static-TLS area under a TCB that copies the
+##     creator's DTV and guards, as a runtime that manages its own threads
+##     lays one out). It is a thread made by glibc's clone(3) / by a raw
+##     clone at a second patched site (through its resume stub) / by SYS_clone
+##     or SYS_clone3 through syscall(2), or a vfork child made by glibc's
+##     clone(3) / a raw clone at that site. The task reads SIGTRAP blocked
+##     through syscall(2), a SIGTRAP it sends itself stays pending, and
+##     unblocking runs the handler once;
 ##   - forward: a process-directed SIGTRAP while the main thread blocks it
 ##     is handled by the thread that does not;
 ##   - async-dfl-blocked: a raise(SIGTRAP) under SIG_DFL while blocked stays
@@ -236,12 +238,13 @@
 ## not reporting a held delivery as pending turns stray-async and the
 ## saved-* restore cases red; not carrying the creator's trap bit to a
 ## CLONE_SETTLS task turns every settls-* case red (the task reads
-## `blocked=0 held=0`: io-mon `9802b14` and `850a4cc`, before the fix), and
-## carrying it through libc's clone(3) only turns settls-inline and
-## settls-vfork-inline red, through the trapped site only settls-clone and
-## settls-vfork (both measured on `850a4cc` plus the fix). The syscall(2)
-## route has no case: a CLONE_VM clone through syscall(2) returns the child
-## into the C frames its creator is still suspended in.
+## `blocked=0 held=0`: io-mon `9802b14` and `850a4cc` for the four cases
+## other than settls-syscall*, and `6fb77e2` for all six, each before the
+## fix), and removing one route's hooks turns only that route's cases red:
+## libc's clone(3), settls-clone and settls-vfork; the trapped site,
+## settls-inline and settls-vfork-inline (both measured on `850a4cc` plus
+## the fix); the syscall(2) replacement's `ct_trapsig_clone_before` call,
+## settls-syscall and settls-syscall3 (measured on `ec511c3`).
 ##
 ## x86_64 only. The 32-bit ARM trap signal is SIGILL (the `udf` the scanner
 ## writes there), and the same code serves it, but no x86-64 CI job runs it:
@@ -1272,6 +1275,45 @@ __asm__(".text\n"
         "  ret\n"
         ".size settls_raw_vfork, .-settls_raw_vfork\n");
 
+/* settls-syscall / settls-syscall3: the thread is made through syscall(2)
+ * (SYS_clone, or SYS_clone3 whose flags and TLS live in memory the call
+ * points at). The kernel starts the child at the instruction after the
+ * system call, on the new stack, inside whatever function issued it, which
+ * only unwinds to its `ret` (glibc's syscall(2) and the shim's raw entry
+ * point both return straight after the call: Monitor-Hook-Shim
+ * "Raw-Syscall Entry Points"). So the top of the new stack is filled with
+ * the child's entry point: whichever saved registers are popped first, the
+ * `ret` lands in settls_syscall_entry, as in the tree-ledger test's
+ * syscall-vm case. */
+__attribute__((force_align_arg_pointer, noreturn))
+static void settls_syscall_entry(void) {
+  settls_thread(NULL);
+  for (;;) pause();
+}
+
+static long settls_syscall_clone(const char *mode, long flags, void *tp) {
+  enum { SLOTS = 64 };
+  void **top = (void **)(settls_stack + sizeof settls_stack);
+  void **sp = top - SLOTS;
+  for (int i = 0; i < SLOTS; i++) sp[i] = (void *)settls_syscall_entry;
+  if (strcmp(mode, "settls-syscall") == 0)
+    return syscall(SYS_clone, flags, sp, &settls_tid, &settls_tid, tp);
+  /* struct clone_args, clone(2): the first eight fields
+   * (CLONE_ARGS_SIZE_VER0). The child's stack pointer is stack + size. */
+  static struct {
+    unsigned long long flags, pidfd, child_tid, parent_tid, exit_signal,
+        stack, stack_size, tls;
+  } args;
+  memset(&args, 0, sizeof args);
+  args.flags = (unsigned long long)flags;
+  args.child_tid = (unsigned long long)(unsigned long)&settls_tid;
+  args.parent_tid = (unsigned long long)(unsigned long)&settls_tid;
+  args.stack = (unsigned long long)(unsigned long)settls_stack;
+  args.stack_size = (unsigned long long)((char *)sp - settls_stack);
+  args.tls = (unsigned long long)(unsigned long)tp;
+  return syscall(SYS_clone3, &args, sizeof args);
+}
+
 static void settls_report(const char *mode, int exit_code) {
   printf("%s blocked=%d held=%d ran=%d exit=%d parent-blocked=%d\n", mode,
          settls_blocked, settls_held, settls_ran, exit_code, trap_blocked());
@@ -1287,9 +1329,12 @@ static int settls_mode(const char *mode) {
   const long thread_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
                             CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
                             CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
-  if (strcmp(mode, "settls-clone") == 0 || strcmp(mode, "settls-inline") == 0) {
+  if (strcmp(mode, "settls-clone") == 0 || strcmp(mode, "settls-inline") == 0 ||
+      strncmp(mode, "settls-syscall", 14) == 0) {
     long tid;
-    if (strcmp(mode, "settls-clone") == 0) {
+    if (strncmp(mode, "settls-syscall", 14) == 0) {
+      tid = settls_syscall_clone(mode, thread_flags, tp);
+    } else if (strcmp(mode, "settls-clone") == 0) {
       tid = clone(settls_thread, settls_stack + sizeof settls_stack,
                   (int)thread_flags, NULL, &settls_tid, tp, &settls_tid);
     } else {
@@ -2049,8 +2094,8 @@ suite "the trap signal stays the shim's for the life of the image":
         "child-exit=0 parent-handler-dfl=1 parent-blocked=0 parent-open=1"
       check openedThroughSite(depfile, "shared-parent")
 
-    for mode in ["settls-clone", "settls-inline", "settls-vfork",
-                 "settls-vfork-inline"]:
+    for mode in ["settls-clone", "settls-inline", "settls-syscall",
+                 "settls-syscall3", "settls-vfork", "settls-vfork-inline"]:
       test "a CLONE_SETTLS task starts with its creator's virtual block (" &
           mode & ")":
         # The kernel gives a raw clone its creator's mask, whatever TLS
