@@ -5,9 +5,9 @@
 ## CodeTracer through its `io-mon` input.  A consumer's own CI therefore sees
 ## an io-mon change only when somebody moves that pin, which is after the
 ## change has already reached io-mon's `dev`.  On 2026-11-26 none of io-mon's
-## five workflows built or tested either consumer, and none dispatched to one
-## (reprobuild-pm issue
-## 2026-11-26-io-mon-has-no-downstream-lane-for-reprobuild-and-codetracer).
+## five workflows built or tested either consumer, and none dispatched to one,
+## so a change that broke a consumer could land and be found only at the next
+## pin bump.
 ## The downstream lane (`.github/workflows/downstream.yml`,
 ## `scripts/downstream_lane.sh`) closes that, and this test keeps it closed:
 ## a consumer dropped from the lane, or a lane that stops running on pull

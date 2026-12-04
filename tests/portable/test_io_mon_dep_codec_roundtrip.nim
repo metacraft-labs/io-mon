@@ -1,10 +1,10 @@
-## test_io_mon_dep_codec_roundtrip — io-mon-Lossless-Event-Capture M3 (part 2b).
+## test_io_mon_dep_codec_roundtrip — the dep-record codec round-trips every field.
 ##
 ## Ring-free field-by-field round-trip coverage for the RETAINED dep-record codec
 ## (`encodeDepRecord` / `encodeDepRecordIdentity` -> `decodeDepRecord`). This is the
 ## sole assertion that the codec preserves EVERY output-affecting `MonitorRecord`
 ## field; it recovers the `block codec:` coverage from the removed
-## `test_io_mon_dep_ring_mpsc_roundtrip.nim` (part 2b deleted the ring transport but
+## `test_io_mon_dep_ring_mpsc_roundtrip.nim` (the ring transport was deleted but
 ## kept the codec, which now travels the nim-shm-gset SET channel). The golden
 ## depfile tests zero several of these fields, so without this test a codec
 ## regression that drops e.g. `childOsPid` or `flags` would silently corrupt

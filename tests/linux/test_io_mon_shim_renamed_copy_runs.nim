@@ -10,8 +10,7 @@
 ## it: every process the copy was preloaded into died of SIGTRAP (exit 133),
 ## and through the monitor the capture failed with no diagnostic. That is
 ## what an operator's `REPRO_MONITOR_SHIM_LIB` override to a renamed copy
-## does (issue 2026-11-14-the-linux-shim-recognizes-its-own-mapping-by-file-
-## name-so-a-renamed-copy-traps-on-its-own-syscalls). The scan now finds its
+## does. The scan now finds its
 ## own image by the address of its trap handler.
 ##
 ## WHAT THIS TEST GRADES.

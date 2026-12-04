@@ -41,7 +41,7 @@ test-platform:
     nim e -d:ioMonPlatformTests scripts/run_tests.nims
 
 # Lint all files
-lint: lint-nix
+lint: lint-nix lint-private-references
 
 # Format all files
 format: format-nix
@@ -49,6 +49,11 @@ format: format-nix
 # Internal lint recipes
 lint-nix:
     nixfmt --check flake.nix
+
+# io-mon is public: no file may cite a private planning repository, its
+# specifications, plans or issues. State the reason in place instead.
+lint-private-references:
+    bash scripts/check_private_references.sh
 
 # Internal format recipes
 format-nix:

@@ -9,9 +9,7 @@
 ## caller, or one that reaps with `wait(&status)` / `waitpid(-1, …)`, does
 ## exactly that. The shim knows the child either way: on Linux it lends the
 ## call a pid slot, because the tree ledger needs the pid; on macOS it lends
-## one for the record. Until reprobuild-pm
-## `issues/2026-11-22-a-posix-spawn-with-a-null-pid-pointer-writes-no-spawn-record.md`
-## both shims still gated the record on the CALLER's pointer, so such a spawn
+## one for the record. Until this test was added, both shims still gated the record on the CALLER's pointer, so such a spawn
 ## left no `mrProcessSpawn` at all. On Linux that record is the only one naming
 ## the image a `posix_spawn` child runs (glibc performs the child's `execve`
 ## below the interposed symbol), and a consumer that keys on executed images

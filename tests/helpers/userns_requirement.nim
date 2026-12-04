@@ -12,9 +12,8 @@
 ## In CI that skip is wrong: the lane is meant to check these cases, and a
 ## refused namespace there is a defect of the runner configuration, not a
 ## platform limit. The hosted Ubuntu runner skipped all four tree-ledger
-## cases on every Linux run until the workflow lifted the restriction
-## (reprobuild-pm issue
-## 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+## cases on every Linux run, and passed green, until the workflow lifted the
+## restriction.
 ## A lane that guarantees unprivileged user namespaces sets
 ## `IO_MON_TEST_REQUIRE_USERNS=1`, and then the same refusal is a failure
 ## that names its cause, so a later runner change cannot bring the skips back

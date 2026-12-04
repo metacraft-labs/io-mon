@@ -1,8 +1,7 @@
-## The action's blessing pin, carried in io-mon's shared-memory set.
-##
-## Specification: reprobuild-pm `spec/io-mon-Lossless-Event-Capture.md`
-## § 4.3.1a, and `spec/Monitor-Hook-Shim.md` § "Agent Harbor's shim and the
-## blessed daemon connection".
+## The action's blessing pin, carried in io-mon's shared-memory set. The pin
+## records the `REPRO_MONITOR_BLESSED_DAEMON` value the action was started
+## with; the shim honours that variable only when it equals the pin (see
+## `REPRO_MONITOR_BLESSED_DAEMON` in docs/usage.md).
 ##
 ## A pin found by path can be forged with links: a step links the host's
 ## shard files into a directory of its own beside a pin of its own, names the

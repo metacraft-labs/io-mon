@@ -1,9 +1,9 @@
 ## Shared-memory dependency-record codec (`MonitorRecord` ↔ opaque element bytes).
 ##
-## io-mon-Lossless-Event-Capture M3 part 2b — the superseded DEP-SHM MPSC ring
+## The superseded DEP-SHM MPSC ring
 ## transport (`DepQueue`, `createDepQueueAtPath`/`attachDepQueueAtPath`,
 ## `tryPushRecord`/`tryDrainOne`, the drop-on-full segment) has been REMOVED: the
-## M1-winning `nim-shm-gset` SET transport is the sole Linux dependency channel and
+## `nim-shm-gset` SET transport is the sole Linux dependency channel and
 ## nothing on the retained set path used the ring any longer. What remains here —
 ## and is RETAINED — is ONLY the dep-specific `MonitorRecord` **codec** the SET
 ## transport depends on: it turns a `MonitorRecord` into the opaque element bytes
@@ -153,7 +153,7 @@ func depIdentityScope*(kind: MonitorRecordKind): DepIdentityScope =
   ##   report is authenticated against. Both ends are the evidence.
   ## `mrExternalContent` — `externalContentLossCount` reads `childOsPid` as the
   ##   PRODUCER pid and tests it against the same process-start set. That is
-  ##   the IM-4 process-tree-membership guard; it is a pid comparison and
+  ##   the process-tree-membership guard; it is a pid comparison and
   ##   nothing else.
   ## `mrFileWrite` — a write is an EFFECT, not an observation. "Two processes
   ##   wrote this path" is a real fact about a build and it is exactly what
@@ -445,8 +445,8 @@ proc encodeDepRecord*(record: MonitorRecord; buf: var openArray[byte]): int =
   encodeDepRecordWithSeq(record, buf, record.seq)
 
 proc encodeDepRecordIdentity*(record: MonitorRecord; buf: var openArray[byte]): int =
-  ## io-mon-Lossless-Event-Capture M3 (part 2a) — the DEDUP element-key encoder for
-  ## the nim-shm-gset SET transport (the M1-winning Candidate-C channel). Identical
+  ## The DEDUP element-key encoder for
+  ## the nim-shm-gset SET transport. Identical
   ## to `encodeDepRecord` except that the per-record monotonic `seq` is forced to
   ## 0 and path-scoped observations discard process-local coordinates, so the
   ## encoded bytes describe the dependency identity rather than an event ordinal.

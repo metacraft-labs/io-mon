@@ -4,8 +4,9 @@
 ## WHAT IS NEW HERE (this is capability, not a regression fix). macOS and Linux
 ## have always handed `mergeFragments` the pid of the root they spawned, so the
 ## merge can PROVE the root reported. Windows never has: the arm referencing
-## `injection.rootPid` did not compile until IoMon-Decomposed-Host-API DH-1, and
-## even then `WindowsInjectionResult` carried no such field, so DH-1 passed the
+## `injection.rootPid` did not compile until the injection environment moved
+## onto the request, and even then `WindowsInjectionResult` carried no such
+## field, so that change passed the
 ## honest `expectedRootPid = 0`. nim-stackable-hooks 485a30c added `rootPid`
 ## (the pid `CreateProcessW` produced); io-mon now passes it.
 ##
@@ -52,8 +53,8 @@ proc runUninitialisedShimRoot(inertShim: string): MonitorResult =
   let work = createTempDir("io-mon-", "-win-root-guard")
   # `findShimLibrary` resolves `REPRO_MONITOR_SHIM_LIB` from the LAUNCHER's own
   # environment — the override is a host-side lookup, not part of the injection
-  # set DH-1 moved into the child — so setting it here is test setup and not a
-  # reintroduction of the `putEnv` this milestone removed.
+  # set that moved into the child — so setting it here is test setup and not a
+  # reintroduction of the `putEnv` that move removed.
   let hadOverride = existsEnv(ShimLibOverrideEnv)
   let oldOverride = getEnv(ShimLibOverrideEnv)
   putEnv(ShimLibOverrideEnv, inertShim)

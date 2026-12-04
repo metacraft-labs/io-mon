@@ -10,9 +10,8 @@
 ## into the sandbox-tools directory, and by redirecting a monitored root or
 ## child that resolves to the shim to that drop-in.
 ##
-## A name missing from the set is the defect recorded in reprobuild-pm
-## issues/2026-10-06-c-executable-link-edge-never-caches-and-grows-a-record-per-build.md:
-## reprobuild's C conventions run a bare `gcc`; a Nix dev shell's clang
+## A name missing from the set is a real defect, seen as a C link edge that
+## never cached and gained a cache record on every build: reprobuild's C conventions run a bare `gcc`; a Nix dev shell's clang
 ## wrapper provides `cc` and `clang` but not `gcc`, so the monitored root
 ## `gcc` resolves to `/usr/bin/gcc`. With no drop-in for that name the root
 ## keeps its SIP path, the capture reports an unknown-scope loss, and the

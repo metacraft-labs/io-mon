@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Real-build completeness oracle runner — io-mon-Lossless-Event-Capture M3 part 3
-# (design spec §4.5(h), the cardinal-sin gate).
+# Real-build completeness oracle runner — the cardinal-sin gate: does io-mon
+# miss an input a real build read?
 #
 # Builds the injected shim + the io-mon CLI + the oracle, then runs the oracle
 # against the committed known-closure fixtures under a scratch work dir.
@@ -23,7 +23,7 @@
 # It did not use to, and the previous note here described that as a deliberate
 # choice ("It does NOT provide cmake, ninja, cargo, rustc, strace or cc — every
 # one of those comes from the AMBIENT environment"). The consequence was that
-# the §4.5(h) cardinal-sin gate could not run from ANY shell: measured, `just
+# the cardinal-sin gate could not run from ANY shell: measured, `just
 # test-realbuild-oracle` exited 2 with "missing required tool(s) ... cmake cargo
 # rustc" in io-mon's own devShell and identically in a bare workspace shell. A
 # gate nobody can invoke is not a gate. (The note was also already stale: strace

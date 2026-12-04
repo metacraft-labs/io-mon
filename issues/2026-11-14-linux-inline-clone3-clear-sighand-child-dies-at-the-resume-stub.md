@@ -1,16 +1,16 @@
 # On x86_64 Linux, an inline `clone3` with `CLONE_CLEAR_SIGHAND` and a child stack loses its child to SIGTRAP
 
-|             |                                                                                                                          |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Status      | open                                                                                                                     |
-| Recorded    | 2026-11-14                                                                                                               |
-| Observed in | io-mon @ `3f0c0e6ff` plus the fix for `2026-11-08-linux-inline-clone-with-a-child-stack-crashes-the-child`; x86_64 Linux |
-| Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (inline-syscall trap handler, clone resume stubs)                           |
+|             |                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                           |
+| Recorded    | 2026-11-14                                                                                     |
+| Observed in | io-mon @ `3f0c0e6ff` plus the child-stack inline-clone fix; x86_64 Linux                       |
+| Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (inline-syscall trap handler, clone resume stubs) |
 
 ## Observed
 
-The fix for `2026-11-08-linux-inline-clone-with-a-child-stack-crashes-the-child`
-sends a trapped `clone` / `clone3` that names a child stack through a per-site
+The fix for inline `clone` / `clone3` calls that name a child stack (they
+used to crash the child) sends a trapped `clone` / `clone3` that names a child stack through a per-site
 resume stub, `syscall; int3`, in the shim's text. Both the parent and the
 child stop at the stub's `int3`, and the shim's SIGTRAP handler finishes the
 call in each (see `docs/contributors/architecture.md`, "A trapped call runs as

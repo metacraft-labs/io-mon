@@ -1,4 +1,4 @@
-## test_io_mon_decomposed_host_api — IoMon-Decomposed-Host-API DH-2.
+## test_io_mon_decomposed_host_api — the monitor lifecycle behind a handle.
 ##
 ## The monitor lifecycle is now three steps a caller can drive —
 ## `startMonitor` → `pollMonitor` → `finishMonitor` — so a build engine can
@@ -31,7 +31,8 @@
 ##       returns to zero. Evidence is NOT produced — dropping costs you the
 ##       depfile, never the safety.
 ##
-##   t_n_monitors_interleave_in_one_poll_loop — the capability HM-4 needs. THREE
+##   t_n_monitors_interleave_in_one_poll_loop — the capability an engine that hosts
+##       monitors in its own scheduler needs. THREE
 ##       monitors are started before any of them is waited on, polled in one
 ##       loop on ONE thread, and finished as they complete. Simultaneity is
 ##       ENFORCED, not assumed: each child blocks until it has seen every peer's

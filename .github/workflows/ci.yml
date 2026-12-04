@@ -28,8 +28,8 @@ concurrency:
 jobs:
   choose-macos:
     # Native macOS jobs retain their full gates while the fleet repair lands.
-    # Owner: zah. Follow-up (internal tracker):
-    # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
+    # Owner: zah. Follow-up (tracked internally): the shared macOS host runs
+    # near full CPU use, so load-sensitive gates need an isolated host first.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: macos-26
@@ -219,8 +219,7 @@ jobs:
         # `unshare --user --map-root-user` cannot write /proc/self/uid_map, so
         # the pid-namespace cases of tests/linux/test_io_mon_linux_tree_ledger.nim
         # (7, 13, 14, 16) skipped on every Linux run and the guarantee they cover
-        # was checked on no lane (reprobuild-pm issue
-        # 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+        # was checked on no lane.
         # Hosted runners grant passwordless sudo; self-hosted classes are
         # configured by their image instead, so the step is limited to hosted
         # Linux, and to kernels that have the setting at all.

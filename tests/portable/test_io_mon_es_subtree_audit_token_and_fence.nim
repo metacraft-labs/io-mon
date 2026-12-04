@@ -4,12 +4,13 @@
 ## fence that never finalizes a capture as complete while it could have lost
 ## events.
 ##
-## Governing text: reprobuild-pm spec/MacOS-EndpointSecurity-Backend.md
-## §"4. Process-subtree filtering" and §"5.1 The end-of-capture fence"
-## (amended 2026-11-16, review finding R17-08). Written as the adversarial test
-## for reprobuild-pm issue
-## issues/2026-11-16-io-mon-es-process-tree-keys-on-bare-pid-and-has-no-capture-fence.md:
-## against the earlier pid-keyed `EsProcessTree` the reuse, late-event and
+## The rules: a subtree member is identified by its audit token (pid plus
+## pid version), not by its bare pid, because a pid is reused; an event the
+## view cannot yet place is held, not rejected; and a capture is finalized
+## only after a fence shows every client has delivered everything up to the
+## end of the run, and otherwise is graded incomplete. Written as the
+## adversarial test for a view that keyed members on the bare pid and had no
+## fence: against the earlier pid-keyed `EsProcessTree` the reuse, late-event and
 ## held-event cases fail (a pid cannot tell the out-of-tree process that
 ## reuses a member's pid from that member, and an event seen before its FORK on
 ## another client was rejected and lost with no sequence gap to report it).

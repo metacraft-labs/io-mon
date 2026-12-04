@@ -1,7 +1,8 @@
-## Real-build completeness oracle — io-mon-Lossless-Event-Capture M3 part 3
-## (design spec §4.5(h), the cardinal-sin gate).
+## Real-build completeness oracle — the cardinal-sin gate: does io-mon miss an
+## input a real build read?
 ##
-## The synthetic ground-truth oracle (§4.5(f)) proves the SET transport loses
+## The synthetic ground-truth oracle (each producer logs the records it inserts,
+## and the merged set must equal their union exactly) proves the SET transport loses
 ## nothing it was *handed*; it cannot prove the shim *observed everything a real
 ## build touched*. This program establishes that second, harder truth against
 ## ground truth produced INDEPENDENTLY of io-mon, over real rapid-fork builds:
@@ -715,7 +716,7 @@ proc main() =
   let mode = paramStr(1)
   let workdir = paramStr(2)
   createDir(workdir)
-  echo "io-mon real-build completeness oracle (§4.5(h))"
+  echo "io-mon real-build completeness oracle (cardinal-sin gate)"
   echo "  shim:   " & shimLib
   echo "  binary: " & ioMonBin
   echo "  mode:   " & mode

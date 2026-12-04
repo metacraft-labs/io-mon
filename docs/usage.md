@@ -456,12 +456,12 @@ else:
   discard                            # mcIncomplete ⇒ conservatively re-run
 ```
 
-- `runMonitored(req: FsSnoopRequest): MonitorResult` — the §5 consumer-side
+- `runMonitored(req: FsSnoopRequest): MonitorResult` — the consumer-side
   batch entry point, and the reference behaviour every other launch path is
   diffed against. It runs the whole producer/consumer lifecycle: resolve
   the shim → (Linux) create the consumer-owned `nim-shm-gset` and export
   `REPRO_MONITOR_DEP_SHM` + `REPRO_MONITOR_APP_ID` → inject the shim and spawn
-  the process tree → wait → run the §4.1 descendant grace → snapshot the deduped
+  the process tree → wait → run the descendant grace → snapshot the deduped
   set → write the canonical depfile (passing the spawned root pid as the R1
   root-guard) → on finish `markConsumerGone` + detach. **LF-2** (no orphan
   spill: a producer never runs without a consumer) and **LF-4** (consumer
@@ -470,7 +470,7 @@ else:
   setup is exactly the producer-with-no-consumer bug (LF-2) this API prevents.
   It still raises on a genuine setup failure (no shim / unsupported platform);
   the CLI wrapper `runFsSnoopCli` converts those to a diagnostic + non-zero exit.
-  Since DH-2 it is literally `finishMonitor(startMonitor(req))` — see
+  It is literally `finishMonitor(startMonitor(req))` — see
   _The decomposed host API_ below — so the batch and streaming forms are one
   implementation and cannot drift apart.
 - `MonitorResult` — `exitCode` (the monitored command's status), `depFilePath`
@@ -500,8 +500,7 @@ win: `repro_monitor_shim_lib` in `env` still loses to io-mon's
 
 `runMonitored` mutates **nothing** process-global on any of the three arms: the
 injection variables travel through the spawn, so N monitors may run concurrently
-on N threads of one host process and each gets its own uncontaminated evidence
-(IoMon-Decomposed-Host-API DH-1). On POSIX the spawn is
+on N threads of one host process and each gets its own uncontaminated evidence. On POSIX the spawn is
 `osproc.startProcess(env = …)`; on Windows it is
 `stackable_hooks.runWithMonitorShim`, whose `env` parameter takes the child's
 **complete** environment and encodes it into an explicit `CreateProcessW`
@@ -541,8 +540,7 @@ child, and are unaffected by `cwd`.
 
 `runMonitored` blocks until the monitored command exits, which serialises a
 caller whose scheduler polls N in-flight children in one loop. The same
-lifecycle is therefore available in three steps (IoMon-Decomposed-Host-API
-DH-2):
+lifecycle is therefore available in three steps:
 
 ```nim
 var handles: seq[MonitorHandle] = @[]
@@ -568,15 +566,15 @@ while remaining > 0:
   consumer-side work done sooner — what it buys is the caller's own scheduling.
   Raises `ValueError` on a handle that is not live.
 - `finishMonitor(h: sink MonitorHandle): MonitorResult` — waits if the root has
-  not exited, runs the §4.1 descendant grace (unskippably — see below),
+  not exited, runs the descendant grace (unskippably — see below),
   snapshots the set, writes the canonical depfile, releases the consumer. The
   result is obtainable only by giving up the handle.
 - `monitorLifecycleCounts(): tuple[started, finished, released, live, settled: int]`
   — the process-wide census. A host can assert `live == 0` at shutdown;
   `finished < released` means somebody dropped a handle; `settled` counts the
-  monitors whose §4.1 descendant guard ran, and equals `finished` (see below).
+  monitors whose descendant guard ran, and equals `finished` (see below).
 
-**The §4.1 descendant guard is not yours to remember** (DH-3). A monitored tree
+**The descendant guard is not yours to remember.** A monitored tree
 can leave a DETACHED DESCENDANT behind — the root exits, but a daemonized child
 keeps reading and writing files outside the evidence. On Linux, io-mon detects that by
 scanning `/proc/*/environ` for this run's injection needles and, past a grace
@@ -697,8 +695,8 @@ primitive for this: the Job Object. What a host can rely on:
   Service Control Manager are reached over ALPC, which is not recorded. Such a
   capture is graded complete with no evidence of the request. That is a gap in
   ipc-connect, not in tree lifetime, and Windows captures had it before the
-  guard as well; see the spec's §4.5.
-- Like the Linux scan, the guard runs inside `collectMonitorEvidence` (DH-3),
+  guard as well.
+- Like the Linux scan, the guard runs inside `collectMonitorEvidence`,
   for `runMonitored` and for `startMonitor` / `pollMonitor` / `finishMonitor`
   alike. No exported proc creates, assigns, polls or skips it.
 
@@ -885,7 +883,7 @@ compile-gated seams. The retired macOS marker
 is no longer published. Until this guard landed, every finished macOS capture
 carried it and graded `mcIncomplete`.
 
-**The two launch paths produce the same evidence, and that is measured** (DH-4).
+**The two launch paths produce the same evidence, and that is measured.**
 `runMonitored` and a host driving `startMonitor` → `pollMonitor` →
 `finishMonitor` yield an identical `MonitorDepFile` for the same action — the
 same records, the same completeness, the same loss markers, the same backend
@@ -903,12 +901,12 @@ Two things a host should know about that guarantee, because they bound it:
 
 - **What cannot be equal, and is normalised in the comparison:** OS pids (and
   the child pid an `mrProcessSpawn` carries in `result`), the per-call run id
-  stamped into a record's `detail` as `run=<id>`, the pid list a §4.1 marker
+  stamped into a record's `detail` as `run=<id>`, the pid list a descendant-guard marker
   carries as `pids=…`, and the kernel object id in a `localfd:<dev>:<ino>`
   channel pseudo-path. Everything else — every real filesystem path included —
   matches exactly.
 - **WHEN you finish a monitor is yours to choose, and it moves the grace
-  window.** The §4.1 window opens when `finishMonitor` runs, which for a polled
+  window.** The grace window opens when `finishMonitor` runs, which for a polled
   host is whenever its scheduler gets round to it. A descendant that dies in
   that extra interval is graded `mcComplete` by a host that dawdled and
   `mcIncomplete` by one that did not — on identical inputs, with nothing wrong.
@@ -924,7 +922,7 @@ before the consumer is released, and a descendant that outlives the consumer
 then fast-fails with `emConsumerGone` instead of growing a set with no reader.
 
 **`MonitorHandle` is exclusive, and dropping it finishes it.** Moving the wait
-out of `runMonitored` is what re-opens the LF-2 window (§4.1: a producer still
+out of `runMonitored` is what re-opens the LF-2 window (a producer still
 publishing into a fragment directory its launcher has already deleted), so the
 handle carries the guarantee itself rather than asking the caller to remember a
 rule:

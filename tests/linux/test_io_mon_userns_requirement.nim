@@ -4,8 +4,8 @@
 ##
 ## The pid-namespace cases of test_io_mon_linux_tree_ledger skipped on every
 ## hosted Ubuntu CI run, because that image refuses unprivileged user
-## namespaces, and nothing let CI fail them instead (reprobuild-pm issue
-## 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+## namespaces, and nothing let CI fail them instead, so the job stayed green
+## while the cases it was meant to check never ran.
 ## CI now sets the switch. This test proves the switch works, against a real
 ## kernel refusal rather than a stand-in.
 ##

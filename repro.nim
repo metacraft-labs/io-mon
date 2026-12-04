@@ -494,8 +494,8 @@ package io_mon:
       # host refuses one they skip, unless IO_MON_TEST_REQUIRE_USERNS=1 makes
       # the refusal a failure. This graph is the declared test run that CI
       # executes, so it declares the variable: a refused namespace under
-      # `repro test` is a host defect to fix, not a pass with skips (reprobuild-pm
-      # issue 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+      # `repro test` is a host defect to fix, not a pass with skips: a lane
+      # whose every run skipped these cases once checked them nowhere.
       # As a declared value it is also in the cache key, so a result recorded
       # by a run that skipped is never replayed here. `just test` keeps the
       # skip for a developer's host that refuses namespaces.

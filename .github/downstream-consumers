@@ -1,8 +1,8 @@
 # io-mon's downstream consumers: the repositories whose build or tests import
 # io-mon, each tested against every io-mon change by the downstream lane
 # (scripts/downstream_lane.sh, `just test-downstream <name>`,
-# .github/workflows/downstream.yml). Contract: reprobuild-pm
-# spec/io-mon-Downstream-Lane.md.
+# .github/workflows/downstream.yml). The lane is described in
+# docs/contributors/building-and-testing.md ("The downstream lane").
 #
 # One consumer per line, six whitespace-separated fields:
 #   name        the lane's name for it, and its checkout directory (../<name>)

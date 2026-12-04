@@ -1,7 +1,8 @@
 ## The blessing pin's words in io-mon's shared-memory set have ONE writer.
 ##
-## Specification: reprobuild-pm `spec/io-mon-Lossless-Event-Capture.md`
-## § 4.3.1a. The protection of the pin is not the library's monotonic update
+## The pin is two control words in the set, holding a digest of the action's
+## blessing pin, so that a step cannot forge the pin by linking the host's
+## shard files beside a pin of its own. The protection of the pin is not the library's monotonic update
 ## (a producer holds the set mapped writable): it is that only the monitor
 ## host writes the two words, once, before it spawns the root, and that the
 ## shim compares for equality. So no io-mon source outside the host's one

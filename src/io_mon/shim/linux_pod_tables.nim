@@ -344,8 +344,8 @@ proc podObservedInsertIsNew*(key: cstring): bool {.raises: [].} =
 
 # ── resolution-observation dedup set (grow-only, bounded scan) ──────────
 #
-# Monitor-Hook-Shim.md §"Resolution evidence", "Each observation once per
-# process". The realpath/readlink replay records the same directories again
+# Each resolution observation is recorded once per process. The
+# realpath/readlink replay records the same directories again
 # for every path a process resolves under them (a compiler canonicalising
 # each header walks its include directories each time). A repeat whose key is
 # identical is the same SET element the transport already holds, so the shim

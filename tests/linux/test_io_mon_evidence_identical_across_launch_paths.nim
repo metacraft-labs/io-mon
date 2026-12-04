@@ -1,12 +1,12 @@
-## test_io_mon_evidence_identical_across_launch_paths — IoMon-Decomposed-Host-API
-## DH-4, the acceptance milestone.
+## test_io_mon_evidence_identical_across_launch_paths — the acceptance test of
+## the decomposed host API: both launch paths produce the same evidence.
 ##
 ## THE CLAIM: an external host driving `startMonitor` → `pollMonitor` →
 ## `finishMonitor` and `runMonitored` produce **byte-identical evidence** for the
 ## same action — the same path set, the same completeness, the same loss records,
-## the same diagnostics. This is what retires In-Process-Monitor-Hosting HM-4's
-## blocker: a build engine may take ownership of the wait without its evidence
-## drifting from the CLI's.
+## the same diagnostics. This is what lets a build engine that hosts monitors in
+## its own scheduler take ownership of the wait without its evidence drifting
+## from the CLI's.
 ##
 ## NO MOCKS. The tree is real, the detached descendant is a real double-forked
 ## `setsid`'d daemon compiled here by the host toolchain, the `/proc` scan is

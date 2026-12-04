@@ -127,7 +127,7 @@
  *   - the trap paths that read the virtual mask (and the hook entry before
  *     them) need the thread pointer to be glibc's: a task whose TLS
  *     register names a block without glibc's TCB and DTV is not served
- *     (reprobuild-pm issue 2026-10-22, clone children with minimal TLS);
+ *     (a raw clone child given a minimal TLS block is such a task);
  *   - a process-directed trap signal that a thread takes and forwards to
  *     another (ct_ts_forward_process_delivery) arrives with the forwarder's
  *     siginfo (a tgkill from this process), not the sender's;

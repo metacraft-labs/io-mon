@@ -7,9 +7,7 @@
 ## so no io-mon module imports `shm_queue` any more. The dependency outlived
 ## the import: `scripts/build_shim.sh` still exited 2 with
 ## "missing nim-shm-queue at …; set SHM_QUEUE_SRC" when the directory was
-## absent, so building the shim required a checkout that nothing compiled
-## (reprobuild-pm issue
-## 2026-11-28-io-mon-still-requires-nim-shm-queue-though-no-io-mon-module-imports-it).
+## absent, so building the shim required a checkout that nothing compiled.
 ##
 ## The test builds the shim through the real `scripts/build_shim.sh`, and the
 ## `io-mon` CLI through `nim c` with the repository's `config.nims`, with

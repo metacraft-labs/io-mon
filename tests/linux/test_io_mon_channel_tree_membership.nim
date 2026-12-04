@@ -1,18 +1,19 @@
-## test_io_mon_channel_tree_membership — IoMon-Pipeline-Capture IM-4 (Linux)
+## test_io_mon_channel_tree_membership — Linux process-tree membership guard,
 ## integration tests: the content-channel guard consults PROCESS-TREE MEMBERSHIP,
 ## not only fd-identity pairing.
 ##
-## WHY THIS EXISTS BEYOND IM-3. IM-3 taught `externalContentLossCount` to pair an
+## WHY THIS EXISTS BEYOND CHANNEL-CREATE PAIRING. The Linux shim's channel-create
+## hooks taught `externalContentLossCount` to pair an
 ## inherited `chan=opaque role=read` against a `chan=localfd role=create` emitted by
 ## the monitored process that made the channel. That pairing is a PROXY for the
 ## question that actually decides the grade — "was the producer one of us?" — and it
 ## is only as good as the set of channel-creating calls somebody has interposed.
-## IM-3 hooked `pipe`/`pipe2`/`socketpair`; Linux still records NO create for
+## Those hooks cover `pipe`/`pipe2`/`socketpair`; Linux still records NO create for
 ## `socket`/`accept` (macOS does), so a monitored process that hands an accepted
-## unix socket to a monitored child re-broke the exact failure IM-3 had just fixed,
+## unix socket to a monitored child re-broke the exact failure the pipe hooks had just fixed,
 ## and the next uninterposed channel class would break it again.
 ##
-## MEASURED, not argued: on the pre-IM-4 tree the in-tree socket scenario below was
+## MEASURED, not argued: on the tree before the membership guard the in-tree socket scenario below was
 ## graded `mcIncomplete` with one `out-of-tree content channel consumed` loss and a
 ## lone `chan=opaque role=read localfd:9:594279` — ZERO `chan=localfd role=create`
 ## records anywhere in the evidence, because nothing hooks `socket`/`accept`. The
@@ -22,7 +23,7 @@
 ## `childOsPid` (and `peer=` in the detail) from `SO_PEERCRED`, which the KERNEL
 ## fills in at connection-establishment time. Neither userspace end can forge it,
 ## and it survives the peer's exit. A pipe, a FIFO or an AF_INET socket cannot name
-## a peer, yields 0, and falls through to the unchanged IM-3 pairing.
+## a peer, yields 0, and falls through to the unchanged channel-create pairing.
 ##
 ## The two tests are deliberately opposed, and both were run on the pre-change tree
 ## to confirm they are not green both ways:
@@ -31,7 +32,7 @@
 ##       PRE-CHANGE: 1 loss, `mcIncomplete`. Asserting only the absence of the loss
 ##       would pass vacuously if the socket were never observed as a channel at all,
 ##       so the test also asserts the POSITIVE shape: the opaque read happened, it
-##       has NO matching `localfd` create (i.e. IM-3's pairing demonstrably did not
+##       has NO matching `localfd` create (i.e. channel-create pairing demonstrably did not
 ##       save it), and its recorded producer pid IS one of the run's monitored
 ##       process-start pids. That is the class fix, not merely its consequence.
 ##
@@ -266,14 +267,14 @@ int main(int argc, char **argv) {
 }
 """
 
-suite "io-mon Linux content-channel tree membership (IoMon-Pipeline-Capture IM-4)":
+suite "io-mon Linux content-channel tree membership (producer pid guard)":
   let work = getTempDir() / ("io-mon-chan-tree-" & $getCurrentProcessId())
   createDir(work)
 
   test "in_tree_producer_via_uninterposed_channel_does_not_downgrade":
     # The whole tree is closed under monitoring, but over a channel class NOTHING
-    # interposes: no `chan=localfd role=create` can exist for it, so IM-3's pairing
-    # cannot possibly be what saves this run.
+    # interposes: no `chan=localfd role=create` can exist for it, so channel-create
+    # pairing cannot possibly be what saves this run.
     let snoopBin = ensureSnoop(work)
     let shimLib = ensureShim()
     let root = buildC(work, "tree_socket_root", treeProducerSrc)
@@ -292,8 +293,8 @@ suite "io-mon Linux content-channel tree membership (IoMon-Pipeline-Capture IM-4
 
     let dep = readMonitorDepFile(depfile)
 
-    # PRIMARY: the milestone's required assertion. Measured as 1 / mcIncomplete on
-    # the pre-IM-4 tree.
+    # PRIMARY: an in-tree producer must not downgrade. Measured as 1 /
+    # mcIncomplete on the tree before the membership guard.
     check externalLosses(dep).len == 0
     check dep.completeness == mcComplete
 
@@ -302,7 +303,7 @@ suite "io-mon Linux content-channel tree membership (IoMon-Pipeline-Capture IM-4
     let consumed = opaqueReads(dep)
     check consumed.len >= 1
 
-    # …and NOT via IM-3's pairing: no create exists for the consumed key, so the
+    # …and NOT via channel-create pairing: no create exists for the consumed key, so the
     # only thing that can have suppressed the downgrade is tree membership.
     let created = localFdCreateKeys(dep)
     let started = monitoredStartPids(dep.records)
@@ -319,7 +320,7 @@ suite "io-mon Linux content-channel tree membership (IoMon-Pipeline-Capture IM-4
     # One monitored run, two channels of the SAME uninterposed class: one produced
     # out of the tree, one inside it. EXACTLY ONE must downgrade.
     #
-    # The count is load-bearing in both directions. Without the IM-4 membership
+    # The count is load-bearing in both directions. Without the membership
     # guard the in-tree channel is unpaired too and the count is 2 (measured on the
     # pre-change tree); with the downgrade removed wholesale it is 0.
     let snoopBin = ensureSnoop(work)

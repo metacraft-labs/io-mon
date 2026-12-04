@@ -7,8 +7,7 @@
 # (`/usr/lib/libssl.43.dylib`). nimble then hands LibreSSL's method to OpenSSL
 # 3's `SSL_CTX_new_ex` and dies with `SIGSEGV: Illegal storage access` (exit
 # 139) before it executes any task, so `nimble test` and every other task in
-# this repository fail before a test runs
-# (issues/2026-09-28-macos-nimble-test-crashes-before-running-tests.md).
+# this repository fail before a test runs (observed on macOS).
 # flake.nix builds the dev shell's nimble with `-d:sslVersion=3`, which binds
 # the lookup to the OpenSSL ABI nimble is linked against.
 #

@@ -157,14 +157,14 @@ type
     nextIndex: int
 
   PipeContext* = object
-    ## IM-3 — `pipe(2)`. `fds` points at the caller's `int[2]`, filled by the
+    ## `pipe(2)`. `fds` points at the caller's `int[2]`, filled by the
     ## real call; a hook reads it only AFTER `callNext`/`callReal` returns 0.
     fds*: ptr cint
     result*: cint
     nextIndex: int
 
   Pipe2Context* = object
-    ## IM-3 — `pipe2(2)`. Separate from `PipeContext` because the extra `flags`
+    ## `pipe2(2)`. Separate from `PipeContext` because the extra `flags`
     ## argument is part of the ABI; the observation logic is identical.
     fds*: ptr cint
     flags*: cint
@@ -172,7 +172,7 @@ type
     nextIndex: int
 
   SocketpairContext* = object
-    ## IM-3 — `socketpair(2)`. `sv` points at the caller's `int[2]`.
+    ## `socketpair(2)`. `sv` points at the caller's `int[2]`.
     domain*: cint
     typ*: cint
     protocol*: cint
@@ -4413,7 +4413,7 @@ seed_failure:
   return (char **)envp;
 }
 
-/* io-mon Lossless-Event-Capture M3 (exec-generation identity) — build the
+/* Exec-generation identity — build the
  * child environment for an exec: inject LD_PRELOAD=shim (exactly like
  * ct_linux_preload_env_with_preload) AND set REPRO_MONITOR_EXEC_GEN=<nextGen>,
  * REPLACING any value inherited from the current incarnation.
@@ -5312,7 +5312,7 @@ int ct_linux_preload_real_connect(int fd, void *addr, unsigned int addrlen) {
   return real_connect_ptr(fd, (const struct sockaddr *)addr, (socklen_t)addrlen);
 }
 
-/* IM-3 — genuine entries for the local-IPC-fd CREATE hooks. `pipe`/`pipe2`/
+/* Genuine entries for the local-IPC-fd CREATE hooks. `pipe`/`pipe2`/
    `socketpair` are thin libc wrappers, but they are resolved through the same
    `ct_resolve` next-object walk as every other real forwarder so the shim never
    re-enters its own interposed symbol. */
@@ -8315,7 +8315,7 @@ long long ct_ilp32_time64(void *tloc) {
 /* In-tree creation of the anonymous local channels Chromium's message pump
  * uses (eventfd, timerfd). A child that later reads such an fd it inherited
  * is pairing with an object its own tree created, which is exactly what the
- * IM-3 `localfd role=create` record is for (see recordLocalFdCreate in
+ * `localfd role=create` record is for (see recordLocalFdCreate in
  * linux_preload.nim); without it every such read was an "out-of-tree content
  * channel" downgrade.
  *
@@ -10606,9 +10606,8 @@ proc visitAroundOwnPatches(start, stop: uint;
   ## A site the shim patched reads `cc 05` where the scan read `0f 05`; the
   ## length decoder takes the `cc` as a one-byte `int3` and the `05` as a
   ## five-byte `add eax, imm32`, so it would resume four bytes past the
-  ## original `syscall`, possibly inside the next instruction, and could
-  ## patch a `0f 05` there (reprobuild-pm issue 2026-11-16, "a late
-  ## inline-syscall scan decodes code it already patched").
+  ## original `syscall`, possibly inside the next instruction, lose
+  ## instruction sync, and could patch a `0f 05` there.
   ##
   ## So a patched site cuts the range, but only where the sweep lands on it:
   ## the registry outlives the code it describes (an unmapped image, a JIT

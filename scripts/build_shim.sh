@@ -37,8 +37,7 @@ if [ ! -d "$stackable_hooks_src" ]; then
   exit 2
 fi
 
-# io-mon-Lossless-Event-Capture M3 (part 1) — the shim's dependency producer now
-# publishes into the nim-shm-gset SET transport (io_mon/writer attaches it when
+# The shim's dependency producer publishes into the nim-shm-gset SET transport (io_mon/writer attaches it when
 # REPRO_MONITOR_DEP_SHM names a `.shard0` path). Pure std/posix on the insert hot
 # path — serialization-free, fork/orc-safe. Sibling at ../nim-shm-gset/src;
 # override with $SHM_GSET_SRC when building from a read-only store path.

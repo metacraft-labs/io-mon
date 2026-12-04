@@ -36,9 +36,7 @@
 ## again on a file system whose `stat` device is not the one
 ## `/proc/self/maps` prints. btrfs is one (`stat` reports the subvolume's
 ## device, maps the superblock's), and on a btrfs host the first run of the
-## served cases failed because the shim then never served a table
-## (reprobuild-pm issue
-## 2026-11-22-io-mon-inline-site-table-tests-fail-four-cases-at-agents). The
+## served cases failed because the shim then never served a table. The
 ## second run gets the same split on any host: after the first, this test
 ## process moves into a private user and mount namespace (`enterOverlay`) and
 ## runs the programs from an overlayfs that has the fixture directory as its

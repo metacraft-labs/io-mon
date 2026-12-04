@@ -60,11 +60,11 @@ type
     ## shim, or any other hook library built over the preload runtime. Its
     ## text holds the SIGTRAP handler and the raw-syscall helpers the
     ## installer itself runs, so patching any of it with `int3` makes the
-    ## installer trap on its own next syscall before the handler can take it
-    ## (issue 2026-11-14-the-linux-shim-recognizes-its-own-mapping-by-file-
-    ## name-so-a-renamed-copy-traps-on-its-own-syscalls). The spec excludes
-    ## "the shim itself", whatever its file is called, so the image is found
-    ## by address: the mapping that contains an address inside the runtime.
+    ## installer trap on its own next syscall before the handler can take it.
+    ## Recognising the image by its file name was not enough: a renamed copy of
+    ## the shim patched itself and trapped. The shim itself must be excluded
+    ## whatever its file is called, so the image is found by address: the
+    ## mapping that contains an address inside the runtime.
     known*: bool
       ## False when no enumerated mapping contained the address; the policy
       ## then falls back to the file-name test alone.
@@ -88,9 +88,8 @@ proc coalesceSplitImageMappings*(mappings: openArray[LinuxExecutableMapping]):
   ## scan one code mapping can show in `/proc/self/maps` as three. A later scan
   ## (a `dlopen` or `dlmopen`) that decoded each piece on its own would
   ## start the instruction-length decoder at a page boundary, which can fall
-  ## inside an instruction, and could patch a `0f 05` it then meets (reprobuild-pm
-  ## issue 2026-11-16, "a late inline-syscall scan decodes code it already
-  ## patched"). Joined, the pieces give back the mapping the startup scan
+  ## inside an instruction, lose instruction sync, and patch a `0f 05` it then
+  ## meets inside code it had already patched. Joined, the pieces give back the mapping the startup scan
   ## decoded, from the start of each executable section.
   result = @[]
   for mapping in mappings:

@@ -39,9 +39,9 @@ failure before changing runtime behavior or test scheduling. Keep ordinary
 CI, native checks and release smoke assertions enabled.
 
 Fetched io-mon dev `9c1d52b` and searched open/deleted exit-status, shutdown
-and termination-flush issues before filing. RunQuota's
-`2026-09-29-windows-ci-bypasses-declared-tool-store.md` records the consumer
-symptom; this record owns the isolated monitor failure.
+and termination-flush issues before filing. RunQuota's record of its Windows
+CI bypassing the declared tool store carries the consumer symptom; this record
+owns the isolated monitor failure.
 
 ## Full command status and smaller control
 

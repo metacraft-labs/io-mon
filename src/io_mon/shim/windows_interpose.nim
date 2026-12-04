@@ -1498,7 +1498,7 @@ proc pipePairIdentity(h: HANDLE; otherPid: var uint64): string {.raises: [].} =
   ## the same string in the producer and in the consumer -- which is exactly
   ## what the merge needs to pair an in-tree `create` against a later `read`.
   ##
-  ## The pid pair also supplies the IM-4 producer identity directly: the end
+  ## The pid pair also supplies the tree-membership producer identity directly: the end
   ## that is not us is the process on the other side.
   otherPid = 0'u64
   if h == nil or h == INVALID_HANDLE_VALUE:
@@ -3529,9 +3529,8 @@ proc injectSpawnedChild(record: var MonitorRecord;
   ## ``docs/windows-borrowed-call-deadline.md``.
   # THE MACHINE GATE lives in nim-stackable-hooks, inside
   # `injectShimIntoChildReport` (`windows_injector.machineGate`), the same
-  # decision the root launcher applies (reprobuild-pm
-  # spec/Monitor-Hook-Shim.md, "Windows on Arm64 install backend": "The
-  # engine never injects a shim of the wrong machine"). It reads the child's
+  # decision the root launcher applies: a shim is never injected into a
+  # process of the wrong machine. It reads the child's
   # actual process machine, the machine of its image FILE and this shim's,
   # and refuses -- before parking or writing anything -- a child this shim
   # cannot serve: an x64-emulated child of the ARM64 build (no x64 shim

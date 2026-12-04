@@ -1,4 +1,4 @@
-## test_io_mon_per_call_env_and_cwd — IoMon-Decomposed-Host-API DH-1.
+## test_io_mon_per_call_env_and_cwd — per-call injection environment and cwd.
 ##
 ## Proves that `runMonitored` publishes its injection variables and its working
 ## directory PER CALL — through the spawn — instead of mutating the hosting

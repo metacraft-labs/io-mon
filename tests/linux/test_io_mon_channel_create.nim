@@ -1,4 +1,4 @@
-## test_io_mon_channel_create — IoMon-Pipeline-Capture IM-3 (Linux) integration
+## test_io_mon_channel_create — Linux channel-creation records, integration
 ## tests: `chan=localfd role=create` for channels a monitored process makes
 ## itself (`pipe`/`pipe2`/`socketpair`).
 ##
@@ -7,8 +7,8 @@
 ## `read(2)` of a named file behind it — to a Level-2 loss, which sets
 ## `disableCacheHits`. The pairing key is the fd's kernel `dev:ino` identity, and
 ## the only thing that can produce the matching `chan=localfd role=create` is a
-## hook on the call that made the channel. Before IM-3 the Linux shim had no such
-## hook (macOS did), so a pipe the MONITORED SHELL created itself had nothing to
+## hook on the call that made the channel. Until the Linux shim hooked those
+## calls it had no such record (macOS did), so a pipe the MONITORED SHELL created itself had nothing to
 ## pair against and `sh -c 'echo hi | cat'` was graded `mcIncomplete` — measured
 ## on `1474c8a`: one `chan=opaque role=read localfd:14:173347522` with no create
 ## anywhere in the evidence.
@@ -28,7 +28,7 @@
 ##       OUT-OF-TREE launcher (inherited across `exec` into the monitored tree)
 ##       and a second pipe created entirely IN-TREE. Exactly one loss must be
 ##       reported. Counting rather than merely requiring "at least one" is what
-##       gives this test teeth in both directions: delete the IM-3 hooks and the
+##       gives this test teeth in both directions: delete the channel-creation hooks and the
 ##       count becomes 2; delete the downgrade wholesale and it becomes 0.
 ##
 ## The out-of-tree launcher shape is lifted from the round-4 IP1 residual probe
@@ -113,7 +113,7 @@ proc channelKeys(dep: MonitorDepFile; chan, role: string): seq[string] =
 
 ## The MONITORED client of the second test. It consumes TWO channels:
 ##   1. `argv[1]` — an fd inherited from the OUT-OF-TREE launcher (unpaired).
-##   2. an entirely IN-TREE `sh -c 'echo … | cat'` pipeline (paired by IM-3).
+##   2. an entirely IN-TREE `sh -c 'echo … | cat'` pipeline (paired by the create hooks).
 ## Both are opaque reads; only the first may downgrade.
 const dualConsumerSrc = """
 #include <stdio.h>
@@ -164,12 +164,12 @@ int main(int argc, char **argv) {
 }
 """
 
-suite "io-mon Linux channel-create records (IoMon-Pipeline-Capture IM-3)":
+suite "io-mon Linux channel-create records (pipe/pipe2/socketpair)":
   let work = getTempDir() / ("io-mon-chan-create-" & $getCurrentProcessId())
   createDir(work)
 
   test "self_created_pipe_does_not_downgrade":
-    # The milestone's exact repro: a monitored shell that builds its own pipeline.
+    # The original repro (`sh -c 'echo hi | cat'`): a monitored shell that builds its own pipeline.
     # Both ends belong to the monitored tree, so the evidence is closed under
     # monitoring and nothing is invisible.
     let snoopBin = ensureSnoop(work)
@@ -184,7 +184,7 @@ suite "io-mon Linux channel-create records (IoMon-Pipeline-Capture IM-3)":
 
     let dep = readMonitorDepFile(depfile)
 
-    # PRIMARY: the milestone's required assertion.
+    # PRIMARY: a pipe the tree made itself must not downgrade.
     check externalLosses(dep).len == 0
     check dep.completeness == mcComplete
 
@@ -194,7 +194,7 @@ suite "io-mon Linux channel-create records (IoMon-Pipeline-Capture IM-3)":
     check consumed.len >= 1
 
     # …and every consumed channel has an in-tree create with the SAME dev:ino
-    # key. This is the pairing itself, which is what IM-3 adds.
+    # key. This is the pairing itself, which is what the create hooks add.
     let created = channelKeys(dep, "localfd", "create")
     check created.len >= 1
     for key in consumed:
@@ -205,7 +205,7 @@ suite "io-mon Linux channel-create records (IoMon-Pipeline-Capture IM-3)":
     # One monitored run, two consumed channels: one whose producer is out of the
     # tree, one the tree made itself. EXACTLY ONE must downgrade.
     #
-    # The count is load-bearing in both directions. Without the IM-3 hooks the
+    # The count is load-bearing in both directions. Without the channel-creation hooks the
     # in-tree channel is unpaired too and the count is 2; with the downgrade
     # removed wholesale the count is 0. Only the correct behaviour gives 1.
     let snoopBin = ensureSnoop(work)

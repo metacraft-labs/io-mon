@@ -47,8 +47,8 @@ jobs:
 
   choose-windows-arm:
     # Existing x64-emulation suite on a native ARM64 host; no backend port.
-    # Temporary migration owner: zah. Follow-up (internal tracker):
-    # 2026-09-29-windows-arm64-release-runner-migration
+    # Temporary migration owner: zah. Follow-up (tracked internally): return
+    # this lane to the self-hosted Windows ARM64 class once it has capacity.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: windows-11-arm
@@ -56,8 +56,8 @@ jobs:
 
   choose-macos:
     # Native macOS jobs retain their full gates while the fleet repair lands.
-    # Owner: zah. Follow-up (internal tracker):
-    # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
+    # Owner: zah. Follow-up (tracked internally): the shared macOS host runs
+    # near full CPU use, so load-sensitive gates need an isolated host first.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: macos-26
@@ -84,10 +84,11 @@ jobs:
           '[{"os":"linux","arch":"x64","runner":["self-hosted","linux","x64"]},{"os":"macos","arch":"arm64","runner":["self-hosted","macos","arm64","nix-darwin"]},{"os":"windows","arch":"x64","runner":["self-hosted","windows","x64"]},{"os":"windows","arch":"arm64","runner":["self-hosted","windows","arm64"]},{"os":"linux","arch":"arm64","runner":["self-hosted","linux","arm64"]}]' ||
           '[{"os":"linux","arch":"x64","runner":["self-hosted","linux","x64"]},{"os":"macos","arch":"arm64","runner":["self-hosted","macos","arm64","nix-darwin"]},{"os":"windows","arch":"x64","runner":["self-hosted","windows","x64"]},{"os":"windows","arch":"arm64","runner":["self-hosted","windows","arm64"]}]') }}
     # Source bootstrap exceeds the current Tart guest's writable storage.
-    # The native nix-darwin class retains every test; owner zah, follow-up (internal tracker):
-    # 2026-09-29-macos-tart-source-bootstrap-exhausts-guest-disk
+    # The native nix-darwin class retains every test; owner zah, follow-up
+    # (tracked internally): size the Tart guest's writable storage, then move back.
     # Temporary native Linux ARM64 migration for this build/test job; owner: zah.
-    # Follow-up (internal tracker): 2026-09-28-release-linux-arm64-runner-migration
+    # Follow-up (tracked internally): return Linux ARM64 to the self-hosted fleet
+    # once its pool serves jobs.
     runs-on: ${{ contains(matrix.runner, 'windows') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-windows.outputs.runs_on) || contains(matrix.runner, 'windows') && contains(matrix.runner, 'arm64') && fromJSON(needs.choose-windows-arm.outputs.runs_on) || contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-linux.outputs.runs_on) || (contains(matrix.runner, 'linux') && contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || matrix.runner) }}
     env:
       # Reprobuild and its monitor currently target x64 on Windows, including
@@ -179,8 +180,7 @@ jobs:
         # `unshare --user --map-root-user` cannot write /proc/self/uid_map, so
         # the pid-namespace cases of tests/linux/test_io_mon_linux_tree_ledger.nim
         # (7, 13, 14, 16) skipped on every Linux run and the guarantee they cover
-        # was checked on no lane (reprobuild-pm issue
-        # 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+        # was checked on no lane.
         # Hosted runners grant passwordless sudo; self-hosted classes are
         # configured by their image instead, so the step is limited to hosted
         # Linux, and to kernels that have the setting at all.

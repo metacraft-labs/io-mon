@@ -9,9 +9,9 @@
 
 ## Observed
 
-This is the 32-bit ARM half of
-`2026-11-08-linux-inline-clone-with-a-child-stack-crashes-the-child`, which
-was fixed for x86_64 only. The x86_64 handler now sends a trapped `clone` /
+This is the 32-bit ARM half of a resolved defect: an inline `clone` /
+`clone3` that names a child stack crashed the child. It was fixed for x86_64
+only. The x86_64 handler now sends a trapped `clone` /
 `clone3` that names a child stack through a per-site resume stub
 (`syscall; int3`) in the shim's text, so the call runs in the program's
 restored context and the child starts there, on its new stack (see

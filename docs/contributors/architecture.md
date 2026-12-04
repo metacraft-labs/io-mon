@@ -149,7 +149,7 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   differs from the host's, whether it started that way or changed it with
   `unshare`, `setns`, `clone(CLONE_NEWNS)`, `chroot` or `pivot_root`, records
   an event loss naming the transition, and the capture is `mcIncomplete`, as
-  for a process in another pid namespace (`docs/usage.md`, "The §4.1
+  for a process in another pid namespace (`docs/usage.md`, "The
   descendant guard is not yours to remember").
 - **One active shim per process**: nested monitors can preload two distinct
   shim builds into one child (an inner host puts its shim in front of the

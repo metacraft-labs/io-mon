@@ -1,7 +1,6 @@
 ## io-mon's key policy for its shared-memory dependency set.
 ##
-## Specification: reprobuild-pm `spec/io-mon-Lossless-Event-Capture.md`
-## § 4.3.1a. Element identity is `IdentityKey`'s (the whole record is the
+## Element identity is `IdentityKey`'s (the whole record is the
 ## key, and the home-slot hash is the identity fingerprint), so elements,
 ## probes and de-duplication are unchanged. What differs is the control block:
 ## two extra words carry the action's blessing pin

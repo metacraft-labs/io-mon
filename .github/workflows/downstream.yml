@@ -7,9 +7,8 @@ name: Downstream (consumers)
 # pins it through a flake input (reprobuild `io-mon-src`, CodeTracer `io-mon`).
 # Their own CI therefore sees an io-mon change only when somebody moves that
 # pin, after the change is already on io-mon's `dev`. This workflow makes a
-# break show up on the io-mon change instead (reprobuild-pm issue
-# 2026-11-26-io-mon-has-no-downstream-lane-for-reprobuild-and-codetracer;
-# contract: reprobuild-pm spec/io-mon-Downstream-Lane.md).
+# break show up on the io-mon change instead. The lane's contract is in
+# docs/contributors/building-and-testing.md ("The downstream lane").
 #
 # WHAT IT RUNS. One job per row of `.github/downstream-consumers`. Each clones
 # the consumer at its `dev` head beside this checkout and runs

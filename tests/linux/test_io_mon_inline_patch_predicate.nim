@@ -154,9 +154,9 @@ suite "M9.R.67.1 inline-syscall patch predicate precedence":
       mapping(""), executablePath = userApp, own = noOwn)
 
 suite "the running image is excluded by address, not by file name":
-  ## Issue 2026-11-14-the-linux-shim-recognizes-its-own-mapping-by-file-name-
-  ## so-a-renamed-copy-traps-on-its-own-syscalls: a copy of the shim under any
-  ## other file name patched its own raw-syscall sites and died of SIGTRAP.
+  ## The shim used to recognise its own mapping by file name, so a copy of the
+  ## shim under any other file name patched its own raw-syscall sites and died
+  ## of SIGTRAP.
   ## `tests/linux/test_io_mon_shim_renamed_copy_runs.nim` drives the real
   ## shim; these cases pin the policy that decides it.
   let renamed = "/tmp/x/other-name.so"

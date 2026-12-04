@@ -1,4 +1,5 @@
-## test_io_mon_external_host_descendant_guard — IoMon-Decomposed-Host-API DH-3.
+## test_io_mon_external_host_descendant_guard — the descendant guard runs for
+## an external host too.
 ##
 ## §4.1's incident is a monitored tree that leaves a DETACHED DESCENDANT behind:
 ## the root exits, the launcher tears the edge down, and a process that is still
@@ -28,8 +29,8 @@
 ##       that makes the milestone worth doing. The same action is run twice, by
 ##       the two launch paths, and both must grade it the same way:
 ##       `runMonitored` (the reference) and a host driving
-##       `startMonitor` → `pollMonitor` → `finishMonitor` by hand (what HM-4's
-##       build engine will do). A CONTROL arm runs the same fixture with the
+##       `startMonitor` → `pollMonitor` → `finishMonitor` by hand (what a build
+##       engine hosting monitors in its own scheduler will do). A CONTROL arm runs the same fixture with the
 ##       descendant quiescing INSIDE the grace window and demands `mcComplete`,
 ##       so the headline's `mcIncomplete` cannot pass for some unrelated reason
 ##       about the fixture.
@@ -488,7 +489,7 @@ suite "io-mon external host descendant guard (DH-3)":
     # ---- HEADLINE: the descendant outlives the grace window ---------------
     # Run the SAME action twice, once by each launch path, and demand the same
     # grade. `runMonitored` is the reference DH-4 will diff against; the
-    # decomposed host is what HM-4's scheduler will actually be.
+    # decomposed host is what a build engine's scheduler will actually be.
     let batchProof = work / "batch.proof"
     let batchRelease = work / "batch.release"
     removeFile(batchRelease)

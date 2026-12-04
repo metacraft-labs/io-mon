@@ -1,4 +1,4 @@
-## test_io_mon_monitor_handle_exclusivity — IoMon-Decomposed-Host-API DH-2.
+## test_io_mon_monitor_handle_exclusivity — a MonitorHandle has one owner.
 ##
 ## `MonitorHandle` exclusively owns one live monitor: the consumer-owned
 ## `nim-shm-gset`, the fragment directory and the monitored process tree. Two

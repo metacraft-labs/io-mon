@@ -2,7 +2,7 @@
 ##
 ## Root exit does not prove that a monitored tree has exited: a detached
 ## descendant can outlive the root and keep reading and writing files after the
-## evidence is merged (io-mon-Lossless-Event-Capture §4.1). On Windows the
+## evidence is merged. On Windows the
 ## kernel tracks that membership for us. A process created by a job member joins
 ## the job (and every job above it) at creation, so a job that the ROOT joins
 ## before it executes anything, and that refuses breakaway, contains every
@@ -15,8 +15,8 @@
 ## This module holds ONLY the Win32 mechanics: create and verify the job, read
 ## its census, name its members. The DECISIONS — when the guard runs, how long
 ## it waits, what a failure means for the capture — live in `fs_snoop`'s
-## private `settleMonitorDescendants`, inside the single evidence funnel
-## (IoMon-Decomposed-Host-API DH-3). Nothing here can promote a capture: every
+## private `settleMonitorDescendants`, inside the single evidence funnel that
+## every launch path ends in. Nothing here can promote a capture: every
 ## proc reports a fact, and the caller fails closed on anything but a measured
 ## zero.
 ##

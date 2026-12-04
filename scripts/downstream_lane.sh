@@ -48,7 +48,8 @@
 #   IO_MON_DOWNSTREAM_RESULTS  append `pass <check>` / `fail <check>` lines
 #   IO_MON_DOWNSTREAM_LOG_DIR  a directory for logs and reports worth keeping
 #
-# The contract this implements: reprobuild-pm spec/io-mon-Downstream-Lane.md.
+# The contract this implements: docs/contributors/building-and-testing.md
+# ("The downstream lane").
 set -euo pipefail
 
 LANE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

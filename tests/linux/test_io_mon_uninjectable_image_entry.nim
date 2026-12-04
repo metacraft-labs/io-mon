@@ -719,8 +719,7 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
   #
   # glibc starts their `/bin/sh` through its internal posix_spawn, which no
   # exported hook sees, so before io-mon interposed system and popen the
-  # shell ran unobserved and the capture was graded complete (io-mon issue
-  # 2026-11-08-linux-system-popen-of-an-uninjectable-shell-is-unseen). The
+  # shell ran unobserved and the capture was graded complete. The
   # shell `exec`s the monitored helper in its own pid, the shape the counting
   # signals cannot see.
 

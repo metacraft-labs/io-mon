@@ -6,9 +6,8 @@
 ## `#else` branch that resolved it with `ct_resolve("dlsym")` instead, which is
 ## `dlsym(RTLD_NEXT, "dlsym")`. The shim's own calls bind to its own exports,
 ## so that call reached the shim's `dlsym`, whose entry stub calls back into
-## the resolver while the real pointer is unpublished: unbounded recursion
-## (io-mon issue 2026-11-08-linux-shim-on-a-non-glibc-libc-recurses-resolving-
-## the-real-dlsym). Nothing builds or tests the shim against another libc, so
+## the resolver while the real pointer is unpublished: unbounded recursion.
+## Nothing builds or tests the shim against another libc, so
 ## the contract (docs/contributors/architecture.md, "glibc only") is that the
 ## shim refuses one, with its own message, before any other diagnostic.
 ## Measured before the fix at io-mon 17d97cea5: a musl compile of the hook

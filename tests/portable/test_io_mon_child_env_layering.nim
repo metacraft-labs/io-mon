@@ -10,7 +10,8 @@
 ##
 ## WHY THIS FILE EXISTS
 ## --------------------
-## IoMon-Decomposed-Host-API DH-1 gave `FsSnoopRequest` a per-call `env` and
+## Moving the injection environment from the process onto the request gave
+## `FsSnoopRequest` a per-call `env` and
 ## routed all three arms' injection variables through ONE composition helper,
 ## `fs_snoop.childEnv`. The stated reason for one helper rather than three is a
 ## CORRECTNESS rule, not tidiness: the child's environment is the hosting
@@ -24,7 +25,7 @@
 ## 237-case suite, and `nim check` stayed green for `--os:linux`, `--os:macosx`
 ## AND `--os:windows`. The reason is blunt: no test in io-mon set
 ## `FsSnoopRequest.env` at all, so the loop the rule is about iterated an empty
-## seq everywhere and the swap was a runtime no-op. The field DH-1 added, and
+## seq everywhere and the swap was a runtime no-op. The per-call field, and
 ## the rule its shared helper exists for, were unpinned on all three arms at
 ## once — the composition was verified to be SINGLE, never verified to be RIGHT.
 ##

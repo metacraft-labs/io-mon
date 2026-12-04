@@ -801,7 +801,7 @@ type
     # means stdio is read+discarded (mimicking the engine when it
     # only cares about completion).
     captureStdioPath*: string
-    # IoMon-Decomposed-Host-API DH-1 — PER-CALL environment for the
+    # PER-CALL environment for the
     # monitored child. Entries are layered on top of the parent's own
     # environment (which the child otherwise inherits unchanged) and are
     # applied to the SPAWN, never to the hosting process: `runMonitored`
@@ -864,7 +864,7 @@ type
       ## exactly, case-insensitively on Windows. Ignored when `isolateEnv` is
       ## true, which already starts the child from `env` alone. A name also set
       ## in `env` takes the `env` value.
-    # IoMon-Decomposed-Host-API DH-1 — PER-CALL working directory for the
+    # PER-CALL working directory for the
     # monitored child. Empty means "inherit the hosting process's cwd"
     # (the historical behaviour). Set per-call rather than by `chdir`-ing
     # the host, so concurrent monitors can each resolve their relative

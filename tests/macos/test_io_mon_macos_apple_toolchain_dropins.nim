@@ -310,8 +310,8 @@ else:
           check sdkHeaderRead
 
     test "a monitored root that is a bare gcc on PATH=/usr/bin:/bin is observed":
-      # The defect this guards (reprobuild-pm issues/2026-10-06-c-executable-
-      # link-edge-never-caches-and-grows-a-record-per-build.md): a C edge whose
+      # The defect this guards, seen as a C link edge that never cached and
+      # gained a cache record on every build: a C edge whose
       # ROOT is a bare `gcc` that resolves to `/usr/bin/gcc`, the SIP
       # `xcode_select` shim. With no `gcc` drop-in the root kept its SIP path,
       # dyld stripped the injection, the capture reported an unknown-scope

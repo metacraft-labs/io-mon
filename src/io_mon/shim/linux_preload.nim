@@ -670,7 +670,7 @@ var
   # which case every record takes the file path unchanged. Remembered so the
   # fork-child atfork handler can RE-ATTACH the child fresh.
   depShmPath: string
-  # io-mon-Lossless-Event-Capture M3 — this incarnation's EXEC GENERATION, read
+  # This incarnation's EXEC GENERATION, read
   # from REPRO_MONITOR_EXEC_GEN at init (0 when unset — the root launch) and
   # incremented across each exec through the child env. Folded into the SET
   # element identity so two same-pid process-starts whose /proc/self/exe is
@@ -1030,7 +1030,7 @@ int repro_linux_fd_proc_path(int fd, void *raw_buf, size_t len) {
   return 1;
 }
 
-/* io-mon-Lossless-Event-Capture M3 part 2a — read THIS incarnation's real
+/* Read THIS incarnation's real
  * on-disk image via a raw readlink("/proc/self/exe"). Used as the per-exec
  * identity appended to every SET dep element so the pre/post-exec process-start
  * of one pid stays distinct without a synthetic tag. Raw syscall (no libc, no
@@ -2130,7 +2130,8 @@ proc stampRunId(record: var MonitorRecord) {.raises: [].} =
 # macOS shim's (`macos_interpose`).
 #
 # `dlsym` here is the shim's own export, which forwards `RTLD_DEFAULT` to the
-# loader unchanged (see the Monitor-Hook-Shim note on pseudo-handles), so the
+# loader unchanged (a tail jump to the real `dlsym`, so the loader answers
+# relative to the calling object, not the shim's `-Bsymbolic` scope), so the
 # lookup searches the global scope exactly as a participant's own lookup does.
 {.emit: """
 #include <dlfcn.h>
@@ -2833,8 +2834,7 @@ proc localFdKey(dev, ino: uint64): string {.raises: [].} =
 proc recordExternalContent(chan, role, path: string; fd: cint;
                            peerPid: uint64 = 0) {.raises: [].} =
   ## `peerPid` (0 = unknown) names the process on the OTHER end of the channel,
-  ## carried in `childOsPid` exactly as `mrIpcConnect` does. IoMon-Pipeline-Capture
-  ## IM-4: the merge uses it to answer "is the producer inside the monitored tree?"
+  ## carried in `childOsPid` exactly as `mrIpcConnect` does. The merge uses it to answer "is the producer inside the monitored tree?"
   ## directly, instead of inferring it from an in-tree create record.
   var record = baseRecord(mrExternalContent, moExternalContent)
   record.path = path
@@ -2845,7 +2845,7 @@ proc recordExternalContent(chan, role, path: string; fd: cint;
   emitRecord(record)
 
 proc channelPeerPid(fd: cint; kind: FdKind): uint64 {.raises: [].} =
-  ## IoMon-Pipeline-Capture IM-4 — the pid of the process on the other end of a
+  ## The pid of the process on the other end of a
   ## content channel, or 0 when the channel cannot name it.
   ##
   ## Only an AF_UNIX socket can: `SO_PEERCRED` returns the KERNEL's record of the
@@ -2868,12 +2868,12 @@ proc localFdChannelKey(fd: cint; dev, ino: uint64; kind: FdKind): string
     {.raises: [].}
 
 proc recordLocalFdCreate(fd: cint) {.raises: [].} =
-  ## IoMon-Pipeline-Capture IM-3 — record that a monitored (in-tree) process
+  ## Record that a monitored (in-tree) process
   ## CREATED a local IPC fd (`pipe`/`pipe2`/`socketpair`), stamping the kernel
   ## (dev,ino) identity of the underlying object so the merge can PAIR a later
   ## inherited `chan=opaque role=read` against it (writer.externalContentLossCount).
   ##
-  ## This is the cardinal-sin guard for the Linux arm of ROUND-4 IP1, mirroring
+  ## This is the Linux arm of the in-tree pipeline pairing, mirroring
   ## `macos_interpose.recordLocalFdCreate`: an entirely in-tree pipeline —
   ## `sh -c 'echo hi | cat'`, a compiler driver's driver↔cc1 pipes — is paired and
   ## stays `mcComplete`, while an fd inherited from an OUT-OF-TREE creator has no
@@ -3457,7 +3457,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     uninjectableExecReportArmed =
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
-    # io-mon-Lossless-Event-Capture M3 — read THIS incarnation's exec generation
+    # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
     # identity below so a same-pid, same-image re-exec (the Nix wrapper case)
@@ -3469,12 +3469,12 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       if g.len > 0:
         try: currentExecGen = clong(parseInt(g))
         except ValueError: currentExecGen = 0
-    # io-mon-Lossless-Event-Capture M3 part 2a — capture THIS incarnation's real
+    # Capture THIS incarnation's real
     # image (`/proc/self/exe`) and hand it to the writer as the per-exec identity
     # appended to every SET dep element. The constructor re-runs on every exec, so
     # a post-exec incarnation gets its NEW image here BEFORE its process-start is
     # emitted — keeping the pre/post-exec process-starts distinct set elements with
-    # no synthetic tag (LF-2/LF-7 real dedup element-key). The exec generation is
+    # no synthetic tag (a real dedup element key). The exec generation is
     # appended so that even a SAME-image re-exec (identical `/proc/self/exe`) stays
     # a distinct element.
     block:
@@ -4308,7 +4308,7 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # Create anonymous kernel objects — an event counter, or an anonymous
     # file that has no name in any filesystem. Neither depends on filesystem
     # state. The creation is recorded as an in-tree `localfd role=create`
-    # (IM-3), as pipe/socketpair are, so a descendant that reads the fd it
+    # as pipe/socketpair are, so a descendant that reads the fd it
     # inherited pairs with it instead of reporting an out-of-tree channel.
     # An executable mapping of a memfd is covered where mappings are.
     #
@@ -4961,7 +4961,7 @@ proc repro_hook_connect*(ctx: var ConnectContext) {.raises: [].} =
   c_set_errno(savedErrno)
 
 proc repro_hook_pipe*(ctx: var PipeContext) {.raises: [].} =
-  ## IM-3 — `pipe(2)`. Both fds are recorded as in-tree local-fd creates so a
+  ## `pipe(2)`. Both fds are recorded as in-tree local-fd creates so a
   ## downstream in-tree consumer's inherited opaque read pairs and does not
   ## downgrade. Reads `ctx.fds` only after the real call reported success.
   if bypassEvidence():
@@ -4975,7 +4975,7 @@ proc repro_hook_pipe*(ctx: var PipeContext) {.raises: [].} =
   c_set_errno(savedErrno)
 
 proc repro_hook_pipe2*(ctx: var Pipe2Context) {.raises: [].} =
-  ## IM-3 — `pipe2(2)`. Same as `pipe`; `O_CLOEXEC`/`O_NONBLOCK` in `ctx.flags`
+  ## `pipe2(2)`. Same as `pipe`; `O_CLOEXEC`/`O_NONBLOCK` in `ctx.flags`
   ## do not change the channel identity, so the flags are not consulted.
   if bypassEvidence():
     callNext(ctx)
@@ -4988,7 +4988,7 @@ proc repro_hook_pipe2*(ctx: var Pipe2Context) {.raises: [].} =
   c_set_errno(savedErrno)
 
 proc repro_hook_socketpair*(ctx: var SocketpairContext) {.raises: [].} =
-  ## IM-3 — `socketpair(2)`. The two ends have DISTINCT inodes, so both must be
+  ## `socketpair(2)`. The two ends have DISTINCT inodes, so both must be
   ## recorded for either end's inherited read to pair.
   if bypassEvidence():
     callNext(ctx)
@@ -5879,7 +5879,7 @@ proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   # fork hook wrote it); a `vfork` child runs no fork hook and gets it here.
   markSelfInTreeLedger()
   emitExecAttempt(ctx.path, ctx.envp)
-  # io-mon-Lossless-Event-Capture M3 — inject LD_PRELOAD AND an INCREMENTED exec
+  # Inject LD_PRELOAD AND an INCREMENTED exec
   # generation into the child env. exec replaces the address space in the SAME
   # pid, so without a per-exec generation a same-image re-exec (the Nix
   # gcc/rustc bash-wrapper) would emit a byte-identical post-exec process-start
@@ -6174,9 +6174,8 @@ proc pushResolutionComponents(pending: var seq[string]; spelled: string)
 
 proc emitResolutionProbe(path: string; exists: bool; detail = "")
     {.raises: [].} =
-  ## Record one observation of the resolution replay below, once per process
-  ## (Monitor-Hook-Shim.md §"Resolution evidence", "Each observation once
-  ## per process"). Every replay records the directories and links on its
+  ## Record one observation of the resolution replay below, once per process.
+  ## Every replay records the directories and links on its
   ## way, so a process resolving many paths under the same directories (a
   ## compiler canonicalising each header) would otherwise build, encode and
   ## publish the same record for every path. Within one process the record's
@@ -6386,7 +6385,7 @@ proc repro_linux_observe_mprotect(address: pointer; length: csize_t;
   observeMprotectResult(address, length, prot, rc)
 
 proc repro_linux_observe_localfd_create(fd: cint) {.cdecl, raises: [].} =
-  ## eventfd/timerfd_create created a local channel in-tree (IM-3 create).
+  ## eventfd/timerfd_create created a local channel in-tree (a local-fd create).
   if bypassEvidence():
     return
   ensureInitializedPreservingErrno()

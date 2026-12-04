@@ -127,8 +127,7 @@ proc classifyInstallShape*(target: pointer): InstallShape =
   if target == nil:
     return isNeither
   when defined(arm64):
-    # Windows on Arm64 (reprobuild-pm spec/Monitor-Hook-Shim.md, "Windows on
-    # Arm64 install backend"): the only installed shape is one aligned `B`
+    # Windows on Arm64: the only installed shape is one aligned `B`
     # (opcode bits 31:26 = 000101) to the forwarding stub. There is no
     # hot-patch shape on ARM64.
     let word = cast[ptr uint32](target)[]

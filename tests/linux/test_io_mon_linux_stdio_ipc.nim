@@ -2399,7 +2399,7 @@ int main(void) {
       ("unsupported nr=186" in it.detail or
        "libc raw syscall unsupported" in it.detail))
 
-  test "raw libc SYS_getrandom is observed, not lost (IoMon-Pipeline-Capture IM-5)":
+  test "raw libc SYS_getrandom is observed, not lost":
     # Nim's `std/sysrand` reaches getrandom(2) as `syscall(SYS_getrandom, …)`
     # rather than through the libc symbol, so EVERY Nim binary that touches
     # `std/tempfiles` produced `libc raw syscall unsupported nr=318`. The

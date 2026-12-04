@@ -1,17 +1,18 @@
-## test_io_mon_dep_set — io-mon-Lossless-Event-Capture M3 (part 2a) integration
+## test_io_mon_dep_set — the grow-only-set dependency channel, integration
 ## tests (Linux).
 ##
-## Part 1 wired nim-shm-gset (the M1-winning SET transport, Candidate C) in as
+## The first step wired nim-shm-gset (the SET transport, Candidate C in
+## docs/contributors/event-transport-and-loss-freedom.md, chosen by benchmark) in as
 ## io-mon's PRIMARY Linux dependency channel, but carried a raw `encodeDepRecord`
 ## element (INCLUDING `seq`) plus an 8-byte per-incarnation nonce — a lossless
 ## CARRIER that never deduped (every event a distinct element).
 ##
-## Part 2a replaces that with the REAL dedup element-key
+## The second step replaced that with the REAL dedup element-key
 ## (`encodeDepRecordIdentity`: the identity tuple with `seq` DROPPED) plus the
 ## process's real `/proc/self/exe` image as the per-exec incarnation identity, and
 ## enforces LF-7 (unbuffered publish-before-return) + LF-2 (unattached ⇒ hard
 ## `mcIncomplete`, NO file spill). The `.iomon-frag` file path stays COMPILED but
-## dormant (deletion is part 2b). These tests drive the LIVE Linux LD_PRELOAD shim
+## dormant (it was deleted in a later step). These tests drive the LIVE Linux LD_PRELOAD shim
 ## (rebuilt from source) and assert:
 ##
 ##   t_dep_set_publishes            — the shim attaches the set and INSERTS each
@@ -190,7 +191,7 @@ int main(int argc, char **argv) {
 }
 """
 
-suite "io-mon dep-set (nim-shm-gset real dedup element-key, M3 part 2a)":
+suite "io-mon dep-set (nim-shm-gset real dedup element-key)":
   let work = getTempDir() / ("io-mon-dep-set-" & $getCurrentProcessId())
   createDir(work)
 
@@ -712,7 +713,7 @@ int main(int argc, char **argv) {
     reader.detach()
 
   test "t_launcher_loss_recorded_in_set_no_file":
-    # io-mon-Lossless-Event-Capture M7 (Linux slice) — the CONSUMER's launcher-side
+    # The CONSUMER's launcher-side
     # event-loss (a monitored descendant still alive past the grace window) is now
     # recorded into the consumer-owned nim-shm-gset, NOT a `.iomon-frag` file. Prove
     # Linux is file-free end-to-end: (1) `appendLauncherEventLoss` writes NO
@@ -777,7 +778,7 @@ int main(int argc, char **argv) {
     check dep.completeness == mcIncomplete
 
   test "pipeline_processes_share_one_gset":
-    # IoMon-Pipeline-Capture IM-1 (required test) — segment identity reaches every
+    # Segment identity reaches every
     # member of a shell PIPELINE, so `sh -c 'a | b'` contributes to exactly ONE
     # grow-only set rather than to per-process side channels.
     #
@@ -848,7 +849,7 @@ int main(int argc, char **argv) {
       it.path.endsWith(".iomon-frag")).len == 0
 
   test "killed_child_records_survive":
-    # IoMon-Pipeline-Capture IM-1 (required test) — a child SIGKILLed with what the
+    # A child SIGKILLed with what the
     # file transport would still be holding as an un-flushed read batch loses NONE
     # of its already-observed reads.
     #

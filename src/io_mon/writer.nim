@@ -8,10 +8,10 @@ import io_mon/types
 import io_mon/encode
 export encode
 import io_mon/shm/dep_queue
-# io-mon-Lossless-Event-Capture M3 (part 1) — the SET transport (nim-shm-gset,
-# Candidate C / the M1 winner) is the new PRIMARY Linux dependency channel. The
-# producer publishes each observed record into a consumer-owned grow-only set via
-# the §5 transport surface; the DEP-SHM ring (`dep_queue`) is retained only for
+# The SET transport (nim-shm-gset, a shared-memory grow-only set) is the
+# PRIMARY Linux dependency channel. The producer publishes each observed record
+# into a consumer-owned grow-only set through nim-shm-gset's transport surface;
+# the DEP-SHM ring (`dep_queue`) is retained only for
 # the legacy ring tests / any non-`.shard0` segment. We still reuse `dep_queue`'s
 # `encodeDepRecord` codec to turn a `MonitorRecord` into the opaque element bytes.
 import shm_gset/transport as shmset
@@ -20,17 +20,17 @@ import io_mon/shm/blessed_pin_words
 
 const
   hostUsesFileFallback* = not defined(linux)
-    ## io-mon-Lossless-Event-Capture M7 (Linux slice) — the platform boundary for
+    ## The platform boundary for
     ## the ``.iomon-frag`` FILE producer / DEP-FLUSH read-tail / ``.io-mon-reading``
     ## sentinel / sig-safe committed frame / ``FragmentMaxBytesDefault`` byte-cap
     ## and ``mergeFragments``' fragment-dir SCAN + netting.
     ##
     ## ``true``  on macOS / Windows — those shims (``macos_interpose.nim`` /
     ##           ``windows_interpose.nim``) still PRODUCE ``.iomon-frag`` fragments
-    ##           (their shm producer arms are M4/M5), so the whole file subsystem is
+    ##           (they have no shared-memory producer yet), so the whole file subsystem is
     ##           live for them and the reader still SCANS + NETS the fragment dir.
     ## ``false`` on Linux — the producer publishes into the consumer-owned
-    ##           ``nim-shm-gset`` (part 2a) and, as of M7, the CONSUMER's launcher-
+    ##           ``nim-shm-gset`` and the CONSUMER's launcher-
     ##           side event-loss also goes into that set (``fs_snoop`` no longer
     ##           writes a ``.iomon-frag``), so the REAL Linux shim flow is file-free
     ##           end-to-end and never scans a fragment dir it did not fill.
@@ -540,12 +540,12 @@ var
   registryLockReady = false
   registrySlots: array[MaxFragmentSlots, ptr FragmentSlot]
   registryCount: int
-  # io-mon-Lossless-Event-Capture M3 — the process-global producer view of the
+  # The process-global producer view of the
   # edge's shared-memory SET (nim-shm-gset), the PRIMARY dependency transport.
   # Attached by `attachDepQueueForShim` when REPRO_MONITOR_DEP_SHM names a
   # `.shard0` path (a set) rather than a legacy ring segment.
   #
-  # M3 part 2a — LF-7 + LF-2. `appendFragmentRecord` publishes each record here
+  # Unbuffered publish-before-return, and no orphan spill. `appendFragmentRecord` publishes each record here
   # UNBUFFERED and returns; a durable insert (`emInserted`/`emExists`) does NOT
   # travel the file path. On the ACTIVE set path (any `.shard0` REPRO_MONITOR_DEP_SHM,
   # even one that failed to map) the producer NEVER spills to a `.iomon-frag` file
@@ -555,7 +555,7 @@ var
   # root process-start that the consumer's root-spawn guard downgrades on). The
   # dormant `.iomon-frag` writer + DEP-FLUSH machinery below stay COMPILED but are
   # reachable only via the legacy ring path or REPRO_MONITOR_DEP_SHM_DISABLE (the
-  # golden pure-file baseline). Their deletion is part 2b.
+  # golden pure-file baseline).
   setProducer: shmset.SetProducerT[IoMonKey]
   setProducerAttached = false
   # M3 part 2a — the per-process-INCARNATION identity appended to a SET element
@@ -889,11 +889,11 @@ proc attachDepQueueForShim*(segmentPath: string) =
   ## detach, so the child maps the segment FRESH rather than inheriting the
   ## parent's fd/mapping. Idempotent.
   ##
-  ## io-mon-Lossless-Event-Capture M3 — TRANSPORT SELECTION by segment name. The
+  ## TRANSPORT SELECTION by segment name. The
   ## io-mon consumer (fs_snoop) creates a nim-shm-gset and names it via
   ## REPRO_MONITOR_DEP_SHM = its shard0 path (ends `.shard0`), so a `.shard0` value
-  ## ⇒ attach the SET (the sole Linux dependency channel; part 2b removed the
-  ## superseded DEP-SHM ring). A non-`.shard0` value names no transport this
+  ## ⇒ attach the SET (the sole Linux dependency channel; the superseded
+  ## DEP-SHM ring has been removed). A non-`.shard0` value names no transport this
   ## producer understands, so the shim stays on the file path (macOS/Windows arms).
   if segmentPath.len == 0:
     return
@@ -925,8 +925,8 @@ proc discardDepQueueAfterFork*(segmentPath: string) =
   attachDepQueueForShim(segmentPath)
 
 proc depSetIsActive*(): bool =
-  ## io-mon-Lossless-Event-Capture M3 (part 1) — true when the producer attached
-  ## to a live nim-shm-gset (the new primary transport). Test/introspection.
+  ## True when the producer attached
+  ## to a live nim-shm-gset (the primary transport). Test/introspection.
   setProducerAttached and setProducer.available
 
 proc ensureRegistryLock() {.raises: [].} =
@@ -1394,12 +1394,12 @@ proc kindCarriesCapturedDependency(k: MonitorRecordKind): bool {.inline.} =
     true
 
 const LocalFdCreateDetailPrefix* = "chan=localfd role=create"
-  ## IoMon-Pipeline-Capture IM-3 — the exact `detail` prefix the shims stamp on a
+  ## The exact `detail` prefix the shims stamp on a
   ## local-IPC-fd CREATE record. The run token is appended AFTER the existing
   ## detail (`stampRunId`), so a prefix match identifies the class unambiguously.
 
 proc recordSuppressesOnlyADowngrade(record: MonitorRecord): bool {.inline.} =
-  ## IM-3 — true for a record whose ONLY effect downstream is to SUPPRESS a
+  ## True for a record whose ONLY effect downstream is to SUPPRESS a
   ## downgrade, never to add a dependency or to cause one.
   ##
   ## `chan=localfd role=create` is the sole member today: `externalContentLossCount`
@@ -1425,7 +1425,7 @@ proc markReadingSentinel(record: MonitorRecord) =
   ## still switches only ONCE per dirty→clean cycle (any subsequent
   ## dep-emitting record in the same cycle is a no-op).
   ##
-  ## IM-3 extends the same reasoning from record KIND to a record whose loss is
+  ## Recording local-fd creates extends the same reasoning from record KIND to a record whose loss is
   ## provably fail-safe: a `localfd create` (see
   ## `recordSuppressesOnlyADowngrade`). Without this, arming the sentinel for a
   ## create re-creates the M9.R.62.2 over-netting in a new place — a process that
@@ -2088,9 +2088,8 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   ## descriptor's identity (it may have been replaced by the tracee) is
   ## validated at every point that touches the descriptor — flush, marker
   ## write, close, oversize direct write — not on every append.
-  # io-mon-Lossless-Event-Capture M3 part 2a — PRIMARY path is the SET transport
-  # (nim-shm-gset, the M1-winning Candidate-C channel). Part 2b removed the
-  # superseded DEP-SHM ring, so the only channels are the SET (Linux) and the
+  # PRIMARY path is the SET transport
+  # (nim-shm-gset). The superseded DEP-SHM ring has been removed, so the only channels are the SET (Linux) and the
   # `.iomon-frag` file writer below (the retained macOS/Windows arm + the Linux
   # launcher-side loss marker).
   #
@@ -2905,12 +2904,12 @@ proc externalContentLossCount*(records: openArray[MonitorRecord];
   ## unobtainable carries an EMPTY key and is NOT downgraded (fail-safe toward
   ## mcComplete — a possible missed dep, never a false re-run of a normal build).
   ##
-  ## IoMon-Pipeline-Capture IM-4 — PROCESS-TREE MEMBERSHIP, not only fd pairing.
+  ## PROCESS-TREE MEMBERSHIP, not only fd pairing.
   ## The create/write pairing above is a PROXY for the question that actually
   ## matters, "was the producer one of us?", and the proxy is only as good as the
   ## set of channel-creating calls somebody has interposed. Every channel class
   ## with no create hook (on Linux: `socket`/`accept`, which macOS does record)
-  ## re-breaks it in exactly the way IM-3 fixed for `pipe`, and the NEXT
+  ## re-breaks it in exactly the way recording `pipe` creates fixed for `pipe`, and the NEXT
   ## uninterposed class would break it again.
   ##
   ## So ask the question directly whenever the channel can answer it: an
@@ -2965,7 +2964,7 @@ proc externalContentLossCount*(records: openArray[MonitorRecord];
         key = r.path
     if key.len == 0:
       continue
-    # IM-4 — the producer is a monitored in-tree process ⇒ nothing is invisible,
+    # The producer is a monitored in-tree process ⇒ nothing is invisible,
     # whether or not anyone interposed the call that made this channel. Mirrors
     # the `mrIpcConnect` peer check: identity is (pid, kernel start-time) when the
     # producer supplied one, bare pid otherwise, and a DUPLICATE `peerstart` token
@@ -3600,7 +3599,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## (`SiteTableServedDetail`); the record is dropped when it names this table
   ## and kept, as a loss, when it names any other or the host issued none.
   ##
-  ## io-mon-Lossless-Event-Capture M3 — `setRecords` are the DISTINCT records the
+  ## `setRecords` are the DISTINCT records the
   ## consumer decoded from the edge's shared-memory SET (nim-shm-gset) snapshot
   ## (the sole Linux dependency transport; see fs_snoop). They are folded into the
   ## SAME record set as the file fragments BEFORE the run-scoping, read-tail
@@ -3694,7 +3693,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
             discard
           if not vanished:
             inc unreadableFragments
-  # io-mon-Lossless-Event-Capture M3 — fold the SET-decoded records into the SAME
+  # Fold the SET-decoded records into the SAME
   # set as the file fragments. They are appended AS-IS (already run-stamped by the
   # producer) so they pass through the identical run-scoping / read-tail-net /
   # canonical-order pipeline below; the merged output is reprobuild-invariant
@@ -3708,8 +3707,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # DIFFERENT run id before any completeness reasoning sees them. The run id is the
   # explicit `currentRunId` arg, else REPRO_MONITOR_SESSION.
   #
-  # PASS `currentRunId`; do NOT rely on the env fallback. Since
-  # IoMon-Decomposed-Host-API DH-1 ALL THREE arms of `runMonitored` publish the
+  # PASS `currentRunId`; do NOT rely on the env fallback. Since requests
+  # carry per-call environments, ALL THREE arms of `runMonitored` publish the
   # injection variables to the CHILD's environment only, so REPRO_MONITOR_SESSION
   # is no longer set in the MERGING process on any platform. (The Windows arm was
   # the last to stop `putEnv`-ing it, once `runWithMonitorShim` gained an `env`
@@ -3882,7 +3881,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # the IPC-breakaway downgrade — a conservative re-run. A
   # channel a monitored process itself created+fed is paired and does NOT downgrade
   # (the cardinal-sin guard); an inherited socket/pipe is record-not-downgrade
-  # (socket provenance is owned by the IPC-connect machinery). IM-4: a consume
+  # (socket provenance is owned by the IPC-connect machinery). Tree membership: a consume
   # whose PRODUCER is a monitored pid (or a trusted reporting daemon) does not
   # downgrade either, pairing or no pairing — hence `trustedPeerPids` is threaded
   # in, exactly as it is for the subtree check above. See

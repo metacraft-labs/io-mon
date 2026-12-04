@@ -13,7 +13,7 @@
 ##
 ## WHAT IT PINS
 ## ------------
-## IoMon-Decomposed-Host-API DH-1's Windows residual. `runMonitored`'s Windows
+## The Windows half of the per-call injection environment. `runMonitored`'s Windows
 ## arm no longer `putEnv`s its four injection variables into the HOSTING
 ## process: it composes the child's COMPLETE environment with `childEnv` — the
 ## same proc, and therefore the same layering rule, the two POSIX arms use — and

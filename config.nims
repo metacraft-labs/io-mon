@@ -4,10 +4,10 @@ switch("path", "src")
 switch("path", getEnv("STACKABLE_HOOKS_SRC", "../nim-stackable-hooks/src"))
 switch("path", "tests/helpers")
 
-# io-mon-Lossless-Event-Capture M3 (part 1): the SET transport (metacraft-labs/
-# nim-shm-gset) is the new PRIMARY Linux dependency channel (Candidate C, the M1
-# winner), replacing the DEP-SHM ring as the producer→consumer fast path while
-# the `.rmdf-frag` file fallback stays in place (its deletion is part 2). In
+# The SET transport (metacraft-labs/nim-shm-gset, a shared-memory grow-only set
+# that deduplicates at the source) is the PRIMARY Linux dependency channel. It
+# replaced the DEP-SHM ring as the producer→consumer fast path, and the
+# per-process dependency-fragment files that preceded both are gone. In
 # this `repro`-managed workspace the sibling lives at ../nim-shm-gset/src; a
 # consumer building io-mon from a read-only store path (Nix flake input)
 # overrides that with $SHM_GSET_SRC — mirrors how scripts/build_shim.sh resolves

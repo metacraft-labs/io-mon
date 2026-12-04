@@ -1280,8 +1280,8 @@ __asm__(".text\n"
  * points at). The kernel starts the child at the instruction after the
  * system call, on the new stack, inside whatever function issued it, which
  * only unwinds to its `ret` (glibc's syscall(2) and the shim's raw entry
- * point both return straight after the call: Monitor-Hook-Shim
- * "Raw-Syscall Entry Points"). So the top of the new stack is filled with
+ * point both return straight after the call; neither touches the stack in
+ * between). So the top of the new stack is filled with
  * the child's entry point: whichever saved registers are popped first, the
  * `ret` lands in settls_syscall_entry, as in the tree-ledger test's
  * syscall-vm case. */

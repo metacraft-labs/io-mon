@@ -99,7 +99,7 @@ thread can never act on data whose dependency is not already in consumer-owned
 memory, and the whole file-era batch apparatus (64 KiB/100 ms buffer,
 `read-tail-pending`/`read-tail-committed` markers, `.io-mon-reading` sentinel,
 sig-safe committed frame, `mergeFragments` netting — the
-`io-mon-Dependency-Flush-Robustness` protocol) has no place in the design. Idempotency,
+file-era flush-robustness protocol) has no place in the design. Idempotency,
 not batching, is the throughput mechanism.
 
 Publishing before the hook returns is not publishing before every effect of the
@@ -500,7 +500,7 @@ library API**, not only a CLI:
   proof (public-surface-only: `mcComplete`, inputs captured, no `.iomon-frag`
   spill).
 
-  `FsSnoopRequest` also carries a per-call `env` and `cwd` (DH-1). On **all
+  `FsSnoopRequest` also carries a per-call `env` and `cwd`. On **all
   three** arms the injection variables travel through the spawn and
   `runMonitored` mutates nothing process-global, so N monitors can run
   concurrently in one host process without clobbering each other's `LD_PRELOAD`
@@ -513,7 +513,7 @@ library API**, not only a CLI:
   `request.env`, then io-mon's injection, injection winning) rather than three
   that can drift.
 
-  The **decomposed** form has landed (DH-2): `startMonitor` → `pollMonitor` →
+  The **decomposed** form has landed: `startMonitor` → `pollMonitor` →
   `finishMonitor`, so a caller can own the wait and interleave N monitors in one
   poll loop — the shape the build engine's scheduler needs. `runMonitored` is
   now literally `finishMonitor(startMonitor(req))`, so there is still exactly
@@ -539,7 +539,7 @@ library API**, not only a CLI:
   level) and `tests/portable/test_io_mon_monitor_handle_exclusivity.nim` (the
   real compiler refusing every copy of a handle, with positive controls).
 
-  **The §4.1 descendant guard is unskippable from outside (DH-3).** The
+  **The §4.1 descendant guard is unskippable from outside.** The
   detector (`liveInjectedDescendants`) and its grace wait
   (`waitForLinuxInjectedDescendants`) are private, and stay private: exporting
   them would hand a host a proc it can forget to call, which reproduces the
@@ -566,7 +566,7 @@ property with a kernel primitive instead of a scan. The launcher assigns the
 root, still suspended, to a fresh job that refuses breakaway, and the guard
 waits for the job's `ActiveProcesses` to reach zero. The job is created at the
 module's only Windows spawn site and waited on inside
-`settleMonitorDescendants`, so the DH-3 argument above holds unchanged: no
+`settleMonitorDescendants`, so the unskippable-guard argument above holds unchanged: no
 exported proc creates, assigns, polls or skips it. Its contract (knobs, the
 named-survivor loss, the failure diagnostics, what it does not cover) is
 normative in `docs/usage.md`, "The Windows tree-lifetime guard (normative)".
@@ -600,7 +600,7 @@ same ledger (`waitForLinuxInjectedDescendants`; the Linux writers are listed in
 the header of `src/io_mon/tree_ledger.nim`).
 
 The census and the ledger check run inside `settleMonitorDescendants`, so the
-DH-3 argument above holds unchanged. While SIP is on, platform (SIP) binaries
+unskippable-guard argument above holds unchanged. While SIP is on, platform (SIP) binaries
 hide their environment from it. They are covered by the unmonitored-subtree
 accounting instead, whose creating record survives a creator SIGKILLed right
 after the spawn (a pinned case). Its
@@ -614,9 +614,9 @@ A DROPPED handle deliberately does NOT run the guard: it is an evidence step
 and a dropped handle publishes no edge for a loss marker to downgrade. That
 asymmetry is asserted, not just documented (the census's `settled` counter).
 
-**And the two launch paths are now measured against each other (DH-4).** That
+**And the two launch paths are now measured against each other.** That
 the guard is unskippable says the decomposed host CANNOT miss it; it does not
-by itself say the two paths agree about everything else. DH-4 renders every
+by itself say the two paths agree about everything else. The comparison renders every
 field of both edges — records, completeness, loss markers, backend
 diagnostics — and compares them byte for byte for the same action, including
 the detached-descendant case
