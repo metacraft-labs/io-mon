@@ -46,6 +46,23 @@ repro build io-mon:shim
 scripts/build_shim.sh
 ```
 
+#### What the shim builder publishes
+
+`scripts/build_shim.sh` must succeed whatever other files the Nim compiler
+writes beside `--out`, because a consumer builds the shim with its own Nim.
+Some compilers do write there: CodeTracer's Nim fork wrote
+`macro_sourcemap_<name>.json` beside `--out` until its commit `94c35f7753`.
+
+On Linux the script publishes `librepro_monitor_shim.so` and nothing else into
+its output directory (`IO_MON_SHIM_OUT_DIR`, default `build/lib`). The
+compiler writes into a staging directory private to the run, the image is
+renamed into the output directory, and the staging directory is then removed
+with everything still in it, so a by-product is neither published nor a
+reason to fail. On macOS and Windows the compiler writes straight into the
+output directory, so a by-product lands beside the images there.
+`tests/linux/test_io_mon_build_shim_tolerates_compiler_byproducts.nim` builds
+the Linux shim with a compiler that writes one.
+
 ### Build the Standalone CLI Snoop tool
 
 The `io-mon` binary runs commands under the shim and writes dependency depfiles. It compiles to `build/bin/io-mon`.

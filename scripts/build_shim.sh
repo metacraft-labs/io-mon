@@ -340,7 +340,13 @@ case "${io_mon_host_platform_name}" in
       exit 1
     fi
     mv --no-copy -f -- "${linux_publish_dir}/librepro_monitor_shim.so" "${out_dir}/librepro_monitor_shim.so"
-    rmdir -- "$linux_publish_dir"
+    # The image is the only thing published. Whatever else the compiler wrote
+    # beside `--out` stays private to this run and goes with the staging
+    # directory: some Nim compilers write by-products there (the CodeTracer
+    # fork before its 94c35f7753 wrote `macro_sourcemap_<name>.json`), and a
+    # consumer that builds with one must still get its shim. An `rmdir` here
+    # failed such builds after the shim was already in place.
+    rm -rf -- "$linux_publish_dir"
     ;;
   windows)
     # -static-libgcc: the shim is LoadLibraryW'd into arbitrary children by the
