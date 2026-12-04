@@ -78,6 +78,19 @@
  *     program's buffer (sigprocmask, pthread_sigmask, sigaction's old
  *     sa_mask, sigpending, pthread_attr_getsigmask_np) clears a stamp
  *     there, since libc writes only the kernel's 8 bytes.
+ *     Every other entry that takes a set from the program reads the trap
+ *     signal the same way: the masks of sigprocmask, pthread_sigmask,
+ *     sigaction, pthread_attr_setsigmask_np and the waits are read with
+ *     sigismember; sigandset and sigorset combine the trap signal each
+ *     operand carries and give it as the real bit, sigemptyset and
+ *     sigfillset clear a stamp, and sigisemptyset reads a stamped set as
+ *     non-empty (glibc's set functions touch only the kernel's 8 bytes);
+ *     posix_spawnattr_setsigmask stores a stamped set with the real bit,
+ *     which is what the spawned child installs; the waits on a set
+ *     (sigwait, sigwaitinfo, sigtimedwait, __sigtimedwait64 on 32-bit ARM)
+ *     and signalfd are given a stamped set as a copy with the real bit,
+ *     since glibc passes the kernel only its first 8 bytes (set
+ *     normalisation only: see ct_ts_kernel_set).
  *   - A held delivery is pending: sigpending(2) and rt_sigpending (through
  *     syscall(2) or a trapped site) report the kernel's pending set plus
  *     the trap signal while the calling thread or the process holds one.
@@ -98,18 +111,31 @@
  *   - a mask saved by a libc-internal call to __sigsetjmp or getcontext
  *     (one that does not go through the PLT) is not stamped, so restoring
  *     it leaves the trap signal virtually unblocked;
- *   - a saved mask edited by other means than the libc calls above keeps
- *     its stamp: a direct write of its first word, a raw rt_sigprocmask
- *     whose old mask lands on it, or the GNU set operations (sigandset,
- *     sigorset), which combine the stamp word as data; and a stamped mask
- *     given to posix_spawnattr_setsigmask reaches the child without the
- *     trap signal (sigemptyset and sigfillset write the whole sigset and
- *     are exact);
+ *   - a saved mask edited without the libc calls above keeps its stamp: a
+ *     direct write of its first word, or a raw rt_sigprocmask whose old
+ *     mask lands on it;
  *   - a raw clone thread with a TLS of its own starts virtually unblocked,
  *     and the trap paths that read the virtual mask need the thread pointer
  *     to be glibc's;
- *   - waiting on the trap signal (sigwait, sigtimedwait, signalfd) never
- *     sees it pending, although sigpending reports it.
+ *   - a process-directed trap signal that a thread takes and forwards to
+ *     another (ct_ts_forward_process_delivery) arrives with the forwarder's
+ *     siginfo (a tgkill from this process), not the sender's;
+ *   - a wait ON the trap signal (sigwait, sigwaitinfo, sigtimedwait,
+ *     rt_sigtimedwait) never takes a delivery the shim holds, although
+ *     sigpending reports it; one sent while the thread is inside the wait
+ *     is taken (the kernel dequeues a signal of the waited set that arrives
+ *     during the wait whether or not it is blocked: kernel/signal.c,
+ *     do_sigtimedwait);
+ *   - a signalfd never reads a held trap signal. A signalfd reports what
+ *     the kernel has pending for the reading thread and the process when
+ *     it is read or polled, through any path (read, poll, epoll, select,
+ *     io_uring, a raw syscall at any site, another process the fd was
+ *     passed to). The kernel keeps a signal pending only while it is
+ *     blocked; an unblocked one is dequeued and delivered to the shim's
+ *     handler at the next return to user mode. Keeping the trap signal
+ *     pending for a signalfd would mean blocking it for real outside a
+ *     system call, in every thread that could take it, and the next
+ *     patched site on such a thread would end the process.
  *
  * ASYNC-SIGNAL SAFETY. Everything reachable from the trap handler
  * (ct_trapsig_deliver, ct_trapsig_filter_syscall, ct_trapsig_exec_*) uses
@@ -330,6 +356,20 @@ static ct_getcontext_fn real_getcontext;
 static int (*real_sigpending)(sigset_t *);
 static int (*real_sigismember)(const sigset_t *, int);
 static int (*real_sigdelset)(sigset_t *, int);
+static int (*real_sigfillset)(sigset_t *);
+static int (*real_spawnattr_setsigmask)(posix_spawnattr_t *, const sigset_t *);
+/* The waits on a set and signalfd: only their set is normalised. On 32-bit
+ * ARM a program built with _TIME_BITS=64 calls __sigtimedwait64, whose
+ * timeout is a 64-bit timespec; the shim's C is compiled without
+ * _TIME_BITS, so the timeout is passed through as an opaque pointer. */
+typedef int (*ct_sigtimedwait_fn)(const sigset_t *, siginfo_t *, const void *);
+static int (*real_sigwait)(const sigset_t *, int *);
+static int (*real_sigwaitinfo)(const sigset_t *, siginfo_t *);
+static ct_sigtimedwait_fn real_sigtimedwait;
+#if defined(__arm__)
+static ct_sigtimedwait_fn real_sigtimedwait64;
+#endif
+static int (*real_signalfd)(int, const sigset_t *, int);
 
 /* The runtime's RTLD_NEXT resolver (nim-stackable-hooks). */
 extern void *stackable_linux_preload_resolve_next(const char *name);
@@ -368,6 +408,19 @@ CT_TS_HIDDEN void ct_trapsig_prime(void) {
   CT_TS_RESOLVE(real_sigismember, int (*)(const sigset_t *, int),
                 "sigismember");
   CT_TS_RESOLVE(real_sigdelset, int (*)(sigset_t *, int), "sigdelset");
+  CT_TS_RESOLVE(real_sigfillset, int (*)(sigset_t *), "sigfillset");
+  CT_TS_RESOLVE(real_spawnattr_setsigmask,
+                int (*)(posix_spawnattr_t *, const sigset_t *),
+                "posix_spawnattr_setsigmask");
+  CT_TS_RESOLVE(real_sigwait, int (*)(const sigset_t *, int *), "sigwait");
+  CT_TS_RESOLVE(real_sigwaitinfo, int (*)(const sigset_t *, siginfo_t *),
+                "sigwaitinfo");
+  CT_TS_RESOLVE(real_sigtimedwait, ct_sigtimedwait_fn, "sigtimedwait");
+#if defined(__arm__)
+  CT_TS_RESOLVE(real_sigtimedwait64, ct_sigtimedwait_fn, "__sigtimedwait64");
+#endif
+  CT_TS_RESOLVE(real_signalfd, int (*)(int, const sigset_t *, int),
+                "signalfd");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1912,11 +1965,15 @@ CT_TS_EXPORT int pthread_sigmask(int how, const sigset_t *set,
   return ct_ts_mask_impl(real_pthread_sigmask, how, set, oset, 1);
 }
 
-/* <signal.h> declares the set of sigpending, sigismember and sigdelset
- * `nonnull`, which lets the compiler delete a NULL test in their
- * definitions; libc tests it (EINVAL, or EFAULT from the kernel), so the
- * pointer is passed through an empty asm the compiler cannot see into,
- * into a local, which is what is tested. */
+/* <signal.h> and <spawn.h> declare the set arguments of sigpending,
+ * sigsuspend, the set functions (sigismember, sigdelset, sigemptyset,
+ * sigfillset, sigisemptyset, sigandset, sigorset),
+ * posix_spawnattr_setsigmask, the waits on a set (sigwait, sigwaitinfo,
+ * sigtimedwait) and signalfd `nonnull`, which lets the compiler delete a
+ * NULL test in their definitions; libc tests it (EINVAL, or EFAULT from
+ * the kernel; posix_spawnattr_setsigmask's NULL faults in libc, not in the
+ * interposer), so the pointer is passed through an empty asm the compiler
+ * cannot see into, into a local, which is what is tested. */
 #define CT_TS_OPAQUE(pointer) __asm__("" : "+r"(pointer))
 
 /* The pending set: the kernel's, plus a delivery the shim holds. */
@@ -1984,6 +2041,194 @@ CT_TS_EXPORT int sigdelset(sigset_t *given, int sig) {
   return r;
 }
 
+/* glibc's set functions (2.42, measured: every byte past the first 8 left
+ * as it was) read and write only the kernel's 8 bytes, so each one a
+ * program can build or test a mask with sees the stamp here, and a set it
+ * writes carries the trap signal as the real bit with no stamp left over:
+ *   - sigemptyset / sigfillset clear a stamp (a set rebuilt in a buffer
+ *     that held a saved mask, such as a ucontext's uc_sigmask before
+ *     makecontext, is exactly what was asked for);
+ *   - sigisemptyset reports a stamped set non-empty;
+ *   - sigandset / sigorset combine the trap signal each operand carries
+ *     (its bit or its stamp) and write it as the real bit; the rest of the
+ *     first 8 bytes is libc's combination, and the destination's stamp is
+ *     cleared. The real bit rather than the stamp because the result is a
+ *     set the program built, not a saved mask: it is what the same calls
+ *     give without the shim, and every reader agrees on it.
+ * sigaddset needs nothing: adding the trap signal sets the bit, and adding
+ * another leaves a stamped set stamped. glibc's checks are kept (EINVAL
+ * for a NULL set). sigfillset is libc's, then the stamp is cleared: glibc
+ * leaves out the signals it reserves for itself (SIGCANCEL and SIGSETXID,
+ * 32 and 33: __clear_internal_signals in sysdeps/unix/sysv/linux/
+ * internal-signals.h), which a plain fill here would add. When the
+ * constructor has not resolved it yet, the fill is computed here as glibc
+ * does rather than through dlsym. The others are computed here: glibc's
+ * answer is a function of the first 8 bytes alone. Pure functions of their
+ * operands: no activation, async-signal-safe. */
+CT_TS_EXPORT int sigemptyset(sigset_t *given) {
+  sigset_t *set = given;
+  CT_TS_OPAQUE(set);
+  if (set == NULL) {
+    errno = EINVAL;
+    return -1;
+  }
+  memset(set, 0, CT_KSIGSET_SIZE);
+  ct_ts_clear_stamp(set);
+  return 0;
+}
+
+CT_TS_EXPORT int sigfillset(sigset_t *given) {
+  sigset_t *set = given;
+  CT_TS_OPAQUE(set);
+  if (set == NULL) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (real_sigfillset != NULL) {
+    if (real_sigfillset(set) != 0) return -1;
+  } else {
+    memset(set, 0xff, CT_KSIGSET_SIZE);
+    /* glibc's internal signals (see above); NSIG > 33 on both targets. */
+    for (int sig = 32; sig <= 33; ++sig)
+      set->__val[(sig - 1) / CT_TS_SET_WORD_BITS] &=
+          ~(1ul << ((sig - 1) % CT_TS_SET_WORD_BITS));
+  }
+  ct_ts_clear_stamp(set);
+  return 0;
+}
+
+CT_TS_EXPORT int sigisemptyset(const sigset_t *given) {
+  const sigset_t *set = given;
+  CT_TS_OPAQUE(set);
+  if (set == NULL) {
+    errno = EINVAL;
+    return -1;
+  }
+  if (ct_ts_stamped(set)) return 0;
+  static const unsigned char none[CT_KSIGSET_SIZE];
+  return memcmp(set, none, CT_KSIGSET_SIZE) == 0;
+}
+
+static int ct_ts_combine_sets(sigset_t *given_dest, const sigset_t *given_l,
+                              const sigset_t *given_r, int both) {
+  sigset_t *dest = given_dest;
+  const sigset_t *l = given_l, *r = given_r;
+  CT_TS_OPAQUE(dest);
+  CT_TS_OPAQUE(l);
+  CT_TS_OPAQUE(r);
+  if (dest == NULL || l == NULL || r == NULL) {
+    errno = EINVAL;
+    return -1;
+  }
+  /* Read both operands before writing: the destination may be one. */
+  int trap = both ? (ct_ts_saved_mask_blocks(l) && ct_ts_saved_mask_blocks(r))
+                  : (ct_ts_saved_mask_blocks(l) || ct_ts_saved_mask_blocks(r));
+  unsigned char lk[CT_KSIGSET_SIZE], rk[CT_KSIGSET_SIZE], out[CT_KSIGSET_SIZE];
+  memcpy(lk, l, sizeof(lk));
+  memcpy(rk, r, sizeof(rk));
+  for (int i = 0; i < CT_KSIGSET_SIZE; ++i)
+    out[i] = (unsigned char)(both ? (lk[i] & rk[i]) : (lk[i] | rk[i]));
+  ct_kmask_set_trap(out, trap);
+  memcpy(dest, out, sizeof(out));
+  ct_ts_clear_stamp(dest);
+  return 0;
+}
+
+CT_TS_EXPORT int sigandset(sigset_t *dest, const sigset_t *left,
+                          const sigset_t *right) {
+  return ct_ts_combine_sets(dest, left, right, 1);
+}
+
+CT_TS_EXPORT int sigorset(sigset_t *dest, const sigset_t *left,
+                          const sigset_t *right) {
+  return ct_ts_combine_sets(dest, left, right, 0);
+}
+
+/* posix_spawnattr_setsigmask stores the whole set, and the spawned child
+ * installs only its first 8 bytes: a stamped set is normalised first (the
+ * trap signal the program sees as the real bit, no stamp), so the child
+ * starts with the trap signal blocked, as without the shim, and the new
+ * image adopts that block (ct_trapsig_activate). ct_trapsig_spawn_attr
+ * passes such an attribute through unchanged. Pure normalisation, so it
+ * holds whether or not the virtualisation is active. */
+CT_TS_EXPORT int posix_spawnattr_setsigmask(posix_spawnattr_t *attr,
+                                            const sigset_t *given) {
+  if (real_spawnattr_setsigmask == NULL) ct_trapsig_prime();
+  if (real_spawnattr_setsigmask == NULL) return ENOSYS;
+  const sigset_t *mask = given;
+  CT_TS_OPAQUE(mask);
+  if (mask == NULL || !ct_ts_stamped(mask))
+    return real_spawnattr_setsigmask(attr, mask);
+  sigset_t copy;
+  memcpy(&copy, mask, sizeof(copy));
+  ct_kmask_set_trap((unsigned char *)&copy, 1);
+  ct_ts_clear_stamp(&copy);
+  return real_spawnattr_setsigmask(attr, &copy);
+}
+
+/* The waits on a set (sigwait, sigwaitinfo, sigtimedwait, and
+ * __sigtimedwait64 on 32-bit ARM) and signalfd give the kernel only the
+ * set's first 8 bytes, so a set the program built from a saved mask that
+ * carries the record would reach it without the trap signal. Such a set
+ * is passed as a copy with the real bit and no record; any other set is
+ * passed unchanged. glibc's own function does the call, so its
+ * cancellation point, its EINTR handling and its siginfo fixup are
+ * glibc's. Nothing here blocks the trap signal or takes a delivery the
+ * shim holds (a residual stated above): a trap signal of the set that
+ * arrives while the thread is inside the wait is the kernel's to dequeue.
+ * Pure normalisation: no activation needed, async-signal-safe. The raw
+ * rt_sigtimedwait and signalfd4 are left as they are: their set is the
+ * kernel's 8 bytes, and the bytes after it need not belong to it. */
+static const sigset_t *ct_ts_kernel_set(const sigset_t *given,
+                                        sigset_t *copy) {
+  const sigset_t *set = given;
+  CT_TS_OPAQUE(set);
+  if (set == NULL || !ct_ts_stamped(set)) return set;
+  memcpy(copy, set, sizeof(*copy));
+  ct_kmask_set_trap((unsigned char *)copy, 1);
+  ct_ts_clear_stamp(copy);
+  return copy;
+}
+
+CT_TS_EXPORT int sigwait(const sigset_t *given, int *sig) {
+  if (real_sigwait == NULL) ct_trapsig_prime();
+  if (real_sigwait == NULL) return ENOSYS;
+  sigset_t copy;
+  return real_sigwait(ct_ts_kernel_set(given, &copy), sig);
+}
+
+CT_TS_EXPORT int sigwaitinfo(const sigset_t *given, siginfo_t *info) {
+  if (real_sigwaitinfo == NULL) ct_trapsig_prime();
+  if (real_sigwaitinfo == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_sigwaitinfo(ct_ts_kernel_set(given, &copy), info);
+}
+
+CT_TS_EXPORT int sigtimedwait(const sigset_t *given, siginfo_t *info,
+                              const struct timespec *timeout) {
+  if (real_sigtimedwait == NULL) ct_trapsig_prime();
+  if (real_sigtimedwait == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_sigtimedwait(ct_ts_kernel_set(given, &copy), info, timeout);
+}
+
+#if defined(__arm__)
+CT_TS_EXPORT int __sigtimedwait64(const sigset_t *given, siginfo_t *info,
+                                  const void *timeout) {
+  if (real_sigtimedwait64 == NULL) ct_trapsig_prime();
+  if (real_sigtimedwait64 == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_sigtimedwait64(ct_ts_kernel_set(given, &copy), info, timeout);
+}
+#endif
+
+CT_TS_EXPORT int signalfd(int fd, const sigset_t *given, int flags) {
+  if (real_signalfd == NULL) ct_trapsig_prime();
+  if (real_signalfd == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_signalfd(fd, ct_ts_kernel_set(given, &copy), flags);
+}
+
 /* The libc waits that take a temporary mask. `temp` is the program's mask;
  * the call runs with a stripped copy and the virtual bit swapped in. */
 #define CT_TS_WAIT(real_call, temp_mask, ...) \
@@ -2011,9 +2256,13 @@ CT_TS_EXPORT int sigdelset(sigset_t *given, int sig) {
     _r; \
   })
 
-CT_TS_EXPORT int sigsuspend(const sigset_t *mask) {
+CT_TS_EXPORT int sigsuspend(const sigset_t *given) {
   if (real_sigsuspend == NULL) ct_trapsig_prime();
   if (real_sigsuspend == NULL) { errno = ENOSYS; return -1; }
+  /* `nonnull` in <signal.h>: see CT_TS_OPAQUE. A NULL mask is the
+   * kernel's to refuse (EFAULT). */
+  const sigset_t *mask = given;
+  CT_TS_OPAQUE(mask);
   if (!ct_ts_active || mask == NULL) return real_sigsuspend(mask);
   return CT_TS_WAIT(real_sigsuspend, mask, &_copy);
 }
