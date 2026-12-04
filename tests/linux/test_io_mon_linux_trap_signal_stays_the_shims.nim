@@ -185,8 +185,16 @@
 ##     leaves a held one held; wait-cancel: a thread cancelled in sigwait
 ##     runs a cleanup handler that reaches the patched site. A wait does
 ##     not take a SIGTRAP the shim already holds (a residual stated in
-##     linux_trap_signal.c), so no case waits for one. Each mode arms
-##     alarm(10), so a wait that never returns ends with SIGALRM.
+##     linux_trap_signal.c), so no case waits for one. wait-saved: the wait
+##     set is getcontext's mask saved while SIGTRAP was blocked; sigwait,
+##     sigwaitinfo and sigtimedwait each take a SIGTRAP sent (tgkill) once
+##     the thread is inside rt_sigtimedwait (read from
+##     /proc/self/task/<tid>/syscall, so it never arrives before the wait),
+##     and a signalfd made from that mask holds SIGTRAP (its fdinfo
+##     sigmask). glibc passes the kernel only the set's first 8 bytes, so
+##     until these took the saved-mask record as SIGTRAP the waits never
+##     returned (exit 142, alarm) and the signalfd's mask lacked it. Each
+##     mode arms alarm(10), so a wait that never returns ends with SIGALRM.
 ## A cgo Go program is a further host: it must print the same line and exit
 ## 0 under the shim, and its raw open of a file must be recorded. It is
 ## built with `IO_MON_TEST_GO` when that is set, else with the `go` on PATH.
@@ -279,6 +287,7 @@ const hostSource = """
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/signalfd.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include <wordexp.h>
@@ -1016,6 +1025,45 @@ static void *wait_until_cancelled(void *arg) {
   return NULL;
 }
 
+/* wait-saved: tgkill SIGTRAP to `saved_waiter` once it is inside
+ * rt_sigtimedwait (the first field of /proc/self/task/<tid>/syscall is the
+ * system call the thread is blocked in), so the signal arrives during the
+ * wait, never before it. */
+static volatile pid_t saved_waiter = 0;
+static int thread_in_syscall(pid_t tid, long nr) {
+  char path[64], buf[64];
+  snprintf(path, sizeof path, "/proc/self/task/%d/syscall", (int)tid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0;
+  ssize_t n = read(fd, buf, sizeof buf - 1);
+  close(fd);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  return strtol(buf, NULL, 10) == nr;
+}
+static void *tgkill_saved_waiter(void *arg) {
+  (void)arg;
+  for (int i = 0; i < 5000 && !thread_in_syscall(saved_waiter,
+                                                  SYS_rt_sigtimedwait); ++i)
+    usleep(1000);
+  syscall(SYS_tgkill, getpid(), saved_waiter, SIGTRAP);
+  return NULL;
+}
+
+/* The fdinfo sigmask of a signalfd: the set the kernel holds for it. */
+static unsigned long long signalfd_kernel_mask(int fd) {
+  char path[64], buf[512];
+  snprintf(path, sizeof path, "/proc/self/fdinfo/%d", fd);
+  int in = open(path, O_RDONLY | O_CLOEXEC);
+  if (in < 0) return 0;
+  ssize_t n = read(in, buf, sizeof buf - 1);
+  close(in);
+  if (n <= 0) return 0;
+  buf[n] = 0;
+  const char *line = strstr(buf, "sigmask:");
+  return line != NULL ? strtoull(line + 8, NULL, 16) : 0;
+}
+
 static int wait_case(const char *mode) {
   alarm(10);
   signal(SIGTRAP, on_trap_saved);
@@ -1024,6 +1072,36 @@ static int wait_case(const char *mode) {
   sigaddset(&w, SIGTRAP);
   char name[64], pending[4];
   snprintf(name, sizeof name, "in-%s.txt", mode);
+  if (strcmp(mode, "wait-saved") == 0) {
+    /* The wait set is a mask saved while SIGTRAP was blocked; a SIGTRAP
+     * sent while the thread waits on it is taken by each wait. */
+    block_trap(SIG_BLOCK);
+    if (getcontext(&saved_uc) != 0) return 43;
+    const sigset_t *set = &saved_uc.uc_sigmask;
+    saved_waiter = gettid();
+    pthread_t t;
+    int results[3] = {-1, -1, -1};
+    int sig = 0;
+    for (int kind = 0; kind < 3; ++kind) {
+      if (pthread_create(&t, NULL, tgkill_saved_waiter, NULL) != 0) return 44;
+      siginfo_t si;
+      struct timespec bound = {5, 0};
+      if (kind == 0) results[0] = sigwait(set, &sig) == 0 ? sig : -1;
+      else if (kind == 1) results[1] = sigwaitinfo(set, &si);
+      else results[2] = sigtimedwait(set, &si, &bound);
+      pthread_join(t, NULL);
+    }
+    int sfd = signalfd(-1, set, SFD_CLOEXEC);
+    int sfd_trap = sfd >= 0 &&
+                   ((signalfd_kernel_mask(sfd) >> (SIGTRAP - 1)) & 1);
+    if (sfd >= 0) close(sfd);
+    trap_pending(pending);
+    block_trap(SIG_UNBLOCK);
+    printf("%s sigwait=%d waitinfo=%d timedwait=%d signalfd-trap=%d "
+           "pending-after=%s got=%d open=%d\n", mode, results[0], results[1],
+           results[2], sfd_trap, pending, saved_got, raw_open(name));
+    return 0;
+  }
   if (strcmp(mode, "wait-thread") == 0 || strcmp(mode, "wait-process") == 0) {
     /* SIGTRAP sent while the main thread waits: to it (pthread_kill), or
      * to the process (kill), by a thread that also blocks it. */
@@ -1632,7 +1710,7 @@ suite "the trap signal stays the shim's for the life of the image":
                  "stamped-setmask", "stamped-sigsuspend", "stamped-ppoll",
                  "stamped-samask", "stamped-attr", "stamped-spawn",
                  "sigsuspend-null", "wait-thread", "wait-process",
-                 "wait-other", "wait-cancel"]:
+                 "wait-other", "wait-cancel", "wait-saved"]:
       writeFile(tree / ("in-" & name & ".txt"), name)
     let bareEnv = unmonitoredEnv()
     let monitoredEnv = unmonitoredEnv()
@@ -1933,10 +2011,12 @@ suite "the trap signal stays the shim's for the life of the image":
                    "setjmp", "getcontext", "setcontext", "swapcontext",
                    "sigismember", "sigdelset", "sigpending"]:
         check name in plain
-      # The set operations the stamped-* cases use are calls to libc as
-      # well, so the shim's interposers are what they reach.
+      # The set operations, waits and signalfd the stamped-* and wait-saved
+      # cases use are calls to libc as well, so the shim's interposers are
+      # what they reach.
       for name in ["sigandset", "sigorset", "sigisemptyset", "sigemptyset",
-                   "sigfillset", "posix_spawnattr_setsigmask"]:
+                   "sigfillset", "posix_spawnattr_setsigmask", "sigwait",
+                   "sigwaitinfo", "sigtimedwait", "signalfd"]:
         check name in plain
       check "__longjmp_chk" notin plain
       check "__longjmp_chk" in fortified
@@ -2037,7 +2117,9 @@ suite "the trap signal stays the shim's for the life of the image":
         ("wait-process", "sigwait=0 sig=5 pending-after=000 got=0 open=1"),
         ("wait-other", "sig=10 pending=111 got-before-unblock=0 " &
          "got-after-unblock=1 open=1"),
-        ("wait-cancel", "cancelled=1 cleanup-open=1 open=1")]:
+        ("wait-cancel", "cancelled=1 cleanup-open=1 open=1"),
+        ("wait-saved", "sigwait=5 waitinfo=5 timedwait=5 signalfd-trap=1 " &
+         "pending-after=000 got=0 open=1")]:
       test "a wait on SIGTRAP behaves as without the shim: " & mode:
         var depfile: string
         let r = sameAsBareWith(plainHost, mode, depfile)

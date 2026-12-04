@@ -86,7 +86,11 @@
  *     sigfillset clear a stamp, and sigisemptyset reads a stamped set as
  *     non-empty (glibc's set functions touch only the kernel's 8 bytes);
  *     posix_spawnattr_setsigmask stores a stamped set with the real bit,
- *     which is what the spawned child installs.
+ *     which is what the spawned child installs; the waits on a set
+ *     (sigwait, sigwaitinfo, sigtimedwait, __sigtimedwait64 on 32-bit ARM)
+ *     and signalfd are given a stamped set as a copy with the real bit,
+ *     since glibc passes the kernel only its first 8 bytes (set
+ *     normalisation only: see ct_ts_kernel_set).
  *   - A held delivery is pending: sigpending(2) and rt_sigpending (through
  *     syscall(2) or a trapped site) report the kernel's pending set plus
  *     the trap signal while the calling thread or the process holds one.
@@ -354,6 +358,18 @@ static int (*real_sigismember)(const sigset_t *, int);
 static int (*real_sigdelset)(sigset_t *, int);
 static int (*real_sigfillset)(sigset_t *);
 static int (*real_spawnattr_setsigmask)(posix_spawnattr_t *, const sigset_t *);
+/* The waits on a set and signalfd: only their set is normalised. On 32-bit
+ * ARM a program built with _TIME_BITS=64 calls __sigtimedwait64, whose
+ * timeout is a 64-bit timespec; the shim's C is compiled without
+ * _TIME_BITS, so the timeout is passed through as an opaque pointer. */
+typedef int (*ct_sigtimedwait_fn)(const sigset_t *, siginfo_t *, const void *);
+static int (*real_sigwait)(const sigset_t *, int *);
+static int (*real_sigwaitinfo)(const sigset_t *, siginfo_t *);
+static ct_sigtimedwait_fn real_sigtimedwait;
+#if defined(__arm__)
+static ct_sigtimedwait_fn real_sigtimedwait64;
+#endif
+static int (*real_signalfd)(int, const sigset_t *, int);
 
 /* The runtime's RTLD_NEXT resolver (nim-stackable-hooks). */
 extern void *stackable_linux_preload_resolve_next(const char *name);
@@ -396,6 +412,15 @@ CT_TS_HIDDEN void ct_trapsig_prime(void) {
   CT_TS_RESOLVE(real_spawnattr_setsigmask,
                 int (*)(posix_spawnattr_t *, const sigset_t *),
                 "posix_spawnattr_setsigmask");
+  CT_TS_RESOLVE(real_sigwait, int (*)(const sigset_t *, int *), "sigwait");
+  CT_TS_RESOLVE(real_sigwaitinfo, int (*)(const sigset_t *, siginfo_t *),
+                "sigwaitinfo");
+  CT_TS_RESOLVE(real_sigtimedwait, ct_sigtimedwait_fn, "sigtimedwait");
+#if defined(__arm__)
+  CT_TS_RESOLVE(real_sigtimedwait64, ct_sigtimedwait_fn, "__sigtimedwait64");
+#endif
+  CT_TS_RESOLVE(real_signalfd, int (*)(int, const sigset_t *, int),
+                "signalfd");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1942,8 +1967,9 @@ CT_TS_EXPORT int pthread_sigmask(int how, const sigset_t *set,
 
 /* <signal.h> and <spawn.h> declare the set arguments of sigpending,
  * sigsuspend, the set functions (sigismember, sigdelset, sigemptyset,
- * sigfillset, sigisemptyset, sigandset, sigorset) and
- * posix_spawnattr_setsigmask `nonnull`, which lets the compiler delete a
+ * sigfillset, sigisemptyset, sigandset, sigorset),
+ * posix_spawnattr_setsigmask, the waits on a set (sigwait, sigwaitinfo,
+ * sigtimedwait) and signalfd `nonnull`, which lets the compiler delete a
  * NULL test in their definitions; libc tests it (EINVAL, or EFAULT from
  * the kernel; posix_spawnattr_setsigmask's NULL faults in libc, not in the
  * interposer), so the pointer is passed through an empty asm the compiler
@@ -2138,6 +2164,69 @@ CT_TS_EXPORT int posix_spawnattr_setsigmask(posix_spawnattr_t *attr,
   ct_kmask_set_trap((unsigned char *)&copy, 1);
   ct_ts_clear_stamp(&copy);
   return real_spawnattr_setsigmask(attr, &copy);
+}
+
+/* The waits on a set (sigwait, sigwaitinfo, sigtimedwait, and
+ * __sigtimedwait64 on 32-bit ARM) and signalfd give the kernel only the
+ * set's first 8 bytes, so a set the program built from a saved mask that
+ * carries the record would reach it without the trap signal. Such a set
+ * is passed as a copy with the real bit and no record; any other set is
+ * passed unchanged. glibc's own function does the call, so its
+ * cancellation point, its EINTR handling and its siginfo fixup are
+ * glibc's. Nothing here blocks the trap signal or takes a delivery the
+ * shim holds (a residual stated above): a trap signal of the set that
+ * arrives while the thread is inside the wait is the kernel's to dequeue.
+ * Pure normalisation: no activation needed, async-signal-safe. The raw
+ * rt_sigtimedwait and signalfd4 are left as they are: their set is the
+ * kernel's 8 bytes, and the bytes after it need not belong to it. */
+static const sigset_t *ct_ts_kernel_set(const sigset_t *given,
+                                        sigset_t *copy) {
+  const sigset_t *set = given;
+  CT_TS_OPAQUE(set);
+  if (set == NULL || !ct_ts_stamped(set)) return set;
+  memcpy(copy, set, sizeof(*copy));
+  ct_kmask_set_trap((unsigned char *)copy, 1);
+  ct_ts_clear_stamp(copy);
+  return copy;
+}
+
+CT_TS_EXPORT int sigwait(const sigset_t *given, int *sig) {
+  if (real_sigwait == NULL) ct_trapsig_prime();
+  if (real_sigwait == NULL) return ENOSYS;
+  sigset_t copy;
+  return real_sigwait(ct_ts_kernel_set(given, &copy), sig);
+}
+
+CT_TS_EXPORT int sigwaitinfo(const sigset_t *given, siginfo_t *info) {
+  if (real_sigwaitinfo == NULL) ct_trapsig_prime();
+  if (real_sigwaitinfo == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_sigwaitinfo(ct_ts_kernel_set(given, &copy), info);
+}
+
+CT_TS_EXPORT int sigtimedwait(const sigset_t *given, siginfo_t *info,
+                              const struct timespec *timeout) {
+  if (real_sigtimedwait == NULL) ct_trapsig_prime();
+  if (real_sigtimedwait == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_sigtimedwait(ct_ts_kernel_set(given, &copy), info, timeout);
+}
+
+#if defined(__arm__)
+CT_TS_EXPORT int __sigtimedwait64(const sigset_t *given, siginfo_t *info,
+                                  const void *timeout) {
+  if (real_sigtimedwait64 == NULL) ct_trapsig_prime();
+  if (real_sigtimedwait64 == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_sigtimedwait64(ct_ts_kernel_set(given, &copy), info, timeout);
+}
+#endif
+
+CT_TS_EXPORT int signalfd(int fd, const sigset_t *given, int flags) {
+  if (real_signalfd == NULL) ct_trapsig_prime();
+  if (real_signalfd == NULL) { errno = ENOSYS; return -1; }
+  sigset_t copy;
+  return real_signalfd(fd, ct_ts_kernel_set(given, &copy), flags);
 }
 
 /* The libc waits that take a temporary mask. `temp` is the program's mask;
