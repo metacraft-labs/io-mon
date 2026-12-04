@@ -46,6 +46,8 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
 
+from std/posix import Pid, SIGKILL, kill
+
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
   hooksSrc = repoRoot.parentDir() / "nim-stackable-hooks" / "src"
@@ -406,6 +408,36 @@ int main(int argc, char **argv) {
 }
 """
 
+proc collectDescendants(pid: int; found: var seq[int]) =
+  ## Append every live descendant of `pid` not already in `found`, children
+  ## before their own children. Read from `/proc/<pid>/task/<tid>/children`
+  ## (Linux, `CONFIG_PROC_CHILDREN`:
+  ## https://docs.kernel.org/filesystems/proc.html), which lists each task's
+  ## direct children; a task gone meanwhile just contributes nothing. The walk
+  ## is not one atomic snapshot, so a pid reused mid-walk could in principle
+  ## appear under its own descendant: one `found` list shared by the whole walk
+  ## is what stops that from recursing for ever.
+  for taskDir in walkDirs("/proc/" & $pid & "/task/*"):
+    let listed = try: readFile(taskDir / "children") except IOError, OSError: ""
+    for field in listed.splitWhitespace():
+      let child = try: parseInt(field) except ValueError: 0
+      if child > 0 and child notin found:
+        found.add child
+        collectDescendants(child, found)
+
+proc descendants(pid: int): seq[int] =
+  ## Every live descendant of `pid`, children before their own children.
+  collectDescendants(pid, result)
+
+proc killMonitoredTree(p: Process) =
+  ## Stop a stalled `io-mon run` and everything under it. Terminating the
+  ## driver alone is not enough: it does not pass the signal on, so the
+  ## orphaned client keeps the shared output pipe open and a later `readAll`
+  ## would block for as long as the client lives.
+  for pid in descendants(p.processID):
+    discard kill(Pid(pid), SIGKILL)
+  p.kill()
+
 suite "io-mon Linux socket(2) alone records no create":
   let work = getTempDir() / ("io-mon-chan-create-udp-" & $getCurrentProcessId())
   createDir(work)
@@ -431,7 +463,7 @@ suite "io-mon Linux socket(2) alone records no create":
       # The client's own setup failed (or hung) before it was listening. Say
       # so, and stop: every capture check below would only restate it.
       if p.running:
-        p.terminate()
+        p.killMonitoredTree()
       let code = p.waitForExit()
       let output = p.outputStream.readAll()
       p.close()
