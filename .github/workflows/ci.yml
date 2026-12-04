@@ -335,15 +335,17 @@ jobs:
         with:
           repository: metacraft-labs/nim-stackable-hooks
           # Keep in lockstep with stackable-hooks-src in flake.nix.
-          ref: ec6b02d45180735d08611c5cece842d57f941966
+          ref: 88de09a62b23204bac9ca3dd2660822213221863
           path: nim-stackable-hooks
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/nim-shm-gset
           # Same revision as .github/sibling-repos and shm-gset-src in flake.nix
-          # (src/io_mon/writer.nim calls `emitNoGrow`, which arrived in 7bc81ad2).
-          ref: 803a4faa23f985ad9697437603436f2f784072be
+          # (src/io_mon/writer.nim calls `emitNoGrow`, which arrived in 7bc81ad2;
+          # src/io_mon/shm/blessed_pin_words.nim calls a producer's
+          # `readPolicyWord`, which arrived in fbb5cf93).
+          ref: fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7
           path: nim-shm-gset
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
@@ -351,7 +353,7 @@ jobs:
           repository: metacraft-labs/nim-cli-spec
           # Same revision as .github/sibling-repos and cli-spec-src in flake.nix:
           # the `io-mon` binary's command line is a clispec description.
-          ref: 6e0b4e78d96c4118103f2be571e1edd6ff0c938d
+          ref: 4b25b3fda304a567be036dfadbe4ef42b0c93924
           path: nim-cli-spec
           token: ${{ steps.app-token.outputs.token }}
 
