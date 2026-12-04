@@ -962,9 +962,9 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
  * inherited.
  *
  * The stub's action is the program's with SA_SIGINFO added. An SA_RESETHAND
- * action delivered during a window leaves the kernel at SIG_DFL with those
- * flags, so a query then reports SA_SIGINFO although the program did not
- * set it; nothing else about the reset differs.
+ * action delivered during a window leaves the kernel at SIG_DFL with the
+ * stub's flags, so before it calls the program's handler the stub puts back
+ * the flags the kernel would have kept without it (ct_ts_win_reset_flags).
  */
 
 struct ct_ts_win_entry {
@@ -1014,6 +1014,35 @@ static int ct_ts_win_function(const void *handler) {
   return handler != (void *)SIG_DFL && handler != (void *)SIG_IGN;
 }
 
+/* The kernel reset an SA_RESETHAND stub to SIG_DFL and kept the stub's
+ * flags (SA_SIGINFO added): put back the program's, which is what the kernel
+ * would hold without the stub. Only while the action still has the shape of
+ * that reset (SIG_DFL, SA_SIGINFO and SA_RESETHAND, the program's restorer):
+ * a program that installed another action meanwhile keeps it. The kernel's
+ * reset and this repair are not one step, so a query made on another thread
+ * between the two still reads SA_SIGINFO; no program-visible behaviour of
+ * SIG_DFL depends on that flag. Called from ct_ts_win_stub, so only raw
+ * syscalls, under ct_ts_win_lock with every signal blocked like every other
+ * writer. */
+static void ct_ts_win_reset_flags(int sig, const struct ct_ksigaction *prog) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_win_lock_take();
+  struct ct_ksigaction k;
+  const unsigned long reset = SA_SIGINFO | SA_RESETHAND;
+  if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                              CT_KSIGSET_SIZE, 0, 0)) &&
+      k.handler == (void *)SIG_DFL && (k.flags & reset) == reset &&
+      k.restorer == prog->restorer) {
+    struct ct_ksigaction dfl;
+    memcpy(&dfl, prog, sizeof(dfl));
+    dfl.handler = (void *)SIG_DFL;
+    ct_ts_raw(SYS_rt_sigaction, sig, (long)&dfl, 0, CT_KSIGSET_SIZE, 0, 0);
+  }
+  ct_ts_win_lock_drop();
+  ct_ts_restore_mask(saved);
+}
+
 static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
   if (sig <= 0 || sig > 64) return;
   struct ct_ts_thread *t = ct_ts_thread_for_task();
@@ -1027,6 +1056,8 @@ static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
   struct ct_ksigaction a;
   ct_ts_win_load(sig, &a);
   if (!ct_ts_win_function(a.handler)) return;
+  if ((a.flags & SA_RESETHAND) && !(a.flags & SA_SIGINFO))
+    ct_ts_win_reset_flags(sig, &a);
   if (a.flags & SA_SIGINFO)
     ((void (*)(int, siginfo_t *, void *))a.handler)(sig, info, uc);
   else

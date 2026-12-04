@@ -77,10 +77,11 @@
 ##     host's patched site still works once the call has returned;
 ##   - system-window / wordexp-window: while system / wordexp wait for a
 ##     shell that signals the host, a SIGUSR1 handler installed before the
-##     call and a SIGUSR2 handler it installs during the call each reach the
-##     patched site on the waiting thread, and both read their own actions
-##     back (sigaction(3) and a raw rt_sigaction at the patched site), during
-##     the call and after it;
+##     call and an SA_RESETHAND SIGUSR2 handler it installs during the call
+##     each reach the patched site on the waiting thread, and both read
+##     their own actions back (sigaction(3) and a raw rt_sigaction at the
+##     patched site), during the call and after it: SIGUSR2's as SIG_DFL
+##     with the program's own flags (no SA_SIGINFO);
 ##   - system-cancel: a thread that virtually blocks SIGTRAP is cancelled
 ##     while system waits for its shell, and its cancellation cleanup
 ##     handler reaches the patched site;
@@ -441,16 +442,18 @@ static void on_window_usr1(int sig, siginfo_t *info, void *uc) {
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_window_usr2;
   sigemptyset(&sa.sa_mask);
-  sa.sa_flags = SA_RESTART;
+  sa.sa_flags = SA_RESTART | SA_RESETHAND;
   sigaction(SIGUSR2, &sa, NULL);
 }
 static void on_window_usr2(int sig) {
   (void)sig;
   window_usr2_open = raw_open("in-window-usr2.txt");
+  /* SA_RESETHAND: already reset, with the flags the program gave. */
   struct sigaction o;
   sigaction(SIGUSR2, NULL, &o);
-  window_usr2_query = o.sa_handler == on_window_usr2 &&
-                      (o.sa_flags & SA_SIGINFO) == 0;
+  window_usr2_query = o.sa_handler == SIG_DFL &&
+                      (o.sa_flags & SA_SIGINFO) == 0 &&
+                      (o.sa_flags & SA_RESETHAND) != 0;
 }
 static void window_command(char *buf, size_t size, const char *self,
                            const char *dir) {
@@ -469,8 +472,10 @@ static void window_report(void) {
          "usr2-query=%d after-usr1=%d after-usr2=%d after-raw=%d\n",
          window_usr1_open, window_usr1_query, window_usr1_raw,
          window_usr2_open, window_usr2_query,
-         o1.sa_sigaction == on_window_usr1, o2.sa_handler == on_window_usr2,
-         k.handler == (void *)on_window_usr2);
+         o1.sa_sigaction == on_window_usr1,
+         o2.sa_handler == SIG_DFL && (o2.sa_flags & SA_SIGINFO) == 0 &&
+           (o2.sa_flags & SA_RESETHAND) != 0,
+         k.handler == (void *)SIG_DFL && (k.flags & SA_SIGINFO) == 0);
 }
 static void window_install(void) {
   struct sigaction sa;
