@@ -50,7 +50,9 @@
 ##     (the second would otherwise have left it blocked, and the third trap
 ##     would have killed the process);
 ##   - stray-async: a raise(SIGTRAP) while SIGTRAP is blocked is held, and
-##     runs once when the host unblocks it;
+##     runs once when the host unblocks it; while it is held, sigpending(2),
+##     rt_sigpending through syscall(2) and a raw rt_sigpending at the
+##     patched site all report SIGTRAP pending, and none does after;
 ##   - stray-dfl / stray-ign: a stray trap under a virtual SIG_DFL, or a
 ##     synchronous one under SIG_IGN, exits 133 (SIGTRAP);
 ##   - exec-blocked / exec-ign: an exec with SIGTRAP virtually blocked, or
@@ -81,7 +83,53 @@
 ##     pointer fail with EFAULT;
 ##   - prehost: a library constructor that runs before the shim's installs a
 ##     SIGUSR1 handler whose sa_mask holds SIGTRAP; the handler reaches the
-##     patched site and reading the action back still shows SIGTRAP.
+##     patched site and reading the action back still shows SIGTRAP;
+##   - saved-*: the host blocks SIGTRAP, saves its context, unblocks SIGTRAP
+##     and restores the context. SIGTRAP must be blocked again: a raise stays
+##     pending (its handler has not run) while a patched site still works,
+##     and unblocking runs the handler once. The save and restore pairs:
+##     sigsetjmp(env, 1) / siglongjmp (saved-sigsetjmp), the same jumped to
+##     twice, as a loop that siglongjmps back to its top on every error does
+##     (saved-sigsetjmp-twice; both jumps must restore the block), the same
+##     through a memcpy copy of the jump buffer (saved-copied-sigsetjmp), the
+##     BSD setjmp function / longjmp (saved-setjmp) and / _longjmp
+##     (saved-underscore-longjmp), getcontext / setcontext
+##     (saved-getcontext), and swapcontext into a makecontext coroutine that
+##     unblocks SIGTRAP and setcontexts back (saved-swapcontext; the
+##     coroutine must also start with SIGTRAP blocked, the mask getcontext
+##     saved for it). Each runs from two builds of the host: one without
+##     _FORTIFY_SOURCE, which calls siglongjmp, longjmp and _longjmp, and one
+##     with _FORTIFY_SOURCE=2 at -O2, which calls __longjmp_chk instead; a
+##     case asserts the imported symbols of both, so neither restore path is
+##     tested vacuously. glibc saves the real mask with libc-internal calls,
+##     and the real mask never blocks SIGTRAP, so the shim stamps the
+##     virtual bit into the saved sigset (linux_trap_signal.c, "Saved
+##     masks"). Each case also checks that the held raise is reported
+##     pending by all three routes (`pending=111`). Before the stamp, all
+##     fourteen failed under the shim: after the jump SIGTRAP read unblocked
+##     and the raise ran the handler at once (`after-jump-blocked=0
+##     got-before-unblock=1`), and in the swapcontext case, whose resumed
+##     half was already right (the swapcontext wrapper restores the
+##     caller's virtual mask on resume), the coroutine started with SIGTRAP
+##     unblocked (`co-entry-blocked=0`). With the stamp but before the
+##     pending set was virtual, they and stray-async failed on
+##     `pending=000` alone. saved-sigsetjmp-twice failed on its second jump
+##     (`first-jump-blocked=1`, then `after-jump-blocked=0`) while the
+##     restore stripped SIGTRAP from the buffer with sigdelset, which
+##     removes the stamp too;
+##   - saved-ismember: sigismember reads SIGTRAP in a mask saved while it
+##     was blocked (getcontext's uc_sigmask, sigsetjmp's saved mask, and a
+##     copy of the first); saved-delset / saved-delset-sigsetjmp: sigdelset
+##     of SIGTRAP from such a saved mask, then the restore, leaves SIGTRAP
+##     unblocked, so a raise runs the handler at once; saved-oset: the same
+##     when sigprocmask writes its old mask, which no longer blocks SIGTRAP,
+##     over the saved one. All from both builds; the symbol case asserts
+##     both import sigismember, sigdelset and sigpending (glibc's headers
+##     do not inline them), so the shim's interposers of them are what is
+##     exercised. With the stamp alone (libc's set operations and old-mask
+##     writes blind to it) all eight failed: `ctx-ismember=0
+##     jmp-ismember=0 copy-ismember=0`, and `after-jump-blocked=1
+##     got-at-raise=0` for the other three.
 ## A cgo Go program is a further host: it must print the same line and exit
 ## 0 under the shim, and its raw open of a file must be recorded. It is
 ## built with `IO_MON_TEST_GO` when that is set, else with the `go` on PATH.
@@ -99,7 +147,11 @@
 ## program set turns spawn-setmask red; holding a process-directed delivery
 ## instead of forwarding it turns forward red; applying a trapped
 ## rt_sigprocmask to the handler's own mask (undone by its rt_sigreturn)
-## turns rawmask red.
+## turns rawmask red; not stamping a saved mask (or not reading the stamp
+## on restore) turns every saved-* case red as described above, and not
+## interposing _longjmp turns saved-underscore-longjmp (unfortified) red;
+## not reporting a held delivery as pending turns stray-async and the
+## saved-* restore cases red.
 ##
 ## x86_64 only. The 32-bit ARM trap signal is SIGILL (the `udf` the scanner
 ## writes there), and the same code serves it, but no x86-64 CI job runs it:
@@ -135,6 +187,17 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil;
   (output, code)
 
 const hostSource = """
+/* The saved-* cases are built twice: once without _FORTIFY_SOURCE (the
+ * program calls siglongjmp / longjmp / _longjmp) and once with
+ * _FORTIFY_SOURCE=2 at -O2 (the program calls __longjmp_chk). A compiler
+ * wrapper may add its own -D_FORTIFY_SOURCE after the command line's, so
+ * the choice is made here, before any header is read. */
+#if defined(TRAP_HOST_UNFORTIFIED)
+#undef _FORTIFY_SOURCE
+#elif defined(TRAP_HOST_FORTIFIED)
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 2
+#endif
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -149,6 +212,7 @@ const hostSource = """
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -321,6 +385,203 @@ static void on_alarm_raise(int sig) {
   raise(SIGTRAP);
 }
 
+/* saved-*: a context saved while SIGTRAP is blocked, then restored after
+ * the host unblocked it, must leave SIGTRAP blocked again. */
+static volatile int saved_got = 0;
+static void on_trap_saved(int sig) { (void)sig; saved_got++; }
+static sigjmp_buf saved_env, saved_env_copy;
+static jmp_buf saved_plain_env;
+static ucontext_t saved_uc, co_uc;
+static char co_stack[64 * 1024] __attribute__((aligned(16)));
+static volatile int unblocked_before_jump = -1;
+static volatile int co_entry_blocked = -1;
+
+static void unblock_before_jump(void) {
+  block_trap(SIG_UNBLOCK);
+  unblocked_before_jump = !trap_blocked();
+}
+
+/* Runs as a makecontext coroutine entered by swapcontext while SIGTRAP is
+ * blocked: it starts with the mask getcontext saved for it, unblocks
+ * SIGTRAP and resumes the context swapcontext saved. */
+static void saved_coroutine(void) {
+  co_entry_blocked = trap_blocked();
+  unblock_before_jump();
+  setcontext(&saved_uc);
+}
+
+/* SIGTRAP is pending: through sigpending(2) (libc), through
+ * rt_sigpending by syscall(2), and through a raw rt_sigpending at the
+ * patched site. Three digits, one per route. */
+static void trap_pending(char out[4]) {
+  sigset_t p;
+  sigemptyset(&p);
+  sigpending(&p);
+  unsigned long viasys = 0, raw = 0;
+  syscall(SYS_rt_sigpending, &viasys, 8);
+  raw6(SYS_rt_sigpending, (long)&raw, 8, 0, 0, 0, 0);
+  out[0] = (char)('0' + (sigismember(&p, SIGTRAP) == 1));
+  out[1] = (char)('0' + (int)((viasys >> (SIGTRAP - 1)) & 1));
+  out[2] = (char)('0' + (int)((raw >> (SIGTRAP - 1)) & 1));
+  out[3] = 0;
+}
+
+/* After the jump back: SIGTRAP is blocked again, so a raise stays pending
+ * (the handler has not run, and every pending query reports it) and a
+ * patched site still works; unblocking it runs the handler once. */
+static int report_saved(const char *mode) {
+  int after = trap_blocked();
+  raise(SIGTRAP);
+  int before_unblock = saved_got;
+  char pending[4];
+  trap_pending(pending);
+  char name[64];
+  snprintf(name, sizeof name, "in-%s.txt", mode);
+  int opened = raw_open(name);
+  block_trap(SIG_UNBLOCK);
+  printf("%s unblocked-before-jump=%d after-jump-blocked=%d "
+         "got-before-unblock=%d pending=%s open=%d got-after-unblock=%d\n",
+         mode, unblocked_before_jump, after, before_unblock, pending, opened,
+         saved_got);
+  return 0;
+}
+
+/* After restoring a saved context whose mask the host edited to drop
+ * SIGTRAP: SIGTRAP is unblocked, so a raise runs the handler at once. */
+static int report_unblocked(const char *mode) {
+  int after = trap_blocked();
+  raise(SIGTRAP);
+  char name[64];
+  snprintf(name, sizeof name, "in-%s.txt", mode);
+  printf("%s after-jump-blocked=%d got-at-raise=%d open=%d\n", mode, after,
+         saved_got, raw_open(name));
+  return 0;
+}
+
+static volatile int resumed_once = 0;
+
+static int saved_case(const char *mode) {
+  signal(SIGTRAP, on_trap_saved);
+  block_trap(SIG_BLOCK);
+  if (strcmp(mode, "saved-sigsetjmp") == 0) {
+    if (sigsetjmp(saved_env, 1) == 0) {
+      unblock_before_jump();
+      siglongjmp(saved_env, 1);
+    }
+    return report_saved(mode);
+  }
+  if (strcmp(mode, "saved-sigsetjmp-twice") == 0) {
+    /* One buffer jumped to twice, as a loop that siglongjmps back to its
+     * top on every error does: the second jump restores the block too. */
+    static volatile int jumps = 0;
+    static volatile int first_jump_blocked = -1;
+    if (sigsetjmp(saved_env, 1) != 0 && jumps == 1)
+      first_jump_blocked = trap_blocked();
+    if (jumps < 2) {
+      jumps++;
+      unblock_before_jump();
+      siglongjmp(saved_env, 1);
+    }
+    printf("first-jump-blocked=%d\n", first_jump_blocked);
+    return report_saved(mode);
+  }
+  if (strcmp(mode, "saved-copied-sigsetjmp") == 0) {
+    /* The jump buffer is copied after the save and the copy is restored. */
+    if (sigsetjmp(saved_env, 1) == 0) {
+      memcpy(saved_env_copy, saved_env, sizeof saved_env);
+      memset(saved_env, 0, sizeof saved_env);
+      unblock_before_jump();
+      siglongjmp(saved_env_copy, 1);
+    }
+    return report_saved(mode);
+  }
+  if (strcmp(mode, "saved-setjmp") == 0) {
+    /* <setjmp.h> defines setjmp(env) as _setjmp(env), which saves no mask;
+     * the parenthesised name calls the exported BSD setjmp, which does. */
+    if ((setjmp)(saved_plain_env) == 0) {
+      unblock_before_jump();
+      longjmp(saved_plain_env, 1);
+    }
+    return report_saved(mode);
+  }
+  if (strcmp(mode, "saved-underscore-longjmp") == 0) {
+    /* glibc's _longjmp is longjmp: it restores a saved mask. */
+    if ((setjmp)(saved_plain_env) == 0) {
+      unblock_before_jump();
+      _longjmp(saved_plain_env, 1);
+    }
+    return report_saved(mode);
+  }
+  if (strcmp(mode, "saved-getcontext") == 0) {
+    static volatile int resumed = 0;
+    if (getcontext(&saved_uc) != 0) return 15;
+    if (!resumed) {
+      resumed = 1;
+      unblock_before_jump();
+      setcontext(&saved_uc);
+      return 16;
+    }
+    return report_saved(mode);
+  }
+  if (strcmp(mode, "saved-swapcontext") == 0) {
+    if (getcontext(&co_uc) != 0) return 17;
+    co_uc.uc_stack.ss_sp = co_stack;
+    co_uc.uc_stack.ss_size = sizeof co_stack;
+    co_uc.uc_link = NULL;
+    makecontext(&co_uc, saved_coroutine, 0);
+    if (swapcontext(&saved_uc, &co_uc) != 0) return 18;
+    printf("co-entry-blocked=%d\n", co_entry_blocked);
+    return report_saved(mode);
+  }
+  if (strcmp(mode, "saved-ismember") == 0) {
+    /* Inspecting a mask saved while SIGTRAP was blocked shows it blocked. */
+    if (getcontext(&saved_uc) != 0) return 20;
+    if (sigsetjmp(saved_env, 1) != 0) return 21;
+    int ctx = sigismember(&saved_uc.uc_sigmask, SIGTRAP);
+    int jmp = sigismember((sigset_t *)&saved_env[0].__saved_mask, SIGTRAP);
+    sigset_t copy;
+    memcpy(&copy, &saved_uc.uc_sigmask, sizeof copy);
+    int copied = sigismember(&copy, SIGTRAP);
+    block_trap(SIG_UNBLOCK);
+    printf("%s ctx-ismember=%d jmp-ismember=%d copy-ismember=%d open=%d\n",
+           mode, ctx, jmp, copied, raw_open("in-saved-ismember.txt"));
+    return 0;
+  }
+  if (strcmp(mode, "saved-delset") == 0) {
+    /* SIGTRAP removed from a saved context with sigdelset: restoring it
+     * unblocks SIGTRAP. */
+    if (getcontext(&saved_uc) != 0) return 22;
+    if (!resumed_once) {
+      resumed_once = 1;
+      sigdelset(&saved_uc.uc_sigmask, SIGTRAP);
+      setcontext(&saved_uc);
+      return 23;
+    }
+    return report_unblocked(mode);
+  }
+  if (strcmp(mode, "saved-delset-sigsetjmp") == 0) {
+    if (sigsetjmp(saved_env, 1) == 0) {
+      sigdelset((sigset_t *)&saved_env[0].__saved_mask, SIGTRAP);
+      siglongjmp(saved_env, 1);
+    }
+    return report_unblocked(mode);
+  }
+  if (strcmp(mode, "saved-oset") == 0) {
+    /* sigprocmask writes the current mask, which no longer blocks SIGTRAP,
+     * over a saved one: restoring it leaves SIGTRAP unblocked. */
+    if (getcontext(&saved_uc) != 0) return 24;
+    if (!resumed_once) {
+      resumed_once = 1;
+      block_trap(SIG_UNBLOCK);
+      sigprocmask(SIG_BLOCK, NULL, &saved_uc.uc_sigmask);
+      setcontext(&saved_uc);
+      return 25;
+    }
+    return report_unblocked(mode);
+  }
+  return 19;
+}
+
 int main(int argc, char **argv) {
   if (argc < 3 || chdir(argv[2]) != 0) return 2;
   const char *mode = argv[1];
@@ -333,6 +594,7 @@ int main(int argc, char **argv) {
            raw_open("in-exec-child.txt"));
     return 0;
   }
+  if (strncmp(mode, "saved-", 6) == 0) return saved_case(mode);
   if (strcmp(mode, "replace-libc") == 0) {
     install_trap_handler(0);
     struct sigaction o;
@@ -439,10 +701,14 @@ int main(int argc, char **argv) {
     sigprocmask(SIG_BLOCK, &m, NULL);
     raise(SIGTRAP);
     int before = trap_calls;
+    char pending_before[4], pending_after[4];
+    trap_pending(pending_before);
     int opened = raw_open("in-stray-async.txt");
     sigprocmask(SIG_UNBLOCK, &m, NULL);
-    printf("before-unblock=%d after-unblock=%d async=%d open=%d\n", before,
-           trap_calls, !trap_sync, opened);
+    trap_pending(pending_after);
+    printf("before-unblock=%d after-unblock=%d async=%d pending-before=%s "
+           "pending-after=%s open=%d\n", before, trap_calls, !trap_sync,
+           pending_before, pending_after, opened);
     return 0;
   }
   if (strcmp(mode, "stray-dfl") == 0) {
@@ -680,18 +946,18 @@ package main
 import "C"
 
 import (
-	"fmt"
-	"os"
+  "fmt"
+  "os"
 )
 
 func main() {
-	C.free(C.malloc(1))
-	data, err := os.ReadFile("in-go.txt")
-	if err != nil {
-		fmt.Println("read failed:", err)
-		os.Exit(3)
-	}
-	fmt.Printf("hello cgo %s\n", data)
+  C.free(C.malloc(1))
+  data, err := os.ReadFile("in-go.txt")
+  if err != nil {
+    fmt.Println("read failed:", err)
+    os.Exit(3)
+  }
+  fmt.Printf("hello cgo %s\n", data)
 }
 """
 
@@ -723,6 +989,17 @@ suite "the trap signal stays the shim's for the life of the image":
                                        host])
     checkpoint(cc.output)
     doAssert cc.code == 0, "host build failed"
+    # The saved-* cases, without and with _FORTIFY_SOURCE (see hostSource).
+    let plainHost = work / "trap-host-unfortified"
+    let plainCc = run(getEnv("CC", "cc"), @[host & ".c", "-O1",
+      "-DTRAP_HOST_UNFORTIFIED", "-pthread", "-o", plainHost])
+    checkpoint(plainCc.output)
+    doAssert plainCc.code == 0, "unfortified host build failed"
+    let fortifiedHost = work / "trap-host-fortified"
+    let fortifiedCc = run(getEnv("CC", "cc"), @[host & ".c", "-O2",
+      "-DTRAP_HOST_FORTIFIED", "-pthread", "-o", fortifiedHost])
+    checkpoint(fortifiedCc.output)
+    doAssert fortifiedCc.code == 0, "fortified host build failed"
     let tree = work / "tree"
     createDir(tree)
     for name in ["replace-libc", "replace-raw", "mask-thread", "mask-raw",
@@ -730,24 +1007,36 @@ suite "the trap signal stays the shim's for the life of the image":
                  "stray-dfl", "stray-ign", "exec-parent", "exec-child",
                  "stack", "go", "shared-child", "shared-parent",
                  "spawn-parent", "forward", "async-dfl-blocked",
-                 "sigsuspend-held", "rawmask", "efault", "prehost"]:
+                 "sigsuspend-held", "rawmask", "efault", "prehost",
+                 "saved-sigsetjmp", "saved-sigsetjmp-twice",
+                 "saved-copied-sigsetjmp", "saved-setjmp",
+                 "saved-underscore-longjmp", "saved-getcontext",
+                 "saved-swapcontext", "saved-ismember", "saved-delset",
+                 "saved-delset-sigsetjmp", "saved-oset"]:
       writeFile(tree / ("in-" & name & ".txt"), name)
     let bareEnv = unmonitoredEnv()
     let monitoredEnv = unmonitoredEnv()
     monitoredEnv["REPRO_MONITOR_SHIM_LIB"] = shimLib
 
+    proc bareWith(bin, mode: string): tuple[output: string; code: int] =
+      result = run(bin, @[mode, tree], bareEnv)
+      checkpoint("unmonitored " & bin.extractFilename & " " & mode &
+                 ": exit " & $result.code & ": " & result.output)
+
+    proc monitoredWith(bin, mode: string; depfile: var string):
+        tuple[output: string; code: int] =
+      depfile = work / (bin.extractFilename & "-" & mode & ".iomon")
+      result = run(snoopBin, @["run", "--depfile", depfile, "--", bin, mode,
+                               tree], monitoredEnv)
+      checkpoint("monitored " & bin.extractFilename & " " & mode & ": exit " &
+                 $result.code & ": " & result.output)
+
     proc bare(mode: string): tuple[output: string; code: int] =
-      result = run(host, @[mode, tree], bareEnv)
-      checkpoint("unmonitored " & mode & ": exit " & $result.code & ": " &
-                 result.output)
+      bareWith(host, mode)
 
     proc monitored(mode: string; depfile: var string):
         tuple[output: string; code: int] =
-      depfile = work / (mode & ".iomon")
-      result = run(snoopBin, @["run", "--depfile", depfile, "--", host, mode,
-                               tree], monitoredEnv)
-      checkpoint("monitored " & mode & ": exit " & $result.code & ": " &
-                 result.output)
+      monitoredWith(host, mode, depfile)
 
     proc openedThroughSite(depfile, name: string): bool =
       ## The capture recorded the open the host made through its patched
@@ -766,12 +1055,26 @@ suite "the trap signal stays the shim's for the life of the image":
         it.kind == mrEventLoss and
         "inline raw syscall events unclassified" in it.detail)
 
-    proc sameAsBare(mode: string; depfile: var string):
+    proc sameAsBareWith(bin, mode: string; depfile: var string):
         tuple[output: string; code: int] =
-      let control = bare(mode)
-      result = monitored(mode, depfile)
+      let control = bareWith(bin, mode)
+      result = monitoredWith(bin, mode, depfile)
       check result.code == control.code
       check result.output == control.output
+
+    proc sameAsBare(mode: string; depfile: var string):
+        tuple[output: string; code: int] =
+      sameAsBareWith(host, mode, depfile)
+
+    proc importedSymbols(bin: string): seq[string] =
+      ## The undefined dynamic symbols `bin` imports, without versions.
+      let listed = run("nm", @["-D", "--undefined-only", bin])
+      checkpoint(listed.output)
+      doAssert listed.code == 0, "nm failed on " & bin
+      for line in listed.output.splitLines():
+        let fields = line.splitWhitespace()
+        if fields.len > 0:
+          result.add fields[^1].split('@')[0]
 
     test "replacing the handler with sigaction(3) leaves the sites working":
       var depfile: string
@@ -837,7 +1140,8 @@ suite "the trap signal stays the shim's for the life of the image":
       var depfile: string
       let r = sameAsBare("stray-async", depfile)
       check r.code == 0
-      check r.output.strip == "before-unblock=0 after-unblock=1 async=1 open=1"
+      check r.output.strip == "before-unblock=0 after-unblock=1 async=1 " &
+        "pending-before=111 pending-after=000 open=1"
       check openedThroughSite(depfile, "stray-async")
 
     test "a stray trap under a virtual SIG_DFL exits 133":
@@ -946,6 +1250,75 @@ suite "the trap signal stays the shim's for the life of the image":
       check r.code == 0
       check r.output.strip == "efault=1 1 1 1 1 1 trap-blocked=0 open=1"
       check openedThroughSite(depfile, "efault")
+
+    test "the saved-mask hosts restore through the jump each was built for":
+      # Not vacuous: the unfortified host calls the plain restore functions
+      # and the fortified one calls __longjmp_chk instead, so both of the
+      # shim's restore paths are exercised by the cases below.
+      let plain = importedSymbols(plainHost)
+      let fortified = importedSymbols(fortifiedHost)
+      for name in ["siglongjmp", "longjmp", "_longjmp", "__sigsetjmp",
+                   "setjmp", "getcontext", "setcontext", "swapcontext",
+                   "sigismember", "sigdelset", "sigpending"]:
+        check name in plain
+      check "__longjmp_chk" notin plain
+      check "__longjmp_chk" in fortified
+      for name in ["siglongjmp", "longjmp", "_longjmp"]:
+        check name notin fortified
+      # The set operations are calls to libc, not inlined by the headers, so
+      # the shim's interposers of them are what the cases below exercise.
+      for name in ["__sigsetjmp", "setjmp", "getcontext", "setcontext",
+                   "swapcontext", "sigismember", "sigdelset", "sigpending"]:
+        check name in fortified
+
+    for (variant, bin) in [("unfortified", plainHost),
+                           ("fortified", fortifiedHost)]:
+      for (mode, how) in [
+          ("saved-sigsetjmp", "sigsetjmp(env, 1) / siglongjmp"),
+          ("saved-sigsetjmp-twice", "sigsetjmp(env, 1) / two siglongjmps to it"),
+          ("saved-copied-sigsetjmp", "sigsetjmp(env, 1) / siglongjmp to a copy"),
+          ("saved-setjmp", "the setjmp function / longjmp"),
+          ("saved-underscore-longjmp", "the setjmp function / _longjmp"),
+          ("saved-getcontext", "getcontext / setcontext"),
+          ("saved-swapcontext", "swapcontext / setcontext")]:
+        test "a mask saved by " & how & " with SIGTRAP blocked restores the block (" &
+            variant & ")":
+          var depfile: string
+          let r = sameAsBareWith(bin, mode, depfile)
+          check r.code == 0
+          check lineValue(r.output, "unblocked-before-jump") == "1"
+          check lineValue(r.output, "after-jump-blocked") == "1"
+          check lineValue(r.output, "got-before-unblock") == "0"
+          check lineValue(r.output, "pending") == "111"
+          check lineValue(r.output, "open") == "1"
+          check lineValue(r.output, "got-after-unblock") == "1"
+          if mode == "saved-swapcontext":
+            check lineValue(r.output, "co-entry-blocked") == "1"
+          if mode == "saved-sigsetjmp-twice":
+            check lineValue(r.output, "first-jump-blocked") == "1"
+          check openedThroughSite(depfile, mode)
+
+      test "sigismember reads SIGTRAP in a mask saved while it was blocked (" &
+          variant & ")":
+        var depfile: string
+        let r = sameAsBareWith(bin, "saved-ismember", depfile)
+        check r.code == 0
+        check r.output.strip == "saved-ismember ctx-ismember=1 " &
+          "jmp-ismember=1 copy-ismember=1 open=1"
+        check openedThroughSite(depfile, "saved-ismember")
+
+      for (mode, how) in [
+          ("saved-delset", "sigdelset on a getcontext mask"),
+          ("saved-delset-sigsetjmp", "sigdelset on a sigsetjmp mask"),
+          ("saved-oset", "sigprocmask's old mask written over a getcontext mask")]:
+        test "SIGTRAP removed from a saved mask by " & how &
+            " is unblocked after the restore (" & variant & ")":
+          var depfile: string
+          let r = sameAsBareWith(bin, mode, depfile)
+          check r.code == 0
+          check r.output.strip == mode & " after-jump-blocked=0 " &
+            "got-at-raise=1 open=1"
+          check openedThroughSite(depfile, mode)
 
     test "a handler installed before the shim's constructor loses SIGTRAP from its sa_mask":
       # A library the host links against installs, from its constructor
