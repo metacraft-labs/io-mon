@@ -88,7 +88,11 @@
  *     a shell window is open, such a call also reads ct_ts_win_stub rather
  *     than the program's action, and a handler it installs then is not
  *     behind the stub, so a patched site it reaches on the waiting thread
- *     is fatal;
+ *     is fatal; nor is the action it installs recorded as the program's
+ *     latest, so if it leaves SIG_DFL with SA_SIGINFO and SA_RESETHAND
+ *     where the recorded action is an SA_RESETHAND handler without
+ *     SA_SIGINFO, a query through the shim reads that SIG_DFL without
+ *     SA_SIGINFO (ct_ts_win_is_reset);
  *   - a handler for another signal that adds the trap signal to its
  *     uc_sigmask before it returns;
  *   - a mask saved by a libc-internal call to __sigsetjmp or getcontext
@@ -952,7 +956,10 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
  * restores the window's mask) and then calls the program's handler as the
  * kernel would have. The program's action is kept in ct_ts_win[sig] (a
  * seqlock, read by the stub) and is what every query returns; the window's
- * end puts it back wherever the stub is still installed. Writers hold
+ * end puts it back wherever the stub is still installed. The owner records
+ * every action it sets there, window or not, so ct_ts_win[sig] is always
+ * its latest, which is what tells the kernel's reset of a stub apart from a
+ * SIG_DFL the program set (ct_ts_win_is_reset). Writers hold
  * ct_ts_win_lock with every signal blocked, so no handler of their own
  * thread can wait on them.
  *
@@ -1014,28 +1021,44 @@ static int ct_ts_win_function(const void *handler) {
   return handler != (void *)SIG_DFL && handler != (void *)SIG_IGN;
 }
 
+/* Whether a real action (handler, flags, restorer) is the SIG_DFL the
+ * kernel leaves when an SA_RESETHAND stub fires, given `prog`, the program's
+ * own latest action for the signal (ct_ts_win holds it for the owner whether
+ * or not a window is open). That reset is recognised by its exact shape:
+ * SIG_DFL with SA_SIGINFO and SA_RESETHAND and the program's restorer, while
+ * the program's latest action is a handler with SA_RESETHAND and without
+ * SA_SIGINFO. A SIG_DFL the program installs itself is its latest action,
+ * so it never matches; neither does the reset of a handler the program gave
+ * SA_SIGINFO, whose flags are the program's already. */
+static int ct_ts_win_is_reset(const struct ct_ksigaction *prog,
+                              const void *handler, unsigned long flags,
+                              const void *restorer) {
+  const unsigned long reset = SA_SIGINFO | SA_RESETHAND;
+  if (handler != (void *)SIG_DFL || (flags & reset) != reset) return 0;
+  return ct_ts_win_function(prog->handler) &&
+    (prog->flags & reset) == SA_RESETHAND && prog->restorer == restorer;
+}
+
 /* The kernel reset an SA_RESETHAND stub to SIG_DFL and kept the stub's
  * flags (SA_SIGINFO added): put back the program's, which is what the kernel
  * would hold without the stub. Only while the action still has the shape of
- * that reset (SIG_DFL, SA_SIGINFO and SA_RESETHAND, the program's restorer):
- * a program that installed another action meanwhile keeps it. The kernel's
- * reset and this repair are not one step, so a query made on another thread
- * between the two still reads SA_SIGINFO; no program-visible behaviour of
- * SIG_DFL depends on that flag. Called from ct_ts_win_stub, so only raw
- * syscalls, under ct_ts_win_lock with every signal blocked like every other
- * writer. */
-static void ct_ts_win_reset_flags(int sig, const struct ct_ksigaction *prog) {
+ * that reset against the program's latest action (ct_ts_win_is_reset): a
+ * program that installed another action meanwhile keeps it, even one of the
+ * same shape. The kernel's reset and this repair are not one step; a query
+ * made between the two reads the program's flags all the same
+ * (ct_ts_win_view). Called from ct_ts_win_stub, so only raw syscalls, under
+ * ct_ts_win_lock with every signal blocked like every other writer. */
+static void ct_ts_win_reset_flags(int sig) {
   unsigned char saved[CT_KSIGSET_SIZE];
   ct_ts_block_all(saved);
   ct_ts_win_lock_take();
-  struct ct_ksigaction k;
-  const unsigned long reset = SA_SIGINFO | SA_RESETHAND;
+  struct ct_ksigaction k, prog;
+  ct_ts_win_load(sig, &prog);
   if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
                               CT_KSIGSET_SIZE, 0, 0)) &&
-      k.handler == (void *)SIG_DFL && (k.flags & reset) == reset &&
-      k.restorer == prog->restorer) {
+      ct_ts_win_is_reset(&prog, k.handler, k.flags, k.restorer)) {
     struct ct_ksigaction dfl;
-    memcpy(&dfl, prog, sizeof(dfl));
+    memcpy(&dfl, &prog, sizeof(dfl));
     dfl.handler = (void *)SIG_DFL;
     ct_ts_raw(SYS_rt_sigaction, sig, (long)&dfl, 0, CT_KSIGSET_SIZE, 0, 0);
   }
@@ -1057,7 +1080,7 @@ static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
   ct_ts_win_load(sig, &a);
   if (!ct_ts_win_function(a.handler)) return;
   if ((a.flags & SA_RESETHAND) && !(a.flags & SA_SIGINFO))
-    ct_ts_win_reset_flags(sig, &a);
+    ct_ts_win_reset_flags(sig);
   if (a.flags & SA_SIGINFO)
     ((void (*)(int, siginfo_t *, void *))a.handler)(sig, info, uc);
   else
@@ -1072,11 +1095,35 @@ static void ct_ts_win_stub_action(struct ct_ksigaction *out,
   out->flags |= SA_SIGINFO;
 }
 
-/* What the program reads back for a real action: its own action where the
- * stub stands in for it. */
+/* What the program reads back for a real action, given `prog`, the
+ * program's own latest action for the signal: its action where the stub
+ * stands in for it, and its own flags on the SIG_DFL the kernel leaves when
+ * an SA_RESETHAND stub fires (ct_ts_win_is_reset), until
+ * ct_ts_win_reset_flags has repaired them. */
+static void ct_ts_win_view(
+    const struct ct_ksigaction *prog, void **handler, unsigned long *flags,
+    void *restorer) {
+  if (*handler == (void *)ct_ts_win_stub) {
+    *handler = prog->handler;
+    *flags = prog->flags;
+  } else if (ct_ts_win_is_reset(prog, *handler, *flags, restorer)) {
+    *flags = prog->flags;
+  }
+}
+
+static void ct_ts_win_translate_with(
+    const struct ct_ksigaction *prog, struct ct_ksigaction *real) {
+  if (real->handler == (void *)ct_ts_win_stub) {
+    memcpy(real, prog, sizeof(*real));
+    return;
+  }
+  ct_ts_win_view(prog, &real->handler, &real->flags, real->restorer);
+}
+
 static void ct_ts_win_translate(int sig, struct ct_ksigaction *real) {
-  if (real->handler != (void *)ct_ts_win_stub) return;
-  ct_ts_win_load(sig, real);
+  struct ct_ksigaction prog;
+  ct_ts_win_load(sig, &prog);
+  ct_ts_win_translate_with(&prog, real);
 }
 
 /* The calling task's actions follow the window rules: it is the owner,
@@ -1170,9 +1217,10 @@ static long ct_ts_win_rt_sigaction(int sig,
   } else {
     r = ct_ts_raw(SYS_rt_sigaction, sig, act != NULL ? (long)act : 0,
                   (long)old, CT_KSIGSET_SIZE, 0, 0);
+    /* The program's latest action, for ct_ts_win_view. */
+    if (!ct_ts_failed(r) && act != NULL) ct_ts_win_store(sig, act);
   }
-  if (!ct_ts_failed(r) && old != NULL && old->handler == (void *)ct_ts_win_stub)
-    memcpy(old, &prev, sizeof(prev));
+  if (!ct_ts_failed(r) && old != NULL) ct_ts_win_translate_with(&prev, old);
   ct_ts_win_lock_drop();
   ct_ts_restore_mask(saved);
   return r;
@@ -1262,6 +1310,9 @@ static int ct_ts_read_wait_mask(long pointer, unsigned char *copy,
   return 0;
 }
 
+static void ct_ts_own_mark(int sig);
+static int ct_ts_own_has(int sig);
+
 CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
                                             long *result, void *ucontext) {
   if (!ct_ts_active) return 0;
@@ -1314,13 +1365,19 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
      * so a bad oact still fails with EFAULT once the change is made, as
      * the kernel's own copy would. */
     struct ct_ksigaction prior;
-    long r = ct_ts_win_applies()
+    int owner = ct_ts_win_applies();
+    long r = owner
       ? ct_ts_win_rt_sigaction(sig, act != NULL ? &copy : NULL,
                                 oact != NULL ? &prior : NULL)
       : ct_ts_raw(SYS_rt_sigaction, sig, act != NULL ? (long)&copy : 0,
                   oact != NULL ? (long)&prior : 0, CT_KSIGSET_SIZE, 0, 0);
+    /* A non-owner's own action is its own (see ct_ts_own_mark); the old
+     * action is judged before this one is marked, as it may be inherited. */
+    int own = !owner && oact != NULL && ct_ts_own_has(sig);
+    if (!owner && !ct_ts_failed(r) && act != NULL) ct_ts_own_mark(sig);
     if (!ct_ts_failed(r) && oact != NULL) {
-      ct_ts_win_translate(sig, &prior);
+      /* The owner's read-back is already the program's view. */
+      if (!owner && !own) ct_ts_win_translate(sig, &prior);
       if (ct_ts_copy_out(oact, &prior, sizeof(prior)) != 0) r = -EFAULT;
     }
     /* With the new action read here, an EFAULT names oact, written after
@@ -1570,6 +1627,112 @@ CT_TS_HIDDEN void ct_trapsig_shell_done(int blocked) {
 /* ------------------------------------------------------------------ */
 /* libc entry points.                                                   */
 
+/* Signals a non-owner task (a vfork child, a CLONE_VM process) set itself.
+ * Its read-back is translated only for an action it inherited: one it set
+ * is exactly what its own handler table holds. A slot is keyed by pid and
+ * by the task's start time (proc(5), /proc/self/stat field 22), so a later
+ * task that reuses the pid does not inherit the marks.
+ *
+ * Concurrent non-owners take distinct slots (ct_ts_own_next). A slot is
+ * rewritten only when more than CT_TS_OWN_SLOTS tasks have marked since
+ * it was taken; the rewrite clears pid first, and a reader re-checks pid
+ * after reading the slot (seqlock order), so it never combines one task's
+ * start time with another's signals. A task can hold more than one slot
+ * (a mark interrupted by a handler that marks too), so a lookup combines
+ * every slot of the task. An evicted or unreadable mark only loses the
+ * exception: the read-back is then translated, as for an inherited one. */
+#define CT_TS_OWN_SLOTS 32
+static struct {
+  volatile int pid;
+  volatile unsigned long long start;
+  volatile unsigned long long sigs;
+} ct_ts_own[CT_TS_OWN_SLOTS];
+static volatile unsigned ct_ts_own_next = 0;
+
+/* The calling task's start time in clock ticks, 0 when unreadable. Raw
+ * system calls only; allocation-free and async-signal-safe. Not inlined,
+ * so its buffer stays out of ct_trapsig_filter_syscall's frame, which
+ * every filtered call (and the "stack" case's bound) pays. Through field
+ * 22 the file is at most about 300 bytes: a 15-byte comm, then numbers of
+ * at most 20 digits. */
+static __attribute__((noinline)) unsigned long long ct_ts_task_start(void) {
+  char buf[512];
+  long fd = ct_ts_raw(SYS_openat, AT_FDCWD, (long)"/proc/self/stat",
+                      O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (ct_ts_failed(fd)) return 0;
+  long n = ct_ts_raw(SYS_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+  ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+  if (ct_ts_failed(n) || n <= 0) return 0;
+  buf[n] = '\0';
+  /* The command name may hold spaces and parentheses: fields resume after
+   * the last ')'. Field 3 (state) follows it; field 22 is 19 fields on. */
+  long i = n - 1;
+  while (i >= 0 && buf[i] != ')') --i;
+  if (i < 0) return 0;
+  int field = 2;
+  unsigned long long value = 0;
+  for (++i; i < n; ++i) {
+    if (buf[i] == ' ') {
+      if (++field > 22) return value;
+      continue;
+    }
+    if (field == 22 && buf[i] >= '0' && buf[i] <= '9')
+      value = value * 10 + (unsigned long long)(buf[i] - '0');
+  }
+  /* The read ended inside field 22 or before it. */
+  return 0;
+}
+
+static void ct_ts_own_mark(int sig) {
+  if (sig <= 0 || sig > 64) return;
+  int pid = ct_ts_getpid();
+  unsigned long long start = ct_ts_task_start();
+  unsigned long long bit = 1ull << (sig - 1);
+  for (int i = 0; i < CT_TS_OWN_SLOTS; ++i) {
+    if (__atomic_load_n(&ct_ts_own[i].pid, __ATOMIC_ACQUIRE) == pid &&
+        __atomic_load_n(&ct_ts_own[i].start, __ATOMIC_RELAXED) == start) {
+      __atomic_or_fetch(&ct_ts_own[i].sigs, bit, __ATOMIC_ACQ_REL);
+      return;
+    }
+  }
+  unsigned i = __atomic_fetch_add(&ct_ts_own_next, 1, __ATOMIC_RELAXED) %
+      CT_TS_OWN_SLOTS;
+  __atomic_store_n(&ct_ts_own[i].pid, 0, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n(&ct_ts_own[i].start, start, __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_ts_own[i].sigs, bit, __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_ts_own[i].pid, pid, __ATOMIC_RELEASE);
+}
+
+static int ct_ts_own_has(int sig) {
+  if (sig <= 0 || sig > 64) return 0;
+  int pid = ct_ts_getpid();
+  unsigned long long start = 0, sigs = 0;
+  int read_start = 0;
+  for (int i = 0; i < CT_TS_OWN_SLOTS; ++i) {
+    if (__atomic_load_n(&ct_ts_own[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
+    unsigned long long s = __atomic_load_n(&ct_ts_own[i].start,
+        __ATOMIC_RELAXED);
+    unsigned long long b = __atomic_load_n(&ct_ts_own[i].sigs,
+        __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&ct_ts_own[i].pid, __ATOMIC_RELAXED) != pid) continue;
+    if (!read_start) { start = ct_ts_task_start(); read_start = 1; }
+    if (s == start) sigs |= b;
+  }
+  return (int)((sigs >> (sig - 1)) & 1);
+}
+
+/* ct_ts_win_view for a libc action read back. */
+static void ct_ts_win_view_libc(const struct ct_ksigaction *prog,
+                                struct sigaction *o) {
+  void *handler = (void *)o->sa_sigaction;
+  unsigned long flags = (unsigned long)(unsigned)o->sa_flags;
+  ct_ts_win_view(prog, &handler, &flags, (void *)o->sa_restorer);
+  o->sa_sigaction = (void (*)(int, siginfo_t *, void *))handler;
+  o->sa_flags = (int)flags;
+}
+
 /* sigaction(3) while a shell window is open (see "Shell windows"): libc
  * builds the kernel's action (its restorer), so the stub's action is
  * installed through it and the program's is then completed from what the
@@ -1609,12 +1772,15 @@ static int ct_ts_win_sigaction(int sig, const struct sigaction *act,
     }
   } else {
     r = real_sigaction(sig, act, oact);
+    struct ct_ksigaction k;
+    /* The program's latest action as the kernel holds it, for
+     * ct_ts_win_view. */
+    if (r == 0 && act != NULL &&
+        !ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      ct_ts_win_store(sig, &k);
   }
-  if (r == 0 && oact != NULL &&
-      (void *)oact->sa_sigaction == (void *)ct_ts_win_stub) {
-    oact->sa_sigaction = (void (*)(int, siginfo_t *, void *))prev.handler;
-    oact->sa_flags = (int)prev.flags;
-  }
+  if (r == 0 && oact != NULL) ct_ts_win_view_libc(&prev, oact);
   int saved_errno = errno;
   ct_ts_win_lock_drop();
   ct_ts_restore_mask(saved);
@@ -1668,14 +1834,15 @@ static int ct_ts_sigaction_impl(int sig, const struct sigaction *act,
     r = ct_ts_win_sigaction(sig, pass, oact);
   } else {
     r = real_sigaction(sig, pass, oact);
-    if (r == 0 && oact != NULL &&
-        (void *)oact->sa_sigaction == (void *)ct_ts_win_stub) {
+    /* Read back before marking: the old action may be one it inherited. */
+    int own = oact != NULL && ct_ts_own_has(sig);
+    if (r == 0 && act != NULL) ct_ts_own_mark(sig);
+    if (r == 0 && oact != NULL && !own) {
       /* A vfork child reading an action its parent's window stands in
        * for. */
       struct ct_ksigaction prog;
       ct_ts_win_load(sig, &prog);
-      oact->sa_sigaction = (void (*)(int, siginfo_t *, void *))prog.handler;
-      oact->sa_flags = (int)prog.flags;
+      ct_ts_win_view_libc(&prog, oact);
     }
   }
   if (r == 0) {
