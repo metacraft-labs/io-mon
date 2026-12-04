@@ -2227,11 +2227,17 @@ proc libraryIsClients(path: string): bool {.raises: [].} =
   ## be read is recorded.
   if gClientImagePaths.len == 0 or path.len == 0:
     return false
-  var resolved = ""
+  # The PATH_MAX buffer realpath(3) writes into is on the heap, not in this
+  # frame: the library scan runs it from inside the program's own `dlopen`
+  # call, on whatever thread stack that is, and a 4 KiB array here was the
+  # deepest frame a hooked call added (the stack budget of
+  # tests/linux/test_io_mon_shim_static_tls_small_stack_threads.nim).
+  var resolved = newString(4096)
   withShimMuted:
-    var buf: array[4096, char]
-    if realpath(cstring(path), cast[cstring](addr buf[0])) != nil:
-      resolved = $cast[cstring](addr buf[0])
+    if realpath(cstring(path), cstring(resolved)) != nil:
+      resolved.setLen(len(cstring(resolved)))
+    else:
+      resolved.setLen(0)
   resolved.len > 0 and pathIsClientImage(resolved)
 
 var gParticipantElisions: int
