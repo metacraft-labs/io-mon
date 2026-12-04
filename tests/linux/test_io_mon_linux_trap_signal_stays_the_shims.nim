@@ -81,7 +81,10 @@
 ##     each reach the patched site on the waiting thread, and both read
 ##     their own actions back (sigaction(3) and a raw rt_sigaction at the
 ##     patched site), during the call and after it: SIGUSR2's as SIG_DFL
-##     with the program's own flags (no SA_SIGINFO);
+##     with the program's own flags (no SA_SIGINFO); inside the SIGUSR1
+##     handler, SIGURG (SA_RESETHAND) and SIGWINCH fire together so that
+##     SIGWINCH's handler runs after the kernel reset SIGURG and before
+##     SIGURG's handler, and it reads SIGURG back the same way;
 ##   - system-cancel: a thread that virtually blocks SIGTRAP is cancelled
 ##     while system waits for its shell, and its cancellation cleanup
 ##     handler reaches the patched site;
@@ -427,6 +430,49 @@ static void on_window_usr2(int sig);
 static volatile int window_usr1_open = -1, window_usr2_open = -1;
 static volatile int window_usr1_query = -1, window_usr1_raw = -1;
 static volatile int window_usr2_query = -1;
+/* The gap between the kernel's reset of an SA_RESETHAND action and the
+ * shim's repair of its flags: SIGURG (SA_RESETHAND) and SIGWINCH are made
+ * pending together and unblocked at once. The kernel dequeues SIGURG first
+ * (the lower number), resets it, then stacks SIGWINCH's frame on top, so
+ * SIGWINCH's handler runs before SIGURG's: it reads SIGURG's action back in
+ * that gap. */
+static volatile int window_gap_query = -1, window_gap_raw = -1;
+static volatile int window_urg_ran = 0;
+static void on_window_urg(int sig) { (void)sig; window_urg_ran = 1; }
+static void on_window_winch(int sig) {
+  (void)sig;
+  struct sigaction o;
+  sigaction(SIGURG, NULL, &o);
+  window_gap_query = window_urg_ran == 0 && o.sa_handler == SIG_DFL &&
+                     (o.sa_flags & SA_SIGINFO) == 0 &&
+                     (o.sa_flags & SA_RESETHAND) != 0;
+  struct kact k;
+  memset(&k, 0, sizeof k);
+  raw6(SYS_rt_sigaction, SIGURG, 0, (long)&k, 8, 0, 0);
+  window_gap_raw = k.handler == (void *)SIG_DFL &&
+                   (k.flags & SA_SIGINFO) == 0 &&
+                   (k.flags & SA_RESETHAND) != 0;
+}
+static void window_gap(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sigemptyset(&sa.sa_mask);
+  sa.sa_handler = on_window_urg;
+  sa.sa_flags = SA_RESETHAND;
+  sigaction(SIGURG, &sa, NULL);
+  sa.sa_handler = on_window_winch;
+  sa.sa_flags = 0;
+  sigaction(SIGWINCH, &sa, NULL);
+  sigset_t both, old;
+  sigemptyset(&both);
+  sigaddset(&both, SIGURG);
+  sigaddset(&both, SIGWINCH);
+  sigprocmask(SIG_BLOCK, &both, &old);
+  raise(SIGURG);
+  raise(SIGWINCH);
+  sigprocmask(SIG_SETMASK, &old, NULL);
+}
+
 static void on_window_usr1(int sig, siginfo_t *info, void *uc) {
   (void)sig; (void)info; (void)uc;
   window_usr1_open = raw_open("in-window-usr1.txt");
@@ -438,6 +484,7 @@ static void on_window_usr1(int sig, siginfo_t *info, void *uc) {
   memset(&k, 0, sizeof k);
   raw6(SYS_rt_sigaction, SIGUSR1, 0, (long)&k, 8, 0, 0);
   window_usr1_raw = k.handler == (void *)on_window_usr1;
+  window_gap();
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_window_usr2;
@@ -468,6 +515,8 @@ static void window_report(void) {
   struct kact k;
   memset(&k, 0, sizeof k);
   raw6(SYS_rt_sigaction, SIGUSR2, 0, (long)&k, 8, 0, 0);
+  printf("gap-query=%d gap-raw=%d urg-ran=%d\n", window_gap_query,
+         window_gap_raw, window_urg_ran);
   printf("usr1-open=%d usr1-query=%d usr1-raw=%d usr2-open=%d "
          "usr2-query=%d after-usr1=%d after-usr2=%d after-raw=%d\n",
          window_usr1_open, window_usr1_query, window_usr1_raw,
@@ -1481,7 +1530,8 @@ suite "the trap signal stays the shim's for the life of the image":
         let r = sameAsBare(mode, depfile)
         check r.code == 0
         check lineValue(r.output, "child-trap-blocked") == "1"
-        for key in ["usr1-open", "usr1-query", "usr1-raw", "usr2-open",
+        for key in ["gap-query", "gap-raw", "urg-ran",
+                    "usr1-open", "usr1-query", "usr1-raw", "usr2-open",
                     "usr2-query", "after-usr1", "after-usr2", "after-raw"]:
           check lineValue(r.output, key) == "1"
         check openedThroughSite(depfile, "window-usr1")
