@@ -99,6 +99,11 @@
  *   - A held delivery is pending: sigpending(2) and rt_sigpending (through
  *     syscall(2) or a trapped site) report the kernel's pending set plus
  *     the trap signal while the calling thread or the process holds one.
+ *   - A task created by a raw clone with CLONE_VM | CLONE_SETTLS (libc's
+ *     clone, syscall(2), a trapped site) starts on a TLS block the shim
+ *     never wrote; the kernel gave it its creator's mask, so the creator's
+ *     virtual trap bit is carried to it through a table keyed by the thread
+ *     pointer the clone names (see "A raw clone with a TLS of its own").
  *
  * What the shim cannot see stays a residual:
  *   - a disposition or mask change by a raw syscall in an image the scan
@@ -119,9 +124,10 @@
  *   - a saved mask edited without the libc calls above keeps its stamp: a
  *     direct write of its first word, or a raw rt_sigprocmask whose old
  *     mask lands on it;
- *   - a raw clone thread with a TLS of its own starts virtually unblocked,
- *     and the trap paths that read the virtual mask need the thread pointer
- *     to be glibc's;
+ *   - the trap paths that read the virtual mask (and the hook entry before
+ *     them) need the thread pointer to be glibc's: a task whose TLS
+ *     register names a block without glibc's TCB and DTV is not served
+ *     (reprobuild-pm issue 2026-10-22, clone children with minimal TLS);
  *   - a process-directed trap signal that a thread takes and forwards to
  *     another (ct_ts_forward_process_delivery) arrives with the forwarder's
  *     siginfo (a tgkill from this process), not the sender's;
@@ -170,6 +176,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
@@ -581,6 +588,9 @@ static struct ct_ts_disposition *ct_ts_disposition_for_task(int create) {
   return &slot->disposition;
 }
 
+static int ct_ts_settls_take(int tid);
+static void ct_ts_note_blocked_tid(int tid, int blocked);
+
 /* The virtual thread state of the calling task. */
 static struct ct_ts_thread *ct_ts_thread_for_task(void) {
   int tid = ct_ts_gettid();
@@ -588,8 +598,15 @@ static struct ct_ts_thread *ct_ts_thread_for_task(void) {
    * child of a thread that has not called in yet runs on that thread's TLS,
    * and claiming it would leave the parent on a side slot once the child
    * has gone. */
-  if (ct_ts_tls.tid == 0 && ct_ts_getpid() == ct_ts_owner_pid)
+  if (ct_ts_tls.tid == 0 && ct_ts_getpid() == ct_ts_owner_pid) {
     ct_ts_tls.tid = tid;
+    /* A raw clone that gave this thread a TLS of its own: the kernel gave
+     * it its creator's mask (see "A raw clone with a TLS of its own"). */
+    if (ct_ts_settls_take(tid)) {
+      ct_ts_tls.vblocked = 1;
+      ct_ts_note_blocked_tid(tid, 1);
+    }
+  }
   if (ct_ts_tls.tid == tid) return &ct_ts_tls;
   for (int i = 0; i < CT_TS_CHILD_SLOTS; ++i)
     if (ct_ts_child_threads[i].tid == tid)
@@ -599,8 +616,10 @@ static struct ct_ts_thread *ct_ts_thread_for_task(void) {
   struct ct_ts_child_thread *slot = &ct_ts_child_threads[i];
   slot->tid = 0;
   slot->thread.tid = tid;
-  /* The kernel gave the child a copy of its creator's mask. */
-  slot->thread.vblocked = ct_ts_tls.vblocked;
+  /* The kernel gave the child a copy of its creator's mask: on its
+   * creator's TLS when it runs there, through the clone table when the clone
+   * gave it a TLS of its own. */
+  slot->thread.vblocked = ct_ts_settls_take(tid) ? 1 : ct_ts_tls.vblocked;
   slot->thread.held = 0;
   /* A reused slot must not carry a window its previous task opened. */
   slot->thread.shell_window = 0;
@@ -1308,6 +1327,190 @@ static long ct_ts_win_rt_sigaction(int sig,
   ct_ts_win_lock_drop();
   ct_ts_restore_mask(saved);
   return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* A raw clone with a TLS of its own.                                   */
+/*
+ * The kernel gives a new task its creator's mask. A thread made by
+ * pthread_create gets its creator's virtual mask from the pthread_create
+ * interposer, and a task that runs on its creator's TLS (a vfork child, a
+ * CLONE_VM task without CLONE_SETTLS) reads it from there. A task created
+ * with CLONE_VM | CLONE_SETTLS, as a runtime that manages its own threads
+ * makes one, starts on a TLS block the shim never wrote: its virtual trap bit
+ * would read 0 (unblocked) while the kernel would have blocked the signal.
+ *
+ * So the creator writes its trap bit, before the call, into a table keyed by
+ * the thread pointer it gives the child: shared memory, which the child can
+ * find before it has any shim state of its own. The child takes the entry on
+ * its first entry into the shim, when it claims its TLS or a side slot
+ * (ct_ts_thread_for_task), by comparing its own thread pointer. Once the
+ * creator knows the child's tid it records it, so a later task that happens to
+ * run on the same block does not take an entry left by a child that never
+ * entered the shim; a failed call clears its entry. Only a blocked bit is
+ * recorded: an unblocked one is what a fresh TLS already reads.
+ *
+ * pthread_create's own clone never reaches this table: it is issued inside
+ * libc.so.6, which the inline scan never patches (isSystemRuntimeMappingPath
+ * in linux_mapping_policy.nim), and through libc's internal entry, not the
+ * `clone` symbol the shim interposes. So an attribute mask that unblocks the
+ * trap signal under a blocked creator is not overridden by an entry here.
+ *
+ * Every step is a raw system call or an atomic on this table, so it is safe in
+ * the trap handler (the trapped inline clone and its stub). The child's side
+ * (ct_ts_settls_take) reads no TLS of its own; its caller, which claims the
+ * shim's TLS, is what needs a glibc thread pointer (the residual above). */
+#define CT_TS_SETTLS_SLOTS 32
+#define CT_TS_SETTLS_BUSY 1ul /* never a thread pointer */
+struct ct_ts_settls_slot {
+  volatile unsigned long tp;  /* the child's thread pointer; 0 when free */
+  volatile int tid;           /* the child's tid once known, else 0 */
+};
+static struct ct_ts_settls_slot ct_ts_settls[CT_TS_SETTLS_SLOTS];
+static volatile unsigned ct_ts_settls_next = 0;
+/* Set once any entry was written: until then no thread looks one up. */
+static volatile int ct_ts_settls_used = 0;
+
+#if defined(__x86_64__)
+#ifndef ARCH_GET_FS
+#define ARCH_GET_FS 0x1003
+#endif
+#endif
+
+/* The calling task's thread pointer, as clone's TLS argument names it. */
+static unsigned long ct_ts_thread_pointer(void) {
+#if defined(__x86_64__)
+  unsigned long fs = 0;
+  if (ct_ts_failed(
+          ct_ts_raw(SYS_arch_prctl, ARCH_GET_FS, (long)&fs, 0, 0, 0, 0)))
+    return 0;
+  return fs;
+#else
+  return (unsigned long)__builtin_thread_pointer();
+#endif
+}
+
+/* The thread pointer a clone or clone3 gives a child sharing this memory,
+ * or 0 when it gives none of its own (no CLONE_VM or no CLONE_SETTLS). The
+ * arguments are read as the kernel reads them. */
+static unsigned long ct_ts_clone_child_tp(long nr, const long *args) {
+  unsigned long long flags = 0, tls = 0;
+#ifdef SYS_clone
+  if (nr == SYS_clone) {
+    flags = (unsigned long)args[0];
+#if defined(__x86_64__)
+    tls = (unsigned long)args[4]; /* clone(flags, stack, ptid, ctid, tls) */
+#else
+    tls = (unsigned long)args[3]; /* clone(flags, stack, ptid, tls, ctid) */
+#endif
+  }
+#endif
+#ifdef SYS_clone3
+  if (nr == SYS_clone3) {
+    /* struct clone_args: flags at 0, tls at 56, in the first version. */
+    unsigned long long block[8];
+    if (args[0] == 0 || (unsigned long)args[1] < sizeof(block) ||
+        ct_ts_copy_in(block, (const void *)args[0], sizeof(block)) != 0)
+      return 0;
+    flags = block[0];
+    tls = block[7];
+  }
+#endif
+  if ((flags & CLONE_VM) == 0 || (flags & CLONE_SETTLS) == 0) return 0;
+  return (unsigned long)tls;
+}
+
+static void ct_ts_settls_clear(unsigned long tp) {
+  for (int i = 0; i < CT_TS_SETTLS_SLOTS; ++i) {
+    unsigned long expected = tp;
+    __atomic_compare_exchange_n(&ct_ts_settls[i].tp, &expected, 0ul, 0,
+                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+  }
+}
+
+/* Before a clone that gives the child `tp`: record the creator's bit. */
+static void ct_ts_settls_note(unsigned long tp) {
+  if (tp == 0 || tp == CT_TS_SETTLS_BUSY || !ct_ts_active) return;
+  ct_ts_settls_clear(tp); /* an entry a failed or unseen clone left */
+  if (!ct_ts_thread_for_task()->vblocked) return;
+  struct ct_ts_settls_slot *slot = NULL;
+  for (int i = 0; i < CT_TS_SETTLS_SLOTS && slot == NULL; ++i) {
+    unsigned long expected = 0;
+    if (__atomic_compare_exchange_n(&ct_ts_settls[i].tp, &expected,
+                                    CT_TS_SETTLS_BUSY, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED))
+      slot = &ct_ts_settls[i];
+  }
+  if (slot == NULL) {
+    /* A full table: the oldest entries are those of children that never
+     * entered the shim. */
+    unsigned i =
+        __atomic_fetch_add(&ct_ts_settls_next, 1, __ATOMIC_RELAXED) %
+        CT_TS_SETTLS_SLOTS;
+    slot = &ct_ts_settls[i];
+    __atomic_store_n(&slot->tp, CT_TS_SETTLS_BUSY, __ATOMIC_RELEASE);
+  }
+  slot->tid = 0;
+  __atomic_store_n(&ct_ts_settls_used, 1, __ATOMIC_RELEASE);
+  __atomic_store_n(&slot->tp, tp, __ATOMIC_RELEASE);
+}
+
+/* After the clone, in the creator (never in the child, which may have no
+ * glibc thread pointer and must touch nothing): name the child, or drop the
+ * entry of a call that failed. */
+static void ct_ts_settls_settle(unsigned long tp, long result) {
+  if (tp == 0 || result == 0 ||
+      !__atomic_load_n(&ct_ts_settls_used, __ATOMIC_ACQUIRE))
+    return;
+  if (ct_ts_failed(result)) {
+    ct_ts_settls_clear(tp);
+    return;
+  }
+  for (int i = 0; i < CT_TS_SETTLS_SLOTS; ++i)
+    if (__atomic_load_n(&ct_ts_settls[i].tp, __ATOMIC_ACQUIRE) == tp)
+      __atomic_store_n(&ct_ts_settls[i].tid, (int)result, __ATOMIC_RELEASE);
+}
+
+/* In the child, on its first entry: whether its creator recorded a blocked
+ * trap bit for it. Takes the entry. */
+static int ct_ts_settls_take(int tid) {
+  if (!__atomic_load_n(&ct_ts_settls_used, __ATOMIC_ACQUIRE)) return 0;
+  unsigned long tp = ct_ts_thread_pointer();
+  if (tp == 0 || tp == CT_TS_SETTLS_BUSY) return 0;
+  for (int i = 0; i < CT_TS_SETTLS_SLOTS; ++i) {
+    if (__atomic_load_n(&ct_ts_settls[i].tp, __ATOMIC_ACQUIRE) != tp) continue;
+    int owner = __atomic_load_n(&ct_ts_settls[i].tid, __ATOMIC_ACQUIRE);
+    if (owner != 0 && owner != tid) continue;
+    unsigned long expected = tp;
+    if (__atomic_compare_exchange_n(&ct_ts_settls[i].tp, &expected, 0ul, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return 1;
+  }
+  return 0;
+}
+
+CT_TS_HIDDEN void ct_trapsig_clone_before(long nr, const long *args) {
+  if (!ct_ts_active) return;
+  ct_ts_settls_note(ct_ts_clone_child_tp(nr, args));
+}
+
+CT_TS_HIDDEN void ct_trapsig_clone_after(long nr, const long *args,
+                                        long result) {
+  if (result == 0 || !ct_ts_active) return;
+  ct_ts_settls_settle(ct_ts_clone_child_tp(nr, args), result);
+}
+
+CT_TS_HIDDEN void ct_trapsig_libc_clone_before(int flags, void *tls) {
+  if (!ct_ts_active || (flags & CLONE_VM) == 0 || (flags & CLONE_SETTLS) == 0)
+    return;
+  ct_ts_settls_note((unsigned long)tls);
+}
+
+CT_TS_HIDDEN void ct_trapsig_libc_clone_after(int flags, void *tls,
+                                              long result) {
+  if (!ct_ts_active || (flags & CLONE_VM) == 0 || (flags & CLONE_SETTLS) == 0)
+    return;
+  ct_ts_settls_settle((unsigned long)tls, result);
 }
 
 static long ct_ts_wait_with_mask(struct ct_ts_thread *t, int in_handler,
@@ -3137,5 +3340,19 @@ CT_TS_HIDDEN const posix_spawnattr_t *ct_trapsig_spawn_attr(
 }
 CT_TS_HIDDEN int ct_trapsig_shell_prepare(void) { return 0; }
 CT_TS_HIDDEN void ct_trapsig_shell_done(int blocked) { (void)blocked; }
+CT_TS_HIDDEN void ct_trapsig_clone_before(long nr, const long *args) {
+  (void)nr; (void)args;
+}
+CT_TS_HIDDEN void ct_trapsig_clone_after(long nr, const long *args,
+                                        long result) {
+  (void)nr; (void)args; (void)result;
+}
+CT_TS_HIDDEN void ct_trapsig_libc_clone_before(int flags, void *tls) {
+  (void)flags; (void)tls;
+}
+CT_TS_HIDDEN void ct_trapsig_libc_clone_after(int flags, void *tls,
+                                              long result) {
+  (void)flags; (void)tls; (void)result;
+}
 
 #endif

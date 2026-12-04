@@ -93,6 +93,15 @@
 ##     handler reaches the patched site;
 ##   - pidfd-blocked / pidfdp-blocked / pidfd-setmask: the same as
 ##     spawn-blocked and spawn-setmask through pidfd_spawn / pidfd_spawnp;
+##   - settls-clone / settls-inline / settls-vfork / settls-vfork-inline: the
+##     host blocks SIGTRAP, then starts a task sharing its memory on a TLS
+##     block of its own (CLONE_SETTLS: a zeroed static-TLS area under a TCB
+##     that copies the creator's DTV and guards, as a runtime that manages
+##     its own threads lays one out). It is a thread made by glibc's
+##     clone(3) / by a raw clone at a second patched site (through its resume
+##     stub), or a vfork child made by glibc's clone(3) / a raw clone at that
+##     site. The task reads SIGTRAP blocked through syscall(2), a SIGTRAP it
+##     sends itself stays pending, and unblocking runs the handler once;
 ##   - forward: a process-directed SIGTRAP while the main thread blocks it
 ##     is handled by the thread that does not;
 ##   - async-dfl-blocked: a raise(SIGTRAP) under SIG_DFL while blocked stays
@@ -225,7 +234,14 @@
 ## on restore) turns every saved-* case red as described above, and not
 ## interposing _longjmp turns saved-underscore-longjmp (unfortified) red;
 ## not reporting a held delivery as pending turns stray-async and the
-## saved-* restore cases red.
+## saved-* restore cases red; not carrying the creator's trap bit to a
+## CLONE_SETTLS task turns every settls-* case red (the task reads
+## `blocked=0 held=0`: io-mon `9802b14` and `850a4cc`, before the fix), and
+## carrying it through libc's clone(3) only turns settls-inline and
+## settls-vfork-inline red, through the trapped site only settls-clone and
+## settls-vfork (both measured on `850a4cc` plus the fix). The syscall(2)
+## route has no case: a CLONE_VM clone through syscall(2) returns the child
+## into the C frames its creator is still suspended in.
 ##
 ## x86_64 only. The 32-bit ARM trap signal is SIGILL (the `udf` the scanner
 ## writes there), and the same code serves it, but no x86-64 CI job runs it:
@@ -1156,6 +1172,154 @@ static int wait_case(const char *mode) {
   return 42;
 }
 
+/* settls-*: a task sharing the host's memory with a TLS block of its own,
+ * as a runtime that manages its own threads makes one: a zeroed static-TLS
+ * area below the thread pointer and a TCB whose self pointers name it, with
+ * the creator's DTV and its stack and pointer guards (glibc's pthread_create
+ * copies the guards too). The creator blocks SIGTRAP first, so the kernel starts the
+ * task with SIGTRAP blocked. The task reads its mask through syscall(2),
+ * sends itself SIGTRAP (which must stay pending: the handler must not run),
+ * then unblocks it (the handler runs once). It reports through the shared
+ * memory; only the creator prints. */
+static char settls_area[256 * 1024] __attribute__((aligned(64)));
+static char settls_stack[64 * 1024] __attribute__((aligned(16)));
+static volatile int settls_blocked = -1;
+static volatile int settls_held = -1;
+static volatile int settls_ran = -1;
+static volatile pid_t settls_tid = 0;
+
+static void *settls_tcb(void) {
+  memset(settls_area, 0, sizeof settls_area);
+  char *tp = settls_area + 192 * 1024;
+  unsigned long self = (unsigned long)tp, guard;
+  memcpy(tp, &self, sizeof self);        /* tcbhead_t.tcb */
+  memcpy(tp + 0x10, &self, sizeof self); /* tcbhead_t.self */
+  /* tcbhead_t.dtv: the creator's, so dynamic TLS (__tls_get_addr) resolves
+   * to the creator's blocks and only the static TLS block is the child's
+   * own. A TCB without one is a different defect (the hook entry needs a
+   * glibc thread pointer), recorded on its own. */
+  __asm__ volatile("mov %%fs:0x8, %0" : "=r"(guard));
+  memcpy(tp + 0x8, &guard, sizeof guard);
+  __asm__ volatile("mov %%fs:0x28, %0" : "=r"(guard));
+  memcpy(tp + 0x28, &guard, sizeof guard); /* stack_guard */
+  __asm__ volatile("mov %%fs:0x30, %0" : "=r"(guard));
+  memcpy(tp + 0x30, &guard, sizeof guard); /* pointer_guard */
+  return tp;
+}
+
+static void settls_probe(void) {
+  unsigned long k = 0, trap = 1ul << (SIGTRAP - 1);
+  syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &k, 8);
+  settls_blocked = (k & trap) != 0;
+  syscall(SYS_tgkill, getpid(), gettid(), SIGTRAP);
+  settls_held = pending_got == 0;
+  syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &trap, NULL, 8);
+  settls_ran = pending_got;
+}
+
+int settls_thread(void *arg);
+int settls_thread(void *arg) {
+  (void)arg;
+  settls_probe();
+  syscall(SYS_exit, 0);
+  return 0;
+}
+
+/* clone(2) at a raw `syscall` of its own, which the shim also patches; a
+ * call that names a child stack goes through the site's resume stub. The
+ * child pops the argument and the function off its stack and calls it. */
+long settls_raw_clone(long flags, void *stack, pid_t *ptid, pid_t *ctid,
+                      void *tls);
+__asm__(".text\n"
+        ".globl settls_raw_clone\n"
+        ".type settls_raw_clone, @function\n"
+        "settls_raw_clone:\n"
+        "  mov %rcx, %r10\n"
+        "  mov $56, %eax\n"
+        "  syscall\n"
+        "  test %rax, %rax\n"
+        "  jnz 1f\n"
+        "  xor %ebp, %ebp\n"
+        "  pop %rdi\n"
+        "  pop %rax\n"
+        "  call *%rax\n"
+        "  ud2\n"
+        "1:\n"
+        "  ret\n"
+        ".size settls_raw_clone, .-settls_raw_clone\n");
+
+/* A vfork with a TLS of its own at another raw `syscall`, on the creator's
+ * stack: the child calls the probe from here, below the creator's frame,
+ * and never returns, so the suspended creator finds its frame intact. */
+long settls_raw_vfork(long flags, void *tls);
+__asm__(".text\n"
+        ".globl settls_raw_vfork\n"
+        ".type settls_raw_vfork, @function\n"
+        "settls_raw_vfork:\n"
+        "  mov %rsi, %r8\n"
+        "  xor %esi, %esi\n"
+        "  xor %edx, %edx\n"
+        "  xor %r10d, %r10d\n"
+        "  mov $56, %eax\n"
+        "  syscall\n"
+        "  test %rax, %rax\n"
+        "  jnz 1f\n"
+        "  and $-16, %rsp\n"
+        "  xor %edi, %edi\n"
+        "  call settls_thread\n"
+        "  ud2\n"
+        "1:\n"
+        "  ret\n"
+        ".size settls_raw_vfork, .-settls_raw_vfork\n");
+
+static void settls_report(const char *mode, int exit_code) {
+  printf("%s blocked=%d held=%d ran=%d exit=%d parent-blocked=%d\n", mode,
+         settls_blocked, settls_held, settls_ran, exit_code, trap_blocked());
+}
+
+static int settls_mode(const char *mode) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_trap_count;
+  sigaction(SIGTRAP, &sa, NULL);
+  block_trap(SIG_BLOCK);
+  void *tp = settls_tcb();
+  const long thread_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+                            CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS |
+                            CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+  if (strcmp(mode, "settls-clone") == 0 || strcmp(mode, "settls-inline") == 0) {
+    long tid;
+    if (strcmp(mode, "settls-clone") == 0) {
+      tid = clone(settls_thread, settls_stack + sizeof settls_stack,
+                  (int)thread_flags, NULL, &settls_tid, tp, &settls_tid);
+    } else {
+      void **top = (void **)(settls_stack + sizeof settls_stack);
+      top[-2] = NULL;                   /* argument */
+      top[-1] = (void *)settls_thread;  /* function */
+      tid = settls_raw_clone(thread_flags, top - 2, (pid_t *)&settls_tid,
+                             (pid_t *)&settls_tid, tp);
+    }
+    if (tid <= 0) return 20;
+    /* CLONE_CHILD_CLEARTID zeroes the word when the thread is gone. */
+    while (__atomic_load_n(&settls_tid, __ATOMIC_ACQUIRE) != 0) usleep(1000);
+    settls_report(mode, 0);
+    return 0;
+  }
+  /* settls-vfork / settls-vfork-inline: a vfork child (a process sharing
+   * the creator's memory, as Chromium's sandbox helper is), made through
+   * glibc's clone(3) on a stack of its own / at the raw `syscall` above on
+   * the creator's stack. The creator is suspended until the child exits. */
+  long flags = CLONE_VM | CLONE_VFORK | CLONE_SETTLS | SIGCHLD;
+  long pid = strcmp(mode, "settls-vfork") == 0
+                 ? clone(settls_thread, settls_stack + sizeof settls_stack,
+                         (int)flags, NULL, NULL, tp, NULL)
+                 : settls_raw_vfork(flags, tp);
+  int status = 0;
+  if (pid < 0 || waitpid((pid_t)pid, &status, 0) != pid) return 21;
+  settls_report(mode, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 3 || chdir(argv[2]) != 0) return 2;
   const char *mode = argv[1];
@@ -1180,6 +1344,7 @@ int main(int argc, char **argv) {
            raw_open("in-sigsuspend-null.txt"));
     return 0;
   }
+  if (strncmp(mode, "settls-", 7) == 0) return settls_mode(mode);
   if (strcmp(mode, "replace-libc") == 0) {
     install_trap_handler(0);
     struct sigaction o;
@@ -1883,6 +2048,20 @@ suite "the trap signal stays the shim's for the life of the image":
       check r.output.strip == "vfork child-blocked=1 child-open=1 " &
         "child-exit=0 parent-handler-dfl=1 parent-blocked=0 parent-open=1"
       check openedThroughSite(depfile, "shared-parent")
+
+    for mode in ["settls-clone", "settls-inline", "settls-vfork",
+                 "settls-vfork-inline"]:
+      test "a CLONE_SETTLS task starts with its creator's virtual block (" &
+          mode & ")":
+        # The kernel gives a raw clone its creator's mask, whatever TLS
+        # block the child runs on; under the shim the child's virtual trap
+        # bit must say the same, and a SIGTRAP it sends itself must stay
+        # pending until it unblocks.
+        var depfile: string
+        let r = sameAsBare(mode, depfile)
+        check r.code == 0
+        check r.output.strip == mode & " blocked=1 held=1 ran=1 exit=0 " &
+          "parent-blocked=1"
 
     test "a CLONE_VM child keeps its own disposition and mask":
       var depfile: string

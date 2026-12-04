@@ -1253,6 +1253,18 @@ extern const posix_spawnattr_t *ct_trapsig_spawn_attr(
     __attribute__((visibility("hidden")));
 extern int ct_trapsig_shell_prepare(void) __attribute__((visibility("hidden")));
 extern void ct_trapsig_shell_done(int blocked) __attribute__((visibility("hidden")));
+/* A clone that gives a child sharing this memory a TLS of its own: the
+ * creator's virtual trap bit is carried to the child (linux_trap_signal.c,
+ * "A raw clone with a TLS of its own"). `before` runs in the creator before
+ * the call; `after` runs only where the creator returns (it ignores a 0). */
+extern void ct_trapsig_clone_before(long nr, const long *args)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_clone_after(long nr, const long *args, long result)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_libc_clone_before(int flags, void *tls)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_libc_clone_after(int flags, void *tls, long result)
+    __attribute__((visibility("hidden")));
 
 /* system and wordexp wait for their shell, and the wait is a cancellation
  * point (POSIX allows popen to be one too): a thread cancelled there unwinds
@@ -3791,6 +3803,9 @@ static void ct_inline_clone_stub_trap(
   }
   long args[6];
   memcpy(args, stub_regs->args, sizeof(args));
+  /* The creator (a failed call, or the parent of a child sharing this
+   * memory): settle the trap bit it recorded for a child's own TLS. */
+  if (child_class != CT_INLINE_CLONE_FORK) ct_trapsig_clone_after(nr, args, result);
   ct_record_raw_syscall_event(nr, args, result, CT_RAW_SYSCALL_SOURCE_INLINE,
                               site_address);
   __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
@@ -3958,6 +3973,8 @@ static void ct_linux_inline_syscall_sigtrap_handler(
         forks && parent_single
             ? ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0)
             : 0;
+    if (clone_class != CT_INLINE_CLONE_FORK)
+      ct_trapsig_clone_before(regs.nr, regs.args);
     rc = stackable_linux_write_syscall_result_to_ucontext(
         ucontext, regs.nr,
         (unsigned long)ct_inline_clone_stubs +
@@ -4039,8 +4056,10 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   long result;
   struct ct_trapsig_exec_state trap_exec;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  ct_trapsig_clone_before(regs.nr, regs.args);
   if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
     result = stackable_linux_replay_syscall_regs(&regs);
+  ct_trapsig_clone_after(regs.nr, regs.args, result);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
     __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
@@ -4956,8 +4975,10 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   struct ct_trapsig_exec_state trap_exec;
   long result;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  ct_trapsig_clone_before(nr, trap_args);
   if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
     result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+  ct_trapsig_clone_after(nr, trap_args, result);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_raw_owner_after_raw_fork(nr, a1, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
@@ -5022,7 +5043,11 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
   if (real_clone_ptr == NULL) real_clone_ptr = (ct_clone_fn)ct_resolve("clone");
   if (real_clone_ptr == NULL) { errno = ENOSYS; return -1; }
   if ((flags & CLONE_VM) != 0 || fn == NULL) {
+    /* A CLONE_SETTLS child gets its creator's virtual trap bit through the
+     * clone table; only the creator returns here. */
+    ct_trapsig_libc_clone_before(flags, tls);
     int pid = real_clone_ptr(fn, stack, flags, arg, parent_tid, tls, child_tid);
+    ct_trapsig_libc_clone_after(flags, tls, pid);
     if (pid > 0 && ct_clone_flags_make_vm_process((unsigned long)flags))
       ct_note_vm_process_parent(pid);
     return pid;
