@@ -49,7 +49,9 @@
  *     fails); posix_spawn and pidfd_spawn get POSIX_SPAWN_SETSIGMASK with
  *     the virtual mask; system, popen and wordexp, whose shell libc starts
  *     through an internal posix_spawn, run with the virtual block applied
- *     for real (ct_trapsig_shell_prepare);
+ *     for real (ct_trapsig_shell_prepare), and every program handler stands
+ *     behind a stub for that long, so a handler that runs on that thread
+ *     meanwhile starts with the trap signal unblocked ("Shell windows");
  *     the new image adopts both as its initial virtual state
  *     (ct_trapsig_activate).
  *   - A saved mask carries the virtual trap bit. glibc's __sigsetjmp (which
@@ -82,10 +84,11 @@
  *
  * What the shim cannot see stays a residual:
  *   - a disposition or mask change by a raw syscall in an image the scan
- *     excludes (another runtime's own rt_sigaction under /nix/store);
- *   - while system, popen or wordexp run with the trap signal blocked for
- *     real, a handler for another signal that runs on that thread and
- *     reaches a patched site;
+ *     excludes (another runtime's own rt_sigaction under /nix/store); while
+ *     a shell window is open, such a call also reads ct_ts_win_stub rather
+ *     than the program's action, and a handler it installs then is not
+ *     behind the stub, so a patched site it reaches on the waiting thread
+ *     is fatal;
  *   - a handler for another signal that adds the trap signal to its
  *     uc_sigmask before it returns;
  *   - a mask saved by a libc-internal call to __sigsetjmp or getcontext
@@ -403,6 +406,7 @@ struct ct_ts_thread {
   int tid;
   volatile int vblocked;  /* the trap signal is in the virtual mask */
   volatile int held;      /* an asynchronous delivery waits for unblock */
+  volatile int shell_window; /* nesting of shell windows (ct_trapsig_shell_prepare) */
   siginfo_t held_info;
 };
 static __thread struct ct_ts_thread ct_ts_tls
@@ -536,6 +540,8 @@ static struct ct_ts_thread *ct_ts_thread_for_task(void) {
   /* The kernel gave the child a copy of its creator's mask. */
   slot->thread.vblocked = ct_ts_tls.vblocked;
   slot->thread.held = 0;
+  /* A reused slot must not carry a window its previous task opened. */
+  slot->thread.shell_window = 0;
   __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
   return &slot->thread;
 }
@@ -816,6 +822,8 @@ CT_TS_HIDDEN int ct_trapsig_deliver(int signum, siginfo_t *info,
 
 /* Defined with the thread-attribute table below. */
 static volatile int ct_ts_attr_lock;
+/* Defined with the shell windows below. */
+static volatile int ct_ts_win_lock;
 
 static void ct_ts_atfork_child(void) {
   /* A fork child has a private copy: it owns it from now on. */
@@ -825,6 +833,7 @@ static void ct_ts_atfork_child(void) {
   /* The attribute table's lock too: a fork made while another thread held
    * it would otherwise leave the child's pthread_attr_* spinning forever. */
   ct_ts_attr_lock = 0;
+  ct_ts_win_lock = 0;
   if (ct_ts_primary.seq & 1) ct_ts_primary.seq++;
   /* A fork child starts with no pending signals (fork(2)), so nothing the
    * parent held is the child's to deliver. */
@@ -928,6 +937,214 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
   if (r >= 0 || r == -EFAULT) return -EFAULT;
   memcpy(dst, src, n);
   return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shell windows.                                                       */
+/*
+ * system, popen and wordexp run with the trap signal blocked for real (see
+ * ct_trapsig_shell_prepare), and system and wordexp for as long as they wait
+ * for the shell. A handler for another signal that runs on that thread then
+ * starts with the trap signal blocked, and a patched site it reaches would be
+ * fatal. So for the length of a window every program handler is installed
+ * for real behind ct_ts_win_stub, which unblocks the trap signal for the
+ * handler's run when it is on a thread inside a window (its rt_sigreturn
+ * restores the window's mask) and then calls the program's handler as the
+ * kernel would have. The program's action is kept in ct_ts_win[sig] (a
+ * seqlock, read by the stub) and is what every query returns; the window's
+ * end puts it back wherever the stub is still installed. Writers hold
+ * ct_ts_win_lock with every signal blocked, so no handler of their own
+ * thread can wait on them.
+ *
+ * A task that shares the owner's memory without being the owner (a vfork
+ * child) installs its actions as given: its handler table is its own, and
+ * the stubs it inherited read the parent's actions, which are the ones it
+ * inherited.
+ *
+ * The stub's action is the program's with SA_SIGINFO added. An SA_RESETHAND
+ * action delivered during a window leaves the kernel at SIG_DFL with those
+ * flags, so a query then reports SA_SIGINFO although the program did not
+ * set it; nothing else about the reset differs.
+ */
+
+struct ct_ts_win_entry {
+  volatile unsigned seq;
+  struct ct_ksigaction act;
+};
+static struct ct_ts_win_entry ct_ts_win[65];
+static volatile int ct_ts_win_count = 0; /* windows open in the process */
+static volatile int ct_ts_win_lock = 0;
+
+static void ct_ts_win_lock_take(void) {
+  for (unsigned long spins = 0;; ++spins) {
+    if (__atomic_exchange_n(&ct_ts_win_lock, 1, __ATOMIC_ACQUIRE) == 0)
+      return;
+    if (spins > (1ul << 22)) return; /* inherited mid-write: broken */
+    ct_ts_cpu_relax();
+  }
+}
+static void ct_ts_win_lock_drop(void) {
+  __atomic_store_n(&ct_ts_win_lock, 0, __ATOMIC_RELEASE);
+}
+
+static void ct_ts_win_store(int sig, const struct ct_ksigaction *act) {
+  struct ct_ts_win_entry *e = &ct_ts_win[sig];
+  __atomic_add_fetch(&e->seq, 1, __ATOMIC_ACQ_REL);
+  memcpy((void *)&e->act, act, sizeof(*act));
+  __atomic_add_fetch(&e->seq, 1, __ATOMIC_ACQ_REL);
+}
+
+static void ct_ts_win_load(int sig, struct ct_ksigaction *out) {
+  const struct ct_ts_win_entry *e = &ct_ts_win[sig];
+  for (int tries = 0;; ++tries) {
+    unsigned before = __atomic_load_n(&e->seq, __ATOMIC_ACQUIRE);
+    if ((before & 1) == 0 || tries > CT_TS_READ_TRIES) {
+      memcpy(out, (const void *)&e->act, sizeof(*out));
+      __atomic_thread_fence(__ATOMIC_ACQUIRE);
+      if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) == before ||
+          tries > CT_TS_READ_TRIES)
+        return;
+    }
+    if (tries < CT_TS_READ_SPINS) ct_ts_cpu_relax();
+    else ct_ts_raw(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+  }
+}
+
+static int ct_ts_win_function(const void *handler) {
+  return handler != (void *)SIG_DFL && handler != (void *)SIG_IGN;
+}
+
+static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
+  if (sig <= 0 || sig > 64) return;
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  if (t->shell_window > 0) {
+    unsigned char one[CT_KSIGSET_SIZE];
+    memset(one, 0, sizeof(one));
+    ct_kmask_set_trap(one, 1);
+    ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE,
+              0, 0);
+  }
+  struct ct_ksigaction a;
+  ct_ts_win_load(sig, &a);
+  if (!ct_ts_win_function(a.handler)) return;
+  if (a.flags & SA_SIGINFO)
+    ((void (*)(int, siginfo_t *, void *))a.handler)(sig, info, uc);
+  else
+    ((void (*)(int))a.handler)(sig);
+}
+
+/* The stub's real action for the program's action `act`. */
+static void ct_ts_win_stub_action(struct ct_ksigaction *out,
+                                  const struct ct_ksigaction *act) {
+  memcpy(out, act, sizeof(*out));
+  out->handler = (void *)ct_ts_win_stub;
+  out->flags |= SA_SIGINFO;
+}
+
+/* What the program reads back for a real action: its own action where the
+ * stub stands in for it. */
+static void ct_ts_win_translate(int sig, struct ct_ksigaction *real) {
+  if (real->handler != (void *)ct_ts_win_stub) return;
+  ct_ts_win_load(sig, real);
+}
+
+/* The calling task's actions follow the window rules: it is the owner,
+ * not a task sharing its memory. Whether a window is open is read under
+ * ct_ts_win_lock, so an action set while one opens is not missed. */
+static int ct_ts_win_applies(void) {
+  return ct_ts_getpid() == ct_ts_owner_pid;
+}
+
+static int ct_ts_win_is_open(void) {
+  return __atomic_load_n(&ct_ts_win_count, __ATOMIC_ACQUIRE) > 0;
+}
+
+static int ct_ts_win_skip(int sig) {
+  return sig == CT_TRAP_SIGNAL || sig == SIGKILL || sig == SIGSTOP;
+}
+
+/* Opens a window on the calling thread; the first one in the process puts
+ * the stub in front of every program handler. */
+static void ct_ts_win_open(struct ct_ts_thread *t) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_win_lock_take();
+  if (__atomic_fetch_add(&ct_ts_win_count, 1, __ATOMIC_ACQ_REL) == 0) {
+    for (int sig = 1; sig <= 64; ++sig) {
+      if (ct_ts_win_skip(sig)) continue;
+      struct ct_ksigaction k;
+      if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                                  CT_KSIGSET_SIZE, 0, 0)))
+        continue;
+      /* A stub already there (a window whose end could not restore it)
+       * keeps the action it stands for. */
+      if (!ct_ts_win_function(k.handler) || k.handler == (void *)ct_ts_win_stub)
+        continue;
+      ct_ts_win_store(sig, &k);
+      struct ct_ksigaction stub;
+      ct_ts_win_stub_action(&stub, &k);
+      ct_ts_raw(SYS_rt_sigaction, sig, (long)&stub, 0, CT_KSIGSET_SIZE, 0, 0);
+    }
+  }
+  t->shell_window++;
+  ct_ts_win_lock_drop();
+  ct_ts_restore_mask(saved);
+}
+
+/* Closes it; the last one puts the program's actions back. */
+static void ct_ts_win_close(struct ct_ts_thread *t) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_win_lock_take();
+  if (t->shell_window > 0) t->shell_window--;
+  if (__atomic_load_n(&ct_ts_win_count, __ATOMIC_ACQUIRE) > 0 &&
+      __atomic_sub_fetch(&ct_ts_win_count, 1, __ATOMIC_ACQ_REL) == 0) {
+    for (int sig = 1; sig <= 64; ++sig) {
+      if (ct_ts_win_skip(sig)) continue;
+      struct ct_ksigaction k;
+      if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                                  CT_KSIGSET_SIZE, 0, 0)) ||
+          k.handler != (void *)ct_ts_win_stub)
+        continue;
+      ct_ts_win_load(sig, &k);
+      ct_ts_raw(SYS_rt_sigaction, sig, (long)&k, 0, CT_KSIGSET_SIZE, 0, 0);
+    }
+  }
+  ct_ts_win_lock_drop();
+  ct_ts_restore_mask(saved);
+}
+
+/* rt_sigaction for a signal other than the trap signal, with `act` already
+ * copied in and stripped of the trap signal: while a window is open a
+ * program handler goes behind the stub, and the old action read back is the
+ * program's. Returns the kernel's result; *old is filled when it succeeds. */
+static long ct_ts_win_rt_sigaction(int sig,
+                                    const struct ct_ksigaction *act,
+                                    struct ct_ksigaction *old) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_win_lock_take();
+  struct ct_ksigaction prev;
+  ct_ts_win_load(sig, &prev);
+  long r;
+  if (act != NULL && ct_ts_win_is_open() && ct_ts_win_function(act->handler) &&
+      !ct_ts_win_skip(sig)) {
+    /* Stored before the stub can be delivered with it. */
+    ct_ts_win_store(sig, act);
+    struct ct_ksigaction stub;
+    ct_ts_win_stub_action(&stub, act);
+    r = ct_ts_raw(SYS_rt_sigaction, sig, (long)&stub, (long)old,
+                  CT_KSIGSET_SIZE, 0, 0);
+    if (ct_ts_failed(r)) ct_ts_win_store(sig, &prev);
+  } else {
+    r = ct_ts_raw(SYS_rt_sigaction, sig, act != NULL ? (long)act : 0,
+                  (long)old, CT_KSIGSET_SIZE, 0, 0);
+  }
+  if (!ct_ts_failed(r) && old != NULL && old->handler == (void *)ct_ts_win_stub)
+    memcpy(old, &prev, sizeof(prev));
+  ct_ts_win_lock_drop();
+  ct_ts_restore_mask(saved);
+  return r;
 }
 
 static long ct_ts_wait_with_mask(struct ct_ts_thread *t, int temp_blocked,
@@ -1061,8 +1278,20 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
       ct_kmask_set_trap(copy.mask, 0);
     }
     int old_trap = ct_ts_samask_trap[sig];
-    long r = ct_ts_raw(SYS_rt_sigaction, sig, act != NULL ? (long)&copy : 0,
-                        (long)oact, CT_KSIGSET_SIZE, 0, 0);
+    /* Shell windows (see there) decide what is installed and what is read
+     * back. The old action is read here and copied out after the change,
+     * so a bad oact still fails with EFAULT once the change is made, as
+     * the kernel's own copy would. */
+    struct ct_ksigaction prior;
+    long r = ct_ts_win_applies()
+      ? ct_ts_win_rt_sigaction(sig, act != NULL ? &copy : NULL,
+                                oact != NULL ? &prior : NULL)
+      : ct_ts_raw(SYS_rt_sigaction, sig, act != NULL ? (long)&copy : 0,
+                  oact != NULL ? (long)&prior : 0, CT_KSIGSET_SIZE, 0, 0);
+    if (!ct_ts_failed(r) && oact != NULL) {
+      ct_ts_win_translate(sig, &prior);
+      if (ct_ts_copy_out(oact, &prior, sizeof(prior)) != 0) r = -EFAULT;
+    }
     /* With the new action read here, an EFAULT names oact, written after
      * the change was made. */
     if (!ct_ts_failed(r) || (r == -EFAULT && act != NULL)) {
@@ -1278,26 +1507,89 @@ CT_TS_HIDDEN int ct_trapsig_shell_prepare(void) {
   if (!ct_ts_active) return 0;
   struct ct_ts_thread *t = ct_ts_thread_for_task();
   if (!t->vblocked) return 0;
+  int saved_errno = errno;
+  /* The program's handlers go behind the stub first: a handler that runs
+   * on this thread while the block below is in place reaches its patched
+   * sites (see "Shell windows"). */
+  ct_ts_win_open(t);
   unsigned char one[CT_KSIGSET_SIZE];
   memset(one, 0, sizeof(one));
   ct_kmask_set_trap(one, 1);
   long rc = ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, (long)one, 0,
                       CT_KSIGSET_SIZE, 0, 0);
+  if (ct_ts_failed(rc)) ct_ts_win_close(t);
+  errno = saved_errno;
   return !ct_ts_failed(rc);
 }
 
-/* The call returned: the trap signal is unblocked for real again. */
+/* The call returned: the trap signal is unblocked for real again, and the
+ * window closes. */
 CT_TS_HIDDEN void ct_trapsig_shell_done(int blocked) {
   if (!blocked) return;
+  int saved_errno = errno;
   unsigned char one[CT_KSIGSET_SIZE];
   memset(one, 0, sizeof(one));
   ct_kmask_set_trap(one, 1);
   ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE, 0,
             0);
+  ct_ts_win_close(ct_ts_thread_for_task());
+  errno = saved_errno;
 }
 
 /* ------------------------------------------------------------------ */
 /* libc entry points.                                                   */
+
+/* sigaction(3) while a shell window is open (see "Shell windows"): libc
+ * builds the kernel's action (its restorer), so the stub's action is
+ * installed through it and the program's is then completed from what the
+ * kernel holds. */
+static int ct_ts_win_sigaction(int sig, const struct sigaction *act,
+                                struct sigaction *oact) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_win_lock_take();
+  struct ct_ksigaction prev;
+  ct_ts_win_load(sig, &prev);
+  int r;
+  if (act != NULL && ct_ts_win_is_open() &&
+      ct_ts_win_function((void *)act->sa_sigaction) && !ct_ts_win_skip(sig)) {
+    struct ct_ksigaction prog;
+    memset(&prog, 0, sizeof(prog));
+    prog.handler = (void *)act->sa_sigaction;
+    prog.flags = (unsigned long)(unsigned)act->sa_flags;
+    /* Stored before the stub can be delivered with it. */
+    ct_ts_win_store(sig, &prog);
+    struct sigaction stub;
+    memcpy(&stub, act, sizeof(stub));
+    stub.sa_sigaction = ct_ts_win_stub;
+    stub.sa_flags |= SA_SIGINFO;
+    r = real_sigaction(sig, &stub, oact);
+    struct ct_ksigaction k;
+    if (r != 0) {
+      ct_ts_win_store(sig, &prev);
+    } else if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                                        CT_KSIGSET_SIZE, 0, 0))) {
+      /* The program's action as the kernel would hold it: libc's flags and
+       * restorer, the program's handler and SA_SIGINFO. */
+      k.handler = prog.handler;
+      k.flags = (k.flags & ~(unsigned long)SA_SIGINFO) |
+                (prog.flags & (unsigned long)SA_SIGINFO);
+      ct_ts_win_store(sig, &k);
+    }
+  } else {
+    r = real_sigaction(sig, act, oact);
+  }
+  if (r == 0 && oact != NULL &&
+      (void *)oact->sa_sigaction == (void *)ct_ts_win_stub) {
+    oact->sa_sigaction = (void (*)(int, siginfo_t *, void *))prev.handler;
+    oact->sa_flags = (int)prev.flags;
+  }
+  int saved_errno = errno;
+  ct_ts_win_lock_drop();
+  ct_ts_restore_mask(saved);
+  errno = saved_errno;
+  return r;
+}
 
 static int ct_ts_sigaction_impl(int sig, const struct sigaction *act,
                                 struct sigaction *oact) {
@@ -1340,7 +1632,21 @@ static int ct_ts_sigaction_impl(int sig, const struct sigaction *act,
     pass = &copy;
   }
   int old_trap = ct_ts_samask_trap[sig];
-  int r = real_sigaction(sig, pass, oact);
+  int r;
+  if (ct_ts_win_applies()) {
+    r = ct_ts_win_sigaction(sig, pass, oact);
+  } else {
+    r = real_sigaction(sig, pass, oact);
+    if (r == 0 && oact != NULL &&
+        (void *)oact->sa_sigaction == (void *)ct_ts_win_stub) {
+      /* A vfork child reading an action its parent's window stands in
+       * for. */
+      struct ct_ksigaction prog;
+      ct_ts_win_load(sig, &prog);
+      oact->sa_sigaction = (void (*)(int, siginfo_t *, void *))prog.handler;
+      oact->sa_flags = (int)prog.flags;
+    }
+  }
   if (r == 0) {
     if (oact != NULL) ct_ts_clear_stamp(&oact->sa_mask);
     if (oact != NULL && old_trap) sigaddset(&oact->sa_mask, CT_TRAP_SIGNAL);

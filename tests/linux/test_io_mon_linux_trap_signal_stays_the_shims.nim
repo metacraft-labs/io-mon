@@ -75,6 +75,12 @@
 ##     starts through its internal posix_spawn (`exec`ing the same report
 ##     child) gets the virtual block, and so does the child it execs; the
 ##     host's patched site still works once the call has returned;
+##   - system-window / wordexp-window: while system / wordexp wait for a
+##     shell that signals the host, a SIGUSR1 handler installed before the
+##     call and a SIGUSR2 handler it installs during the call each reach the
+##     patched site on the waiting thread, and both read their own actions
+##     back (sigaction(3) and a raw rt_sigaction at the patched site), during
+##     the call and after it;
 ##   - system-cancel: a thread that virtually blocks SIGTRAP is cancelled
 ##     while system waits for its shell, and its cancellation cleanup
 ##     handler reaches the patched site;
@@ -158,7 +164,10 @@
 ## wordexp-blocked red (the child reports SIGTRAP unblocked: io-mon
 ## `7d3b979`, before the fix); undoing that block only when system returns,
 ## not when a cancellation unwinds it, turns system-cancel red (the cleanup
-## handler's patched site kills the host, exit 133); leaving pidfd_spawn's
+## handler's patched site kills the host, exit 133); leaving program
+## handlers in place while system and wordexp wait turns system-window and
+## wordexp-window red (the SIGUSR1 handler's patched site kills the host,
+## exit 133: io-mon `9802b14`); leaving pidfd_spawn's
 ## attributes alone turns pidfd-blocked and pidfdp-blocked red; holding a
 ## process-directed delivery instead of forwarding it turns forward red;
 ## applying a trapped rt_sigprocmask to the handler's own mask (undone by
@@ -406,6 +415,70 @@ static int pidfd_spawn_report(const char *self, const char *dir,
 static void report_command(char *buf, size_t size, const char *self,
                            const char *dir) {
   snprintf(buf, size, "exec '%s' report '%s'", self, dir);
+}
+
+/* window-handler: handlers that run while system or wordexp wait for their
+ * shell, on the thread that waits. The SIGUSR1 handler was installed before
+ * the call; it installs the SIGUSR2 handler during it. Each reaches the
+ * patched site, and each reads its own action back (through sigaction(3)
+ * and through a raw rt_sigaction at the patched site). */
+static void on_window_usr2(int sig);
+static volatile int window_usr1_open = -1, window_usr2_open = -1;
+static volatile int window_usr1_query = -1, window_usr1_raw = -1;
+static volatile int window_usr2_query = -1;
+static void on_window_usr1(int sig, siginfo_t *info, void *uc) {
+  (void)sig; (void)info; (void)uc;
+  window_usr1_open = raw_open("in-window-usr1.txt");
+  struct sigaction o;
+  sigaction(SIGUSR1, NULL, &o);
+  window_usr1_query = o.sa_sigaction == on_window_usr1 &&
+                      (o.sa_flags & SA_SIGINFO) != 0;
+  struct kact k;
+  memset(&k, 0, sizeof k);
+  raw6(SYS_rt_sigaction, SIGUSR1, 0, (long)&k, 8, 0, 0);
+  window_usr1_raw = k.handler == (void *)on_window_usr1;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_window_usr2;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGUSR2, &sa, NULL);
+}
+static void on_window_usr2(int sig) {
+  (void)sig;
+  window_usr2_open = raw_open("in-window-usr2.txt");
+  struct sigaction o;
+  sigaction(SIGUSR2, NULL, &o);
+  window_usr2_query = o.sa_handler == on_window_usr2 &&
+                      (o.sa_flags & SA_SIGINFO) == 0;
+}
+static void window_command(char *buf, size_t size, const char *self,
+                           const char *dir) {
+  snprintf(buf, size,
+           "kill -USR1 $PPID; sleep 0.5; kill -USR2 $PPID; sleep 0.5; "
+           "exec '%s' report '%s'", self, dir);
+}
+static void window_report(void) {
+  struct sigaction o1, o2;
+  sigaction(SIGUSR1, NULL, &o1);
+  sigaction(SIGUSR2, NULL, &o2);
+  struct kact k;
+  memset(&k, 0, sizeof k);
+  raw6(SYS_rt_sigaction, SIGUSR2, 0, (long)&k, 8, 0, 0);
+  printf("usr1-open=%d usr1-query=%d usr1-raw=%d usr2-open=%d "
+         "usr2-query=%d after-usr1=%d after-usr2=%d after-raw=%d\n",
+         window_usr1_open, window_usr1_query, window_usr1_raw,
+         window_usr2_open, window_usr2_query,
+         o1.sa_sigaction == on_window_usr1, o2.sa_handler == on_window_usr2,
+         k.handler == (void *)on_window_usr2);
+}
+static void window_install(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_window_usr1;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigaction(SIGUSR1, &sa, NULL);
 }
 
 static void block_trap(int how) {
@@ -902,6 +975,28 @@ int main(int argc, char **argv) {
     printf("parent-after=%d\n", after);
     return 0;
   }
+  if (strcmp(mode, "system-window") == 0 ||
+      strcmp(mode, "wordexp-window") == 0) {
+    char cmd[4096], words[4200];
+    window_command(cmd, sizeof cmd, argv[0], argv[2]);
+    window_install();
+    block_trap(SIG_BLOCK);
+    printf("parent-open=%d\n", raw_open("in-spawn-parent.txt"));
+    fflush(stdout);
+    if (strcmp(mode, "system-window") == 0) {
+      int status = system(cmd);
+      if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) return 20;
+    } else {
+      snprintf(words, sizeof words, "$(%s)", cmd);
+      wordexp_t we;
+      if (wordexp(words, &we, 0) != 0) return 21;
+      for (size_t i = 0; i < we.we_wordc; ++i)
+        printf("%s%s", we.we_wordv[i], i + 1 < we.we_wordc ? " " : "\n");
+      wordfree(&we);
+    }
+    window_report();
+    return 0;
+  }
   if (strcmp(mode, "system-cancel") == 0) {
     /* The shell signals the pipe once system has started it, so the cancel
      * reaches the thread while system waits for the shell. */
@@ -1144,7 +1239,8 @@ suite "the trap signal stays the shim's for the life of the image":
                  "mask-syscall", "mask-handler", "mask-attr", "stray", "stray-async",
                  "stray-dfl", "stray-ign", "exec-parent", "exec-child",
                  "stack", "go", "shared-child", "shared-parent",
-                 "spawn-parent", "spawn-after", "system-cancel", "forward",
+                 "spawn-parent", "spawn-after", "window-usr1", "window-usr2",
+                 "system-cancel", "forward",
                  "async-dfl-blocked",
                  "sigsuspend-held", "rawmask", "efault", "prehost",
                  "saved-sigsetjmp", "saved-sigsetjmp-twice",
@@ -1372,6 +1468,19 @@ suite "the trap signal stays the shim's for the life of the image":
         if entry in ["system", "popen", "wordexp"]:
           check lineValue(r.output, "parent-after") == "1"
           check openedThroughSite(depfile, "spawn-after")
+
+    for (mode, entry) in [("system-window", "system"),
+                          ("wordexp-window", "wordexp")]:
+      test "handlers that run while " & entry & " waits reach the sites":
+        var depfile: string
+        let r = sameAsBare(mode, depfile)
+        check r.code == 0
+        check lineValue(r.output, "child-trap-blocked") == "1"
+        for key in ["usr1-open", "usr1-query", "usr1-raw", "usr2-open",
+                    "usr2-query", "after-usr1", "after-usr2", "after-raw"]:
+          check lineValue(r.output, key) == "1"
+        check openedThroughSite(depfile, "window-usr1")
+        check openedThroughSite(depfile, "window-usr2")
 
     test "a thread cancelled inside system reaches the sites in its cleanup":
       var depfile: string
