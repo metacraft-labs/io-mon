@@ -46,7 +46,10 @@
  *     side table keyed by the child's pid / tid, never in the parent's.
  *   - An exec hands over the program's view: the virtual mask and a virtual
  *     SIG_IGN are applied to the real state just before it (undone if it
- *     fails); posix_spawn gets POSIX_SPAWN_SETSIGMASK with the virtual mask;
+ *     fails); posix_spawn and pidfd_spawn get POSIX_SPAWN_SETSIGMASK with
+ *     the virtual mask; system, popen and wordexp, whose shell libc starts
+ *     through an internal posix_spawn, run with the virtual block applied
+ *     for real (ct_trapsig_shell_prepare);
  *     the new image adopts both as its initial virtual state
  *     (ct_trapsig_activate).
  *   - A saved mask carries the virtual trap bit. glibc's __sigsetjmp (which
@@ -80,9 +83,9 @@
  * What the shim cannot see stays a residual:
  *   - a disposition or mask change by a raw syscall in an image the scan
  *     excludes (another runtime's own rt_sigaction under /nix/store);
- *   - a mask changed by libc's internal calls (glibc's system and popen call
- *     posix_spawn without the PLT, so their shell does not get a virtual
- *     block of the trap signal);
+ *   - while system, popen or wordexp run with the trap signal blocked for
+ *     real, a handler for another signal that runs on that thread and
+ *     reaches a patched site;
  *   - a handler for another signal that adds the trap signal to its
  *     uc_sigmask before it returns;
  *   - a mask saved by a libc-internal call to __sigsetjmp or getcontext
@@ -1261,6 +1264,38 @@ CT_TS_HIDDEN const posix_spawnattr_t *ct_trapsig_spawn_attr(
   return storage;
 }
 
+/* system, popen and wordexp: libc starts their shell through its own
+ * posix_spawn, by a direct call that no interposer sees, and gives it the
+ * caller's real mask (do_system's POSIX_SPAWN_SETSIGMASK holds the mask it
+ * read at entry; popen and wordexp set none). So the virtual block is
+ * applied for real around the whole call and undone after it: the shell then
+ * inherits it as it would without the shim. Only the mask: a virtual SIG_IGN
+ * is not carried, as through posix_spawn, because a real SIG_IGN is
+ * process-wide and system and wordexp wait for the shell. Returns whether the
+ * signal was blocked, for ct_trapsig_shell_done, which the caller also
+ * registers as a cancellation cleanup handler. errno is preserved. */
+CT_TS_HIDDEN int ct_trapsig_shell_prepare(void) {
+  if (!ct_ts_active) return 0;
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  if (!t->vblocked) return 0;
+  unsigned char one[CT_KSIGSET_SIZE];
+  memset(one, 0, sizeof(one));
+  ct_kmask_set_trap(one, 1);
+  long rc = ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, (long)one, 0,
+                      CT_KSIGSET_SIZE, 0, 0);
+  return !ct_ts_failed(rc);
+}
+
+/* The call returned: the trap signal is unblocked for real again. */
+CT_TS_HIDDEN void ct_trapsig_shell_done(int blocked) {
+  if (!blocked) return;
+  unsigned char one[CT_KSIGSET_SIZE];
+  memset(one, 0, sizeof(one));
+  ct_kmask_set_trap(one, 1);
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE, 0,
+            0);
+}
+
 /* ------------------------------------------------------------------ */
 /* libc entry points.                                                   */
 
@@ -2076,5 +2111,7 @@ CT_TS_HIDDEN const posix_spawnattr_t *ct_trapsig_spawn_attr(
   (void)storage;
   return attr;
 }
+CT_TS_HIDDEN int ct_trapsig_shell_prepare(void) { return 0; }
+CT_TS_HIDDEN void ct_trapsig_shell_done(int blocked) { (void)blocked; }
 
 #endif

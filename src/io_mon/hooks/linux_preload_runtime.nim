@@ -1251,6 +1251,19 @@ extern void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *state)
 extern const posix_spawnattr_t *ct_trapsig_spawn_attr(
     const posix_spawnattr_t *attr, posix_spawnattr_t *storage)
     __attribute__((visibility("hidden")));
+extern int ct_trapsig_shell_prepare(void) __attribute__((visibility("hidden")));
+extern void ct_trapsig_shell_done(int blocked) __attribute__((visibility("hidden")));
+
+/* system and wordexp wait for their shell, and the wait is a cancellation
+ * point (POSIX allows popen to be one too): a thread cancelled there unwinds
+ * past the wrapper's ct_trapsig_shell_done, so the same undo is registered
+ * as a cleanup handler (pthread_cleanup_push). Without it the thread would
+ * run the program's own cleanup handlers and destructors with the trap
+ * signal blocked for real, and the first patched site among them would
+ * kill the process. */
+static void ct_trapsig_shell_cleanup(void *blocked) {
+  ct_trapsig_shell_done(*(int *)blocked);
+}
 
 /* Provided by shim/linux_preload.nim. Async-signal-safe: writes the
  * batched read frames + the pre-encoded committed marker via raw
@@ -6037,7 +6050,17 @@ int ct_linux_preload_real_pidfd_spawnp(int *pidfd, char *file,
 
 int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
   CT_REAL("wordexp", real_wordexp_ptr, ct_wordexp_real_fn);
-  return real_wordexp_ptr(words, pwordexp, flags);
+  /* Its command substitutions start a shell through libc's internal
+   * posix_spawn: see ct_trapsig_shell_prepare. */
+  int trap_blocked = ct_trapsig_shell_prepare();
+  int result;
+  pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
+  result = real_wordexp_ptr(words, pwordexp, flags);
+  pthread_cleanup_pop(0);
+  int saved_errno = errno;
+  ct_trapsig_shell_done(trap_blocked);
+  errno = saved_errno;
+  return result;
 }
 
 /* Resolve EVERY real_*_ptr slot now, from the shim's constructor, instead of
@@ -8387,7 +8410,17 @@ int system(const char *command) {
   /* system(NULL) asks whether a shell is available by running one. */
   if (ct_shell_entry_reportable()) ct_report_shell_entry("system");
   CT_REAL("system", real_system_ptr, ct_system_real_fn);
-  return real_system_ptr(command);
+  /* The shell gets the program's virtual block of the trap signal: see
+   * ct_trapsig_shell_prepare. */
+  int trap_blocked = ct_trapsig_shell_prepare();
+  int status;
+  pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
+  status = real_system_ptr(command);
+  pthread_cleanup_pop(0);
+  int saved_errno = errno;
+  ct_trapsig_shell_done(trap_blocked);
+  errno = saved_errno;
+  return status;
 }
 
 FILE *popen(const char *command, const char *mode)
@@ -8397,7 +8430,16 @@ FILE *popen(const char *command, const char *mode) {
     real_popen_ptr = (ct_popen_real_fn)ct_resolve("popen");
   if (real_popen_ptr == NULL) { errno = ENOSYS; return NULL; }
   int reportable = ct_shell_entry_reportable();
-  FILE *stream = real_popen_ptr(command, mode);
+  int trap_blocked = ct_trapsig_shell_prepare();
+  FILE *stream;
+  pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
+  stream = real_popen_ptr(command, mode);
+  pthread_cleanup_pop(0);
+  {
+    int saved_errno = errno;
+    ct_trapsig_shell_done(trap_blocked);
+    errno = saved_errno;
+  }
   if (stream != NULL && reportable) ct_report_shell_entry("popen");
   return stream;
 }

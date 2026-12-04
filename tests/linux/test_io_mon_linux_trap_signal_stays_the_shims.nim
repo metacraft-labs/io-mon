@@ -71,6 +71,15 @@
 ##     virtual block, and a mask the host sets in the attributes reaches
 ##     the child as given (blocked from an unblocked host, empty from a
 ##     blocked one);
+##   - system-blocked / popen-blocked / wordexp-blocked: the shell libc
+##     starts through its internal posix_spawn (`exec`ing the same report
+##     child) gets the virtual block, and so does the child it execs; the
+##     host's patched site still works once the call has returned;
+##   - system-cancel: a thread that virtually blocks SIGTRAP is cancelled
+##     while system waits for its shell, and its cancellation cleanup
+##     handler reaches the patched site;
+##   - pidfd-blocked / pidfdp-blocked / pidfd-setmask: the same as
+##     spawn-blocked and spawn-setmask through pidfd_spawn / pidfd_spawnp;
 ##   - forward: a process-directed SIGTRAP while the main thread blocks it
 ##     is handled by the thread that does not;
 ##   - async-dfl-blocked: a raise(SIGTRAP) under SIG_DFL while blocked stays
@@ -144,10 +153,16 @@
 ## disposition for every task sharing the memory turns vfork and clone-vm
 ## red (the parent sees the child's handler); leaving posix_spawn's
 ## attributes alone turns spawn-blocked red, and overriding a mask the
-## program set turns spawn-setmask red; holding a process-directed delivery
-## instead of forwarding it turns forward red; applying a trapped
-## rt_sigprocmask to the handler's own mask (undone by its rt_sigreturn)
-## turns rawmask red; not stamping a saved mask (or not reading the stamp
+## program set turns spawn-setmask red; leaving the real mask alone around
+## system, popen and wordexp turns system-blocked, popen-blocked and
+## wordexp-blocked red (the child reports SIGTRAP unblocked: io-mon
+## `7d3b979`, before the fix); undoing that block only when system returns,
+## not when a cancellation unwinds it, turns system-cancel red (the cleanup
+## handler's patched site kills the host, exit 133); leaving pidfd_spawn's
+## attributes alone turns pidfd-blocked and pidfdp-blocked red; holding a
+## process-directed delivery instead of forwarding it turns forward red;
+## applying a trapped rt_sigprocmask to the handler's own mask (undone by
+## its rt_sigreturn) turns rawmask red; not stamping a saved mask (or not reading the stamp
 ## on restore) turns every saved-* case red as described above, and not
 ## interposing _longjmp turns saved-underscore-longjmp (unfortified) red;
 ## not reporting a held delivery as pending turns stray-async and the
@@ -214,6 +229,7 @@ const hostSource = """
 #include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
+#include <wordexp.h>
 
 extern char **environ;
 
@@ -369,11 +385,49 @@ static int spawn_report(const char *self, const char *dir,
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+/* pidfd_spawn / pidfd_spawnp: the same child, started through glibc's
+ * internal spawn, which the exported posix_spawn interposer never sees. */
+static int pidfd_spawn_report(const char *self, const char *dir,
+                              const posix_spawnattr_t *attr, int use_path) {
+  int pidfd = -1;
+  char *args[] = {(char *)self, "report", (char *)dir, NULL};
+  int rc = use_path
+    ? pidfd_spawnp(&pidfd, self, NULL, attr, args, environ)
+    : pidfd_spawn(&pidfd, "/proc/self/exe", NULL, attr, args, environ);
+  if (rc != 0) return -1;
+  siginfo_t info;
+  memset(&info, 0, sizeof info);
+  if (waitid(P_PIDFD, pidfd, &info, WEXITED) != 0) return -1;
+  close(pidfd);
+  return info.si_code == CLD_EXITED ? info.si_status : -1;
+}
+
+/* The shell command that system, popen and wordexp run: the same child. */
+static void report_command(char *buf, size_t size, const char *self,
+                           const char *dir) {
+  snprintf(buf, size, "exec '%s' report '%s'", self, dir);
+}
+
 static void block_trap(int how) {
   sigset_t m;
   sigemptyset(&m);
   sigaddset(&m, SIGTRAP);
   sigprocmask(how, &m, NULL);
+}
+
+/* system-cancel: a thread blocks SIGTRAP and is cancelled inside system;
+ * its cleanup handler then opens through the patched site. */
+static volatile int cancel_cleanup_open = -1;
+static void cancel_cleanup(void *arg) {
+  (void)arg;
+  cancel_cleanup_open = raw_open("in-system-cancel.txt");
+}
+static void *system_cancel_thread(void *cmd) {
+  block_trap(SIG_BLOCK);
+  pthread_cleanup_push(cancel_cleanup, NULL);
+  system((const char *)cmd);
+  pthread_cleanup_pop(0);
+  return NULL;
 }
 
 static volatile int pending_got = 0;
@@ -806,6 +860,90 @@ int main(int argc, char **argv) {
     posix_spawnattr_destroy(&attr);
     return code;
   }
+  if (strcmp(mode, "system-blocked") == 0) {
+    /* system's shell starts through glibc's internal posix_spawn. */
+    char cmd[4096];
+    report_command(cmd, sizeof cmd, argv[0], argv[2]);
+    block_trap(SIG_BLOCK);
+    printf("parent-open=%d\n", raw_open("in-spawn-parent.txt"));
+    fflush(stdout);
+    int status = system(cmd);
+    /* The real block is gone again: the site does not kill the host. */
+    printf("parent-after=%d\n", raw_open("in-spawn-after.txt"));
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 15;
+  }
+  if (strcmp(mode, "popen-blocked") == 0) {
+    char cmd[4096], line[512];
+    report_command(cmd, sizeof cmd, argv[0], argv[2]);
+    block_trap(SIG_BLOCK);
+    printf("parent-open=%d\n", raw_open("in-spawn-parent.txt"));
+    FILE *child = popen(cmd, "r");
+    if (child == NULL) return 16;
+    int after = raw_open("in-spawn-after.txt");
+    while (fgets(line, sizeof line, child) != NULL) fputs(line, stdout);
+    int status = pclose(child);
+    printf("parent-after=%d\n", after);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 17;
+  }
+  if (strcmp(mode, "wordexp-blocked") == 0) {
+    /* A command substitution: wordexp runs it through glibc's internal
+     * posix_spawn and returns its output as words. */
+    char cmd[4096], words[4200];
+    report_command(cmd, sizeof cmd, argv[0], argv[2]);
+    snprintf(words, sizeof words, "$(%s)", cmd);
+    block_trap(SIG_BLOCK);
+    printf("parent-open=%d\n", raw_open("in-spawn-parent.txt"));
+    wordexp_t we;
+    if (wordexp(words, &we, 0) != 0) return 18;
+    int after = raw_open("in-spawn-after.txt");
+    for (size_t i = 0; i < we.we_wordc; ++i)
+      printf("%s%s", we.we_wordv[i], i + 1 < we.we_wordc ? " " : "\n");
+    wordfree(&we);
+    printf("parent-after=%d\n", after);
+    return 0;
+  }
+  if (strcmp(mode, "system-cancel") == 0) {
+    /* The shell signals the pipe once system has started it, so the cancel
+     * reaches the thread while system waits for the shell. */
+    int ready[2];
+    char cmd[64], byte;
+    if (pipe(ready) != 0) return 20;
+    snprintf(cmd, sizeof cmd, "echo >&%d; exec sleep 60", ready[1]);
+    pthread_t t;
+    if (pthread_create(&t, NULL, system_cancel_thread, cmd) != 0) return 21;
+    if (read(ready[0], &byte, 1) != 1) return 22;
+    pthread_cancel(t);
+    void *res = NULL;
+    if (pthread_join(t, &res) != 0) return 23;
+    printf("cancelled=%d cleanup-open=%d\n", res == PTHREAD_CANCELED,
+           cancel_cleanup_open);
+    return 0;
+  }
+  if (strcmp(mode, "pidfd-blocked") == 0 ||
+      strcmp(mode, "pidfdp-blocked") == 0) {
+    block_trap(SIG_BLOCK);
+    printf("parent-open=%d\n", raw_open("in-spawn-parent.txt"));
+    return pidfd_spawn_report(argv[0], argv[2], NULL,
+                              strcmp(mode, "pidfdp-blocked") == 0);
+  }
+  if (strcmp(mode, "pidfd-setmask") == 0) {
+    /* As spawn-setmask, through pidfd_spawn. */
+    posix_spawnattr_t attr;
+    sigset_t m;
+    posix_spawnattr_init(&attr);
+    sigemptyset(&m);
+    sigaddset(&m, SIGTRAP);
+    posix_spawnattr_setsigmask(&attr, &m);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    printf("parent-open=%d\n", raw_open("in-spawn-parent.txt"));
+    if (pidfd_spawn_report(argv[0], argv[2], &attr, 0) != 0) return 19;
+    block_trap(SIG_BLOCK);
+    sigemptyset(&m);
+    posix_spawnattr_setsigmask(&attr, &m);
+    int code = pidfd_spawn_report(argv[0], argv[2], &attr, 0);
+    posix_spawnattr_destroy(&attr);
+    return code;
+  }
   if (strcmp(mode, "forward") == 0) {
     /* A process-directed SIGTRAP while this thread blocks it reaches the
      * thread that does not. */
@@ -1006,7 +1144,8 @@ suite "the trap signal stays the shim's for the life of the image":
                  "mask-syscall", "mask-handler", "mask-attr", "stray", "stray-async",
                  "stray-dfl", "stray-ign", "exec-parent", "exec-child",
                  "stack", "go", "shared-child", "shared-parent",
-                 "spawn-parent", "forward", "async-dfl-blocked",
+                 "spawn-parent", "spawn-after", "system-cancel", "forward",
+                 "async-dfl-blocked",
                  "sigsuspend-held", "rawmask", "efault", "prehost",
                  "saved-sigsetjmp", "saved-sigsetjmp-twice",
                  "saved-copied-sigsetjmp", "saved-setjmp",
@@ -1207,6 +1346,43 @@ suite "the trap signal stays the shim's for the life of the image":
     test "posix_spawn passes a mask the program set through as given":
       var depfile: string
       let r = sameAsBare("spawn-setmask", depfile)
+      check r.code == 0
+      let children = r.output.splitLines().filterIt(
+        it.startsWith("child-trap-blocked="))
+      check children == @[
+        "child-trap-blocked=1 child-trap-ign=0 child-open=1",
+        "child-trap-blocked=0 child-trap-ign=0 child-open=1"]
+      check openedThroughSite(depfile, "exec-child")
+
+    for (mode, entry) in [("system-blocked", "system"),
+                          ("popen-blocked", "popen"),
+                          ("wordexp-blocked", "wordexp"),
+                          ("pidfd-blocked", "pidfd_spawn"),
+                          ("pidfdp-blocked", "pidfd_spawnp")]:
+      test entry & " carries the virtual block to the child":
+        var depfile: string
+        let r = sameAsBare(mode, depfile)
+        check r.code == 0
+        check lineValue(r.output, "parent-open") == "1"
+        check lineValue(r.output, "child-trap-blocked") == "1"
+        check lineValue(r.output, "child-trap-ign") == "0"
+        check lineValue(r.output, "child-open") == "1"
+        check openedThroughSite(depfile, "spawn-parent")
+        check openedThroughSite(depfile, "exec-child")
+        if entry in ["system", "popen", "wordexp"]:
+          check lineValue(r.output, "parent-after") == "1"
+          check openedThroughSite(depfile, "spawn-after")
+
+    test "a thread cancelled inside system reaches the sites in its cleanup":
+      var depfile: string
+      let r = sameAsBare("system-cancel", depfile)
+      check r.code == 0
+      check r.output.strip == "cancelled=1 cleanup-open=1"
+      check openedThroughSite(depfile, "system-cancel")
+
+    test "pidfd_spawn passes a mask the program set through as given":
+      var depfile: string
+      let r = sameAsBare("pidfd-setmask", depfile)
       check r.code == 0
       let children = r.output.splitLines().filterIt(
         it.startsWith("child-trap-blocked="))
