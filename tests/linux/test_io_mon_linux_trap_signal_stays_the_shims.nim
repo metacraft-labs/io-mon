@@ -151,7 +151,42 @@
 ##     exercised. With the stamp alone (libc's set operations and old-mask
 ##     writes blind to it) all eight failed: `ctx-ismember=0
 ##     jmp-ismember=0 copy-ismember=0`, and `after-jump-blocked=1
-##     got-at-raise=0` for the other three.
+##     got-at-raise=0` for the other three. saved-emptyset: the same after
+##     sigemptyset rebuilds the saved mask (as before a makecontext); glibc's
+##     sigemptyset writes only the kernel's 8 bytes, so until it was
+##     interposed the stamp survived it (`after-jump-blocked=1
+##     got-at-raise=0`, both builds);
+##   - stamped-*: every other entry that takes a set from the program, given
+##     getcontext's mask saved while SIGTRAP was blocked, reads SIGTRAP in
+##     it: stamped-setops (sigisemptyset, sigorset, sigandset with a set
+##     that holds SIGTRAP and with one that does not, sigemptyset and
+##     sigfillset over the saved mask), stamped-setmask (sigprocmask's set),
+##     stamped-sigsuspend / stamped-ppoll (a temporary mask: a SIGTRAP raised
+##     by a SIGALRM handler during the wait runs after it), stamped-samask
+##     (sigaction's sa_mask), stamped-attr (pthread_attr_setsigmask_np) and
+##     stamped-spawn (posix_spawnattr_setsigmask: the child starts with
+##     SIGTRAP blocked). Before the set functions and
+##     posix_spawnattr_setsigmask were interposed, stamped-setops failed
+##     (`isempty=1 or-empty=0 and-trap=0 ... emptied=1`) and stamped-spawn
+##     failed (`child-trap-blocked=0`); the others already passed, their
+##     entries reading the set through sigismember. stamped-setops also
+##     checks that sigfillset leaves out glibc's internal signals 32 and 33
+##     (`fill-internal=0`): an interposer that filled the set itself added
+##     them (`fill-internal=2`);
+##   - sigsuspend-null: sigsuspend(NULL) fails with EFAULT. Its interposer's
+##     NULL test was one a compiler may delete (`nonnull` in <signal.h>);
+##     gcc -O3 did, the -O0 shim this test builds does not, so the case
+##     passed before the fix too and guards the behaviour;
+##   - wait-*: waiting on SIGTRAP. wait-thread / wait-process: a SIGTRAP
+##     sent to the waiting thread (pthread_kill) or to the process (kill)
+##     while the main thread is in sigwait is taken by the wait (the kernel
+##     dequeues a signal of the waited set that arrives during the wait,
+##     blocked or not); wait-other: a wait whose set does not hold SIGTRAP
+##     leaves a held one held; wait-cancel: a thread cancelled in sigwait
+##     runs a cleanup handler that reaches the patched site. A wait does
+##     not take a SIGTRAP the shim already holds (a residual stated in
+##     linux_trap_signal.c), so no case waits for one. Each mode arms
+##     alarm(10), so a wait that never returns ends with SIGALRM.
 ## A cgo Go program is a further host: it must print the same line and exit
 ## 0 under the shim, and its raw open of a file must be recorded. It is
 ## built with `IO_MON_TEST_GO` when that is set, else with the `go` on PATH.
@@ -232,6 +267,7 @@ const hostSource = """
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -777,6 +813,18 @@ static int saved_case(const char *mode) {
     }
     return report_unblocked(mode);
   }
+  if (strcmp(mode, "saved-emptyset") == 0) {
+    /* The saved context's mask rebuilt with sigemptyset (as before a
+     * makecontext): restoring it leaves SIGTRAP unblocked. */
+    if (getcontext(&saved_uc) != 0) return 26;
+    if (!resumed_once) {
+      resumed_once = 1;
+      sigemptyset(&saved_uc.uc_sigmask);
+      setcontext(&saved_uc);
+      return 27;
+    }
+    return report_unblocked(mode);
+  }
   if (strcmp(mode, "saved-delset-sigsetjmp") == 0) {
     if (sigsetjmp(saved_env, 1) == 0) {
       sigdelset((sigset_t *)&saved_env[0].__saved_mask, SIGTRAP);
@@ -800,6 +848,236 @@ static int saved_case(const char *mode) {
   return 19;
 }
 
+/* stamped-*: every entry that takes a set from the program reads the
+ * trap signal of a saved mask (here getcontext's, saved while SIGTRAP was
+ * blocked) as the program sees it. */
+static void save_blocked_context(void) {
+  block_trap(SIG_BLOCK);
+  getcontext(&saved_uc);
+  block_trap(SIG_UNBLOCK);
+}
+
+static volatile int got_in_alarm = -1;
+static void on_alarm_raise_note(int sig) {
+  (void)sig;
+  raise(SIGTRAP);
+  got_in_alarm = saved_got;
+}
+
+static volatile int attr_thread_blocked = -1;
+static void *report_blocked_thread(void *arg) {
+  (void)arg;
+  attr_thread_blocked = trap_blocked();
+  return NULL;
+}
+
+static void on_usr1_quiet(int sig) { (void)sig; }
+
+static int stamped_case(const char *mode, char **argv) {
+  signal(SIGTRAP, on_trap_saved);
+  save_blocked_context();
+  const sigset_t *saved = &saved_uc.uc_sigmask;
+  char name[64];
+  snprintf(name, sizeof name, "in-%s.txt", mode);
+  if (strcmp(mode, "stamped-setops") == 0) {
+    sigset_t e, a, b, x;
+    sigemptyset(&e);
+    sigemptyset(&a);
+    sigaddset(&a, SIGTRAP);
+    sigfillset(&b);
+    /* glibc leaves its internal signals (32, 33) out of a filled set. */
+    int fill_internal = sigismember(&b, 32) + sigismember(&b, 33);
+    sigdelset(&b, SIGTRAP);
+    int isempty = sigisemptyset(saved);
+    sigorset(&x, &e, saved);
+    int or_e = sigismember(&x, SIGTRAP);
+    sigandset(&x, saved, &a);
+    int and_a = sigismember(&x, SIGTRAP);
+    sigandset(&x, saved, &b);
+    int and_b = sigismember(&x, SIGTRAP);
+    sigandset(&x, saved, &e);
+    int and_e = sigisemptyset(&x);
+    sigorset(&x, saved, &e);
+    sigdelset(&x, SIGTRAP);
+    int or_del = sigisemptyset(&x);
+    /* A set rebuilt in a buffer that holds a saved mask. */
+    memcpy(&x, saved, sizeof x);
+    sigemptyset(&x);
+    int emptied = sigismember(&x, SIGTRAP);
+    memcpy(&x, saved, sizeof x);
+    sigfillset(&x);
+    sigdelset(&x, SIGTRAP);
+    int filled = sigismember(&x, SIGTRAP);
+    printf("%s isempty=%d or-empty=%d and-trap=%d and-without-trap=%d "
+           "and-empty=%d or-del-empty=%d emptied=%d filled-del=%d "
+           "fill-internal=%d open=%d\n",
+           mode, isempty, or_e, and_a, and_b, and_e, or_del, emptied, filled,
+           fill_internal, raw_open(name));
+    return 0;
+  }
+  if (strcmp(mode, "stamped-setmask") == 0) {
+    sigprocmask(SIG_SETMASK, saved, NULL);
+    int blocked = trap_blocked();
+    raise(SIGTRAP);
+    int before = saved_got;
+    block_trap(SIG_UNBLOCK);
+    printf("%s blocked=%d got-before-unblock=%d got-after-unblock=%d "
+           "open=%d\n", mode, blocked, before, saved_got, raw_open(name));
+    return 0;
+  }
+  if (strcmp(mode, "stamped-sigsuspend") == 0 ||
+      strcmp(mode, "stamped-ppoll") == 0) {
+    /* The temporary mask is the saved one: SIGTRAP raised by the SIGALRM
+     * handler during the wait stays pending until the wait returns. */
+    sigset_t alrm;
+    sigemptyset(&alrm);
+    sigaddset(&alrm, SIGALRM);
+    signal(SIGALRM, on_alarm_raise_note);
+    sigprocmask(SIG_BLOCK, &alrm, NULL);
+    alarm(1);
+    int r = strcmp(mode, "stamped-sigsuspend") == 0
+                ? sigsuspend(saved)
+                : ppoll(NULL, 0, NULL, saved);
+    int eintr = errno == EINTR;
+    printf("%s r=%d eintr=%d got-in-alarm=%d got-after=%d open=%d\n", mode,
+           r, eintr, got_in_alarm, saved_got, raw_open(name));
+    return 0;
+  }
+  if (strcmp(mode, "stamped-samask") == 0) {
+    struct sigaction sa, o;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1_quiet;
+    memcpy(&sa.sa_mask, saved, sizeof sa.sa_mask);
+    sigaction(SIGUSR1, &sa, NULL);
+    sigaction(SIGUSR1, NULL, &o);
+    printf("%s samask-trap=%d open=%d\n", mode,
+           sigismember(&o.sa_mask, SIGTRAP), raw_open(name));
+    return 0;
+  }
+  if (strcmp(mode, "stamped-attr") == 0) {
+    pthread_attr_t attr;
+    sigset_t back;
+    pthread_attr_init(&attr);
+    if (pthread_attr_setsigmask_np(&attr, saved) != 0) return 30;
+    sigemptyset(&back);
+    pthread_attr_getsigmask_np(&attr, &back);
+    pthread_t t;
+    if (pthread_create(&t, &attr, report_blocked_thread, NULL) != 0) return 31;
+    pthread_join(t, NULL);
+    pthread_attr_destroy(&attr);
+    printf("%s attr-trap=%d thread-blocked=%d open=%d\n", mode,
+           sigismember(&back, SIGTRAP), attr_thread_blocked, raw_open(name));
+    return 0;
+  }
+  if (strcmp(mode, "stamped-spawn") == 0) {
+    /* The child installs the attribute's mask: SIGTRAP blocked. */
+    posix_spawnattr_t attr;
+    sigset_t back;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigmask(&attr, saved);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    sigemptyset(&back);
+    posix_spawnattr_getsigmask(&attr, &back);
+    printf("%s attr-trap=%d open=%d\n", mode, sigismember(&back, SIGTRAP),
+           raw_open(name));
+    int code = spawn_report(argv[0], argv[2], &attr);
+    posix_spawnattr_destroy(&attr);
+    return code;
+  }
+  return 32;
+}
+
+/* wait-*: waiting ON SIGTRAP. alarm(10) ends a wait that never returns
+ * with SIGALRM, so a failure is an exit status, not a hang. */
+static pthread_t main_thread;
+static void *signal_main_later(void *arg) {
+  usleep(200000);
+  if (arg != NULL) kill(getpid(), SIGTRAP);
+  else pthread_kill(main_thread, SIGTRAP);
+  return NULL;
+}
+
+static volatile int wait_cancel_open = -1;
+static void wait_cancel_cleanup(void *arg) {
+  (void)arg;
+  /* Reaches the patched site: SIGTRAP must not be blocked for real. */
+  wait_cancel_open = raw_open("in-wait-cancel.txt");
+}
+static void *wait_until_cancelled(void *arg) {
+  (void)arg;
+  sigset_t w;
+  sigemptyset(&w);
+  sigaddset(&w, SIGTRAP);
+  pthread_sigmask(SIG_BLOCK, &w, NULL);
+  int sig = 0;
+  pthread_cleanup_push(wait_cancel_cleanup, NULL);
+  sigwait(&w, &sig);
+  pthread_cleanup_pop(0);
+  return NULL;
+}
+
+static int wait_case(const char *mode) {
+  alarm(10);
+  signal(SIGTRAP, on_trap_saved);
+  sigset_t w;
+  sigemptyset(&w);
+  sigaddset(&w, SIGTRAP);
+  char name[64], pending[4];
+  snprintf(name, sizeof name, "in-%s.txt", mode);
+  if (strcmp(mode, "wait-thread") == 0 || strcmp(mode, "wait-process") == 0) {
+    /* SIGTRAP sent while the main thread waits: to it (pthread_kill), or
+     * to the process (kill), by a thread that also blocks it. */
+    block_trap(SIG_BLOCK);
+    main_thread = pthread_self();
+    pthread_t t;
+    void *arg = strcmp(mode, "wait-process") == 0 ? (void *)1 : NULL;
+    if (pthread_create(&t, NULL, signal_main_later, arg) != 0) return 40;
+    int sig = 0;
+    int r = sigwait(&w, &sig);
+    pthread_join(t, NULL);
+    trap_pending(pending);
+    block_trap(SIG_UNBLOCK);
+    printf("%s sigwait=%d sig=%d pending-after=%s got=%d open=%d\n", mode, r,
+           sig, pending, saved_got, raw_open(name));
+    return 0;
+  }
+  if (strcmp(mode, "wait-other") == 0) {
+    /* A wait whose set does not hold SIGTRAP leaves a held one alone. */
+    sigset_t u, both;
+    sigemptyset(&u);
+    sigaddset(&u, SIGUSR1);
+    sigemptyset(&both);
+    sigaddset(&both, SIGUSR1);
+    sigaddset(&both, SIGTRAP);
+    sigprocmask(SIG_BLOCK, &both, NULL);
+    raise(SIGUSR1);
+    raise(SIGTRAP);
+    int sig = 0;
+    sigwait(&u, &sig);
+    trap_pending(pending);
+    int before = saved_got;
+    block_trap(SIG_UNBLOCK);
+    printf("%s sig=%d pending=%s got-before-unblock=%d got-after-unblock=%d "
+           "open=%d\n", mode, sig, pending, before, saved_got,
+           raw_open(name));
+    return 0;
+  }
+  if (strcmp(mode, "wait-cancel") == 0) {
+    /* A thread cancelled in sigwait runs its cleanup handler, which
+     * reaches the patched site. */
+    pthread_t t;
+    if (pthread_create(&t, NULL, wait_until_cancelled, NULL) != 0) return 41;
+    usleep(200000);
+    pthread_cancel(t);
+    void *ret = NULL;
+    pthread_join(t, &ret);
+    printf("%s cancelled=%d cleanup-open=%d open=%d\n", mode,
+           ret == PTHREAD_CANCELED, wait_cancel_open, raw_open(name));
+    return 0;
+  }
+  return 42;
+}
+
 int main(int argc, char **argv) {
   if (argc < 3 || chdir(argv[2]) != 0) return 2;
   const char *mode = argv[1];
@@ -813,6 +1091,17 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strncmp(mode, "saved-", 6) == 0) return saved_case(mode);
+  if (strncmp(mode, "stamped-", 8) == 0) return stamped_case(mode, argv);
+  if (strncmp(mode, "wait-", 5) == 0) return wait_case(mode);
+  if (strcmp(mode, "sigsuspend-null") == 0) {
+    /* A NULL mask is the kernel's to refuse. */
+    const sigset_t *volatile none = NULL;
+    errno = 0;
+    int r = sigsuspend(none);
+    printf("sigsuspend-null r=%d efault=%d open=%d\n", r, errno == EFAULT,
+           raw_open("in-sigsuspend-null.txt"));
+    return 0;
+  }
   if (strcmp(mode, "replace-libc") == 0) {
     install_trap_handler(0);
     struct sigaction o;
@@ -1338,7 +1627,12 @@ suite "the trap signal stays the shim's for the life of the image":
                  "saved-copied-sigsetjmp", "saved-setjmp",
                  "saved-underscore-longjmp", "saved-getcontext",
                  "saved-swapcontext", "saved-ismember", "saved-delset",
-                 "saved-delset-sigsetjmp", "saved-oset"]:
+                 "saved-delset-sigsetjmp", "saved-oset", "saved-emptyset",
+                 "stamped-setops",
+                 "stamped-setmask", "stamped-sigsuspend", "stamped-ppoll",
+                 "stamped-samask", "stamped-attr", "stamped-spawn",
+                 "sigsuspend-null", "wait-thread", "wait-process",
+                 "wait-other", "wait-cancel"]:
       writeFile(tree / ("in-" & name & ".txt"), name)
     let bareEnv = unmonitoredEnv()
     let monitoredEnv = unmonitoredEnv()
@@ -1639,6 +1933,11 @@ suite "the trap signal stays the shim's for the life of the image":
                    "setjmp", "getcontext", "setcontext", "swapcontext",
                    "sigismember", "sigdelset", "sigpending"]:
         check name in plain
+      # The set operations the stamped-* cases use are calls to libc as
+      # well, so the shim's interposers are what they reach.
+      for name in ["sigandset", "sigorset", "sigisemptyset", "sigemptyset",
+                   "sigfillset", "posix_spawnattr_setsigmask"]:
+        check name in plain
       check "__longjmp_chk" notin plain
       check "__longjmp_chk" in fortified
       for name in ["siglongjmp", "longjmp", "_longjmp"]:
@@ -1688,7 +1987,8 @@ suite "the trap signal stays the shim's for the life of the image":
       for (mode, how) in [
           ("saved-delset", "sigdelset on a getcontext mask"),
           ("saved-delset-sigsetjmp", "sigdelset on a sigsetjmp mask"),
-          ("saved-oset", "sigprocmask's old mask written over a getcontext mask")]:
+          ("saved-oset", "sigprocmask's old mask written over a getcontext mask"),
+          ("saved-emptyset", "sigemptyset on a getcontext mask")]:
         test "SIGTRAP removed from a saved mask by " & how &
             " is unblocked after the restore (" & variant & ")":
           var depfile: string
@@ -1697,6 +1997,53 @@ suite "the trap signal stays the shim's for the life of the image":
           check r.output.strip == mode & " after-jump-blocked=0 " &
             "got-at-raise=1 open=1"
           check openedThroughSite(depfile, mode)
+
+    for (mode, expected) in [
+        ("stamped-setops", "isempty=0 or-empty=1 and-trap=1 " &
+         "and-without-trap=0 and-empty=1 or-del-empty=1 emptied=0 " &
+         "filled-del=0 fill-internal=0 open=1"),
+        ("stamped-setmask", "blocked=1 got-before-unblock=0 " &
+         "got-after-unblock=1 open=1"),
+        ("stamped-sigsuspend", "r=-1 eintr=1 got-in-alarm=0 got-after=1 open=1"),
+        ("stamped-ppoll", "r=-1 eintr=1 got-in-alarm=0 got-after=1 open=1"),
+        ("stamped-samask", "samask-trap=1 open=1"),
+        ("stamped-attr", "attr-trap=1 thread-blocked=1 open=1")]:
+      test "a mask saved with SIGTRAP blocked reads as blocking it in " & mode:
+        var depfile: string
+        let r = sameAsBareWith(plainHost, mode, depfile)
+        check r.code == 0
+        check r.output.strip == mode & " " & expected
+        check openedThroughSite(depfile, mode)
+
+    test "posix_spawnattr_setsigmask with a saved mask blocks SIGTRAP in the child":
+      var depfile: string
+      let r = sameAsBareWith(plainHost, "stamped-spawn", depfile)
+      check r.code == 0
+      check lineValue(r.output, "attr-trap") == "1"
+      check lineValue(r.output, "child-trap-blocked") == "1"
+      check lineValue(r.output, "child-open") == "1"
+      check openedThroughSite(depfile, "stamped-spawn")
+      check openedThroughSite(depfile, "exec-child")
+
+    test "sigsuspend with a NULL mask fails with EFAULT":
+      var depfile: string
+      let r = sameAsBareWith(plainHost, "sigsuspend-null", depfile)
+      check r.code == 0
+      check r.output.strip == "sigsuspend-null r=-1 efault=1 open=1"
+      check openedThroughSite(depfile, "sigsuspend-null")
+
+    for (mode, expected) in [
+        ("wait-thread", "sigwait=0 sig=5 pending-after=000 got=0 open=1"),
+        ("wait-process", "sigwait=0 sig=5 pending-after=000 got=0 open=1"),
+        ("wait-other", "sig=10 pending=111 got-before-unblock=0 " &
+         "got-after-unblock=1 open=1"),
+        ("wait-cancel", "cancelled=1 cleanup-open=1 open=1")]:
+      test "a wait on SIGTRAP behaves as without the shim: " & mode:
+        var depfile: string
+        let r = sameAsBareWith(plainHost, mode, depfile)
+        check r.code == 0
+        check r.output.strip == mode & " " & expected
+        check openedThroughSite(depfile, mode)
 
     test "a handler installed before the shim's constructor loses SIGTRAP from its sa_mask":
       # A library the host links against installs, from its constructor
