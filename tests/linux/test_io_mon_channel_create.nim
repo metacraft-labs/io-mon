@@ -313,32 +313,92 @@ suite "io-mon Linux channel-create records for connected sockets":
 ## monitored tree. No connect is ever made, so no peer is judged and nothing
 ## may pair the read: it must still downgrade. This pins that the create is
 ## recorded at `connect`, not at `socket(2)`.
+##
+## The client never binds a fixed port number: any fixed loopback port can
+## already be held on the host (a number inside `ip_local_port_range` by any
+## ephemeral socket, any number by a concurrent run of this same test), and the
+## bind then fails before anything io-mon captures is exercised. It asks the
+## kernel for a free port instead and reports it to the test through the ready
+## file, which is written under a temporary name and renamed into place so the
+## test never reads it half-written; the test hands it to the out-of-tree sender.
+##
+## The free port is found on a separate probe socket (bind port 0, then
+## `getsockname`), and the real socket then binds that number EXPLICITLY. Binding
+## the real socket to port 0 would not do: a datagram socket whose port the
+## kernel auto-assigned loses it on `connect(AF_UNSPEC)`, because the disconnect
+## unhashes the socket unless the port was bound explicitly (Linux
+## `__udp_disconnect` keeps it only under `SOCK_BINDPORT_LOCK`:
+## https://github.com/torvalds/linux/blob/master/net/ipv4/udp.c). The
+## `_after_connect_af_unspec` case would then wait on a socket nothing can reach.
+## Another process may take the probed port between the probe's close and the
+## explicit bind, so `EADDRINUSE` retries with a fresh probe.
 const boundUdpSrc = """
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
-int main(int argc, char **argv) {
-  int u = socket(AF_INET, SOCK_DGRAM, 0);
-  if (u < 0 || argc < 3) return 1;
+#include <sys/time.h>
+static void loopback(struct sockaddr_in *a, unsigned short port) {
+  memset(a, 0, sizeof *a);
+  a->sin_family = AF_INET;
+  a->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  a->sin_port = htons(port);
+}
+/* A loopback UDP port that was free a moment ago, or 0. */
+static unsigned short free_port(void) {
+  int probe = socket(AF_INET, SOCK_DGRAM, 0);
+  if (probe < 0) return 0;
   struct sockaddr_in a;
-  memset(&a, 0, sizeof a);
-  a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  a.sin_port = htons((unsigned short)atoi(argv[1]));
-  if (bind(u, (struct sockaddr *)&a, sizeof a) != 0) return 2;
-  /* argv[3] == "unspec": connect(AF_UNSPEC) dissolves a datagram socket's peer
-   * and returns 0 without naming any peer, so it must not count as one. */
-  if (argc > 3) {
+  loopback(&a, 0);
+  socklen_t alen = sizeof a;
+  unsigned short port = 0;
+  if (bind(probe, (struct sockaddr *)&a, sizeof a) == 0 &&
+      getsockname(probe, (struct sockaddr *)&a, &alen) == 0)
+    port = ntohs(a.sin_port);
+  close(probe);
+  return port;
+}
+int main(int argc, char **argv) {
+  /* argv[1]: the ready file; argv[2] == "unspec" selects connect(AF_UNSPEC). */
+  int u = socket(AF_INET, SOCK_DGRAM, 0);
+  if (u < 0 || argc < 2) return 1;
+  struct sockaddr_in a;
+  unsigned short port = 0;
+  int bound = 0;
+  for (int attempt = 0; attempt < 50 && !bound; attempt++) {
+    port = free_port();
+    if (port == 0) { perror("bound_udp_client: probe for a free port"); return 7; }
+    loopback(&a, port);
+    if (bind(u, (struct sockaddr *)&a, sizeof a) == 0) bound = 1;
+    else if (errno != EADDRINUSE) break;
+  }
+  if (!bound) {
+    fprintf(stderr, "bound_udp_client: bind(127.0.0.1:%u): %s\n",
+            (unsigned)port, strerror(errno));
+    return 2;
+  }
+  /* Bound the wait for the sender, so a datagram that never arrives fails
+   * the test (exit 5) instead of hanging it. */
+  struct timeval tv = {60, 0};
+  if (setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) != 0) return 8;
+  /* connect(AF_UNSPEC) dissolves a datagram socket's peer and returns 0
+   * without naming any peer, so it must not count as one. */
+  if (argc > 2) {
     struct sockaddr un;
     memset(&un, 0, sizeof un);
     un.sa_family = AF_UNSPEC;
     if (connect(u, &un, sizeof un) != 0) return 6;
   }
-  /* Signal readiness, then block until the out-of-tree sender delivers. */
-  FILE *f = fopen(argv[2], "w"); if (!f) return 3; fputs("ready", f); fclose(f);
+  /* Signal readiness with the bound port, then block until the out-of-tree
+   * sender delivers. */
+  char tmp[4096];
+  if (snprintf(tmp, sizeof tmp, "%s.tmp", argv[1]) >= (int)sizeof tmp) return 3;
+  FILE *f = fopen(tmp, "w"); if (!f) return 3;
+  fprintf(f, "%u\n", (unsigned)port);
+  if (fclose(f) != 0 || rename(tmp, argv[1]) != 0) return 3;
   if (dup2(u, 0) != 0) return 4;
   char buf[64];
   ssize_t n = read(0, buf, sizeof buf);
@@ -355,34 +415,45 @@ suite "io-mon Linux socket(2) alone records no create":
        (if unspec: "_after_connect_af_unspec" else: ""):
     let snoopBin = ensureSnoop(work)
     let shimLib = ensureShim()
-    let client = buildC(work, "bound_udp_client", boundUdpSrc.replace(
-      "#include <stdio.h>", "#include <stdio.h>\n#include <stdlib.h>"))
+    let client = buildC(work, "bound_udp_client", boundUdpSrc)
     let depfile = work / ("bound-udp" & $unspec & ".iomon")
     let ready = work / ("udp" & $unspec & ".ready")
-    let port = if unspec: "47614" else: "47613"
     removeFile(ready)
 
     let p = startProcess(snoopBin, args = @["run", "--depfile", depfile, "--",
-      client, port, ready] & (if unspec: @["unspec"] else: @[]), env = monitorEnv(shimLib),
+      client, ready] & (if unspec: @["unspec"] else: @[]), env = monitorEnv(shimLib),
       options = {poStdErrToStdOut})
     var waited = 0
-    while not fileExists(ready) and waited < 200:
+    while not fileExists(ready) and p.running and waited < 200:
       sleep(50)
       inc waited
-    check fileExists(ready)
-    # The sender is this test process: outside the monitored tree.
-    let sender = run("python3", @["-c",
-      "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);" &
-      "s.sendto(b'OUT_OF_TREE_SECRET',('127.0.0.1'," & port & "))"])
-    check sender.code == 0
-    check p.waitForExit() == 0
-    p.close()
+    if not fileExists(ready):
+      # The client's own setup failed (or hung) before it was listening. Say
+      # so, and stop: every capture check below would only restate it.
+      if p.running:
+        p.terminate()
+      let code = p.waitForExit()
+      let output = p.outputStream.readAll()
+      p.close()
+      checkpoint("bound_udp_client never became ready (exit " & $code &
+        "); its output:\n" & output)
+      fail()
+    else:
+      let port = try: parseInt(readFile(ready).strip()) except ValueError: 0
+      check port in 1 .. 65535
+      # The sender is this test process: outside the monitored tree.
+      let sender = run("python3", @["-c",
+        "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);" &
+        "s.sendto(b'OUT_OF_TREE_SECRET',('127.0.0.1'," & $port & "))"])
+      check sender.code == 0
+      check p.waitForExit() == 0
+      p.close()
 
-    let dep = readMonitorDepFile(depfile)
-    let consumed = channelKeys(dep, "opaque", "read")
-    check consumed.len >= 1
-    let created = channelKeys(dep, "localfd", "create")
-    for key in consumed:
-      check key notin created
-    check externalLosses(dep).len == 1
-    check dep.completeness == mcIncomplete
+      let dep = readMonitorDepFile(depfile)
+      let consumed = channelKeys(dep, "opaque", "read")
+      check consumed.len >= 1
+      let created = channelKeys(dep, "localfd", "create")
+      for key in consumed:
+        check key notin created
+      check externalLosses(dep).len == 1
+      check dep.completeness == mcIncomplete

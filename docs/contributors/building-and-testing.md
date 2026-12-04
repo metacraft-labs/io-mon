@@ -216,6 +216,28 @@ At `40a0adc` plus the workflow inventory repair, the macOS repeat passes all
 137 actions and launches all 45 isolated programs. The previous expectation
 of 42 rejects that complete successful report; the corrected count accepts it.
 
+### Tests that listen on a network port
+
+A test never binds a fixed port number. Any fixed loopback port can already
+be held on the host: a number inside `/proc/sys/net/ipv4/ip_local_port_range`
+(`32768 60999` by default) by any ephemeral socket, and any number at all by a
+concurrent run of the same test. The bind then fails before anything io-mon
+captures is exercised. Ask the kernel instead: bind port 0, read the chosen
+port back with `getsockname`, and hand it to the peer that needs it, for
+example through the file the listener writes to say it is ready.
+`test_io_mon_inet_connect_attempt` (`closedPort`) and the bound-UDP cases of
+`test_io_mon_channel_create` show both halves.
+
+One Linux trap: a datagram socket whose port the kernel auto-assigned loses
+that port on `connect(AF_UNSPEC)`. The kernel keeps the port only when it was
+bound explicitly. A test that disconnects such a socket must find a free port
+on a separate probe socket and bind the real socket to that number, retrying
+on `EADDRINUSE`, as `test_io_mon_channel_create` does.
+
+When such setup fails, the test fails with the setup failure as its reason,
+the listener's exit status and output included, and skips the capture checks
+that would otherwise all restate it.
+
 ### Run only portable tests
 
 ```sh
