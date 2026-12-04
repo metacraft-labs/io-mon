@@ -1264,6 +1264,26 @@ extern void ct_trapsig_shell_done(int blocked) __attribute__((visibility("hidden
 static void ct_trapsig_shell_cleanup(void *blocked) {
   ct_trapsig_shell_done(*(int *)blocked);
 }
+#if defined(__x86_64__)
+extern int ct_trapsig_active(void) __attribute__((visibility("hidden")));
+extern int ct_trapsig_set_would_block_trap(long how, long set)
+    __attribute__((visibility("hidden")));
+extern int ct_trapsig_stub_mask_begin(const long *args, int *old_v,
+                                      int *new_v, long *set_override)
+    __attribute__((visibility("hidden")));
+extern long ct_trapsig_stub_slot_release(long value)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_stub_mask_end(const long *args, long result,
+                                     int old_v, int new_v)
+    __attribute__((visibility("hidden")));
+extern int ct_trapsig_stub_wait_begin(long nr, const long *args, int *saved,
+                                      long *override, int *override_arg)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_stub_wait_end(int saved)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_before_sigreturn(unsigned long sp)
+    __attribute__((visibility("hidden")));
+#endif
 
 /* Provided by shim/linux_preload.nim. Async-signal-safe: writes the
  * batched read frames + the pre-encoded committed marker via raw
@@ -3216,6 +3236,106 @@ static int ct_raw_process_is_single_threaded(void) {
  * the default first, so that child is killed by SIGTRAP instead (issue
  * 2026-11-14-linux-inline-clone3-clear-sighand-child-dies-at-the-resume-stub).
  * It did not survive the in-handler replay either. */
+/* The classes of call that a trapped site issues from a resume stub besides
+ * the clones and sigaltstack (see "A TRAPPED CALL WHOSE EFFECT LIVES IN THE
+ * INTERRUPTED CONTEXT RUNS OUTSIDE THE HANDLER" below). Each is a system
+ * call number, a kind, and a parameter the stub's trap needs and cannot
+ * read back from the registers:
+ *   CT_CTX_PLAIN  the call, with nothing to finish but its record;
+ *   CT_CTX_MASK   rt_sigprocmask under the trap-signal virtualisation; the
+ *                 parameter is 2 * the virtual trap bit before the call +
+ *                 the bit after it;
+ *   CT_CTX_WAIT   a mask-taking wait under the virtualisation; the
+ *                 parameter is the virtual trap bit to restore after it.
+ * Numbers newer than some C libraries' headers are spelt out (x86-64,
+ * arch/x86/entry/syscalls/syscall_64.tbl). */
+#ifndef SYS_io_pgetevents
+#define SYS_io_pgetevents 333
+#endif
+#ifndef SYS_io_uring_enter
+#define SYS_io_uring_enter 426
+#endif
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef SYS_epoll_pwait2
+#define SYS_epoll_pwait2 441
+#endif
+#ifndef SYS_futex_waitv
+#define SYS_futex_waitv 449
+#endif
+#define CT_CTX_PLAIN 0
+#define CT_CTX_MASK 1
+#define CT_CTX_WAIT 2
+#define CT_INLINE_CTX_CALLS(X)                                                \
+  /* The signal mask, and an inline signal return's frame. */                 \
+  X(SYS_rt_sigprocmask, CT_CTX_PLAIN, 0)                                      \
+  X(SYS_rt_sigprocmask, CT_CTX_MASK, 0) X(SYS_rt_sigprocmask, CT_CTX_MASK, 1) \
+  X(SYS_rt_sigprocmask, CT_CTX_MASK, 2) X(SYS_rt_sigprocmask, CT_CTX_MASK, 3) \
+  /* Waits that take a temporary mask. */                                     \
+  X(SYS_rt_sigsuspend, CT_CTX_PLAIN, 0)                                       \
+  X(SYS_rt_sigsuspend, CT_CTX_WAIT, 0) X(SYS_rt_sigsuspend, CT_CTX_WAIT, 1)   \
+  X(SYS_ppoll, CT_CTX_PLAIN, 0)                                               \
+  X(SYS_ppoll, CT_CTX_WAIT, 0) X(SYS_ppoll, CT_CTX_WAIT, 1)                   \
+  X(SYS_pselect6, CT_CTX_PLAIN, 0)                                            \
+  X(SYS_pselect6, CT_CTX_WAIT, 0) X(SYS_pselect6, CT_CTX_WAIT, 1)             \
+  X(SYS_epoll_pwait, CT_CTX_PLAIN, 0)                                         \
+  X(SYS_epoll_pwait, CT_CTX_WAIT, 0) X(SYS_epoll_pwait, CT_CTX_WAIT, 1)       \
+  X(SYS_epoll_pwait2, CT_CTX_PLAIN, 0)                                        \
+  X(SYS_epoll_pwait2, CT_CTX_WAIT, 0) X(SYS_epoll_pwait2, CT_CTX_WAIT, 1)     \
+  /* A signal the caller sends to itself, and waiting for one. */             \
+  X(SYS_rt_sigtimedwait, CT_CTX_PLAIN, 0)                                     \
+  X(SYS_kill, CT_CTX_PLAIN, 0) X(SYS_tkill, CT_CTX_PLAIN, 0)                  \
+  X(SYS_tgkill, CT_CTX_PLAIN, 0) X(SYS_rt_sigqueueinfo, CT_CTX_PLAIN, 0)      \
+  X(SYS_rt_tgsigqueueinfo, CT_CTX_PLAIN, 0)                                   \
+  /* Blocking calls a signal can interrupt (EINTR or a restart). */           \
+  X(SYS_read, CT_CTX_PLAIN, 0) X(SYS_readv, CT_CTX_PLAIN, 0)                  \
+  X(SYS_pread64, CT_CTX_PLAIN, 0) X(SYS_preadv, CT_CTX_PLAIN, 0)              \
+  X(SYS_preadv2, CT_CTX_PLAIN, 0) X(SYS_write, CT_CTX_PLAIN, 0)               \
+  X(SYS_writev, CT_CTX_PLAIN, 0) X(SYS_pwrite64, CT_CTX_PLAIN, 0)            \
+  X(SYS_pwritev, CT_CTX_PLAIN, 0) X(SYS_pwritev2, CT_CTX_PLAIN, 0)            \
+  X(SYS_open, CT_CTX_PLAIN, 0) X(SYS_openat, CT_CTX_PLAIN, 0)                 \
+  X(SYS_openat2, CT_CTX_PLAIN, 0) X(SYS_creat, CT_CTX_PLAIN, 0)               \
+  X(SYS_ioctl, CT_CTX_PLAIN, 0) X(SYS_fcntl, CT_CTX_PLAIN, 0)                 \
+  X(SYS_flock, CT_CTX_PLAIN, 0) X(SYS_futex, CT_CTX_PLAIN, 0)                 \
+  X(SYS_futex_waitv, CT_CTX_PLAIN, 0) X(SYS_poll, CT_CTX_PLAIN, 0)            \
+  X(SYS_select, CT_CTX_PLAIN, 0) X(SYS_epoll_wait, CT_CTX_PLAIN, 0)           \
+  X(SYS_pause, CT_CTX_PLAIN, 0) X(SYS_nanosleep, CT_CTX_PLAIN, 0)             \
+  X(SYS_clock_nanosleep, CT_CTX_PLAIN, 0) X(SYS_wait4, CT_CTX_PLAIN, 0)       \
+  X(SYS_waitid, CT_CTX_PLAIN, 0) X(SYS_connect, CT_CTX_PLAIN, 0)              \
+  X(SYS_accept, CT_CTX_PLAIN, 0) X(SYS_accept4, CT_CTX_PLAIN, 0)              \
+  X(SYS_sendto, CT_CTX_PLAIN, 0) X(SYS_recvfrom, CT_CTX_PLAIN, 0)             \
+  X(SYS_sendmsg, CT_CTX_PLAIN, 0) X(SYS_recvmsg, CT_CTX_PLAIN, 0)             \
+  X(SYS_sendmmsg, CT_CTX_PLAIN, 0) X(SYS_recvmmsg, CT_CTX_PLAIN, 0)           \
+  X(SYS_sendfile, CT_CTX_PLAIN, 0) X(SYS_splice, CT_CTX_PLAIN, 0)             \
+  X(SYS_tee, CT_CTX_PLAIN, 0) X(SYS_vmsplice, CT_CTX_PLAIN, 0)                \
+  X(SYS_copy_file_range, CT_CTX_PLAIN, 0) X(SYS_msgsnd, CT_CTX_PLAIN, 0)      \
+  X(SYS_msgrcv, CT_CTX_PLAIN, 0) X(SYS_semop, CT_CTX_PLAIN, 0)                \
+  X(SYS_semtimedop, CT_CTX_PLAIN, 0) X(SYS_mq_timedsend, CT_CTX_PLAIN, 0)     \
+  X(SYS_mq_timedreceive, CT_CTX_PLAIN, 0) X(SYS_io_getevents, CT_CTX_PLAIN, 0)\
+  X(SYS_io_pgetevents, CT_CTX_PLAIN, 0) X(SYS_io_uring_enter, CT_CTX_PLAIN, 0)\
+  X(SYS_getrandom, CT_CTX_PLAIN, 0)
+struct ct_inline_ctx_call {
+  long nr;
+  int kind;
+  int param;
+};
+#define CT_INLINE_CTX_ENTRY(nr, kind, param) {nr, kind, param},
+static const struct ct_inline_ctx_call ct_inline_ctx_calls[] = {
+    CT_INLINE_CTX_CALLS(CT_INLINE_CTX_ENTRY)};
+#define CT_INLINE_CTX_COUNT_ONE(nr, kind, param) +1
+#define CT_INLINE_CTX_CLASS_COUNT (0 CT_INLINE_CTX_CALLS(CT_INLINE_CTX_COUNT_ONE))
+_Static_assert(sizeof(ct_inline_ctx_calls) / sizeof(ct_inline_ctx_calls[0]) ==
+                   CT_INLINE_CTX_CLASS_COUNT,
+               "one stub class per CT_INLINE_CTX_CALLS entry");
+
+/* `syscall; int3; int3`: the second int3 is never executed. It keeps the
+ * address a stub's trap reports (just past its first int3) off every stub's
+ * entry. Without it that address would be the next stub's first byte, where
+ * the handler returns a program to issue a call: an asynchronous SIGTRAP
+ * (another thread's, or a process-directed one) delivered there, before the
+ * stub's `syscall` ran, would be taken for the previous stub's trap, which
+ * would record a call that never ran and skip the one that should. */
 #define CT_INLINE_CLONE_STUB_SIZE 4
 #define CT_INLINE_CLONE_STUB_TRAP_OFFSET 3 /* after `syscall` (2) + `int3` */
 #define CT_INLINE_CLONE_KIND_CLONE 0
@@ -3228,10 +3348,14 @@ static int ct_raw_process_is_single_threaded(void) {
 #define CT_INLINE_CLONE_VM_SHARED 2  /* a CLONE_VM thread or vfork child */
 #define CT_INLINE_CLONE_CLASSES 3
 /* After the clone stubs, each site has one stub for `sigaltstack` (see "A
- * TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER" below). */
+ * TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER" below), then one per class
+ * of call in CT_INLINE_CTX_CALLS (see "A TRAPPED CALL WHOSE EFFECT LIVES IN
+ * THE INTERRUPTED CONTEXT RUNS OUTSIDE THE HANDLER"). */
 #define CT_INLINE_SIGALTSTACK_STUB_SLOT \
   (CT_INLINE_CLONE_KINDS * CT_INLINE_CLONE_CLASSES)
-#define CT_INLINE_CLONE_STUBS_PER_SITE (CT_INLINE_SIGALTSTACK_STUB_SLOT + 1)
+#define CT_INLINE_CTX_FIRST_SLOT (CT_INLINE_SIGALTSTACK_STUB_SLOT + 1)
+#define CT_INLINE_CLONE_STUBS_PER_SITE \
+  (CT_INLINE_CTX_FIRST_SLOT + CT_INLINE_CTX_CLASS_COUNT)
 #define CT_INLINE_CLONE_STUB_COUNT \
   (CT_INLINE_CLONE_STUBS_PER_SITE * CT_INLINE_SYSCALL_SITE_CAP)
 #define CT_STR2(x) #x
@@ -3245,14 +3369,24 @@ __asm__(
   ".hidden ct_inline_clone_stubs\n"
   ".type ct_inline_clone_stubs, @function\n"
   "ct_inline_clone_stubs:\n"
-  ".rept 10 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
+  ".rept 87 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
   "  syscall\n"
   "  int3\n"
   "  int3\n"
   ".endr\n"
   ".size ct_inline_clone_stubs, .-ct_inline_clone_stubs\n"
+  /* An inline rt_sigreturn's `syscall` (see the SYS_rt_sigreturn case of
+   * ct_linux_inline_syscall_sigtrap_handler). It
+   * never returns, so it needs no per-site stub; the int3 is never reached. */
+  ".globl ct_inline_sigreturn_stub\n"
+  ".hidden ct_inline_sigreturn_stub\n"
+  "ct_inline_sigreturn_stub:\n"
+  "  syscall\n"
+  "  int3\n"
   ".popsection\n");
-_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 10,
+extern const unsigned char ct_inline_sigreturn_stub[]
+    __attribute__((visibility("hidden")));
+_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 87,
                "the .rept count above spells CT_INLINE_CLONE_STUBS_PER_SITE");
 
 /* Per site and kind, the tid of the thread that last sent a fork-like clone
@@ -3378,6 +3512,236 @@ static void ct_inline_sigaltstack_stub_trap(
   }
 }
 
+/* A TRAPPED CALL WHOSE EFFECT LIVES IN THE INTERRUPTED CONTEXT RUNS OUTSIDE
+ * THE HANDLER.
+ *
+ * A call replayed inside this handler runs in the handler's context, not
+ * the program's, and some calls cannot be replayed there without the
+ * program seeing the difference:
+ *
+ *   - A signal the call raises, or one that arrives while it waits, is
+ *     delivered nested in this handler: the program's handler is given the
+ *     shim handler's registers and FPU/SIMD state in its ucontext, and any
+ *     change it makes to that context lands in the shim's frame. A program
+ *     that sends itself a signal and checks the frame its handler gets (the
+ *     codetracer native recorder's signal-FP probe: XMM0 seeded before an
+ *     inline rt_sigqueueinfo) saw the wrong frame.
+ *   - The signal mask in force after the call is the one this handler's
+ *     rt_sigreturn restores from the interrupted context, so a change made
+ *     here is undone (ct_ts_sigprocmask_in_context works around that for
+ *     rt_sigprocmask, at the cost of the point above).
+ *   - An inline rt_sigreturn (a program's own restorer, such as the probe's
+ *     `mov $15,%eax; syscall`) reads its frame at the stack pointer; inside
+ *     the handler that is the handler's stack.
+ *
+ * So these calls are issued from a resume stub of the site, as a clone that
+ * names a child stack is (above): the handler does the pre-call bookkeeping
+ * and returns from the signal to the stub; the kernel restores the
+ * program's whole state on the way, the stub's `syscall` runs with it, any
+ * signal it raises or that interrupts it is delivered in the program's own
+ * context (registers, FPU/SIMD state, mask and stack; only the instruction
+ * pointer is the stub's), and the stub's int3 records the result and
+ * resumes after the site's `syscall`. A handler of the program that the
+ * signal runs may make trapped calls of its own: the trap signal is never
+ * blocked (SA_NODEFER, and the virtualisation keeps it out of every mask).
+ *
+ * The calls (CT_INLINE_CTX_CALLS): rt_sigprocmask; rt_sigsuspend,
+ * rt_sigtimedwait and the mask-taking waits; a signal the caller sends to
+ * itself (kill aimed at its own process or process group, tkill / tgkill /
+ * rt_tgsigqueueinfo aimed at the calling thread, rt_sigqueueinfo aimed at
+ * its own process); and the blocking calls a signal can interrupt (fcntl
+ * only for its waiting lock commands, futex only for its waiting
+ * operations). rt_sigreturn goes to a `syscall` of its own and never comes
+ * back. Every other call is replayed in the handler as before; a signal
+ * that happens to arrive during one of those still sees the handler's
+ * context (the accepted cost of keeping them at one trap).
+ *
+ * The stub's trap must know the call, which nothing in the registers says
+ * any more (rax holds the result), and what the virtualisation must finish:
+ * the stub's address says it, one stub per site and class
+ * (CT_INLINE_CTX_CALLS). The arguments survive `syscall`.
+ *
+ * In flight: a call that may wait and hands the program nothing a death
+ * could lose (a read-only call, ct_inline_call_is_read_only, or a signal
+ * call) does not count as in flight between the two traps, so a program
+ * that leaves the stub with longjmp from a signal handler leaks no count;
+ * it counts again and re-arms at the stub's trap, before its record. Any
+ * other call stays in flight and armed until its record, as the in-handler
+ * replay keeps it, so a death in between is reported as a loss; a longjmp
+ * out of it leaves the loss armed (a spurious loss, never a missing one). */
+
+/* Calls whose record never carries a dependency: they change or wait on
+ * signal state only. */
+static int ct_inline_ctx_is_signal_call(long nr) {
+  switch (nr) {
+  case SYS_rt_sigprocmask:
+  case SYS_rt_sigsuspend:
+  case SYS_rt_sigtimedwait:
+  case SYS_kill:
+  case SYS_tkill:
+  case SYS_tgkill:
+  case SYS_rt_sigqueueinfo:
+  case SYS_rt_tgsigqueueinfo:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int ct_inline_ctx_holds_in_flight(long nr) {
+  return !ct_inline_call_is_read_only(nr) && !ct_inline_ctx_is_signal_call(nr);
+}
+
+static int ct_inline_ctx_class(long nr, int kind, int param) {
+  for (int i = 0; i < CT_INLINE_CTX_CLASS_COUNT; ++i)
+    if (ct_inline_ctx_calls[i].nr == nr && ct_inline_ctx_calls[i].kind == kind &&
+        ct_inline_ctx_calls[i].param == param)
+      return i;
+  return -1;
+}
+
+/* Whether a signal-sending call may be delivered to the calling thread:
+ * aimed at it, or at its process (a process-directed signal may be
+ * delivered to any of its threads), or at a process group it is in. kill
+ * with -1 skips the caller (kernel/signal.c, kill_something_info). */
+static int ct_inline_signal_targets_caller(long nr, const long *a) {
+  switch (nr) {
+  case SYS_kill:
+    if (a[0] == 0) return 1;
+    if (a[0] > 0) return a[0] == ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    return a[0] < -1 &&
+           -a[0] == ct_raw_syscall6(SYS_getpgid, 0, 0, 0, 0, 0, 0);
+  case SYS_rt_sigqueueinfo:
+    return a[0] == ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  case SYS_tkill:
+    return a[0] == ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  case SYS_tgkill:
+  case SYS_rt_tgsigqueueinfo:
+    return a[1] == ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  default:
+    return 0;
+  }
+}
+
+/* Whether a call in the blocking list can block with these arguments. */
+static int ct_inline_ctx_can_block(long nr, const long *a) {
+  if (nr == SYS_fcntl) {
+    /* F_SETLKW (7) and F_OFD_SETLKW (38) wait for a lock; nothing else
+     * fcntl does waits. */
+    return a[1] == 7 || a[1] == 38;
+  }
+  if (nr == SYS_futex) {
+    /* futex(2): the operations that wait. FUTEX_PRIVATE_FLAG (128) and
+     * FUTEX_CLOCK_REALTIME (256) do not change the operation. */
+    long op = a[1] & ~(long)(128 | 256);
+    return op == 0 /* WAIT */ || op == 6 /* LOCK_PI */ ||
+           op == 9 /* WAIT_BITSET */ || op == 11 /* WAIT_REQUEUE_PI */ ||
+           op == 13 /* LOCK_PI2 */;
+  }
+  return 1;
+}
+
+/* The argument registers, in the order of a system call's arguments
+ * (x86-64: rdi, rsi, rdx, r10, r8, r9). */
+static const int ct_inline_arg_regs[6] = {REG_RDI, REG_RSI, REG_RDX,
+                                          REG_R10, REG_R8,  REG_R9};
+
+/* Which argument the virtualisation may replace with a slot's copy of a
+ * mask (see ct_trapsig_stub_slot_release): rt_sigprocmask's set; a wait's
+ * temporary mask (pselect6: its { mask, size } pair). */
+static int ct_inline_ctx_mask_arg(long nr) {
+  switch (nr) {
+  case SYS_rt_sigprocmask: return 1;
+  case SYS_rt_sigsuspend: return 0;
+  case SYS_ppoll: return 3;
+  case SYS_pselect6: return 5;
+  default: return 4;  /* epoll_pwait, epoll_pwait2 */
+  }
+}
+
+/* The stub class a trapped call goes through, or -1 to replay it in the
+ * handler. May begin the virtualisation's part of the call, and set
+ * *override to a value that replaces argument *override_arg for the stub
+ * (a slot's copy of a mask without the trap signal), else to 0. */
+static int ct_inline_ctx_route(long nr, const long *args, long *override,
+                               int *override_arg) {
+  *override = 0;
+  *override_arg = 0;
+  if (nr == SYS_rt_sigprocmask) {
+    if (!ct_trapsig_active() || args[3] != 8) {
+      /* Without the virtualisation nothing strips the trap signal from the
+       * set, and a mask that blocks it would make the stub's own int3
+       * fatal: such a call is replayed in the handler, whose rt_sigreturn
+       * restores the interrupted mask. */
+      if (ct_trapsig_set_would_block_trap(args[0], args[1])) return -1;
+      return ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0);
+    }
+    int old_v = 0, new_v = 0;
+    if (!ct_trapsig_stub_mask_begin(args, &old_v, &new_v, override))
+      return -1;
+    if (*override != 0) *override_arg = 1;
+    return ct_inline_ctx_class(nr, CT_CTX_MASK, 2 * old_v + new_v);
+  }
+  if (nr == SYS_rt_sigsuspend || nr == SYS_ppoll || nr == SYS_pselect6 ||
+      nr == SYS_epoll_pwait || nr == SYS_epoll_pwait2) {
+    int saved = 0;
+    int how = ct_trapsig_stub_wait_begin(nr, args, &saved, override,
+                                         override_arg);
+    if (how == 0) return -1;
+    return how == 2 ? ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0)
+                    : ct_inline_ctx_class(nr, CT_CTX_WAIT, saved);
+  }
+  if (nr == SYS_kill || nr == SYS_tkill || nr == SYS_tgkill ||
+      nr == SYS_rt_sigqueueinfo || nr == SYS_rt_tgsigqueueinfo)
+    return ct_inline_signal_targets_caller(nr, args)
+               ? ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0)
+               : -1;
+  if (!ct_inline_ctx_can_block(nr, args)) return -1;
+  return ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0);
+}
+
+/* The trap at a context stub: the call has run in the program's context.
+ * `stub_regs->nr` is its result; its arguments are the ones it ran with. */
+static void ct_inline_ctx_stub_trap(
+    const struct stackable_linux_syscall_regs *stub_regs, long site, int cls,
+    void *ucontext) {
+  const struct ct_inline_ctx_call *call = &ct_inline_ctx_calls[cls];
+  long result = stub_regs->nr;
+  long args[6];
+  memcpy(args, stub_regs->args, sizeof(args));
+  if (call->kind == CT_CTX_MASK || call->kind == CT_CTX_WAIT) {
+    /* The program's own value back in the register that carried a slot's
+     * copy of its mask, where its code expects it (`syscall` preserves the
+     * argument registers). */
+    int arg = ct_inline_ctx_mask_arg(call->nr);
+    long program_value = ct_trapsig_stub_slot_release(args[arg]);
+    if (program_value != args[arg]) {
+      ((ucontext_t *)ucontext)->uc_mcontext.gregs[ct_inline_arg_regs[arg]] =
+          (greg_t)program_value;
+      args[arg] = program_value;
+    }
+  }
+  if (call->kind == CT_CTX_MASK)
+    ct_trapsig_stub_mask_end(args, result, call->param >> 1, call->param & 1);
+  else if (call->kind == CT_CTX_WAIT)
+    ct_trapsig_stub_wait_end(call->param);
+  unsigned long site_address = ct_inline_syscall_sites[site];
+  int held = ct_inline_ctx_holds_in_flight(call->nr);
+  if (!held) {
+    __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    ct_inline_arm_loss();
+  }
+  ct_record_raw_syscall_event(call->nr, args, result,
+                              CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
+  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  if (stackable_linux_write_syscall_result_to_ucontext(
+          ucontext, result, site_address + 2) == 0) {
+    ct_inline_syscall_trap_count_value++;
+  } else {
+    ct_inline_syscall_failure_count_value++;
+  }
+}
+
 /* The second trap of a clone sent through its site's stub (see above).
  * `stub_regs` was captured at the stub: its `nr` is the call's result (rax),
  * and its arguments are the call's own, which `syscall` preserves. */
@@ -3448,8 +3812,12 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     long stub = ct_inline_clone_stub_index(regs.trap_rip);
     if (stub >= 0 && stub / CT_INLINE_CLONE_STUBS_PER_SITE <
                          (long)ct_inline_syscall_site_count_value) {
-      if (stub % CT_INLINE_CLONE_STUBS_PER_SITE ==
-          CT_INLINE_SIGALTSTACK_STUB_SLOT)
+      long slot = stub % CT_INLINE_CLONE_STUBS_PER_SITE;
+      if (slot >= CT_INLINE_CTX_FIRST_SLOT)
+        ct_inline_ctx_stub_trap(&regs, stub / CT_INLINE_CLONE_STUBS_PER_SITE,
+                                (int)(slot - CT_INLINE_CTX_FIRST_SLOT),
+                                ucontext);
+      else if (slot == CT_INLINE_SIGALTSTACK_STUB_SLOT)
         ct_inline_sigaltstack_stub_trap(
             &regs, stub / CT_INLINE_CLONE_STUBS_PER_SITE, ucontext);
       else
@@ -3609,6 +3977,50 @@ static void ct_linux_inline_syscall_sigtrap_handler(
                 CT_INLINE_CLONE_STUB_SIZE);
     if (rc != 0) ct_inline_syscall_failure_count_value++;
     return;
+  }
+  /* An inline rt_sigreturn restores the frame at the program's stack
+   * pointer and never returns: it is recorded now and issued from a
+   * `syscall` in the shim's text, with the program's registers (see "A
+   * TRAPPED CALL WHOSE EFFECT LIVES IN THE INTERRUPTED CONTEXT RUNS OUTSIDE
+   * THE HANDLER"). */
+  if (regs.nr == SYS_rt_sigreturn) {
+    ct_trapsig_before_sigreturn(
+        (unsigned long)((ucontext_t *)ucontext)->uc_mcontext.gregs[REG_RSP]);
+    ct_record_raw_syscall_event(regs.nr, regs.args, 0,
+                                CT_RAW_SYSCALL_SOURCE_INLINE,
+                                regs.syscall_address);
+    __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+    rc = stackable_linux_write_syscall_result_to_ucontext(
+        ucontext, regs.nr, (unsigned long)ct_inline_sigreturn_stub);
+    if (rc == 0) ct_inline_syscall_trap_count_value++;
+    else ct_inline_syscall_failure_count_value++;
+    return;
+  }
+  /* So is every other call whose effect lives in the interrupted context:
+   * in flight and armed until the stub's trap records it, unless it may
+   * wait and hands over nothing a death could lose. */
+  {
+    long override = 0;
+    int override_arg = 0;
+    int cls = ct_inline_ctx_route(regs.nr, regs.args, &override,
+                                  &override_arg);
+    if (cls >= 0) {
+      long site = ct_inline_syscall_site_index(regs.syscall_address);
+      if (!ct_inline_ctx_holds_in_flight(regs.nr))
+        __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+      if (override != 0)
+        ((ucontext_t *)ucontext)
+            ->uc_mcontext.gregs[ct_inline_arg_regs[override_arg]] =
+            (greg_t)override;
+      rc = stackable_linux_write_syscall_result_to_ucontext(
+          ucontext, regs.nr,
+          (unsigned long)ct_inline_clone_stubs +
+              (unsigned long)(CT_INLINE_CLONE_STUBS_PER_SITE * site +
+                              CT_INLINE_CTX_FIRST_SLOT + cls) *
+                  CT_INLINE_CLONE_STUB_SIZE);
+      if (rc != 0) ct_inline_syscall_failure_count_value++;
+      return;
+    }
   }
 #endif
 #ifdef CT_INLINE_WINDOW_TEST

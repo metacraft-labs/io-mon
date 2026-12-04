@@ -25,10 +25,15 @@
  *     through a trapped inline site: ct_trapsig_filter_syscall). A request
  *     for the trap signal's disposition is recorded as the program's virtual
  *     disposition and the old action returned is the previous virtual one.
- *     A trapped call runs inside the shim's handler, whose rt_sigreturn
- *     restores the interrupted mask, so a trapped rt_sigprocmask is applied
- *     to the interrupted context's uc_sigmask; a bad pointer given to any of
- *     these raw forms fails it with EFAULT, as the kernel would.
+ *     A trapped rt_sigprocmask, a mask-taking wait and an inline
+ *     rt_sigreturn run from the site's resume stub, in the program's
+ *     context, with the virtual view kept around the call (the "Calls
+ *     issued from a resume stub" section below); answered in the shim's
+ *     handler instead (whose rt_sigreturn restores the interrupted mask),
+ *     an rt_sigprocmask is applied to the interrupted context's uc_sigmask.
+ *     A bad pointer given to any of these raw forms fails it with EFAULT,
+ *     as the kernel would. A held delivery a call in the handler unblocks
+ *     runs when the handler returns, in the program's context.
  *   - The trap signal is stripped from every mask before it reaches the
  *     kernel: the thread mask, the temporary mask of sigsuspend / ppoll /
  *     pselect / epoll_pwait, a context's uc_sigmask, and the sa_mask of
@@ -643,6 +648,32 @@ static void ct_ts_set_vblocked(struct ct_ts_thread *t, int blocked) {
   t->vblocked = blocked;
   if (t == &ct_ts_tls && was != blocked) ct_ts_note_blocked_tid(t->tid, blocked);
   if (was && !blocked) ct_ts_run_held(t);
+}
+
+/* ct_ts_set_vblocked for a caller inside the shim's trap handler. A held
+ * delivery that the change makes deliverable is re-queued with the trap
+ * signal blocked for real, so the kernel delivers it when the handler's
+ * rt_sigreturn installs the interrupted context's mask (which never blocks
+ * the signal): in the program's own context, at the instruction after its
+ * system call, which is where the kernel delivers a pending signal that a
+ * call unblocks. Queued without that block, it would be delivered at once,
+ * nested in the shim's handler, and the program's handler would be given
+ * the shim's context. The block lasts only until that rt_sigreturn; the
+ * handler reaches no patched site in between. */
+static void ct_ts_block_trap_until_return(void) {
+  unsigned char one[CT_KSIGSET_SIZE];
+  memset(one, 0, sizeof(one));
+  ct_kmask_set_trap(one, 1);
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, (long)one, 0, CT_KSIGSET_SIZE, 0,
+            0);
+}
+
+static void ct_ts_set_vblocked_in_handler(struct ct_ts_thread *t,
+                                          int blocked) {
+  if (t->vblocked && !blocked &&
+      (t->held || __atomic_load_n(&ct_ts_process_held, __ATOMIC_ACQUIRE) == 1))
+    ct_ts_block_trap_until_return();
+  ct_ts_set_vblocked(t, blocked);
 }
 
 /* The real flags of the shim's handler for a virtual disposition. */
@@ -1279,13 +1310,16 @@ static long ct_ts_win_rt_sigaction(int sig,
   return r;
 }
 
-static long ct_ts_wait_with_mask(struct ct_ts_thread *t, int temp_blocked,
-                                  long nr, long a0, long a1, long a2, long a3,
-                                  long a4, long a5) {
+static long ct_ts_wait_with_mask(struct ct_ts_thread *t, int in_handler,
+                                  int temp_blocked, long nr, long a0, long a1,
+                                  long a2, long a3, long a4, long a5) {
   int saved = t->vblocked;
   /* A held delivery the temporary mask allows interrupts the wait before
-   * it starts, as a pending unblocked signal would. */
+   * it starts, as a pending unblocked signal would. Inside the trap handler
+   * it is delivered when the handler returns, in the program's context (see
+   * ct_ts_set_vblocked_in_handler), with the EINTR already in place. */
   if (!temp_blocked && (t->held || ct_ts_process_held == 1)) {
+    if (in_handler) ct_ts_block_trap_until_return();
     t->vblocked = 0;
     ct_ts_run_held(t);
     t->vblocked = saved;
@@ -1298,7 +1332,8 @@ static long ct_ts_wait_with_mask(struct ct_ts_thread *t, int temp_blocked,
    * which is when the kernel would deliver it. */
   ct_ts_set_vblocked(t, temp_blocked);
   long r = ct_ts_raw(nr, a0, a1, a2, a3, a4, a5);
-  ct_ts_set_vblocked(t, saved);
+  if (in_handler) ct_ts_set_vblocked_in_handler(t, saved);
+  else ct_ts_set_vblocked(t, saved);
   return r;
 }
 
@@ -1346,7 +1381,7 @@ static long ct_ts_sigprocmask_in_context(struct ct_ts_thread *t, int how,
     /* As the kernel does, the change stands when only oset is bad. */
     if (ct_ts_copy_out(oset, old, sizeof(old)) != 0) r = -EFAULT;
   }
-  if (set != NULL) ct_ts_set_vblocked(t, new_v);
+  if (set != NULL) ct_ts_set_vblocked_in_handler(t, new_v);
   return r;
 }
 
@@ -1504,7 +1539,8 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     unsigned char copy[CT_KSIGSET_SIZE];
     int temp = 0;
     if (ct_ts_read_wait_mask(args[0], copy, &temp, result)) return 1;
-    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr,
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(),
+                                    ucontext != NULL, temp, nr,
                                     (long)copy, CT_KSIGSET_SIZE, 0, 0, 0, 0);
     return 1;
   }
@@ -1514,7 +1550,8 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     unsigned char copy[CT_KSIGSET_SIZE];
     int temp = 0;
     if (ct_ts_read_wait_mask(args[3], copy, &temp, result)) return 1;
-    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr, args[0],
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(),
+                                    ucontext != NULL, temp, nr, args[0],
                                     args[1], args[2], (long)copy, args[4], 0);
     return 1;
   }
@@ -1533,7 +1570,8 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     int temp = 0;
     if (ct_ts_read_wait_mask(pair[0], copy, &temp, result)) return 1;
     long new_pair[2] = {(long)copy, CT_KSIGSET_SIZE};
-    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr, args[0],
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(),
+                                    ucontext != NULL, temp, nr, args[0],
                                     args[1], args[2], args[3], args[4],
                                     (long)new_pair);
     return 1;
@@ -1551,7 +1589,8 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     unsigned char copy[CT_KSIGSET_SIZE];
     int temp = 0;
     if (ct_ts_read_wait_mask(args[4], copy, &temp, result)) return 1;
-    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(), temp, nr, args[0],
+    *result = ct_ts_wait_with_mask(ct_ts_thread_for_task(),
+                                    ucontext != NULL, temp, nr, args[0],
                                     args[1], args[2], args[3], (long)copy,
                                     args[5]);
     return 1;
@@ -2834,6 +2873,238 @@ CT_TS_EXPORT int pthread_create(pthread_t *thread, const pthread_attr_t *attr,
   if (r != 0) free(box);
   return r;
 }
+
+#if defined(__x86_64__)
+/* ------------------------------------------------------------------ */
+/* Calls issued from a resume stub, outside the trap handler.           */
+/*                                                                      */
+/* A trapped rt_sigprocmask, a mask-taking wait and an inline           */
+/* rt_sigreturn run from a resume stub of their site, in the program's  */
+/* own context (linux_preload_runtime.nim, "A TRAPPED CALL WHOSE EFFECT */
+/* LIVES IN THE INTERRUPTED CONTEXT RUNS OUTSIDE THE HANDLER"). The     */
+/* kernel then sees the program's own arguments, so the virtual view is */
+/* kept around the call instead of by rewriting it: the trap signal's   */
+/* bit is read from the arguments before the call and the virtual state */
+/* is updated after it, at the stub's trap.                             */
+
+CT_TS_HIDDEN int ct_trapsig_active(void) { return ct_ts_active; }
+
+/* Whether an rt_sigprocmask(how, set) would block the trap signal for real:
+ * a readable set with its bit, and a `how` that blocks. An unreadable set
+ * answers 1, so the caller keeps the call in the handler, where the kernel
+ * refuses it with EFAULT. */
+CT_TS_HIDDEN int ct_trapsig_set_would_block_trap(long how, long set) {
+  if (set == 0 || (how != SIG_BLOCK && how != SIG_SETMASK)) return 0;
+  unsigned char copy[CT_KSIGSET_SIZE];
+  if (ct_ts_copy_in(copy, (const void *)set, sizeof(copy)) != 0) return 1;
+  return ct_kmask_has_trap(copy);
+}
+
+/* A set the kernel must not be given as it stands: one that would block the
+ * trap signal for real while the program's code runs. That is an
+ * rt_sigprocmask that blocks it (the stub's own int3, and every patched site
+ * after it, would be fatal), and the temporary mask of a wait that blocks
+ * it: the kernel runs a handler that interrupts rt_sigsuspend, ppoll,
+ * pselect6 or epoll_pwait with that temporary mask still in force (ORed
+ * with the handler's sa_mask; it restores the saved mask only at the
+ * handler's rt_sigreturn, kernel/signal.c signal_delivered and
+ * restore_saved_sigmask), so a patched site in the handler would be fatal.
+ * The stub is given a copy without the bit instead, in one of these slots:
+ * the slot's address replaces the program's pointer in the register that
+ * carries it, in the context the handler returns to (rsi for
+ * rt_sigprocmask, the mask argument of a wait; for pselect6 the
+ * { sigset, size } pair, which the slot holds too), and the stub's trap
+ * finds the slot again by that value (the argument registers survive
+ * `syscall`, and a restarted call keeps them), restores the program's
+ * value and frees the slot. One slot is busy per such call between its two
+ * traps, whatever runs in between (a handler of the program, interrupting
+ * the stub, that makes the same call takes its own). A handler that leaves
+ * the stub with longjmp before its trap keeps its slot; with every slot
+ * busy, the call falls back to the in-handler form
+ * (ct_ts_sigprocmask_in_context, ct_ts_wait_with_mask). */
+#define CT_TS_MASK_SLOTS 64
+struct ct_ts_mask_slot {
+  volatile int busy;
+  long program_value;
+  unsigned char mask[CT_KSIGSET_SIZE];
+  long pair[2];   /* pselect6: { mask, CT_KSIGSET_SIZE } */
+};
+static struct ct_ts_mask_slot ct_ts_mask_slots[CT_TS_MASK_SLOTS];
+
+/* Take a free slot for `copy` (a set with the trap signal in it). Returns
+ * the value to give the kernel in place of `program_value` (the slot's
+ * mask, or its pair when `as_pair`), 0 when every slot is busy. */
+static long ct_ts_mask_slot_take(unsigned char *copy, long program_value,
+                                  int as_pair) {
+  for (int i = 0; i < CT_TS_MASK_SLOTS; ++i) {
+    struct ct_ts_mask_slot *slot = &ct_ts_mask_slots[i];
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&slot->busy, &expected, 1, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      continue;
+    ct_kmask_set_trap(copy, 0);
+    memcpy(slot->mask, copy, CT_KSIGSET_SIZE);
+    slot->program_value = program_value;
+    slot->pair[0] = (long)slot->mask;
+    slot->pair[1] = CT_KSIGSET_SIZE;
+    return as_pair ? (long)slot->pair : (long)slot->mask;
+  }
+  return 0;
+}
+
+/* At the stub's trap: the program's value for the register value `value`,
+ * freeing the slot when it names one; else `value` itself. */
+CT_TS_HIDDEN long ct_trapsig_stub_slot_release(long value) {
+  for (int i = 0; i < CT_TS_MASK_SLOTS; ++i) {
+    struct ct_ts_mask_slot *slot = &ct_ts_mask_slots[i];
+    if (value != (long)slot->mask && value != (long)slot->pair) continue;
+    long program_value = slot->program_value;
+    __atomic_store_n(&slot->busy, 0, __ATOMIC_RELEASE);
+    return program_value;
+  }
+  return value;
+}
+
+/* Before a trapped rt_sigprocmask (sigsetsize 8) is sent to its stub.
+ * Returns 0 when it must be answered in the handler instead (an unreadable
+ * set, which the kernel refuses with EFAULT and no change, or no free
+ * slot); 1 to send it, with the program's virtual trap bit before and after
+ * the call in *old_v / *new_v and, in *set_override, 0 or a slot's copy to
+ * give the kernel in place of the program's set. */
+CT_TS_HIDDEN int ct_trapsig_stub_mask_begin(const long *args, int *old_v,
+                                            int *new_v, long *set_override) {
+  int how = (int)args[0];
+  const unsigned char *set = (const unsigned char *)args[1];
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  *old_v = t->vblocked;
+  *new_v = *old_v;
+  *set_override = 0;
+  if (set == NULL) return 1;
+  unsigned char copy[CT_KSIGSET_SIZE];
+  if (ct_ts_copy_in(copy, set, sizeof(copy)) != 0) return 0;
+  /* An invalid `how` fails with EINVAL and changes nothing. */
+  if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) return 1;
+  int bit = ct_kmask_has_trap(copy);
+  if (how == SIG_BLOCK) *new_v = *old_v || bit;
+  else if (how == SIG_UNBLOCK) *new_v = *old_v && !bit;
+  else *new_v = bit;
+  /* Unblocking the trap signal for real is a no-op: only a set that would
+   * block it needs a copy. */
+  if (!bit || how == SIG_UNBLOCK) return 1;
+  *set_override = ct_ts_mask_slot_take(copy, (long)set, 0);
+  return *set_override != 0;
+}
+
+/* At the stub's trap, after the kernel ran the call with the program's
+ * arguments (`args`, the set pointer restored). The old set the kernel
+ * wrote carries the real trap bit, which is never set; the program's is
+ * old_v. The change stands, as the kernel's does, unless the call failed
+ * before making it (EFAULT after a readable set names oset, written after
+ * the change). */
+CT_TS_HIDDEN void ct_trapsig_stub_mask_end(const long *args, long result,
+                                            int old_v, int new_v) {
+  unsigned char *oset = (unsigned char *)args[2];
+  if (result == 0 && oset != NULL) {
+    unsigned char old[CT_KSIGSET_SIZE];
+    if (ct_ts_copy_in(old, oset, sizeof(old)) == 0) {
+      ct_kmask_set_trap(old, old_v);
+      (void)ct_ts_copy_out(oset, old, sizeof(old));
+    }
+  }
+  if (args[1] != 0 && (result == 0 || result == -EFAULT))
+    ct_ts_set_vblocked_in_handler(ct_ts_thread_for_task(), new_v);
+}
+
+/* Before a mask-taking wait (rt_sigsuspend, ppoll, pselect6, epoll_pwait,
+ * epoll_pwait2) is sent to its stub. Returns 2 to send it with no virtual
+ * bookkeeping (no temporary mask, a size the kernel refuses, or the
+ * virtualisation not active); 0 when it is answered in the handler (an
+ * unreadable mask: EFAULT; a held delivery the temporary mask allows,
+ * which interrupts the wait before it starts; or no free slot); 1 to send
+ * it, with the program's virtual trap bit in *saved. The virtual bit
+ * follows the temporary mask during the wait, as in ct_ts_wait_with_mask.
+ * A temporary mask with the trap signal in it is given to the kernel as a
+ * slot's copy without it (see the slots above): *override is then the
+ * value that replaces argument *override_arg (0-based) for the stub, else
+ * 0. Without the bit for real, an asynchronous trap signal that arrives
+ * during the wait is held by the virtual view and ends the wait with
+ * EINTR, where the kernel would have left it pending (the residual
+ * "waiting on the trap signal" in the header). */
+CT_TS_HIDDEN int ct_trapsig_stub_wait_begin(long nr, const long *args,
+                                            int *saved, long *override,
+                                            int *override_arg) {
+  *override = 0;
+  *override_arg = 0;
+  if (!ct_ts_active) return 2;
+  long pointer = 0, size = 0;
+  int arg = 0, as_pair = 0;
+  if (nr == SYS_rt_sigsuspend) {
+    pointer = args[0];
+    size = args[1];
+    arg = 0;
+  } else if (nr == SYS_ppoll) {
+    pointer = args[3];
+    size = args[4];
+    arg = 3;
+  } else if (nr == SYS_pselect6) {
+    long pair[2];
+    if (args[5] == 0) return 2;
+    if (ct_ts_copy_in(pair, (const void *)args[5], sizeof(pair)) != 0)
+      return 0;
+    pointer = pair[0];
+    size = pair[1];
+    arg = 5;
+    as_pair = 1;
+  } else {
+    pointer = args[4];  /* epoll_pwait, epoll_pwait2 */
+    size = args[5];
+    arg = 4;
+  }
+  if (pointer == 0 || size != CT_KSIGSET_SIZE) return 2;
+  unsigned char copy[CT_KSIGSET_SIZE];
+  if (ct_ts_copy_in(copy, (const void *)pointer, sizeof(copy)) != 0) return 0;
+  int temp = ct_kmask_has_trap(copy);
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  if (!temp && (t->held || ct_ts_process_held == 1)) return 0;
+  if (temp) {
+    *override = ct_ts_mask_slot_take(copy, args[arg], as_pair);
+    if (*override == 0) return 0;
+    *override_arg = arg;
+  }
+  *saved = t->vblocked;
+  ct_ts_set_vblocked(t, temp);
+  return 1;
+}
+
+/* At the wait's stub trap: the program's own mask again. */
+CT_TS_HIDDEN void ct_trapsig_stub_wait_end(int saved) {
+  ct_ts_set_vblocked_in_handler(ct_ts_thread_for_task(), saved);
+}
+
+/* Before an inline rt_sigreturn is issued from the program's stack. The
+ * frame it restores begins at the stack pointer (x86-64: the kernel reads
+ * the rt_sigframe at sp - 8, whose ucontext follows its 8-byte return
+ * address; arch/x86/kernel/signal_64.c), and the ucontext's uc_sigmask is
+ * the mask it installs. A handler may have added the trap signal to it;
+ * installed for real, that would make the next patched site fatal, so the
+ * bit is moved into the virtual mask, as for setcontext. A frame without
+ * the bit leaves the virtual mask alone: the kernel builds every frame
+ * with the real mask, which never carries it. */
+CT_TS_HIDDEN void ct_trapsig_before_sigreturn(unsigned long sp) {
+  if (!ct_ts_active) return;
+  /* glibc's ucontext_t has the kernel's layout up to uc_sigmask. */
+  _Static_assert(offsetof(ucontext_t, uc_sigmask) == 40 + 256,
+                  "uc_sigmask follows uc_flags, uc_link, uc_stack, sigcontext");
+  unsigned char *mask =
+      (unsigned char *)(sp + offsetof(ucontext_t, uc_sigmask));
+  unsigned char copy[CT_KSIGSET_SIZE];
+  if (ct_ts_copy_in(copy, mask, sizeof(copy)) != 0) return;
+  if (!ct_kmask_has_trap(copy)) return;
+  ct_kmask_set_trap(copy, 0);
+  if (ct_ts_copy_out(mask, copy, sizeof(copy)) != 0) return;
+  ct_ts_set_vblocked(ct_ts_thread_for_task(), 1);
+}
+#endif /* __x86_64__ */
 
 #else /* no inline trap backend on this architecture */
 
