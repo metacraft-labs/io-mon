@@ -84,7 +84,10 @@
 ##     with the program's own flags (no SA_SIGINFO); inside the SIGUSR1
 ##     handler, SIGURG (SA_RESETHAND) and SIGWINCH fire together so that
 ##     SIGWINCH's handler runs after the kernel reset SIGURG and before
-##     SIGURG's handler, and it reads SIGURG back the same way;
+##     SIGURG's handler, and it reads SIGURG back the same way; then a
+##     CLONE_VM | CLONE_VFORK child reads back SIGUSR1, which it inherited
+##     (the program's handler, not the stub), and SIGURG as it set it itself
+##     (SIG_DFL with SA_SIGINFO | SA_RESETHAND, the shape of a kernel reset);
 ##   - system-cancel: a thread that virtually blocks SIGTRAP is cancelled
 ##     while system waits for its shell, and its cancellation cleanup
 ##     handler reaches the patched site;
@@ -427,6 +430,7 @@ static void report_command(char *buf, size_t size, const char *self,
  * patched site, and each reads its own action back (through sigaction(3)
  * and through a raw rt_sigaction at the patched site). */
 static void on_window_usr2(int sig);
+static void on_window_usr1(int sig, siginfo_t *info, void *uc);
 static volatile int window_usr1_open = -1, window_usr2_open = -1;
 static volatile int window_usr1_query = -1, window_usr1_raw = -1;
 static volatile int window_usr2_query = -1;
@@ -473,6 +477,36 @@ static void window_gap(void) {
   sigprocmask(SIG_SETMASK, &old, NULL);
 }
 
+/* A vfork-style child (CLONE_VM | CLONE_VFORK) made during the window reads
+ * back an action it inherited (SIGUSR1: the program's handler, never the
+ * stub) and one it set itself (SIGURG: SIG_DFL with SA_SIGINFO and
+ * SA_RESETHAND, exactly as it set it, although that is the shape the kernel
+ * leaves when the parent's SA_RESETHAND stub fires). */
+static volatile int window_vchild_own = -1, window_vchild_inherited = -1;
+static char window_vchild_stack[64 * 1024] __attribute__((aligned(16)));
+static int window_vchild(void *arg) {
+  (void)arg;
+  struct sigaction sa, o;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = SIG_DFL;
+  sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGURG, &sa, NULL);
+  sigaction(SIGURG, NULL, &o);
+  window_vchild_own = o.sa_handler == SIG_DFL &&
+                      (o.sa_flags & SA_SIGINFO) != 0 &&
+                      (o.sa_flags & SA_RESETHAND) != 0;
+  sigaction(SIGUSR1, NULL, &o);
+  window_vchild_inherited = o.sa_sigaction == on_window_usr1;
+  return 0;
+}
+static void window_vfork_child(void) {
+  pid_t pid = clone(window_vchild,
+                    window_vchild_stack + sizeof window_vchild_stack,
+                    CLONE_VM | CLONE_VFORK | SIGCHLD, NULL);
+  if (pid > 0) waitpid(pid, NULL, 0);
+}
+
 static void on_window_usr1(int sig, siginfo_t *info, void *uc) {
   (void)sig; (void)info; (void)uc;
   window_usr1_open = raw_open("in-window-usr1.txt");
@@ -485,6 +519,7 @@ static void on_window_usr1(int sig, siginfo_t *info, void *uc) {
   raw6(SYS_rt_sigaction, SIGUSR1, 0, (long)&k, 8, 0, 0);
   window_usr1_raw = k.handler == (void *)on_window_usr1;
   window_gap();
+  window_vfork_child();
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_window_usr2;
@@ -517,6 +552,8 @@ static void window_report(void) {
   raw6(SYS_rt_sigaction, SIGUSR2, 0, (long)&k, 8, 0, 0);
   printf("gap-query=%d gap-raw=%d urg-ran=%d\n", window_gap_query,
          window_gap_raw, window_urg_ran);
+  printf("vchild-own=%d vchild-inherited=%d\n", window_vchild_own,
+         window_vchild_inherited);
   printf("usr1-open=%d usr1-query=%d usr1-raw=%d usr2-open=%d "
          "usr2-query=%d after-usr1=%d after-usr2=%d after-raw=%d\n",
          window_usr1_open, window_usr1_query, window_usr1_raw,
@@ -1530,7 +1567,8 @@ suite "the trap signal stays the shim's for the life of the image":
         let r = sameAsBare(mode, depfile)
         check r.code == 0
         check lineValue(r.output, "child-trap-blocked") == "1"
-        for key in ["gap-query", "gap-raw", "urg-ran",
+        for key in ["gap-query", "gap-raw", "urg-ran", "vchild-own",
+                    "vchild-inherited",
                     "usr1-open", "usr1-query", "usr1-raw", "usr2-open",
                     "usr2-query", "after-usr1", "after-usr2", "after-raw"]:
           check lineValue(r.output, key) == "1"

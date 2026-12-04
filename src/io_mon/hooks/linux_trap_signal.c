@@ -92,8 +92,7 @@
  *     latest, so if it leaves SIG_DFL with SA_SIGINFO and SA_RESETHAND
  *     where the recorded action is an SA_RESETHAND handler without
  *     SA_SIGINFO, a query through the shim reads that SIG_DFL without
- *     SA_SIGINFO (ct_ts_win_is_reset); a vfork child's own actions are
- *     never recorded, so the same holds for one it installs;
+ *     SA_SIGINFO (ct_ts_win_is_reset);
  *   - a handler for another signal that adds the trap signal to its
  *     uc_sigmask before it returns;
  *   - a mask saved by a libc-internal call to __sigsetjmp or getcontext
@@ -1311,6 +1310,9 @@ static int ct_ts_read_wait_mask(long pointer, unsigned char *copy,
   return 0;
 }
 
+static void ct_ts_own_mark(int sig);
+static int ct_ts_own_has(int sig);
+
 CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
                                             long *result, void *ucontext) {
   if (!ct_ts_active) return 0;
@@ -1369,9 +1371,13 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
                                 oact != NULL ? &prior : NULL)
       : ct_ts_raw(SYS_rt_sigaction, sig, act != NULL ? (long)&copy : 0,
                   oact != NULL ? (long)&prior : 0, CT_KSIGSET_SIZE, 0, 0);
+    /* A non-owner's own action is its own (see ct_ts_own_mark); the old
+     * action is judged before this one is marked, as it may be inherited. */
+    int own = !owner && oact != NULL && ct_ts_own_has(sig);
+    if (!owner && !ct_ts_failed(r) && act != NULL) ct_ts_own_mark(sig);
     if (!ct_ts_failed(r) && oact != NULL) {
       /* The owner's read-back is already the program's view. */
-      if (!owner) ct_ts_win_translate(sig, &prior);
+      if (!owner && !own) ct_ts_win_translate(sig, &prior);
       if (ct_ts_copy_out(oact, &prior, sizeof(prior)) != 0) r = -EFAULT;
     }
     /* With the new action read here, an EFAULT names oact, written after
@@ -1621,6 +1627,102 @@ CT_TS_HIDDEN void ct_trapsig_shell_done(int blocked) {
 /* ------------------------------------------------------------------ */
 /* libc entry points.                                                   */
 
+/* Signals a non-owner task (a vfork child, a CLONE_VM process) set itself.
+ * Its read-back is translated only for an action it inherited: one it set
+ * is exactly what its own handler table holds. A slot is keyed by pid and
+ * by the task's start time (proc(5), /proc/self/stat field 22), so a later
+ * task that reuses the pid does not inherit the marks.
+ *
+ * Concurrent non-owners take distinct slots (ct_ts_own_next). A slot is
+ * rewritten only when more than CT_TS_OWN_SLOTS tasks have marked since
+ * it was taken; the rewrite clears pid first, and a reader re-checks pid
+ * after reading the slot (seqlock order), so it never combines one task's
+ * start time with another's signals. A task can hold more than one slot
+ * (a mark interrupted by a handler that marks too), so a lookup combines
+ * every slot of the task. An evicted or unreadable mark only loses the
+ * exception: the read-back is then translated, as for an inherited one. */
+#define CT_TS_OWN_SLOTS 32
+static struct {
+  volatile int pid;
+  volatile unsigned long long start;
+  volatile unsigned long long sigs;
+} ct_ts_own[CT_TS_OWN_SLOTS];
+static volatile unsigned ct_ts_own_next = 0;
+
+/* The calling task's start time in clock ticks, 0 when unreadable. Raw
+ * system calls only; allocation-free and async-signal-safe. Not inlined,
+ * so its buffer stays out of ct_trapsig_filter_syscall's frame, which
+ * every filtered call (and the "stack" case's bound) pays. Through field
+ * 22 the file is at most about 300 bytes: a 15-byte comm, then numbers of
+ * at most 20 digits. */
+static __attribute__((noinline)) unsigned long long ct_ts_task_start(void) {
+  char buf[512];
+  long fd = ct_ts_raw(SYS_openat, AT_FDCWD, (long)"/proc/self/stat",
+                      O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (ct_ts_failed(fd)) return 0;
+  long n = ct_ts_raw(SYS_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+  ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+  if (ct_ts_failed(n) || n <= 0) return 0;
+  buf[n] = '\0';
+  /* The command name may hold spaces and parentheses: fields resume after
+   * the last ')'. Field 3 (state) follows it; field 22 is 19 fields on. */
+  long i = n - 1;
+  while (i >= 0 && buf[i] != ')') --i;
+  if (i < 0) return 0;
+  int field = 2;
+  unsigned long long value = 0;
+  for (++i; i < n; ++i) {
+    if (buf[i] == ' ') {
+      if (++field > 22) return value;
+      continue;
+    }
+    if (field == 22 && buf[i] >= '0' && buf[i] <= '9')
+      value = value * 10 + (unsigned long long)(buf[i] - '0');
+  }
+  /* The read ended inside field 22 or before it. */
+  return 0;
+}
+
+static void ct_ts_own_mark(int sig) {
+  if (sig <= 0 || sig > 64) return;
+  int pid = ct_ts_getpid();
+  unsigned long long start = ct_ts_task_start();
+  unsigned long long bit = 1ull << (sig - 1);
+  for (int i = 0; i < CT_TS_OWN_SLOTS; ++i) {
+    if (__atomic_load_n(&ct_ts_own[i].pid, __ATOMIC_ACQUIRE) == pid &&
+        __atomic_load_n(&ct_ts_own[i].start, __ATOMIC_RELAXED) == start) {
+      __atomic_or_fetch(&ct_ts_own[i].sigs, bit, __ATOMIC_ACQ_REL);
+      return;
+    }
+  }
+  unsigned i = __atomic_fetch_add(&ct_ts_own_next, 1, __ATOMIC_RELAXED) %
+      CT_TS_OWN_SLOTS;
+  __atomic_store_n(&ct_ts_own[i].pid, 0, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  __atomic_store_n(&ct_ts_own[i].start, start, __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_ts_own[i].sigs, bit, __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_ts_own[i].pid, pid, __ATOMIC_RELEASE);
+}
+
+static int ct_ts_own_has(int sig) {
+  if (sig <= 0 || sig > 64) return 0;
+  int pid = ct_ts_getpid();
+  unsigned long long start = 0, sigs = 0;
+  int read_start = 0;
+  for (int i = 0; i < CT_TS_OWN_SLOTS; ++i) {
+    if (__atomic_load_n(&ct_ts_own[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
+    unsigned long long s = __atomic_load_n(&ct_ts_own[i].start,
+        __ATOMIC_RELAXED);
+    unsigned long long b = __atomic_load_n(&ct_ts_own[i].sigs,
+        __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&ct_ts_own[i].pid, __ATOMIC_RELAXED) != pid) continue;
+    if (!read_start) { start = ct_ts_task_start(); read_start = 1; }
+    if (s == start) sigs |= b;
+  }
+  return (int)((sigs >> (sig - 1)) & 1);
+}
+
 /* ct_ts_win_view for a libc action read back. */
 static void ct_ts_win_view_libc(const struct ct_ksigaction *prog,
                                 struct sigaction *o) {
@@ -1732,7 +1834,10 @@ static int ct_ts_sigaction_impl(int sig, const struct sigaction *act,
     r = ct_ts_win_sigaction(sig, pass, oact);
   } else {
     r = real_sigaction(sig, pass, oact);
-    if (r == 0 && oact != NULL) {
+    /* Read back before marking: the old action may be one it inherited. */
+    int own = oact != NULL && ct_ts_own_has(sig);
+    if (r == 0 && act != NULL) ct_ts_own_mark(sig);
+    if (r == 0 && oact != NULL && !own) {
       /* A vfork child reading an action its parent's window stands in
        * for. */
       struct ct_ksigaction prog;
