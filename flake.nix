@@ -54,7 +54,10 @@
       # ec6b02d -> cbcc139 (2026-11-30): the SIP-replacement check
       # canonicalises into a buffer it allocated, so the macOS shim's private
       # heap never frees the C library's `realpath(path, NULL)` result.
-      url = "github:metacraft-labs/nim-stackable-hooks/cbcc1399a25a4b23486dd1bd5eef3079cdefbe1f";
+      # cbcc139 -> 88de09a (2026-12-05): documentation only; the `agents` tip
+      # the workspace's ../nim-stackable-hooks sibling sits on, which the
+      # engine refuses when it differs from this pin.
+      url = "github:metacraft-labs/nim-stackable-hooks/88de09a62b23204bac9ca3dd2660822213221863";
       flake = false;
     };
     shm-gset-src = {
@@ -89,7 +92,12 @@
       # (37a109c4), which mounts the same description, pins: completion,
       # errors and program fixes on top of fcd5b30, without the API change of
       # f1abde5. That engine refuses a ../nim-cli-spec sibling behind its pin.
-      url = "github:metacraft-labs/nim-cli-spec/6e0b4e78d96c4118103f2be571e1edd6ff0c938d";
+      # 6e0b4e7 -> 4b25b3f (2026-12-05, `agents`): the revision reprobuild
+      # `agents` and the org's pinned repro 0.2.38 (3e219067) use. That
+      # engine extracts this repository's repro.nim against the sibling and
+      # needs `CliCommandLocations` (f1abde5), so at 6e0b4e7
+      # tests/test_dev_shell_repro_shim_compiler.sh could not run.
+      url = "github:metacraft-labs/nim-cli-spec/4b25b3fda304a567be036dfadbe4ef42b0c93924";
       flake = false;
     };
   };

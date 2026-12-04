@@ -74,4 +74,4 @@ nim-shm-gset!=803a4faa23f985ad9697437603436f2f784072be
 # engine refuses a ../nim-cli-spec sibling behind its own pin. Now that the
 # lock pins it, this entry can become the bare name once nothing else reads
 # the revision here.
-nim-cli-spec!=6e0b4e78d96c4118103f2be571e1edd6ff0c938d
+nim-cli-spec!=4b25b3fda304a567be036dfadbe4ef42b0c93924
