@@ -96,6 +96,14 @@
  *     and signalfd are given a stamped set as a copy with the real bit,
  *     since glibc passes the kernel only its first 8 bytes (set
  *     normalisation only: see ct_ts_kernel_set).
+ *   - A handler for another signal that is given a context (SA_SIGINFO)
+ *     stands behind ct_ts_win_stub for as long as it is installed, so the
+ *     context's mask is the program's view: on entry its uc_sigmask shows
+ *     the thread's virtual trap bit, and on return the trap bit the handler
+ *     left there becomes the thread's virtual bit and is taken out again
+ *     before rt_sigreturn installs the mask ("Handlers given a context").
+ *     Without that, a handler that added the trap signal to its uc_sigmask
+ *     blocked it for real, and the next patched site was fatal.
  *   - A held delivery is pending: sigpending(2) and rt_sigpending (through
  *     syscall(2) or a trapped site) report the kernel's pending set plus
  *     the trap signal while the calling thread or the process holds one.
@@ -107,17 +115,21 @@
  *
  * What the shim cannot see stays a residual:
  *   - a disposition or mask change by a raw syscall in an image the scan
- *     excludes (another runtime's own rt_sigaction under /nix/store); while
- *     a shell window is open, such a call also reads ct_ts_win_stub rather
- *     than the program's action, and a handler it installs then is not
- *     behind the stub, so a patched site it reaches on the waiting thread
- *     is fatal; nor is the action it installs recorded as the program's
- *     latest, so if it leaves SIG_DFL with SA_SIGINFO and SA_RESETHAND
- *     where the recorded action is an SA_RESETHAND handler without
- *     SA_SIGINFO, a query through the shim reads that SIG_DFL without
- *     SA_SIGINFO (ct_ts_win_is_reset);
- *   - a handler for another signal that adds the trap signal to its
- *     uc_sigmask before it returns;
+ *     excludes (another runtime's own rt_sigaction under /nix/store); such
+ *     a call reads ct_ts_win_stub rather than the program's action where
+ *     the stub stands in front of it (an SA_SIGINFO handler, and while a
+ *     shell window is open any handler), and a handler it installs is not
+ *     behind the stub, so a patched site it reaches on a thread waiting in
+ *     a window is fatal, and a trap bit it adds to its uc_sigmask is
+ *     installed for real; nor is the action it installs recorded as the
+ *     program's latest, so if it leaves SIG_DFL with SA_SIGINFO and
+ *     SA_RESETHAND where the recorded action is an SA_RESETHAND handler
+ *     without SA_SIGINFO, a query through the shim reads that SIG_DFL
+ *     without SA_SIGINFO (ct_ts_win_is_reset);
+ *   - an SA_SIGINFO handler that a task sharing the process's memory
+ *     without being it (a vfork child, a CLONE_VM process) installs for
+ *     itself is installed as given, so a trap bit it adds to its uc_sigmask
+ *     is installed for real in that task;
  *   - a mask saved by a libc-internal call to __sigsetjmp or getcontext
  *     (one that does not go through the PLT) is not stamped, so restoring
  *     it leaves the trap signal virtually unblocked;
@@ -159,7 +171,9 @@
  * more than a few hundred bytes on the stack on the handler's paths (the
  * largest frame is the 512-byte directory buffer of the thread search in
  * ct_ts_forward_process_delivery); the libc-level interposers, which never
- * run inside the shim's handler, copy a sigset_t or a ucontext_t. The bound
+ * run inside the shim's handler, copy a sigset_t or a ucontext_t. An
+ * SA_SIGINFO program handler runs one ct_ts_win_stub frame deeper (see
+ * "Handlers given a context"), and the gate counts it. The bound
  * the gate measures is TrapPathBudget in
  * tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim.
  *
@@ -931,6 +945,7 @@ CT_TS_HIDDEN int ct_trapsig_deliver(int signum, siginfo_t *info,
 static volatile int ct_ts_attr_lock;
 /* Defined with the shell windows below. */
 static volatile int ct_ts_win_lock;
+static void ct_ts_win_adopt(void);
 
 static void ct_ts_atfork_child(void) {
   /* A fork child has a private copy: it owns it from now on. */
@@ -1004,6 +1019,10 @@ CT_TS_HIDDEN void ct_trapsig_installed(void) {
   ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE, 0,
             0);
   __atomic_store_n(&ct_ts_active, 1, __ATOMIC_RELEASE);
+  /* Handlers installed before activation go behind the stub as if set now
+   * (see "Handlers given a context"). Only once the interposers are live,
+   * so that a query never reads the stub back. */
+  ct_ts_win_adopt();
 }
 
 /* The flags the runtime installs the handler with. */
@@ -1047,8 +1066,27 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Shell windows.                                                       */
+/* Shell windows, and handlers given a context.                         */
 /*
+ * HANDLERS GIVEN A CONTEXT. A handler installed with SA_SIGINFO is given
+ * the interrupted context, and the mask it leaves in that context's
+ * uc_sigmask is the mask its rt_sigreturn installs on the thread. The
+ * kernel built that context with the real mask, which never carries the
+ * trap signal, and installs whatever trap bit the handler leaves there as a
+ * real block. So the owner's SA_SIGINFO handlers stand behind
+ * ct_ts_win_stub for as long as they are installed (ct_ts_win_wraps, and
+ * ct_ts_win_adopt for those installed before activation), and the stub
+ * calls them through ct_ts_call_with_context: the context shows the
+ * thread's virtual trap bit when the handler starts, the bit it holds when
+ * the handler returns becomes the thread's virtual bit, and the real bit is
+ * put back before rt_sigreturn. A handler without SA_SIGINFO is given no
+ * context (sigaction(2)), so it stands behind the stub only during a
+ * window. A handler that leaves by siglongjmp never returns to the stub;
+ * the jump restores its own mask ("Saved masks"). One that ends with an
+ * inline rt_sigreturn has the bit moved by ct_trapsig_before_sigreturn,
+ * from the context the stub gave it.
+ *
+ * SHELL WINDOWS.
  * system, popen and wordexp run with the trap signal blocked for real (see
  * ct_trapsig_shell_prepare), and system and wordexp for as long as they wait
  * for the shell. A handler for another signal that runs on that thread then
@@ -1059,7 +1097,8 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
  * restores the window's mask) and then calls the program's handler as the
  * kernel would have. The program's action is kept in ct_ts_win[sig] (a
  * seqlock, read by the stub) and is what every query returns; the window's
- * end puts it back wherever the stub is still installed. The owner records
+ * end puts it back wherever the stub is still installed, except in front of
+ * an SA_SIGINFO handler, which the stub always stands in front of. The owner records
  * every action it sets there, window or not, so ct_ts_win[sig] is always
  * its latest, which is what tells the kernel's reset of a stub apart from a
  * SIG_DFL the program set (ct_ts_win_is_reset). Writers hold
@@ -1169,6 +1208,36 @@ static void ct_ts_win_reset_flags(int sig) {
   ct_ts_restore_mask(saved);
 }
 
+/* Call an SA_SIGINFO handler of the program with the program's view of the
+ * context it is given, and take the mask it leaves there as the mask its
+ * thread returns to (see "Handlers given a context" above). The real trap
+ * bit of the context, which its rt_sigreturn installs, is put back as the
+ * kernel recorded it: clear outside a shell window, set on a thread inside
+ * one, whose block must outlast the handler. */
+static void ct_ts_call_with_context(struct ct_ts_thread *t,
+                                    const struct ct_ksigaction *a, int sig,
+                                    siginfo_t *info, void *ucontext) {
+  void (*handler)(int, siginfo_t *, void *) =
+      (void (*)(int, siginfo_t *, void *))a->handler;
+  ucontext_t *uc = (ucontext_t *)ucontext;
+  if (uc == NULL || !ct_ts_active) {
+    handler(sig, info, ucontext);
+    return;
+  }
+  unsigned char *mask = (unsigned char *)&uc->uc_sigmask;
+  int real_bit = ct_kmask_has_trap(mask);
+  ct_kmask_set_trap(mask, t->vblocked);
+  handler(sig, info, ucontext);
+  int after = ct_kmask_has_trap(mask);
+  ct_kmask_set_trap(mask, real_bit);
+  /* What the handler did to the thread mask itself is undone by its
+   * rt_sigreturn, which installs the context's mask: so the virtual bit is
+   * the context's whatever the handler set meanwhile. Unblocking with a
+   * delivery held lets the kernel deliver it after that rt_sigreturn, in
+   * the program's context (ct_ts_set_vblocked_in_handler). */
+  if (t->vblocked != after) ct_ts_set_vblocked_in_handler(t, after);
+}
+
 static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
   if (sig <= 0 || sig > 64) return;
   struct ct_ts_thread *t = ct_ts_thread_for_task();
@@ -1185,7 +1254,7 @@ static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
   if ((a.flags & SA_RESETHAND) && !(a.flags & SA_SIGINFO))
     ct_ts_win_reset_flags(sig);
   if (a.flags & SA_SIGINFO)
-    ((void (*)(int, siginfo_t *, void *))a.handler)(sig, info, uc);
+    ct_ts_call_with_context(t, &a, sig, info, uc);
   else
     ((void (*)(int))a.handler)(sig);
 }
@@ -1244,6 +1313,14 @@ static int ct_ts_win_skip(int sig) {
   return sig == CT_TRAP_SIGNAL || sig == SIGKILL || sig == SIGSTOP;
 }
 
+/* Whether the owner's action (handler, flags) for `sig` stands behind the
+ * stub: an SA_SIGINFO handler always, any other handler while a window is
+ * open. Read under ct_ts_win_lock. */
+static int ct_ts_win_wraps(int sig, const void *handler, unsigned long flags) {
+  if (ct_ts_win_skip(sig) || !ct_ts_win_function(handler)) return 0;
+  return (flags & SA_SIGINFO) != 0 || ct_ts_win_is_open();
+}
+
 /* Opens a window on the calling thread; the first one in the process puts
  * the stub in front of every program handler. */
 static void ct_ts_win_open(struct ct_ts_thread *t) {
@@ -1288,8 +1365,35 @@ static void ct_ts_win_close(struct ct_ts_thread *t) {
           k.handler != (void *)ct_ts_win_stub)
         continue;
       ct_ts_win_load(sig, &k);
+      /* An SA_SIGINFO handler stays behind the stub (ct_ts_win_wraps). */
+      if (k.flags & SA_SIGINFO) continue;
       ct_ts_raw(SYS_rt_sigaction, sig, (long)&k, 0, CT_KSIGSET_SIZE, 0, 0);
     }
+  }
+  ct_ts_win_lock_drop();
+  ct_ts_restore_mask(saved);
+}
+
+/* At activation: record the actions installed before it, which never went
+ * through the interposers, as the program's latest (ct_ts_win), and put the
+ * stub in front of those that ct_ts_win_wraps says it stands in front of. */
+static void ct_ts_win_adopt(void) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_win_lock_take();
+  for (int sig = 1; sig <= 64; ++sig) {
+    if (ct_ts_win_skip(sig)) continue;
+    struct ct_ksigaction k;
+    if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      continue;
+    if (!ct_ts_win_function(k.handler) || k.handler == (void *)ct_ts_win_stub)
+      continue;
+    ct_ts_win_store(sig, &k);
+    if (!ct_ts_win_wraps(sig, k.handler, k.flags)) continue;
+    struct ct_ksigaction stub;
+    ct_ts_win_stub_action(&stub, &k);
+    ct_ts_raw(SYS_rt_sigaction, sig, (long)&stub, 0, CT_KSIGSET_SIZE, 0, 0);
   }
   ct_ts_win_lock_drop();
   ct_ts_restore_mask(saved);
@@ -1308,8 +1412,7 @@ static long ct_ts_win_rt_sigaction(int sig,
   struct ct_ksigaction prev;
   ct_ts_win_load(sig, &prev);
   long r;
-  if (act != NULL && ct_ts_win_is_open() && ct_ts_win_function(act->handler) &&
-      !ct_ts_win_skip(sig)) {
+  if (act != NULL && ct_ts_win_wraps(sig, act->handler, act->flags)) {
     /* Stored before the stub can be delivered with it. */
     ct_ts_win_store(sig, act);
     struct ct_ksigaction stub;
@@ -2040,8 +2143,9 @@ static int ct_ts_win_sigaction(int sig, const struct sigaction *act,
   struct ct_ksigaction prev;
   ct_ts_win_load(sig, &prev);
   int r;
-  if (act != NULL && ct_ts_win_is_open() &&
-      ct_ts_win_function((void *)act->sa_sigaction) && !ct_ts_win_skip(sig)) {
+  if (act != NULL &&
+      ct_ts_win_wraps(sig, (void *)act->sa_sigaction,
+                      (unsigned long)(unsigned)act->sa_flags)) {
     struct ct_ksigaction prog;
     memset(&prog, 0, sizeof(prog));
     prog.handler = (void *)act->sa_sigaction;

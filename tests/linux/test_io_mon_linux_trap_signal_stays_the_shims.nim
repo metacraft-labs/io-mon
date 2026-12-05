@@ -42,6 +42,19 @@
 ##     virtually;
 ##   - mask-handler: a SIGUSR1 handler whose sa_mask holds SIGTRAP reaches the
 ##     patched site, and reading the action back shows SIGTRAP in its mask;
+##   - uc-sigmask: an SA_SIGINFO SIGUSR1 handler changes the mask its thread
+##     returns to through its context. Adding SIGTRAP to uc_sigmask leaves
+##     SIGTRAP blocked once the handler returns: a raise stays pending (all
+##     three pending routes report it) while the patched site still works.
+##     A second run, given a context that shows SIGTRAP blocked, removes it:
+##     the held raise runs once the handler returns. A third blocks SIGTRAP
+##     with sigprocmask inside the handler, which its return undoes. Both
+##     sigaction(3) and a raw rt_sigaction at the patched site read the
+##     program's own handler back. Before the fix the first handler's
+##     rt_sigreturn blocked SIGTRAP for real and the patched site killed the
+##     host (exit 133, io-mon `819607b`); without the stub showing the
+##     virtual bit in the context on entry, the second handler reads it
+##     clear (`del-entry=0`);
 ##   - mask-attr: a thread started with pthread_attr_setsigmask_np({SIGTRAP})
 ##     reaches the patched site and sees SIGTRAP in its mask;
 ##   - stray: three `int3`s that are not patched sites reach the host's own
@@ -58,10 +71,12 @@
 ##   - exec-blocked / exec-ign: an exec with SIGTRAP virtually blocked, or
 ##     virtually ignored, leaves the child seeing it blocked / ignored, and
 ##     the child's own patched site still works;
-##   - stack: on a painted 64 KiB alternate stack, a SIGUSR1 handler makes a
-##     raw rt_sigprocmask, a raw openat and an `int3` that the host's SIGTRAP
-##     handler (also SA_ONSTACK) takes. The extra depth the shim adds must
-##     stay within `TrapPathBudget`, the bound linux_trap_signal.c states.
+##   - stack: on a painted 64 KiB alternate stack, an SA_SIGINFO SIGUSR1
+##     handler makes a raw rt_sigprocmask, a raw openat and an `int3` that
+##     the host's SIGTRAP handler (also SA_ONSTACK) takes. SA_SIGINFO puts
+##     the shim's stub in front of the handler, so its frames are counted
+##     too. The extra depth the shim adds must stay within `TrapPathBudget`,
+##     the bound linux_trap_signal.c states.
 ##     Go runs foreign handlers on its 32 KiB signal stack.
 ##   - vfork / clone-vm: a child sharing the host's memory (made by a thread
 ##     that has not called into the shim's signal functions yet, for vfork)
@@ -116,7 +131,11 @@
 ##     pointer fail with EFAULT;
 ##   - prehost: a library constructor that runs before the shim's installs a
 ##     SIGUSR1 handler whose sa_mask holds SIGTRAP; the handler reaches the
-##     patched site and reading the action back still shows SIGTRAP;
+##     patched site and reading the action back still shows SIGTRAP. It also
+##     installs an SA_SIGINFO SIGUSR2 handler that adds SIGTRAP to its
+##     uc_sigmask: after it returns SIGTRAP reads blocked and the patched
+##     site still works. Without putting such a handler behind the stub at
+##     activation, the host dies at that site (exit 133);
 ##   - saved-*: the host blocks SIGTRAP, saves its context, unblocks SIGTRAP
 ##     and restores the context. SIGTRAP must be blocked again: a raise stays
 ##     pending (its handler has not run) while a patched site still works,
@@ -382,8 +401,8 @@ static void *attr_thread(void *arg) {
 
 /* stack: SIGUSR1 on a painted alternate stack makes a raw rt_sigprocmask, a
  * raw openat and a stray int3 the host's SIGTRAP handler takes. */
-static void on_usr1_stack(int sig) {
-  (void)sig;
+static void on_usr1_stack(int sig, siginfo_t *info, void *uc) {
+  (void)sig; (void)info; (void)uc;
   unsigned long k = 0;
   raw6(SYS_rt_sigprocmask, SIG_BLOCK, 0, (long)&k, 8, 0, 0);
   usr1_open = raw_open("in-stack.txt");
@@ -737,6 +756,71 @@ static int report_unblocked(const char *mode) {
   snprintf(name, sizeof name, "in-%s.txt", mode);
   printf("%s after-jump-blocked=%d got-at-raise=%d open=%d\n", mode, after,
          saved_got, raw_open(name));
+  return 0;
+}
+
+/* uc-sigmask: an SA_SIGINFO SIGUSR1 handler changes the mask its thread
+ * returns to by editing its context's uc_sigmask (uc_action 1: adds
+ * SIGTRAP, 2: removes it), or blocks SIGTRAP with sigprocmask and leaves
+ * the context alone (3), which rt_sigreturn undoes. It records whether the
+ * context it was given showed SIGTRAP blocked. */
+static volatile int uc_action = 0;
+static volatile int uc_entry_trap = -1;
+static void on_usr1_uc(int sig, siginfo_t *info, void *ucv) {
+  (void)sig; (void)info;
+  ucontext_t *uc = (ucontext_t *)ucv;
+  uc_entry_trap = sigismember(&uc->uc_sigmask, SIGTRAP);
+  if (uc_action == 1) sigaddset(&uc->uc_sigmask, SIGTRAP);
+  else if (uc_action == 2) sigdelset(&uc->uc_sigmask, SIGTRAP);
+  else if (uc_action == 3) block_trap(SIG_BLOCK);
+}
+
+static int uc_sigmask_mode(void) {
+  struct sigaction sa, o;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_trap_saved;
+  sigemptyset(&sa.sa_mask);
+  sigaction(SIGTRAP, &sa, NULL);
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_usr1_uc;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sigaction(SIGUSR1, &sa, NULL);
+  /* The program's own action reads back, through libc and a raw
+   * rt_sigaction at the patched site. */
+  sigaction(SIGUSR1, NULL, &o);
+  int query = o.sa_sigaction == on_usr1_uc && (o.sa_flags & SA_SIGINFO) != 0;
+  struct kact k;
+  memset(&k, 0, sizeof k);
+  raw6(SYS_rt_sigaction, SIGUSR1, 0, (long)&k, 8, 0, 0);
+  int raw = k.handler == (void *)on_usr1_uc && (k.flags & SA_SIGINFO) != 0;
+  /* Added: SIGTRAP is blocked once the handler returns, so a raise stays
+   * pending, and a patched site still works. */
+  uc_action = 1;
+  raise(SIGUSR1);
+  int add_entry = uc_entry_trap;
+  int add_after = trap_blocked();
+  raise(SIGTRAP);
+  int add_got = saved_got;
+  char pending[4];
+  trap_pending(pending);
+  int opened = raw_open("in-uc-sigmask.txt");
+  /* Removed: the handler was given SIGTRAP blocked, and once it returns
+   * the pending raise runs. */
+  uc_action = 2;
+  raise(SIGUSR1);
+  int del_entry = uc_entry_trap;
+  int del_after = trap_blocked();
+  int del_got = saved_got;
+  /* Blocked by sigprocmask inside the handler: undone by its return. */
+  uc_action = 3;
+  raise(SIGUSR1);
+  int pm_entry = uc_entry_trap;
+  int pm_after = trap_blocked();
+  printf("query=%d raw=%d add-entry=%d add-after=%d add-got=%d pending=%s "
+         "open=%d del-entry=%d del-after=%d del-got=%d pm-entry=%d "
+         "pm-after=%d\n", query, raw, add_entry, add_after, add_got, pending,
+         opened, del_entry, del_after, del_got, pm_entry, pm_after);
   return 0;
 }
 
@@ -1390,6 +1474,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (strncmp(mode, "settls-", 7) == 0) return settls_mode(mode);
+  if (strcmp(mode, "uc-sigmask") == 0) return uc_sigmask_mode();
   if (strcmp(mode, "replace-libc") == 0) {
     install_trap_handler(0);
     struct sigaction o;
@@ -1548,9 +1633,9 @@ int main(int argc, char **argv) {
     install_trap_handler(SA_ONSTACK);
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_usr1_stack;
+    sa.sa_sigaction = on_usr1_stack;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_ONSTACK;
+    sa.sa_flags = SA_ONSTACK | SA_SIGINFO;
     sigaction(SIGUSR1, &sa, NULL);
     raise(SIGUSR1);
     size_t untouched = 0;
@@ -1801,12 +1886,20 @@ const preloadedLibSource = """
 extern void on_usr1_prehost(int);
 /* A library constructor that runs before the shim's installs a handler
  * whose sa_mask holds every signal, SIGTRAP among them. */
+extern void on_usr2_prehost(int, siginfo_t *, void *);
 __attribute__((constructor)) static void install_before_the_shim(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = on_usr1_prehost;
   sigfillset(&sa.sa_mask);
   sigaction(SIGUSR1, &sa, 0);
+  /* And an SA_SIGINFO SIGUSR2 handler that adds SIGTRAP to the mask its
+   * thread returns to (its context's uc_sigmask). */
+  memset(&sa, 0, sizeof sa);
+  sa.sa_sigaction = on_usr2_prehost;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGUSR2, &sa, 0);
 }
 """
 
@@ -1816,6 +1909,7 @@ const prehostSource = """
 #include <signal.h>
 #include <stdio.h>
 #include <sys/syscall.h>
+#include <ucontext.h>
 #include <unistd.h>
 static long __attribute__((noinline)) raw4(long nr, long a0, long a1, long a2) {
   long ret;
@@ -1829,6 +1923,10 @@ void on_usr1_prehost(int sig) {
   opened = raw4(SYS_openat, AT_FDCWD, (long)"in-prehost.txt", O_RDONLY);
   if (opened >= 0) raw4(SYS_close, opened, 0, 0);
 }
+void on_usr2_prehost(int sig, siginfo_t *info, void *uc) {
+  (void)sig; (void)info;
+  sigaddset(&((ucontext_t *)uc)->uc_sigmask, SIGTRAP);
+}
 int main(int argc, char **argv) {
   if (argc < 2 || chdir(argv[1]) != 0) return 2;
   raise(SIGUSR1);
@@ -1836,6 +1934,16 @@ int main(int argc, char **argv) {
   sigaction(SIGUSR1, 0, &o);
   printf("ran=%d samask-trap=%d\n", opened >= 0,
          sigismember(&o.sa_mask, SIGTRAP));
+  /* SIGTRAP is blocked once the SIGUSR2 handler returns, and the patched
+   * site still works. */
+  raise(SIGUSR2);
+  sigset_t m;
+  sigemptyset(&m);
+  sigprocmask(SIG_BLOCK, 0, &m);
+  long fd = raw4(SYS_openat, AT_FDCWD, (long)"in-prehost-uc.txt", O_RDONLY);
+  if (fd >= 0) raw4(SYS_close, fd, 0, 0);
+  printf("uc-trap-blocked=%d uc-open=%d\n", sigismember(&m, SIGTRAP),
+         fd >= 0);
   return 0;
 }
 """
@@ -1911,6 +2019,7 @@ suite "the trap signal stays the shim's for the life of the image":
                  "system-cancel", "forward",
                  "async-dfl-blocked",
                  "sigsuspend-held", "rawmask", "efault", "prehost",
+                 "prehost-uc", "uc-sigmask",
                  "saved-sigsetjmp", "saved-sigsetjmp-twice",
                  "saved-copied-sigsetjmp", "saved-setjmp",
                  "saved-underscore-longjmp", "saved-getcontext",
@@ -2026,6 +2135,15 @@ suite "the trap signal stays the shim's for the life of the image":
       check r.code == 0
       check r.output.strip == "samask-trap=1 open=1"
       check openedThroughSite(depfile, "mask-handler")
+
+    test "a handler that edits SIGTRAP in its uc_sigmask changes the virtual mask":
+      var depfile: string
+      let r = sameAsBare("uc-sigmask", depfile)
+      check r.code == 0
+      check r.output.strip == "query=1 raw=1 add-entry=0 add-after=1 " &
+        "add-got=0 pending=111 open=1 del-entry=1 del-after=0 del-got=1 " &
+        "pm-entry=0 pm-after=0"
+      check openedThroughSite(depfile, "uc-sigmask")
 
     test "a thread started with SIGTRAP in its attribute mask reaches the sites":
       var depfile: string
@@ -2379,8 +2497,10 @@ suite "the trap signal stays the shim's for the life of the image":
       check control.code == 0
       check r.code == control.code
       check r.output == control.output
-      check r.output.strip == "ran=1 samask-trap=1"
+      check r.output.strip == "ran=1 samask-trap=1\n" &
+        "uc-trap-blocked=1 uc-open=1"
       check openedThroughSite(depfile, "prehost")
+      check openedThroughSite(depfile, "prehost-uc")
 
     test "the trap paths stay within their stated stack bound":
       let control = bare("stack")
