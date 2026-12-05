@@ -252,7 +252,7 @@ jobs:
         if: matrix.os == 'linux'
         run: repro build --daemon=off --tool-provisioning=nix .#test-monitor-runtime --write-report=build/monitor-test-runtime-producer.json
 
-      - name: Verify Linux dev-shell compiler agrees with shim actions
+      - name: Verify Linux dev-shell compiler agrees with the Nim compile actions
         if: matrix.os == 'linux'
         run: dev-exec just test-repro-shim-compiler
 

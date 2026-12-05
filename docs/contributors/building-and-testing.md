@@ -300,10 +300,14 @@ These tests run `nix develop` themselves, so start them from a shell that has
   consumer, so it runs in seconds.
 
 On Linux, `just test-repro-shim-compiler` also checks the supported combination
-of the Nix dev shell and Reprobuild shim actions. It runs both `shim` and
-`test-monitor-runtime` with ambient `CC=clang`, forcing actual compilation
-under automatic monitoring and RunQuota. Both actions must use their declared
-GCC backend, even though the development shell also supplies Clang. CI runs
+of the Nix dev shell and Reprobuild's Nim compile actions. It runs `shim`,
+`test-monitor-runtime`, `default` (the `io-mon` CLI) and `test-builds` (every
+test binary) with ambient `CC=clang`, forcing actual compilation under
+automatic monitoring and RunQuota. Every one of those actions must use its
+declared GCC backend, even though the development shell also supplies Clang.
+The shim actions pass Nim `--cc:gcc --gcc.exe:gcc --gcc.linkerexe:gcc`; the
+CLI and test compiles declare `CC=gcc` in their own environment, which the
+Nix Nim wrapper reads for all three. CI runs
 this in its Reprobuild job with the pinned engine. To use a local engine,
 set `IO_MON_TEST_REPRO=/absolute/path/to/repro`; otherwise it uses `repro`
 on PATH. Reports and compiler logs remain in

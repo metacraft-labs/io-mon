@@ -217,6 +217,20 @@ package io_mon:
     const shimBuildCommand = "scripts/build_shim.sh --cc:" & backendCompiler &
       " --" & backendCompiler & ".exe:" & backendCompiler &
       " --" & backendCompiler & ".linkerexe:" & backendCompiler
+    # The two Nim edges recorded through Reprobuild's wrappers (the CLI's
+    # ``nim.c`` and each test binary's ``buildNimUnittest.build``) get the same
+    # binding through their environment: the wrapper reads ``CC`` for the
+    # backend (``config.nims``) and for ``gcc.exe`` / ``gcc.linkerexe`` and the
+    # ``clang.*`` pair (``nim.cfg``), so declaring ``CC`` as the edge's own
+    # compiler binds all three. An edge's declared value wins over the
+    # inherited one, and it is part of the action's key. Without it a
+    # ``CC=clang`` shell made these GCC edges run ``clang`` off a hermetic
+    # ``PATH`` that has none (``clang: command not found``).
+    # ``buildNimUnittest.build`` takes no ``cc``, so the environment is the
+    # one binding both wrappers accept.
+    # tests/test_dev_shell_repro_shim_compiler.sh holds all four collections
+    # to this under ``CC=clang``.
+    const backendCompilerEnv = @[("CC", backendCompiler)]
     const binSuffix = (when defined(windows): ".exe" else: "")
     const shimExt =
       when defined(windows): "dll"
@@ -285,6 +299,7 @@ package io_mon:
       # and rides in automatically via the ``uses:`` ``nimPathDirs`` channel.
       paths = @["src"],
       extraInputs = @["src", "io_mon.nimble"],
+      extraEnv = backendCompilerEnv,
       actionId = "io-mon.cli.build_snoop")
     # Enrol the CLI into the conventional ``default`` collection so a bare
     # ``repro build`` / ``repro build io-mon`` materialises it (see
@@ -327,6 +342,7 @@ package io_mon:
         # ``src`` root rides in via the ``uses:`` ``nimPathDirs`` channel.
         paths = @["src", "tests/helpers"],
         extraInputs = @["src", "tests/helpers", "io_mon.nimble"],
+        extraEnv = backendCompilerEnv,
         actionId = "io-mon.test_build." & stem)
       appendRegisteredActionToolIdentityRefs(edge.action.id, [backendCompiler])
       testBuildActions.add(edge.action)
