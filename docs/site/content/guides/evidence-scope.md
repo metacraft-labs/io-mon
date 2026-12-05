@@ -18,7 +18,7 @@ io-mon run --evidence=reads-only
 
 ## The Two Evidence Scopes
 
-- **`full` (Default)**: Records every observation, including **failed lookups** — searches for files that do not exist (e.g. `ENOENT` from searching include paths).
+- **`full` (Default)**: Records every observation, including **failed lookups**: lookups of a file that is missing (e.g. `ENOENT` from searching include paths) or that could not be accessed. A record says that the lookup failed, not why ([Evidence Scope, §3](https://github.com/metacraft-labs/io-mon/blob/dev/docs/contributors/evidence-scope.md#3-the-predicate)).
 - **`reads-only`**: Records only lookups that **found something** (successful reads and file opens).
 
 ### Why `reads-only` Exists
