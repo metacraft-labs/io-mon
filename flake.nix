@@ -244,6 +244,17 @@
               "${pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc}/bin/aarch64-unknown-linux-musl-gcc"
             else
               null;
+          # A glibc C compiler for 32-bit ARM (armv7l, hard-float) and the
+          # qemu-arm user-mode emulator, for
+          # tests/linux/test_io_mon_linux_arm_time64_waits_strip_the_trap_signal.nim,
+          # which builds the trap-signal virtualisation for armhf and runs it:
+          # its time64 entries exist only there, and the CI hosts are x86-64.
+          armhfTestCc =
+            if system == "x86_64-linux" then
+              "${pkgs.pkgsCross.armv7l-hf-multiplatform.stdenv.cc}/bin/armv7l-unknown-linux-gnueabihf-gcc"
+            else
+              null;
+          qemuArmTest = if system == "x86_64-linux" then "${pkgs.qemu-user}/bin/qemu-arm" else null;
           # The dev shell's `cc`/`clang`, and so the sanitizer arm's, is
           # darwinSanitizerCc on Darwin.
           mkDevShell =
@@ -317,6 +328,16 @@
               mkdir -p "$out/bin"
               ln -s ${pkgs.pkgsi686Linux.bash}/bin/bash "$out/bin/io-mon-test-i686-sh"
             '';
+            # The armhf compiler and qemu-arm (see armhfTestCc). Distinct
+            # names keep them from shadowing the host `gcc`.
+            io-mon-test-armhf-cc = pkgs.runCommand "io-mon-test-armhf-cc" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${armhfTestCc} "$out/bin/io-mon-test-armhf-cc"
+            '';
+            io-mon-test-qemu-arm = pkgs.runCommand "io-mon-test-qemu-arm" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${qemuArmTest} "$out/bin/io-mon-test-qemu-arm"
+            '';
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
             # A musl C compiler, for the test that the Linux shim refuses a
@@ -349,6 +370,12 @@
             # requires it on x86_64-linux and aarch64-linux (a missing value
             # fails that test there) and skips elsewhere, where it is empty.
             IO_MON_TEST_MUSL_CC = if muslTestCc == null then "" else "${muslTestCc}";
+            # An armhf glibc compiler and qemu-arm.
+            # tests/linux/test_io_mon_linux_arm_time64_waits_strip_the_trap_signal.nim
+            # requires both on x86_64-linux (a missing value fails that test
+            # there) and skips elsewhere, where they are empty.
+            IO_MON_TEST_ARMHF_CC = if armhfTestCc == null then "" else "${armhfTestCc}";
+            IO_MON_TEST_QEMU_ARM = if qemuArmTest == null then "" else "${qemuArmTest}";
             # Paired workspace editing keeps using siblings. Release scripts
             # explicitly select the immutable inputs exported above.
             shellHook = ''

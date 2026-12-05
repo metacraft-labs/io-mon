@@ -89,6 +89,7 @@ when defined(windows):
 when defined(linux):
   when defined(amd64):
     import ./repro_support/i686_shell
+    import ./repro_support/armhf_test_tools
   when defined(amd64) or defined(arm64):
     import ./repro_support/musl_cc
   import ./repro_support/shim_publication_tools
@@ -154,6 +155,9 @@ package io_mon:
       "mount"
       when defined(amd64):
         "io-mon-test-i686-sh"
+        # tests/linux/test_io_mon_linux_arm_time64_waits_strip_the_trap_signal.nim
+        "io-mon-test-armhf-cc"
+        "io-mon-test-qemu-arm"
       when defined(amd64) or defined(arm64):
         # tests/linux/test_io_mon_linux_shim_refuses_non_glibc.nim
         "io-mon-test-musl-cc"
@@ -548,6 +552,10 @@ package io_mon:
         if stem in ["test_io_mon_linux_trap_signal_stays_the_shims",
                     "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack"]:
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["go"])
+        when defined(amd64):
+          if stem == "test_io_mon_linux_arm_time64_waits_strip_the_trap_signal":
+            appendRegisteredActionToolIdentityRefs(executeEdge.id,
+              ["io-mon-test-armhf-cc", "io-mon-test-qemu-arm"])
         when defined(amd64) or defined(arm64):
           if stem == "test_io_mon_linux_shim_refuses_non_glibc":
             appendRegisteredActionToolIdentityRefs(executeEdge.id,

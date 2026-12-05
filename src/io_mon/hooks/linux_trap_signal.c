@@ -36,8 +36,11 @@
  *     runs when the handler returns, in the program's context.
  *   - The trap signal is stripped from every mask before it reaches the
  *     kernel: the thread mask, the temporary mask of sigsuspend / ppoll /
- *     pselect / epoll_pwait, a context's uc_sigmask, and the sa_mask of
- *     every handler of every signal. What the program asked for is its
+ *     pselect / epoll_pwait / epoll_pwait2 (on 32-bit ARM also their time64
+ *     entries __ppoll64, __ppoll64_chk, __pselect64 and
+ *     __epoll_pwait2_time64, and the raw ppoll_time64 and pselect6_time64),
+ *     a context's uc_sigmask, and the sa_mask of every handler of every
+ *     signal. What the program asked for is its
  *     virtual mask. Only the trap bit of a virtual mask ever differs from
  *     the real one, so the per-thread virtual state is that one bit.
  *   - A trap that is not at a patched site goes to the virtual disposition
@@ -395,6 +398,27 @@ static ct_sigtimedwait_fn real_sigtimedwait;
 #if defined(__arm__)
 static ct_sigtimedwait_fn real_sigtimedwait64;
 #endif
+/* The mask-taking waits' time64 entries on 32-bit ARM. A program built with
+ * _TIME_BITS=64 (all of Debian's armhf userland since trixie) calls these
+ * instead of ppoll, __ppoll_chk, pselect and epoll_pwait2 (glibc exports
+ * them from 2.34, __epoll_pwait2_time64 from 2.35 and __ppoll64_chk from
+ * 2.37). Their timeout is a 64-bit timespec, passed through as an opaque
+ * pointer like __sigtimedwait64's; every other argument has the plain
+ * entry's type. */
+#if defined(__arm__)
+typedef int (*ct_ppoll64_fn)(struct pollfd *, nfds_t, const void *,
+                              const sigset_t *);
+typedef int (*ct_ppoll64_chk_fn)(struct pollfd *, nfds_t, const void *,
+                                  const sigset_t *, size_t);
+typedef int (*ct_pselect64_fn)(int, fd_set *, fd_set *, fd_set *,
+                                const void *, const sigset_t *);
+typedef int (*ct_epoll_pwait2_time64_fn)(int, struct epoll_event *, int,
+                                          const void *, const sigset_t *);
+static ct_ppoll64_fn real_ppoll64;
+static ct_ppoll64_chk_fn real_ppoll64_chk;
+static ct_pselect64_fn real_pselect64;
+static ct_epoll_pwait2_time64_fn real_epoll_pwait2_time64;
+#endif
 static int (*real_signalfd)(int, const sigset_t *, int);
 
 /* The runtime's RTLD_NEXT resolver (nim-stackable-hooks). */
@@ -444,6 +468,11 @@ CT_TS_HIDDEN void ct_trapsig_prime(void) {
   CT_TS_RESOLVE(real_sigtimedwait, ct_sigtimedwait_fn, "sigtimedwait");
 #if defined(__arm__)
   CT_TS_RESOLVE(real_sigtimedwait64, ct_sigtimedwait_fn, "__sigtimedwait64");
+  CT_TS_RESOLVE(real_ppoll64, ct_ppoll64_fn, "__ppoll64");
+  CT_TS_RESOLVE(real_ppoll64_chk, ct_ppoll64_chk_fn, "__ppoll64_chk");
+  CT_TS_RESOLVE(real_pselect64, ct_pselect64_fn, "__pselect64");
+  CT_TS_RESOLVE(real_epoll_pwait2_time64, ct_epoll_pwait2_time64_fn,
+                "__epoll_pwait2_time64");
 #endif
   CT_TS_RESOLVE(real_signalfd, int (*)(int, const sigset_t *, int),
                 "signalfd");
@@ -1850,8 +1879,16 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
                                     (long)copy, CT_KSIGSET_SIZE, 0, 0, 0, 0);
     return 1;
   }
+  /* ppoll_time64 and pselect6_time64 (32-bit ARM; x86-64 has no such
+   * numbers) take the same arguments as ppoll and pselect6 with a 64-bit
+   * timespec, which is passed through unread: glibc's __ppoll64 and
+   * __pselect64 issue them, and so may a program's own syscall(2). */
 #ifdef SYS_ppoll
-  if (nr == SYS_ppoll) {
+  if (nr == SYS_ppoll
+#ifdef SYS_ppoll_time64
+      || nr == SYS_ppoll_time64
+#endif
+      ) {
     if (args[3] == 0 || args[4] != CT_KSIGSET_SIZE) return 0;
     unsigned char copy[CT_KSIGSET_SIZE];
     int temp = 0;
@@ -1863,7 +1900,11 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
   }
 #endif
 #ifdef SYS_pselect6
-  if (nr == SYS_pselect6) {
+  if (nr == SYS_pselect6
+#ifdef SYS_pselect6_time64
+      || nr == SYS_pselect6_time64
+#endif
+      ) {
     /* The sixth argument points at { const sigset_t *ss; size_t ss_len; }. */
     long pair[2];
     if (args[5] == 0) return 0;
@@ -2662,6 +2703,54 @@ CT_TS_EXPORT int epoll_pwait2(int epfd, struct epoll_event *events,
   return CT_TS_WAIT(real_epoll_pwait2, mask, epfd, events, maxevents, timeout,
                     &_copy);
 }
+
+#if defined(__arm__)
+/* The time64 entries of the waits above (see real_ppoll64). The same
+ * stripping, with the timeout passed through unread. Without them the
+ * temporary mask of a program built with _TIME_BITS=64 reached the kernel
+ * with the trap signal in it, blocking it for real for the whole wait. An
+ * older glibc without an entry leaves its slot NULL; nothing then calls the
+ * entry here, since the program could not have linked against it. */
+CT_TS_EXPORT int __ppoll64(struct pollfd *fds, nfds_t nfds,
+                            const void *timeout, const sigset_t *mask) {
+  if (real_ppoll64 == NULL) ct_trapsig_prime();
+  if (real_ppoll64 == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_ppoll64(fds, nfds, timeout, mask);
+  return CT_TS_WAIT(real_ppoll64, mask, fds, nfds, timeout, &_copy);
+}
+
+CT_TS_EXPORT int __ppoll64_chk(struct pollfd *fds, nfds_t nfds,
+                                const void *timeout, const sigset_t *mask,
+                                size_t fdslen) {
+  if (real_ppoll64_chk == NULL) ct_trapsig_prime();
+  if (real_ppoll64_chk == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_ppoll64_chk(fds, nfds, timeout, mask, fdslen);
+  return CT_TS_WAIT(real_ppoll64_chk, mask, fds, nfds, timeout, &_copy,
+                    fdslen);
+}
+
+CT_TS_EXPORT int __pselect64(int nfds, fd_set *r, fd_set *w, fd_set *e,
+                              const void *timeout, const sigset_t *mask) {
+  if (real_pselect64 == NULL) ct_trapsig_prime();
+  if (real_pselect64 == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_pselect64(nfds, r, w, e, timeout, mask);
+  return CT_TS_WAIT(real_pselect64, mask, nfds, r, w, e, timeout, &_copy);
+}
+
+CT_TS_EXPORT int __epoll_pwait2_time64(int epfd, struct epoll_event *events,
+                                        int maxevents, const void *timeout,
+                                        const sigset_t *mask) {
+  if (real_epoll_pwait2_time64 == NULL) ct_trapsig_prime();
+  if (real_epoll_pwait2_time64 == NULL) { errno = ENOSYS; return -1; }
+  if (!ct_ts_active || mask == NULL)
+    return real_epoll_pwait2_time64(epfd, events, maxevents, timeout, mask);
+  return CT_TS_WAIT(real_epoll_pwait2_time64, mask, epfd, events, maxevents,
+                    timeout, &_copy);
+}
+#endif
 
 /* signal(3) and the System V / BSD calls, written over the virtual
  * sigaction and sigprocmask with glibc's semantics (glibc implements them
