@@ -615,12 +615,12 @@ var
   locksReady = false
   initLockVar: Lock
   recordLock: Lock
-  # FUP-H — the fd/dir/stream path maps, the observed-input dedup set, and
+  # The fd/dir/stream path maps, the observed-input dedup set, and
   # the empty-fd / inherited-fd sets moved to `linux_pod_tables`: they are
   # mutated from EVERY host thread's open/close/opendir/fopen/getenv hook,
   # and Nim `Table`/`HashSet`/`string` (ORC heap) corrupts the process
   # allocator when a chunk allocated on one thread is freed on another (the
-  # FUP-C mechanism — it crashed live-Vulkan replay in `rawDealloc` off
+  # mechanism behind the anonymous-mmap table fix — it crashed live-Vulkan replay in `rawDealloc` off
   # `updateFdPath`). Those tables now use libc-malloc'd payloads in
   # fixed-capacity POD storage, each guarded by its own lock inside the
   # module; the accessor procs below just forward to it.
@@ -665,7 +665,7 @@ var
   # if the var is absent, so a shim that is never told a scope writes everything
   # down (back-compat).
   gEvidenceScope: EvidenceScope = esFull
-  # DEP-SHM-2 — the shared-memory dependency-queue segment path (the value of
+  # The shared-memory dependency-queue segment path (the value of
   # REPRO_MONITOR_DEP_SHM). Empty when the engine did not create a ring, in
   # which case every record takes the file path unchanged. Remembered so the
   # fork-child atfork handler can RE-ATTACH the child fresh.
@@ -713,7 +713,7 @@ var
   # thread-exit flush, so the arming call stays off the steady-state hot
   # path (one branch on a threadvar bool per emit).
   threadExitArmed {.threadvar.}: bool
-  # FUP-K — per-thread caches for the process/thread identity that
+  # Per-thread caches for the process/thread identity that
   # `baseRecord` stamps on EVERY record. `getpid(2)` / `getppid(2)` /
   # `gettid(2)` are un-cached raw syscalls in glibc (since 2.25) / musl, so
   # a recorder-heavy workload (the BEAM VM emitting a record per port write)
@@ -1814,27 +1814,27 @@ type
     fkOther = 5
 
 proc currentThreadId(): uint64 =
-  ## FUP-K — thread-cached `gettid`. Stable for the thread's lifetime; the
+  ## Thread-cached `gettid`. Stable for the thread's lifetime; the
   ## fork-child handler clears the cache so a child re-fetches its own tid.
   if cachedTid == 0:
     cachedTid = uint64(c_gettid())
   cachedTid
 
 proc currentPid(): uint64 {.raises: [].} =
-  ## FUP-K — thread-cached `getpid`. Process-constant; reset in the fork child.
+  ## Thread-cached `getpid`. Process-constant; reset in the fork child.
   if cachedPid == 0:
     cachedPid = uint64(c_getpid())
   cachedPid
 
 proc currentPpid(): uint64 {.raises: [].} =
-  ## FUP-K — thread-cached `getppid`. Reset in the fork child so the child
+  ## Thread-cached `getppid`. Reset in the fork child so the child
   ## re-fetches (its parent is the process that forked it).
   if cachedPpid == 0:
     cachedPpid = uint64(c_getppid())
   cachedPpid
 
 proc resetIdentityCaches() {.raises: [].} =
-  ## FUP-K — invalidate the pid/ppid/tid caches. Called from the
+  ## Invalidate the pid/ppid/tid caches. Called from the
   ## pthread_atfork CHILD handler: the child has a new tid, a new pid, and a
   ## new parent, so all three must be re-fetched on next use.
   cachedTid = 0
@@ -1993,7 +1993,7 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   ## Reset the child's inherited slot + registry so it never
   ## replays the parent's buffered frames or writes through the COW-shared
   ## fd. Muted so no record is emitted during the reset.
-  # FUP-K — the child has a fresh pid/ppid/tid; drop the inherited (COW) caches
+  # The child has a fresh pid/ppid/tid; drop the inherited (COW) caches
   # so `baseRecord` re-fetches them for the child's records. Runs inside fork()
   # in the child before fork() returns, so every child record sees fresh values.
   # prepare acquired this lock on the forking thread. Release the child's
@@ -2018,7 +2018,7 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   withShimMuted:
     try: discardFragmentSlotAfterFork()
     except CatchableError: discard
-    # DEP-SHM-2 — the child inherited the parent's dep-queue mapping COW; detach
+    # The child inherited the parent's dep-queue mapping COW; detach
     # + re-attach FRESH so the child publishes through its OWN fd, never the
     # parent's inherited handle. Empty path ⇒ no ring, a harmless no-op.
     try: discardDepQueueAfterFork(depShmPath)
@@ -2488,7 +2488,7 @@ proc emitEventLoss(detail: string; result: int64 = 0) {.raises: [].} =
 # deliberately NOT Nim globals here; they are C-side POD (see that same note).
 # A scan runs on whichever thread called `dlopen`, so long-lived Nim heap state
 # shared between scans would be allocated on one thread and grown or freed on
-# another — the FUP-C allocator-corruption class this file already warns about
+# another — the cross-thread allocator-corruption class this file already warns about
 # for the fd/dir/stream tables. Serialising with a lock orders the accesses; it
 # does not make the ORC allocator cross-thread safe. What remains on the Nim
 # side is per-record temporaries, created and released inside a single sink call
@@ -3004,7 +3004,7 @@ proc classifyEmptyFdRead(fd: cint): bool {.raises: [].} =
     markEmptyFdClassified(fd)
   elif kind == fkFifo or kind == fkSocket or kind == fkOther:
     if not inheritedFd(fd):
-      # FUP-K — a NON-inherited pipe/socket/other fd (BEAM opens its ports
+      # A NON-inherited pipe/socket/other fd (BEAM opens its ports
       # AFTER shim init) never names a file, so it produces no dependency on
       # any read. Mark it classified so the enormous volume of subsequent
       # reads on the SAME hot fd skip the `fstat` in c_fd_identity_kind. The
@@ -3021,7 +3021,7 @@ proc classifyEmptyFdRead(fd: cint): bool {.raises: [].} =
       markEmptyFdClassified(fd)
   else:
     if not inheritedFd(fd):
-      markEmptyFdClassified(fd)  # FUP-K — see the fifo/socket branch above.
+      markEmptyFdClassified(fd)  # See the fifo/socket branch above.
       return false
     recordExternalContent("opaque", "read",
       localFdChannelKey(fd, dev, ino, kind), fd, channelPeerPid(fd, kind))
@@ -3338,7 +3338,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
     # unset variable blesses nothing; a set one that does not parse blesses
     # nothing either, and every connect it would have covered says so.
-    # DEP-SHM-2 — attach the process to the edge's shared-memory dependency
+    # Attach the process to the edge's shared-memory dependency
     # queue (the FAST PATH in front of the file fragments). The engine created
     # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
     # a failed attach silently leaves us on the file path (correctness never
@@ -3693,12 +3693,12 @@ proc recordFdRead(fd: cint; bytes: clong) {.raises: [].} =
 proc recordFdWrite(fd: cint; bytes: clong) {.raises: [].} =
   if bytes >= 0 and fd > 2:
     let path = pathForFd(fd)
-    # FUP-K — a write to an fd with no tracked path is a write to a
+    # A write to an fd with no tracked path is a write to a
     # socket / pipe / port (the BEAM VM's dominant write target), never a
     # file, so it carries NO output dependency: every consumer already
     # filters `moFileWrite` records with an empty path (see writer.nim's
     # `breakawayAuthContext` / merge output-path folding), so these records
-    # are pure noise that also floods the DEP-SHM ring and forces the
+    # are pure noise that also floods the shared-memory dependency ring and forces the
     # file-fragment fallback. Skipping them here makes the libc-hook write
     # path consistent with the raw-syscall write path (`recordRawWrite`,
     # which already returns without emitting on an empty path) and leaves the
@@ -5734,7 +5734,7 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
       # process-start is expected and harmless; see t0-completeness).
       withShimMuted:
         discardFragmentSlotAfterFork()
-        # DEP-SHM-2 — re-attach the dep queue fresh in the child so its records
+        # Re-attach the dep queue fresh in the child so its records
         # publish through the child's own fd, not the parent's inherited mapping.
         try: discardDepQueueAfterFork(depShmPath)
         except CatchableError: discard

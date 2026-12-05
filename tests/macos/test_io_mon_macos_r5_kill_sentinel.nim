@@ -1,7 +1,7 @@
 ## test_io_mon_macos_r5_kill_sentinel — ROUND-5 F: the kill-before-flush guard is no
 ## longer defeatable by a monitored process, LIVE under the shim.
 ##
-## CONFIRMED ROUND-5 BREAKS (research/adversarial-2026-07-round5/machinery): the
+## CONFIRMED ROUND-5 F BREAKS (research/adversarial-2026-07-round5/machinery): the
 ## round-2 kill-before-flush guard was a per-thread SIDECAR FILE
 ## (`repro-reading-<pid>-<tid>.io-mon-reading`) in the inherited
 ## `REPRO_MONITOR_FRAGMENT_DIR`. A monitored process could DEFEAT it three ways and
@@ -11,7 +11,7 @@
 ##   * sab_chmod — the sidecar create is best-effort, so the tracee `chmod`s the
 ##     fragment dir to make the create silently fail.
 ##
-## ROUND-5 FIX: the guard is now an IN-FRAGMENT marker (a `read-tail-pending`
+## ROUND-5 P4 FIX: the guard is now an IN-FRAGMENT marker (a `read-tail-pending`
 ## mrEventLoss frame written straight to the fragment when a batch turns dirty,
 ## `read-tail-committed` after the flush; mergeFragments nets them). There is no
 ## sidecar to unlink; the marker is written through the ALREADY-OPEN fragment fd so a

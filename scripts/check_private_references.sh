@@ -62,13 +62,23 @@
 #               the lower-case tags derived from them (`m9r66`, in file
 #               and variable names), and the requirement families of the private specs and plans
 #               io-mon was built under (`DA-1b`, `DH-2`, `IM-3`, `WG-6`,
-#               `DEP-FLUSH-2`, ...). Say what the milestone delivered or what
+#               `DEP-FLUSH-2`, `FUP-H`, `M-FW-4`, the bare `DEP-SHM`
+#               milestone name, ...). Say what the milestone delivered or what
 #               the requirement demands instead. An Apple chip (`Apple M3
 #               Max`, `an M1 Mac`, `M2 Pro`) is a product name, not a plan id, and SVG
 #               path data is not prose. The `LF-<n>` loss-freedom invariants
 #               are io-mon's own: docs/contributors/event-transport-and-loss-
 #               freedom.md defines every one that is used, so they may be
 #               cited.
+#   undefined   an id of io-mon's OWN public vocabulary that its defining
+#               document does not define: an `LF-<n>` with no `**LF-<n> (`
+#               definition in docs/contributors/event-transport-and-loss-
+#               freedom.md, or an adversarial-round id (`ROUND-<n> <id>`)
+#               with no table row starting `| ROUND-<n> <id> |` (the
+#               cell may be padded, as prettier aligns it) in
+#               docs/contributors/hardening-ids.md. Those ids name public
+#               work (the rounds' probes and reports are in research/); the
+#               definition is what makes citing them explain something.
 #   host        an internal host or a person's account name, including a home
 #               directory and the short `m<digit>` names of the macOS hosts
 #               (a word between spaces or prose punctuation: `m4a`, `-m3` and
@@ -124,7 +134,8 @@ patterns=(
   'document|||(^|[^[:alnum:]_/.-])spec/[[:alnum:]]'
   'document||SPDX-License-Identifier|[[:alnum:]]-[A-Z][a-z]{2,}[[:alnum:]]*-[A-Z][a-z]'
   'plan|-i||\.milestones\.org'
-  'id||Apple[[:space:]]+M[0-9]+;M[0-9]+[[:space:]]+Mac;M[0-9]+[[:space:]]+Max;M[0-9]+[[:space:]]+Pro;M[0-9]+[[:space:]]+Ultra|(^|[[:space:][:punct:]])(M[0-9]+[a-z]?|(DA|DH|IM|WG|HM|PC|OS|SM|MV|MP|DEP-FLUSH)-?[0-9]+[a-z]?)([^[:alnum:]_]|$)'
+  'id||Apple[[:space:]]+M[0-9]+;M[0-9]+[[:space:]]+Mac;M[0-9]+[[:space:]]+Max;M[0-9]+[[:space:]]+Pro;M[0-9]+[[:space:]]+Ultra|(^|[[:space:][:punct:]])(M[0-9]+[a-z]?|(DA|DH|IM|WG|HM|PC|OS|SM|MV|MP|DEP-FLUSH)-?[0-9]+[a-z]?|(DEP-SHM|SC)-[0-9]+[a-z]?|FUP-[A-Z]|M-FW-[0-9]+[A-Z]?)([^[:alnum:]_]|$)'
+  'id|||(^|[^[:alnum:]_])DEP-SHM([^[:alnum:]_]|$)'
   'id|-i||(^|[^[:alnum:]])m[0-9]+r[0-9]+'
   'host|-i||high-mem-server|[a-z]+-ci-bare(-[0-9]+)?|wincibare|win-hms|eli-pc|zahary'
   'host|||(^|[[:space:](])m[0-9]([[:space:]).,;:]|$)'
@@ -239,24 +250,29 @@ printf 'on Darwin 25.5.0, %s4).\n' "m" >"$scratch/host-3.txt"
 printf 'an Apple M1 Max, see %s13 for it\n' "M" >"$scratch/id-7.txt"
 printf 'the failing run was on %s3 while\n' "m" >"$scratch/host-4.txt"
 printf '## (issue\n## 2026-11-26-some%sprivate-defect-\n' "$dash" >"$scratch/issue-1.txt"
+printf 'see FUP%sH and M-FW%s6D\n' "-" "-" >"$scratch/id-8.txt"
+printf 'the DEP-SHM%s2 ring and SC%s11\n' "-" "-" >"$scratch/id-9.txt"
+printf 'the superseded DEP%sSHM ring\n' "-" >"$scratch/id-10.txt"
+printf 'milestone io-mon-DEP%sSHM\n' "-" >"$scratch/id-11.txt"
 printf '%s\n' \
   'issues/2026-01-01-public-thing.md and docs/usage.md' \
   'nim-cli-spec, the 9-pm run, README.md, building-and-testing.md' \
   'tests/portable/x and a spec dir, a respec/ path' \
   'nix/infra/docs is a path inside this repository' \
   '// SPDX-License-Identifier: MIT' \
-  'HOST-FOREIGN-FREE, RAN-VIA-BIN-SH, io-mon-DEP-SHM, Just-In-Time, 64-BIT-TIME' \
+  'HOST-FOREIGN-FREE, RAN-VIA-BIN-SH, REPRO_MONITOR_DEP_SHM, Just-In-Time, 64-BIT-TIME' \
   'xcbuild-0.1.1-unstable-2019-11-20-xcrun/bin' \
   'measured 2026-11-26 on a Linux CI host' \
   'an Apple M3 Max, an M1 Mac, an M2 Pro, MiB, MAX_M, OSX, LF-1 and LF-7, owner zah' \
   'MS-DOS, CVE-2024-1234, the m4a file, IMG-1 and a DAY-3 note' \
-  '/nix/store/4jzm3r5abc-tool and an x86m1r2 register name' >"$scratch/clean.txt"
+  '/nix/store/4jzm3r5abc-tool and an x86m1r2 register name' \
+  'shellcheck disable=SC2068, FUPS-1 and an M-FWD note' >"$scratch/clean.txt"
 printf '<path d="M200-520q-33,0-56.5" />\n' >"$scratch/icon.svg"
 
 control=$(cd "$scratch" && scan --no-index -- . "${not_prose[@]}") || exit 1
 for planted in repository-1 repository-2 repository-3 repository-4 repository-5 \
   document-1 document-2 document-3 document-4 plan-1 id-1 id-2 id-3 id-4 id-5 id-6 \
-  id-7 host-1 host-2 host-3 host-4; do
+  id-7 id-8 id-9 id-10 id-11 host-1 host-2 host-3 host-4; do
   want=${planted%-*}
   if ! grep -q -F "$(printf '%s\t%s.txt:' "$want" "$planted")" <<<"$control"; then
     echo "check_private_references: NEGATIVE CONTROL FAILED: the $want pattern does not find $planted.txt" >&2
@@ -330,6 +346,53 @@ if [[ $control != "Core-Invariants" ]]; then
   exit 1
 fi
 
+# undefined_ids <id regex> <defining file> <row format> <pathspec...>: every
+# use (`path:line:id`) of an id matching <id regex> in the tracked files of
+# <pathspec> whose definition, the extended regular expression <row format>
+# with `%s` replaced by the id, matches no line of <defining file>. An id is
+# letters, digits, `-` and `'` only (both regexes guarantee it), so it needs
+# no escaping inside the expression.
+undefined_ids() {
+  local regex=$1 defs=$2 format=$3 match id status=0 uses
+  shift 3
+  uses=$(git grep --no-color -a -n -o -E -e "$regex" -- "$@") || status=$?
+  if ((status > 1)); then
+    echo "check_private_references: git grep failed (exit $status) for $regex" >&2
+    return 2
+  fi
+  while IFS= read -r match; do
+    [[ -n $match ]] || continue
+    id=${match#*:}
+    id=${id#*:}
+    # shellcheck disable=SC2059  # the format is one of the fixed ones below
+    if ! grep -q -E -e "$(printf "$format" "$id")" -- "$defs" 2>/dev/null; then
+      printf 'undefined\t%s\n' "$match"
+    fi
+  done <<<"$uses"
+}
+
+lf_defs=docs/contributors/event-transport-and-loss-freedom.md
+round_defs=docs/contributors/hardening-ids.md
+lf_regex='LF-[0-9]+'
+round_regex="ROUND-[0-9]+ [A-Z][A-Za-z0-9'-]*"
+
+# The undefined rule reports a use its document does not define and accepts
+# one it does.
+mkdir -p "$scratch/vocab/docs/contributors"
+printf '**LF-1 (one)** holds\n' >"$scratch/vocab/defs-lf.md"
+printf '| ROUND-2 R-D  | non-file inputs |\n| ROUND-3 S1 | x |\n' >"$scratch/vocab/defs-round.md"
+printf 'LF-1 and LF-9; ROUND-2 R-D and ROUND-3 S1a\n' >"$scratch/vocab/use.txt"
+git -C "$scratch/vocab" init -q
+git -C "$scratch/vocab" add use.txt
+control=$(cd "$scratch/vocab" &&
+  undefined_ids "$lf_regex" defs-lf.md '\*\*%s \(' use.txt &&
+  undefined_ids "$round_regex" defs-round.md '^\| %s +\|' use.txt) || exit 1
+if [[ $control != "$(printf 'undefined\tuse.txt:1:LF-9\nundefined\tuse.txt:1:ROUND-3 S1a')" ]]; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: the undefined rule reported:" >&2
+  printf '%s\n' "${control:-<nothing>}" >&2
+  exit 1
+fi
+
 # --- The tree --------------------------------------------------------------
 tracked=$(git ls-files | wc -l)
 if ((tracked < TRACKED_FILE_FLOOR)); then
@@ -367,6 +430,13 @@ if [[ -n $names ]]; then
   echo "check_private_references: checked $(wc -l <<<"$names") spec and plan names from planning checkouts beside this one."
 else
   echo "check_private_references: no planning checkout beside this one; the name rule is skipped."
+fi
+undefined=$(undefined_ids "$lf_regex" "$lf_defs" '\*\*%s \(' . \
+  ":(exclude,literal)$self" "${not_prose[@]}" &&
+  undefined_ids "$round_regex" "$round_defs" '^\| %s +\|' . \
+  ":(exclude,literal)$self" "${not_prose[@]}") || exit 1
+if [[ -n $undefined ]]; then
+  found=$(printf '%s\n%s' "$found" "$undefined" | grep -a -v '^$' || true)
 fi
 dangling=$(dangling_issue_refs "$tracked_issues" "$issue_refs")
 if [[ -n $dangling ]]; then

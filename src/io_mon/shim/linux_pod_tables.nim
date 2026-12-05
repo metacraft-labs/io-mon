@@ -1,4 +1,4 @@
-## FUP-H — thread-safe, ORC-allocator-free global tables for the Linux
+## Thread-safe, ORC-allocator-free global tables for the Linux
 ## preload shim.
 ##
 ## The shim's fd/dir/stream path maps and its dedup sets are mutated from
@@ -12,9 +12,9 @@
 ## ``dirLock`` / … serialise *concurrent* access but do NOT change which
 ## thread's region owns the chunk, so the corruption survives the lock.
 ##
-## This is the exact mechanism FUP-C fixed for the anonymous-mmap
+## This is the exact mechanism already fixed for the anonymous-mmap
 ## ownership table (see ``linux_preload_runtime.nim``'s
-## ``anonymousExecutableRanges`` note); FUP-H closes the SAME class at the
+## ``anonymousExecutableRanges`` note); this module closes the SAME class at the
 ## fd/dir/stream/observed sites — the ones that crashed live-Vulkan replay
 ## (``rawDealloc`` SIGSEGV inside ``updateFdPath`` off Mesa's
 ## ``device_select`` layer opening files concurrently, plus intermittent

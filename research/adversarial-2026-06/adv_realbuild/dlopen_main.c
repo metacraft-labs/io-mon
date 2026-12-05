@@ -1,6 +1,6 @@
 /*
  * T3b probe — runtime dlopen of a plugin that is NOT otherwise opened (the
- * dlopen arm of findings-doc break #7). dlopen("./plugin.dylib") maps the plugin
+ * dlopen arm of round-1 break #7). dlopen("./plugin.dylib") maps the plugin
  * via dyld's low-level kernel mmap, bypassing the hooked open/openat, so before
  * T3b plugin.dylib was recorded NOWHERE. The plugin's value influences the
  * output, making the dependency genuine. Run from the directory that holds

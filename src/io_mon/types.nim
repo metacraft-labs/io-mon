@@ -22,13 +22,13 @@ type
     mrDirectoryEnumerate = 9
     mrBackendProfile = 10
     mrCapabilityGap = 11
-    # T3a (Phase 2 / findings-doc break #1): a `connect(2)` (or connectionless
+    # T3a (Phase 2 / round-1 break #1): a `connect(2)` (or connectionless
     # `sendmsg`/`sendto`) to an AF_UNIX / AF_INET(6) peer. APPENDED AT THE END to
     # preserve iomon wire-compat (the dgNoRuntimeDependencies lesson — never
     # renumber an existing enum case). Carries the destination in `path` and the
     # PEER PID in `childOsPid` (AF_UNIX via LOCAL_PEERPID; 0 when unobtainable).
     mrIpcConnect = 12
-    # T3b (Phase 3 / findings-doc break #4 + the dlopen arm of #7): a DEPENDENT
+    # T3b (Phase 3 / round-1 break #4 + the dlopen arm of #7): a DEPENDENT
     # DYLIB (or dlopen'd image) that dyld mapped via low-level kernel mmap,
     # BYPASSING every hooked `open`/`openat`. A real clang/ld64 link loads ~620
     # toolchain dylibs (libLLVM, libclang-cpp, …) that NEVER pass through the
@@ -43,7 +43,7 @@ type
     # observation kind — directly closing the stale-cache hole. The distinct record
     # kind keeps a library-load identifiable for inspection + the no-flooding tests.
     mrLibraryLoad = 13
-    # ROUND-2 R-D (findings-doc break R10): NON-FILE INPUT OBSERVATIONS — things a
+    # ROUND-2 R-D (round-2 break R10): NON-FILE INPUT OBSERVATIONS — things a
     # build's output may depend on that are NOT file reads, so a depfile-only
     # fingerprint can false-cache-hit when they change. io-mon records evidence
     # only; callers decide whether a given observation invalidates their cache key.
@@ -519,7 +519,7 @@ type
     # states BOTH halves of what appending costs (this comment used to state only
     # the enum half).
     mcapExternalContent
-    # M-FW-5 — production-sensitive Linux residuals. These are intentionally
+    # Production-sensitive Linux residuals. These are intentionally
     # separate from the positive raw-syscall slices io-mon can already cover:
     # a consumer that needs adversarial/direct-syscall completeness can require
     # these IDs and receive an explicit capability gap instead of trusting a

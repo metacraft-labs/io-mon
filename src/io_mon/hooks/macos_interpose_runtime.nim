@@ -359,7 +359,7 @@ ssize_t repro_macos_real_getdirentries64_syscall(int fd, void *buf,
 }
 
 /*
- * T3a (Phase 2 / findings-doc break #1): the DAEMON-OVER-SOCKET / out-of-tree
+ * T3a (Phase 2 / round-1 break #1): the DAEMON-OVER-SOCKET / out-of-tree
  * breakaway escape. A persistent daemon (sccache/ccache server, distcc/icecc,
  * the Gradle daemon, a Bazel persistent worker, tsserver, watchman, the nix
  * daemon, …) is started OUTSIDE the monitored invocation; a monitored client
@@ -1097,7 +1097,7 @@ int repro_macos_syscall_is_file_op(long number) {
 }
 
 /*
- * T3b (findings-doc break #4 + the dlopen arm of #7): classify a dyld IMAGE — a
+ * T3b (round-1 break #4 + the dlopen arm of #7): classify a dyld IMAGE — a
  * dependent dylib dyld mapped via low-level kernel mmap, OR a dlopen'd one — as
  * a NON-SYSTEM, real-on-disk library-load dependency, or reject it.
  *
@@ -1581,7 +1581,7 @@ static const char *repro_macos_capture_seed_names[] = {
 
 /*
  * Build the monitored child's environment: OVERRIDE (not skip-if-present) the
- * injection vars (findings doc T1, break #2) and re-propagate capture seed
+ * injection vars (T1, round-1 break #2) and re-propagate capture seed
  * variables across clean-env spawns/execs (matching Linux ct_linux_preload_env_with_preload).
  *   * When `source` has neither REPRO_MONITOR_FRAGMENT_DIR nor REPRO_MONITOR_SESSION,
  *     inherit missing REPRO_MONITOR_* capture seeds from the parent's `environ` so a
@@ -2200,7 +2200,7 @@ char *repro_macos_bodypatch_spawn_rewrite(char *path, char **envp,
  * (genuine + unpatched because we never patched it), so there is no re-entry.
  * The hook records the SOURCE as a read ONLY for the clone modes — the data
  * mode's internal open/read is already captured by those hooks, so recording it
- * again would double-count (see the §"Coverage wins" note in the findings doc).
+ * again would double-count (round 1 verified that path as already covered).
  */
 typedef int (*repro_copyfile_fn)(const char *, const char *, void *, uint32_t);
 typedef int (*repro_fcopyfile_fn)(int, int, void *, uint32_t);

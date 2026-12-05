@@ -5722,10 +5722,10 @@ static ct_ll_snapshot ct_ll_snap;
    That is not a style preference. A scan can run on ANY thread (the interposed
    dlopen fires on whichever thread called it), so a Nim heap object that
    survives between scans would be allocated on one thread and freed or grown on
-   another. That is precisely the FUP-C/FUP-H mechanism documented at the top of
-   linux_preload.nim: an ORC chunk allocated on one thread and released on
-   another corrupts the process allocator, and it crashed live-Vulkan replay in
-   rawDealloc off updateFdPath. Keeping this state POD and C-owned removes the
+   another. That is precisely the cross-thread allocator-corruption mechanism
+   documented at the top of linux_preload.nim: an ORC chunk allocated on one
+   thread and released on another corrupts the process allocator, and it
+   crashed live-Vulkan replay in rawDealloc off updateFdPath. Keeping this state POD and C-owned removes the
    class rather than hoping the lock is enough -- the lock orders the accesses,
    it does not make the allocator cross-thread safe.
    Nim still allocates per RECORD, but those temporaries are created and
@@ -9073,7 +9073,8 @@ proc linuxLibraryScan*(sink: pointer; reason: cstring;
   ##
   ## The seen-set and previous loader counters live on the C side ON PURPOSE:
   ## scans run on whichever thread called `dlopen`, and long-lived Nim heap
-  ## state shared between threads is the FUP-C allocator-corruption class.
+  ## state shared between threads is the cross-thread ORC allocator-corruption
+  ## class (see the ``anonymousExecutableRanges`` note).
 
 proc realDlopen*(path: cstring; flags: cint): pointer
   {.importc: "ct_linux_preload_real_dlopen", raises: [].}
@@ -9460,7 +9461,7 @@ proc installRawSyscallDispatcher(dispatch: RawSyscallDispatch)
 
 const
   anonymousRangeCap = 4096
-    ## FUP-C — fixed capacity of the anonymous-mmap ownership table. See the
+    ## Fixed capacity of the anonymous-mmap ownership table. See the
     ## table declaration below for why it is a POD array rather than a ``seq``.
 
 var
@@ -9533,7 +9534,7 @@ var
     firstPatchDiagnostic: lrsOk,
     firstPatchStage: lpsNone)
   anonymousRangeLock: Lock
-  # FUP-C — the anonymous-mmap ownership table is a FIXED-CAPACITY POD array,
+  # The anonymous-mmap ownership table is a FIXED-CAPACITY POD array,
   # NOT a growable ``seq``. Under ``--mm:orc`` a process-global ``seq`` is
   # backed by the thread-local ``MemRegion`` of whichever thread first grew
   # it, but ``recordAnonymousPrivateMmap`` / ``removeAnonymousPrivateRange``
@@ -10202,7 +10203,7 @@ proc recordAnonymousPrivateMmap*(result: pointer; length: csize_t) {.raises: [].
         AnonymousExecutableRange(start: start, stop: stop)
       inc anonymousExecutableRangeCount
     else:
-      # FUP-C — table full: drop the OLDEST tracked range (shift down by one)
+      # Table full: drop the OLDEST tracked range (shift down by one)
       # and append the new one at the tail. Never allocates; at worst the
       # inline-syscall scanner loses visibility of a long-lived JIT range that
       # has since been superseded by ``anonymousRangeCap`` newer mappings.
@@ -10222,7 +10223,7 @@ proc removeAnonymousPrivateRange*(address: pointer; length: csize_t) {.raises: [
     return
   acquire(anonymousRangeLock)
   try:
-    # FUP-C — compact into a fixed array (no heap allocation) and copy back. A
+    # Compact into a fixed array (no heap allocation) and copy back. A
     # range that straddles the removed interval can split into two halves, so
     # an over-cap output is truncated (safe: only under-reports). The array is
     # the lock-guarded `anonymousRangeScratch`, not a 64 KiB stack local.
@@ -10254,7 +10255,7 @@ proc removeAnonymousPrivateRange*(address: pointer; length: csize_t) {.raises: [
 proc rangeFullyTrackedLocked(start, stop: uint): bool {.raises: [].} =
   if stop <= start:
     return false
-  # FUP-C — collect intersections into a fixed array (no heap allocation) and
+  # Collect intersections into a fixed array (no heap allocation) and
   # insertion-sort by start. Over-cap intersections are ignored; the coverage
   # check then conservatively returns "not fully tracked" for that range,
   # which is the safe direction. The caller holds `anonymousRangeLock`, which
@@ -10347,7 +10348,7 @@ proc mappingLooksOwnedAnonymousExecutable(mapping: LinuxExecutableMapping): bool
 
 proc trackedAnonymousRangeIntersects(start, stop: uint): bool
     {.raises: [].} =
-  ## FUP-C — allocation-free replacement for the old
+  ## Allocation-free replacement for the old
   ## ``trackedAnonymousIntersections(...).len > 0`` probe: the only caller
   ## needs to know whether ANY tracked range overlaps ``[start, stop)``.
   if stop <= start:
@@ -10775,7 +10776,7 @@ proc scanInlineSyscallPatchesForTrackedMprotectRange*(start: pointer;
     return status
   let requestedStart = cast[uint](start)
   let requestedStop = requestedStart + uint(length)
-  # FUP-C — snapshot the intersecting tracked ranges under the lock, then
+  # Snapshot the intersecting tracked ranges under the lock, then
   # release the lock before the (potentially slow, procfs-reading) mapping
   # enumeration + patch loop.
   #

@@ -6,7 +6,7 @@ switch("path", "tests/helpers")
 
 # The SET transport (metacraft-labs/nim-shm-gset, a shared-memory grow-only set
 # that deduplicates at the source) is the PRIMARY Linux dependency channel. It
-# replaced the DEP-SHM ring as the producer→consumer fast path, and the
+# replaced the shared-memory dependency ring as the producer→consumer fast path, and the
 # per-process dependency-fragment files that preceded both are gone. In
 # this `repro`-managed workspace the sibling lives at ../nim-shm-gset/src; a
 # consumer building io-mon from a read-only store path (Nix flake input)
@@ -14,7 +14,7 @@ switch("path", "tests/helpers")
 # STACKABLE_HOOKS_SRC. The path is added even when the dir is absent so a clear
 # "cannot open file" surfaces rather than a silent wrong build.
 #
-# io-mon does not use nim-shm-queue: the DEP-SHM ring that imported
+# io-mon does not use nim-shm-queue: the shared-memory dependency ring that imported
 # `shm_queue/ring` was removed in io-mon dd13f68, and nothing puts that library
 # on the path (tests/posix/test_io_mon_builds_without_nim_shm_queue.nim).
 let shmGSetSrc = getEnv("SHM_GSET_SRC", "../nim-shm-gset/src")

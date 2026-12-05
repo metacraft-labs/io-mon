@@ -1,4 +1,4 @@
-## test_io_mon_macos_round2_rb — ROUND 2 phase R-B: four content/metadata
+## test_io_mon_macos_round2_rb — ROUND-2 R-B: four content/metadata
 ## hook-coverage false-negatives, each closed and proven against the round-2
 ## adversarial corpora (research/adversarial-2026-06-round2/): round 2, phase
 ## R-B of the macOS adversarial-hardening campaign (probes that look for a

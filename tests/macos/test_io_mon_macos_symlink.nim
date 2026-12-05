@@ -1,5 +1,5 @@
 ## test_io_mon_macos_symlink — a hooked open of a SYMLINK (or a /.vol/<dev>/<inode>
-## firmlink) ALSO records the resolved REAL target path, closing findings-doc
+## firmlink) ALSO records the resolved REAL target path, closing round-1
 ## break #7 (mcapSymlink moves to supported).
 ##
 ## # The gap this proves

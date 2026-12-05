@@ -1,7 +1,7 @@
 ## test_io_mon_builds_without_nim_shm_queue — io-mon builds with no
 ## nim-shm-queue source tree anywhere it would look.
 ##
-## io-mon used nim-shm-queue's `shm_queue/ring` for its DEP-SHM dependency
+## io-mon used nim-shm-queue's `shm_queue/ring` for its shared-memory dependency
 ## ring. io-mon dd13f68 removed that ring (the dependency channel is the
 ## nim-shm-gset set, docs/contributors/event-transport-and-loss-freedom.md),
 ## so no io-mon module imports `shm_queue` any more. The dependency outlived

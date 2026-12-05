@@ -1,8 +1,10 @@
-## test_io_mon_shim_fd_path_concurrency — FUP-H regression test (Linux).
+## test_io_mon_shim_fd_path_concurrency — regression test (Linux) for the
+## shim's allocator-free fd -> path tables.
 ##
 ## Guards the Linux LD_PRELOAD shim's fd -> path tracking table against
-## cross-thread ORC heap corruption (a sibling of the FUP-C anonymous-mmap
-## table bug, at a different site).
+## cross-thread ORC heap corruption (a sibling of the anonymous-mmap
+## ownership-table bug that test_io_mon_shim_thread_local_teardown guards, at a
+## different site).
 ##
 ## ROOT CAUSE (see io-mon/src/io_mon/shim/linux_pod_tables.nim): the shim's
 ## ``fdPaths`` map used to be a process-global ``Table[cint, string]`` (and
@@ -23,7 +25,7 @@
 ## ``updateFdPath`` -> ``Table.[]=`` -> ``string`` ``=sink`` (confirmed by
 ## gdb on ``test_feedback_loop_vk``: 6/6 SIGSEGV pre-fix, 0/6 post-fix).
 ##
-## The FUP-H fix moves those tables to ``linux_pod_tables``: fixed-capacity
+## The fix moves those tables to ``linux_pod_tables``: fixed-capacity
 ## POD storage whose variable-length path payloads use libc ``malloc`` /
 ## ``free`` (which IS safe for cross-thread free), so no Nim GC heap is
 ## touched on the mutation path.
@@ -124,7 +126,7 @@ proc main() =
 main()
 """
 
-suite "io-mon shim fd->path table cross-thread safety (FUP-H)":
+suite "io-mon shim fd->path table cross-thread safety":
   let work = getTempDir() / ("io-mon-fd-path-" & $getCurrentProcessId())
   createDir(work)
 

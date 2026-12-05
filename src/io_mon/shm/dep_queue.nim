@@ -1,6 +1,6 @@
 ## Shared-memory dependency-record codec (`MonitorRecord` ↔ opaque element bytes).
 ##
-## The superseded DEP-SHM MPSC ring
+## The superseded shared-memory MPSC dependency ring
 ## transport (`DepQueue`, `createDepQueueAtPath`/`attachDepQueueAtPath`,
 ## `tryPushRecord`/`tryDrainOne`, the drop-on-full segment) has been REMOVED: the
 ## `nim-shm-gset` SET transport is the sole Linux dependency channel and

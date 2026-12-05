@@ -2,7 +2,7 @@
 ## dependency then `_exit`s WITHOUT exec, LIVE under the macOS interpose+body-patch
 ## shim.
 ##
-## CONFIRMED ROUND-4 BREAK (research/.../r4_proc/vchild.c): a `vfork()` child shares
+## CONFIRMED ROUND-4 V1 BREAK (research/.../r4_proc/vchild.c): a `vfork()` child shares
 ## the parent's address space — including the shim's per-thread fragment BATCH buffer.
 ## The child does open+read (appending the read record to that shared batch) then, as
 ## POSIX requires, leaves via `_exit`. `_exit` terminates immediately, running NEITHER
@@ -11,7 +11,7 @@
 ## lost (~1/3 of runs, racy) while the merge still reported mcComplete — a
 ## FALSE-COMPLETENESS integrity gap (a swapped dependency would be a false cache hit).
 ##
-## ROUND-4 FIX: hook `_exit`/`_Exit` (interpose + body-patch) to flush the in-flight
+## ROUND-4 RW4 FIX: hook `_exit`/`_Exit` (interpose + body-patch) to flush the in-flight
 ## fragment batch SYNCHRONOUSLY before forwarding via the raw `SYS_exit` trap. The
 ## flush is batch-only (writeBuffer into the already-open fragment fd, reset batchLen)
 ## — NOT closeFragmentSlot — so it does not yank the fd or slot state SHARED with the

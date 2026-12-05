@@ -1,11 +1,12 @@
-## test_io_mon_inline_syscall_boundary — FUP-H regression pin (Linux).
+## test_io_mon_inline_syscall_boundary — regression pin (Linux) for the
+## instruction-boundary-aware inline-syscall scanner.
 ##
 ## Guards the instruction-boundary awareness of the LIVE syscall-site
 ## scanner ``visitLinuxX8664SyscallMemory`` that drives inline-syscall
 ## INT3 patching.
 ##
 ## ROOT CAUSE (see nim-stackable-hooks
-## ``platform/linux_raw_syscalls.nim`` FUP-H comments): the scanner used to
+## ``platform/linux_raw_syscalls.nim``, the scanner's comments): the scanner used to
 ## match ``0f 05`` at the BYTE level, with only two ad-hoc false-positive
 ## guards (trailing ``00`` immediate; a preceding ``e8``/``e9`` rel32
 ## branch). That cannot tell a real ``syscall`` instruction from the SAME
@@ -25,7 +26,7 @@
 ## partial band-aid for — but the main monitored executable is never
 ## ``/nix/store``-excluded, so a length-aware scan is the real fix.
 ##
-## After the FUP-H fix: the scanner walks forward one DECODED instruction at
+## After the fix: the scanner walks forward one DECODED instruction at
 ## a time (x86-64 length decoder) and only reports a ``0f 05`` that BEGINS a
 ## complete 2-byte instruction. A ``0f 05`` consumed by a longer instruction
 ## is never presented as a candidate boundary, so it is never patched.
@@ -50,7 +51,7 @@ when defined(linux) and defined(amd64):
         true)
     offs
 
-  suite "FUP-H inline-syscall scanner instruction-boundary awareness":
+  suite "inline-syscall scanner instruction-boundary awareness":
 
     test "mid-instruction 0f 05 (movzx SIB+disp8) is NOT reported":
       # nop; movzx r32, byte ptr [.. + 0x05]; syscall; ret

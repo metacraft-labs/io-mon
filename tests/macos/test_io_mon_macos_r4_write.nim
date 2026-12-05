@@ -1,4 +1,4 @@
-## test_io_mon_macos_r4_write — ROUND 4 phase RW1: WRITE-SIDE content APIs.
+## test_io_mon_macos_r4_write — ROUND-4 RW1: WRITE-SIDE content APIs.
 ##
 ## # The break (round-4 r4_write corpus)
 ##

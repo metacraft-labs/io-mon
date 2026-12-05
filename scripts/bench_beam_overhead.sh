@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Repeatable benchmark for the LD_PRELOAD monitor-shim overhead on a
-# BEAM/Elixir-style workload (FUP-K).
+# BEAM/Elixir-style workload.
 #
 # The BEAM VM's dominant monitored-syscall pattern is an enormous volume of
 # small read()/write() on NON-INHERITED sockets/pipes ("ports"), none of which
 # names a file. This benchmark reproduces that pattern with a tiny C program and
 # measures the monitored wall-time, the total RMDF record count, and the
-# DEP-SHM ring-full fallback rate — the three quantities FUP-K reduced.
+# shared-memory dependency ring-full fallback rate — the three quantities the BEAM overhead
+# work reduced (per-thread pid/tid caches, and no records for reads and writes
+# on non-inherited pipes and sockets).
 #
 # Usage:
 #   scripts/bench_beam_overhead.sh [ITERS] [RUNS]

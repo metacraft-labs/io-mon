@@ -166,7 +166,7 @@ package io_mon:
     else:
       "gcc >=12"
 
-    # Sibling Nim-library producers (SC-11 develop-mode from-source
+    # Sibling Nim-library producers (develop-mode from-source
     # consumption — the same shape ``nim-agents`` uses for its
     # ``nim-acp`` / ``nim-agent-harbor`` siblings). ``src`` imports
     # ``stackable_hooks/*`` (the interpose framework). Naming the workspace

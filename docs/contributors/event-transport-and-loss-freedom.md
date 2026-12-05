@@ -36,8 +36,8 @@ For io-mon's dependency channel, **dropping a record is data loss, and data loss
 is the cardinal sin.** There is no reprobuild use case in which silently dropping
 a discovered input is acceptable: the whole point of the channel is completeness.
 
-The historical design (milestone `io-mon-DEP-SHM`, which moved dependency
-records from per-process files onto a shared-memory ring) nonetheless shipped a
+The historical design (the change that moved dependency records from
+per-process files onto a shared-memory ring) nonetheless shipped a
 **bounded, drop-on-full** ring. That was only self-consistent because it was
 paired with a **file fallback**: `dep_queue.tryPushRecord` returns `dpsDropped`
 on a full ring, and the caller was _required_ to re-emit the dropped record to a
@@ -246,8 +246,8 @@ the kernel does the waiting.
   producers get `EPIPE`/`ECONNRESET` (a clean `prConsumerGone` equivalent),
   killing the orphan class (LF-2) without a heartbeat protocol.
 - **Con:** **a syscall per event.** Under a fork/probe storm that is millions of
-  `mq_send`s — precisely the per-record syscall churn `io-mon-DEP-SHM` introduced
-  the shm ring to _avoid_ (the file path's syscall-per-record cost was a named
+  `mq_send`s — precisely the per-record syscall churn the shared-memory ring was
+  introduced to _avoid_ (the file path's syscall-per-record cost was a named
   motivation). Also: `mq` depth/size caps are sysctl-bounded; datagram sockets
   need framing; `SCM_RIGHTS` is not needed but message-boundary handling is.
 - This con is only fatal **at event volume.** If the set-accumulation channel

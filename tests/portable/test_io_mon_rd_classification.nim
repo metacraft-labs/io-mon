@@ -1,4 +1,4 @@
-## test_io_mon_rd_classification — PORTABLE half of ROUND 2 phase R-D (NON-FILE
+## test_io_mon_rd_classification — PORTABLE half of ROUND-2 R-D (NON-FILE
 ## DETERMINISM INPUTS). This file holds the platform-INDEPENDENT, merge-side
 ## three-way classification logic that was previously embedded in
 ## `test_io_mon_macos_rd.nim`; the macOS LIVE-capture half (the hooks proven

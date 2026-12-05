@@ -11,7 +11,7 @@ import io_mon/shm/dep_queue
 # The SET transport (nim-shm-gset, a shared-memory grow-only set) is the
 # PRIMARY Linux dependency channel. The producer publishes each observed record
 # into a consumer-owned grow-only set through nim-shm-gset's transport surface;
-# the DEP-SHM ring (`dep_queue`) is retained only for
+# the shared-memory dependency ring (`dep_queue`) is retained only for
 # the legacy ring tests / any non-`.shard0` segment. We still reuse `dep_queue`'s
 # `encodeDepRecord` codec to turn a `MonitorRecord` into the opaque element bytes.
 import shm_gset/transport as shmset
@@ -895,7 +895,7 @@ proc attachDepQueueForShim*(segmentPath: string) =
   ## io-mon consumer (fs_snoop) creates a nim-shm-gset and names it via
   ## REPRO_MONITOR_DEP_SHM = its shard0 path (ends `.shard0`), so a `.shard0` value
   ## ⇒ attach the SET (the sole Linux dependency channel; the superseded
-  ## DEP-SHM ring has been removed). A non-`.shard0` value names no transport this
+  ## shared-memory dependency ring has been removed). A non-`.shard0` value names no transport this
   ## producer understands, so the shim stays on the file path (macOS/Windows arms).
   if segmentPath.len == 0:
     return
@@ -2091,7 +2091,7 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   ## validated at every point that touches the descriptor — flush, marker
   ## write, close, oversize direct write — not on every append.
   # PRIMARY path is the SET transport
-  # (nim-shm-gset). The superseded DEP-SHM ring has been removed, so the only channels are the SET (Linux) and the
+  # (nim-shm-gset). The superseded shared-memory dependency ring has been removed, so the only channels are the SET (Linux) and the
   # `.iomon-frag` file writer below (the retained macOS/Windows arm + the Linux
   # launcher-side loss marker).
   #
@@ -2610,7 +2610,7 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ## a `connect` to a peer with NO `process-start` in the injected set is
   ## structurally identical to an un-injected spawn child here.
   ##
-  ## (c) IPC-CONNECT to an out-of-tree / opaque peer (T3a, findings-doc break #1 —
+  ## (c) IPC-CONNECT to an out-of-tree / opaque peer (T3a, round-1 break #1 —
   ##     the DAEMON-OVER-SOCKET breakaway that DEFEATS the subtree fail-safe). A
   ##     monitored client `connect`s to a persistent daemon (sccache/ccache server,
   ##     distcc/icecc, the Gradle daemon, a Bazel persistent worker, tsserver,

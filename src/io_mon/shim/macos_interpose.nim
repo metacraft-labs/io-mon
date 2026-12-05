@@ -98,7 +98,7 @@ static void repro_monitor_set_errno(int value) {
 }
 
 /*
- * ROUND-5 Break B — a PURE-C mirror of "does this fd have an in-tree open record"
+ * ROUND-5 B — a PURE-C mirror of "does this fd have an in-tree open record"
  * (the Nim `fdPaths` table's membership). The mmap thunk (`repro_wrap_mmap`)
  * consults it to keep a MAP_PRIVATE file mapping of an IN-TREE-opened fd OUT of the
  * Nim runtime: entering a Nim proc for such a mapping re-triggers the deterministic
@@ -262,7 +262,7 @@ const
   ProtRead = 0x01.cint
   ProtWrite = 0x02.cint
   # PROT_EXEC (<sys/mman.h>) — dyld maps a dylib's __TEXT and a JIT maps its code
-  # buffer with PROT_EXEC. A ROUND-5 Break-B file-read capture skips these: a code
+  # buffer with PROT_EXEC. A ROUND-5 B file-read capture skips these: a code
   # mapping is never a plain data input, and dependent-dylib loads are already the
   # T3b `_dyld` add-image library-load capture's job (avoid a per-image flood).
   ProtExec = 0x04.cint
@@ -1297,7 +1297,7 @@ proc recordDirectoryEnumeration(path: cstring) {.raises: [].} =
     record.detail = "directory-open"
   emitRecord(record)
 
-# ROUND-5 Break B — the pure-C in-tree-fd mirror the mmap thunk consults (defined in
+# ROUND-5 B — the pure-C in-tree-fd mirror the mmap thunk consults (defined in
 # the top emit block). `fdPaths` membership is mirrored here from its SOLE mutators
 # below so a MAP_PRIVATE mapping of an in-tree-opened fd is decided-and-skipped in C,
 # never entering the Nim runtime (the rustc/clang mmap crash guard).
@@ -1360,7 +1360,7 @@ proc copyFdPath(oldfd, newfd: cint) =
   if srcShm.len > 0:
     shmFds[newfd] = srcShm
   shimRelease(fdLock)
-  # ROUND-5 Break B — mirror the newfd's fdPaths membership into the C in-tree table
+  # ROUND-5 B — mirror the newfd's fdPaths membership into the C in-tree table
   # (a dup of an in-tree fd is itself in-tree; a dup of an out-of-tree fd stays out).
   if srcPath.len > 0: reproIntreeFdMark(newfd)
   else: reproIntreeFdClear(newfd)
@@ -1916,7 +1916,7 @@ proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     callResult: cint) {.raises: [].} =
   ## Record a successful (or in-flight non-blocking) connect(2) to an
   ## AF_UNIX / AF_INET(6) peer — the DAEMON-OVER-SOCKET breakaway hook (T3a,
-  ## findings-doc break #1; see the runtime C doc for the full threat model).
+  ## round-1 break #1; see the runtime C doc for the full threat model).
   ##
   ## `childOsPid` carries the PEER PID (AF_UNIX via LOCAL_PEERPID; 0/unknown for
   ## INET). This deliberately mirrors `recordSpawn`'s use of `childOsPid` so the
@@ -2184,7 +2184,7 @@ proc recordMachLookup(serviceName: cstring; callResult: cint) {.raises: [].} =
   ## ROUND-2 R-C — record a successful `bootstrap_look_up` / XPC mach-service
   ## connection-establishment to an OUT-OF-TREE service as an `mrIpcConnect`
   ## breakaway, the XPC/Mach-port analog of the connect(2) daemon-over-socket hook
-  ## (findings-doc break #1). XPC and raw Mach RPC never issue connect(2) — they
+  ## (round-1 break #1). XPC and raw Mach RPC never issue connect(2) — they
   ## resolve a service name to a send port via bootstrap + mach_msg — so the
   ## connect hook is blind to them; a monitored client that delegates a file read
   ## to an out-of-tree service (the confirmed r2_xpc break) otherwise produces a
@@ -2214,7 +2214,7 @@ proc recordMachLookup(serviceName: cstring; callResult: cint) {.raises: [].} =
 
 proc recordLibraryLoad(path: cstring) {.raises: [].} =
   ## Record a dyld-mapped DEPENDENT DYLIB (or a dlopen'd image) as a CONTENT
-  ## (read) dependency — findings-doc break #4 (a real clang/ld64 link mmaps ~620
+  ## (read) dependency — round-1 break #4 (a real clang/ld64 link mmaps ~620
   ## toolchain dylibs — libLLVM, libclang-cpp, … — that NEVER pass through the
   ## hooked open) plus the dlopen arm of break #7. dyld maps these via low-level
   ## kernel mmap, bypassing every open/openat hook, so the ONLY way to see them is
@@ -2427,7 +2427,7 @@ proc repro_monitor_shim_enable_current_thread*() {.exportc, dynlib.} =
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib.} =
   "repro_monitor_shim_m11"
 
-# --- T2 content/metadata recording helpers (findings doc breaks #3/#5/#7) ---
+# --- T2 content/metadata recording helpers (round-1 breaks #3/#5/#7) ---
 #
 # Each new hook family routes through ONE of these helpers, mirroring the
 # recordOpen/recordPathProbe/recordSpawn pattern (DRY: one record-builder per
@@ -2438,7 +2438,7 @@ proc recordContentCopy(callResult: cint; src, dst, detail: string) {.raises: [].
   ## the SOURCE plus an output WRITE on the DESTINATION. An APFS clonefile clone
   ## reads ZERO source bytes (copy-on-write) and a hardlink merely aliases the
   ## inode, so the call itself is the ONLY evidence the source content is a
-  ## dependency (findings doc break #3). Only a successful call (result == 0)
+  ## dependency (round-1 break #3). Only a successful call (result == 0)
   ## consumes the source / materialises the destination; the result is recorded
   ## so the consumer can tell. Empty path components (e.g. an unmapped fd) are
   ## skipped rather than recording a blank dependency.
@@ -2461,7 +2461,7 @@ proc recordDirEnumByFd(fd: cint; detail: string) {.raises: [].} =
   ## dir via a plain open()ed fd with no readdir call; the dir open IS captured
   ## (so pathForFd resolves the dir), and we add a directory-enumerate record to
   ## match the opendir/readdir granularity. Per-child name extraction from the
-  ## packed attribute buffer is deferred (findings doc T2: "per-entry … partial").
+  ## packed attribute buffer is deferred (T2 left per-entry records partial).
   let p = pathForFd(fd)
   if p.len == 0:
     return
@@ -2545,7 +2545,7 @@ proc recordFailedOpenCanonical(callResult: cint; path: cstring;
 
 proc recordCanonicalProbe(callResult: cint; path: cstring) {.raises: [].} =
   ## For a successful lstat of a SYMLINK, ALSO record a path-probe on the
-  ## realpath-resolved target (findings doc break #7 / mcapSymlink): editing the
+  ## realpath-resolved target (round-1 break #7 / mcapSymlink): editing the
   ## target while the link is unchanged must remain a visible dependency.
   ## realpath's internal lstat calls are body-patched, so the canonicalisation is
   ## done with the shim MUTED (disabled>0) to avoid recursion; the probe is then
@@ -2613,7 +2613,7 @@ proc recordCanonicalPathProbe(callResult: cint; path: cstring; mode: cint;
 
 proc recoverNamedFdFile(fd: cint; kind: FdKind; detail: string): bool
     {.raises: [].} =
-  ## ROUND-3 S1c / ROUND-5 Break B — resolve an fd that has NO in-tree open record to
+  ## ROUND-3 S1c / ROUND-5 B — resolve an fd that has NO in-tree open record to
   ## its backing NAMEABLE file (a regular file or a char/block device) via F_GETPATH,
   ## record a content READ on the recovered canonical path, and re-point the fd→path
   ## map so later reads take the fast path. Returns true iff a named file was
@@ -2719,7 +2719,7 @@ proc recordMmap(callResult: pointer; length: csize_t; prot, flags, fd: cint)
   ## Classify an `mmap` of a FILE-backed fd (fd >= 0). An mmap can carry THREE facts
   ## no other syscall does, all handled here:
   ##
-  ##  * ROUND-5 Break B — a mapping READS the file's bytes straight through the page
+  ##  * ROUND-5 B — a mapping READS the file's bytes straight through the page
   ##    cache with NO read(2). When the fd was opened IN-TREE the open hook already
   ##    recorded the dependency, but an fd opened OUT-OF-TREE (inherited across exec
   ##    or passed via SCM_RIGHTS) and consumed ONLY via mmap left the dependency
@@ -2767,7 +2767,7 @@ proc recordMmap(callResult: pointer; length: csize_t; prot, flags, fd: cint)
       rd.detail = "shm-mmap MAP_SHARED|PROT_READ"
       emitRecord(rd)
     return
-  # ROUND-5 Break B — capture the file content a mapping reads. Skip PROT_EXEC code
+  # ROUND-5 B — capture the file content a mapping reads. Skip PROT_EXEC code
   # maps; an IN-TREE fd is already covered by its open, so recover + record ONLY the
   # OUT-OF-TREE fd (pathForFd empty). recoverNamedFdFile F_GETPATH-resolves a NAMED
   # regular/device fd, emits the read, AND re-points fdPaths — so the Break-G
@@ -2815,7 +2815,7 @@ proc recordSetexecExec(attrp: pointer; path: cstring;
   ## process image and NEVER returns on success — so (mirroring repro_hook_execve
   ## exactly) emit the exec record AND FLUSH it BEFORE the forward, else the
   ## record dies with the old image's in-flight fragment batch and the launched
-  ## binary's dependency is lost (findings doc break #2). `childOsPid` is set to
+  ## binary's dependency is lost (round-1 break #2). `childOsPid` is set to
   ## this pid: a SETEXEC re-images THIS process, and T0's exec-coverage check
   ## (writer.unmonitoredSubtreeLossCount) then downgrades completeness to a
   ## conservative re-run if the new image is un-injectable (no post-exec
@@ -2835,7 +2835,7 @@ const
   # path and issue NO internal open/read on the source, so the source dependency
   # is invisible unless recorded. The DATA/ALL data modes DO open+read
   # internally (already captured), so we record only for the clone modes to avoid
-  # double-counting (findings doc §"Coverage wins").
+  # double-counting (round 1 verified that path as already covered).
   CopyfileClone = 1'u32 shl 24
   CopyfileCloneForce = 1'u32 shl 25
 
@@ -3014,7 +3014,7 @@ proc recordFdWrite(fd: cint; nbytes: int; detail = "") {.raises: [].} =
   ## the path WRITTEN — upgrading a pure `O_RDWR` open from INPUT (moFileOpen) to
   ## OUTPUT exactly as `write(2)`/the MAP_SHARED|PROT_WRITE mmap already do.
   ##
-  ## THE ROUND-4 FINDING (research/adversarial-2026-06-round4/r4_write): an
+  ## THE ROUND-4 W1 BREAK (research/adversarial-2026-06-round4/r4_write): an
   ## `O_RDWR` file mutated ONLY via pwrite (SQLite/LMDB page writes), writev
   ## (linkers/archivers/log writers) or ftruncate (the ld64 "open O_RDWR, ftruncate
   ## to size, mmap-write" idiom) carried NO `write(2)`, so the open's `moFileOpen`
@@ -3845,7 +3845,7 @@ proc repro_hook_lstat*(path: cstring; buf: pointer): cint {.exportc, cdecl, dynl
   recordPathProbe(result, path, 0, dino)
   # If the lstat'd object IS a symlink, also record its resolved target so
   # editing the target (while the link is unchanged) stays a visible dependency
-  # (findings doc break #7 / mcapSymlink). Gated on S_ISLNK so realpath is only
+  # (round-1 break #7 / mcapSymlink). Gated on S_ISLNK so realpath is only
   # paid for actual symlinks, never the stat-probe storm.
   if result == 0 and ct_macos_stat_is_symlink(buf):
     recordCanonicalProbe(result, path)
@@ -4258,7 +4258,7 @@ proc repro_hook_getdirentries64*(fd: cint; buf: pointer; bufsize: csize_t;
   ## Hook for the PRIVATE 64-bit-inode `___getdirentries64` (#344) entry that
   ## modern `readdir$INODE64`/`readdir_r`/`scandir` use to refill their buffer.
   ##
-  ## ROUND-4 TRANSPARENCY FIX (P0 correctness): the body-patch backend overwrites
+  ## ROUND-4 P0 TRANSPARENCY FIX (correctness): the body-patch backend overwrites
   ## `___getdirentries64` in place. The earlier code routed BOTH `getdirentries`
   ## and `__getdirentries64` through ONE hook that forwarded via the LEGACY
   ## 32-bit-inode `SYS_getdirentries` (#196). The 32-bit record layout is
@@ -5448,7 +5448,7 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
     BodypatchHookSpec(
       names: @["_exit", "_Exit"],
       hook: cast[pointer](repro_hook_exit)),
-    # T2 content/metadata hooks (findings doc breaks #3/#5/#7). Like the
+    # T2 content/metadata hooks (round-1 breaks #3/#5/#7). Like the
     # stat/rename family these are thin syscall wrappers, so the hook forwards
     # via the RAW syscall and the PLAIN body patch (no trampoline) suffices —
     # catching shared-cache-internal callers (e.g. ditto/cp internals) too. The
@@ -5491,7 +5491,7 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
     # hook that forwards via its MATCHING raw syscall and exposes its MATCHING ABI
     # (`int(int,void*,int,long*)` vs `ssize_t(int,void*,size_t,off_t*)`).
     #
-    # ROUND-4 TRANSPARENCY FIX (P0 correctness): the earlier code listed BOTH
+    # ROUND-4 P0 TRANSPARENCY FIX (correctness): the earlier code listed BOTH
     # names in ONE spec branching to `repro_hook_getdirentries`, so the patched
     # `__getdirentries64` body — the entry modern `readdir$INODE64`/`readdir_r`/
     # `scandir` use to refill their buffer — refilled it through the LEGACY 32-bit
@@ -5506,7 +5506,7 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
     BodypatchHookSpec(
       names: @["__getdirentries64"],
       hook: cast[pointer](repro_hook_getdirentries64)),
-    # T3a IPC-breakaway hook (findings doc break #1). connect is a thin syscall
+    # T3a IPC-breakaway hook (round-1 break #1). connect is a thin syscall
     # wrapper, so the hook forwards via raw SYS_connect and the PLAIN body patch
     # (no trampoline) suffices — catching shared-cache-internal callers (e.g. a
     # daemon-client library that issues connect from inside a dylib) too. The
@@ -6002,9 +6002,9 @@ static void *repro_wrap_mmap(void *addr, size_t len, int prot, int flags,
    *
    * What REMAINS and enters Nim: (a) ANY MAP_SHARED file mapping — the proven-safe
    * ROUND-2 R9 path (a program's own MAP_SHARED content-write / mprotect-escalatable
-   * ROUND-5 Break-G intent / MAP_SHARED shm read); rustc issues none from a hostile
+   * ROUND-5 G intent / MAP_SHARED shm read); rustc issues none from a hostile
    * context. (b) A MAP_PRIVATE, non-PROT_EXEC mapping of an OUT-OF-TREE fd (inherited
-   * / SCM_RIGHTS-passed, absent from the in-tree table) — the ROUND-5 Break-B input
+   * / SCM_RIGHTS-passed, absent from the in-tree table) — the ROUND-5 B input
    * that no open ever saw. Both are the program's own explicit mmap() calls in a
    * benign, non-allocator-reentrant context, so entering Nim there is crash-safe. */
   if (!repro_monitor_runtime_ready || fd < 0) {
@@ -6494,7 +6494,7 @@ static int repro_wrap_posix_spawnp(pid_t *pid, const char *path,
 }
 
 /*
- * T2 content/metadata interpose thunks (findings doc breaks #3/#5/#7).
+ * T2 content/metadata interpose thunks (round-1 breaks #3/#5/#7).
  *
  * These are the __DATA,__interpose replacements for the clonefile/link/copyfile/
  * getattrlist families. They mirror the existing thunks' not-ready passthrough
@@ -6607,7 +6607,7 @@ static int repro_wrap_getattrlistbulk(int dirfd, void *al, void *buf,
 }
 
 /*
- * T3a IPC-breakaway interpose thunk (findings doc break #1). Mirrors the T2
+ * T3a IPC-breakaway interpose thunk (round-1 break #1). Mirrors the T2
  * thunks: forward to the kernel before the recording runtime is live, then
  * branch to the recording repro_hook_connect (which itself forwards via raw
  * SYS_connect, bypassing any body-patched entry). It deliberately omits the
@@ -7227,7 +7227,7 @@ static void repro_monitor_shim_constructor(int argc, const char **argv, char **e
    */
   repro_monitor_install_bodypatch(envp);
   /*
-   * T3b (findings-doc break #4 + the dlopen arm of #7): capture the dyld IMAGE
+   * T3b (round-1 break #4 + the dlopen arm of #7): capture the dyld IMAGE
    * SET — dependent dylibs that dyld maps via low-level kernel mmap (bypassing
    * every open/openat hook) plus future dlopen'd images.
    * _dyld_register_func_for_add_image invokes the callback ONCE for each image
@@ -7317,7 +7317,7 @@ static struct {
   { (const void *)repro_wrap_pthread_exit, (const void *)pthread_exit },
   { (const void *)repro_wrap_posix_spawn, (const void *)posix_spawn },
   { (const void *)repro_wrap_posix_spawnp, (const void *)posix_spawnp },
-  /* T2 content/metadata hooks (findings doc breaks #3/#5/#7). */
+  /* T2 content/metadata hooks (round-1 breaks #3/#5/#7). */
   { (const void *)repro_wrap_clonefile, (const void *)clonefile },
   { (const void *)repro_wrap_clonefileat, (const void *)clonefileat },
   { (const void *)repro_wrap_fclonefileat, (const void *)fclonefileat },
@@ -7329,7 +7329,7 @@ static struct {
   { (const void *)repro_wrap_getattrlistat, (const void *)getattrlistat },
   { (const void *)repro_wrap_fgetattrlist, (const void *)fgetattrlist },
   { (const void *)repro_wrap_getattrlistbulk, (const void *)getattrlistbulk },
-  /* T3a IPC-breakaway hook (findings doc break #1). */
+  /* T3a IPC-breakaway hook (round-1 break #1). */
   { (const void *)repro_wrap_connect, (const void *)connect },
   /* ROUND-4 IP1 local-IPC-fd CREATE hooks (pipe/socket/socketpair/accept). Record
    * an in-tree create of a local IPC fd's (dev,ino) so the merge PAIRS an

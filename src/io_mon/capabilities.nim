@@ -22,7 +22,7 @@ const
     # symlink-target + /.vol firmlink resolution: a hooked open resolves the fd's
     # canonical path (fcntl F_GETPATH) and a hooked lstat of a symlink resolves
     # its realpath target, so the REAL file behind a link/inode path is recorded
-    # (findings doc break #7 / T2). Moved from unsupported.
+    # (round-1 break #7 / T2). Moved from unsupported.
     mcapSymlink,
     # T3a (Phase 2 / break #1): connect(2) is hooked (interpose + body-patch) and
     # recorded with the peer pid, so the merge downgrades completeness when a
@@ -184,7 +184,7 @@ const
     # alternative C — at the cost of a second injected copy of io-mon per
     # process, in its own link-map namespace.
     mcapLibraryLoad,
-    # M-FW-6C — Linux libc-visible getenv/uname/sysconf are recorded as
+    # Linux libc-visible getenv/uname/sysconf are recorded as
     # observed inputs; clock_gettime/gettimeofday/time are time-read evidence;
     # getrandom (libc symbol, raw syscall and vDSO entry) plus the glibc >= 2.36
     # BSD set getentropy/arc4random/arc4random_buf/arc4random_uniform are
