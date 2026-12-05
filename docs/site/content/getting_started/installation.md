@@ -27,7 +27,9 @@ curl -fsSL https://install-package.metacraft-labs.com/io-mon/sh | sh
 irm https://install-package.metacraft-labs.com/io-mon/pwsh | iex
 ```
 
-The script detects your host architecture and operating system, downloads the matching release archive, verifies checksums, and places the `io-mon` binary and its interposition shims into your local path.
+The script detects your operating system, distribution and architecture. It registers the Metacraft package repository, after checking the repository's signing key against the fingerprint pinned in the script, and installs `io-mon` through your system's package manager, which then delivers updates. Where no Metacraft repository serves your system, it installs the release archive instead: it first verifies the Sigstore signature of the release's `SHA256SUMS` and then the archive against that file, and it tells you that this installation does not update itself.
+
+Piping a script into a shell trusts the server that serves it. For automated builds, and wherever that trust is not acceptable, install through a package manager below or verify a release archive yourself as described under [GitHub Releases](#github-releases).
 
 ---
 
@@ -40,9 +42,20 @@ Official packages are maintained across major platforms.
 Add the Metacraft APT repository and install `metacraft-io-mon`:
 
 ```bash
-# Add the repository signing key and source list
-curl -fsSL https://deb.metacraft-labs.com/KEY.gpg | sudo gpg --dearmor -o /etc/apt/keyrings/metacraft.gpg
-echo "deb [signed-by=/etc/apt/keyrings/metacraft.gpg] https://deb.metacraft-labs.com stable main" | sudo tee /etc/apt/sources.list.d/metacraft.list
+# Fetch the repository signing key and check its fingerprint before trusting it
+curl -fsSLo metacraft-labs-archive-keyring.asc https://deb.metacraft-labs.com/keys/metacraft-labs-archive-keyring.asc
+gpg --show-keys --with-fingerprint metacraft-labs-archive-keyring.asc
+# It must print: 22F8 0A4A 65B0 8E36 AEA8  9F57 E127 BF3A C4CE 1719
+sudo install -m 0644 metacraft-labs-archive-keyring.asc /usr/share/keyrings/
+
+# Add the source
+sudo tee /etc/apt/sources.list.d/metacraft-labs.sources <<'EOF'
+Types: deb
+URIs: https://deb.metacraft-labs.com
+Suites: stable
+Components: main
+Signed-By: /usr/share/keyrings/metacraft-labs-archive-keyring.asc
+EOF
 
 # Update and install
 sudo apt-get update
@@ -57,6 +70,8 @@ Configure the RPM repository and install with `dnf`:
 sudo dnf config-manager --add-repo https://rpm.metacraft-labs.com/metacraft.repo
 sudo dnf install metacraft-io-mon
 ```
+
+On the first install `dnf` asks you to import the repository key. Accept it only if the fingerprint it shows is `22F8 0A4A 65B0 8E36 AEA8 9F57 E127 BF3A C4CE 1719`.
 
 ### macOS Homebrew
 
@@ -102,6 +117,17 @@ Each archive contains:
 
 - `io-mon` executable
 - `librepro_monitor_shim.so` (Linux), `librepro_monitor_shim.dylib` (macOS), or `repro_monitor_shim.dll` (Windows)
+
+Each release also carries `SHA256SUMS`, the SHA-256 of every asset, and `SHA256SUMS.sigstore.json`, a Sigstore signature of that file made by Metacraft's release workflow. Verify the signature, then the archive:
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/metacraft-labs/metacraft-github-actions/\.github/workflows/release-tools\.yml@' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-github-workflow-repository metacraft-labs/io-mon \
+  SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+```
 
 ---
 
