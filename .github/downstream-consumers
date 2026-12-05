@@ -24,7 +24,7 @@
 #   capture) and `ct-io-mon`, through CodeTracer's Nix package and `ct test run`.
 #
 # nim-stackable-hooks, nim-shm-gset and nim-cli-spec are io-mon's own
-# dependencies, not consumers. isonim-tui and codetracer-native-recorder
-# mention io-mon only in comments (checked 2026-11-26).
+# dependencies, not consumers. isonim-tui and one CodeTracer recorder
+# repository mention io-mon only in comments (checked 2026-11-26).
 reprobuild  metacraft-labs/reprobuild  dev  io-mon-src  scripts/downstream/reprobuild.sh  shm-gset-src=nim-shm-gset-src,stackable-hooks-src=nim-stackable-hooks-src
 codetracer  metacraft-labs/codetracer  dev  io-mon      scripts/downstream/codetracer.sh  shm-gset-src=nim-shm-gset,stackable-hooks-src=nim-stackable-hooks

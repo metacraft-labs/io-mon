@@ -20,8 +20,9 @@
 ## ``repro_monitor_shim_audit_failures()`` returns zero on every
 ## supported Windows version exercised by CI.
 ##
-## Pattern decoding rationale, cross-referenced against
-## ``codetracer-native-recorder/ct_inline_hook/install_windows.c``:
+## Pattern decoding rationale, matching the inline-hook installer this
+## shim uses, nim-stackable-hooks'
+## ``src/stackable_hooks/inline_hook/windows/install_windows.c``:
 ##
 ##   Overwrite mode (CT_INSTALL_MODE_OVERWRITE, the common path) writes
 ##   exactly one 5-byte instruction at ``target``:

@@ -23,8 +23,8 @@ when appType == "lib" and not defined(useMalloc):
 #
 # The shim no longer wires its IAT-installed trampolines directly to
 # bespoke hook bodies. Instead, each Win32 API is dispatched through
-# ct_interpose's ``hook_registry`` (see windows_hook_registry.nim and
-# ``codetracer-native-recorder/ct_interpose/src/ct_interpose/hook_registry.nim``).
+# the ``hook_registry`` from nim-stackable-hooks
+# (``stackable_hooks/hook_registry``; see windows_hook_registry.nim).
 # The monitor's snoop logic is registered as a HookCallback at priority
 # ShimSnoopPriority (100). The hook chain's ``original`` callback wraps
 # the captured original Win32 function pointer. Other interposers (e.g.
@@ -66,21 +66,13 @@ import stackable_hooks/propagation_windows as shProp
 # is the function body in kernel32 itself.
 #
 # Inline hooking started with CreateProcessW/A only; it now covers
-# every hooked Win32 API through the same install path. Mirror the
-# codetracer-native-recorder's inline-hook primitive
-# (``ct_inline_hook/install_windows.c``): install a 5-byte
-# ``JMP rel32`` at the start of each ``kernel32!Xxx`` function
+# every hooked Win32 API through the same install path: a 5-byte
+# ``JMP rel32`` at the start of each ``kernel32!Xxx`` function,
 # redirecting to the existing trampolines. IAT patching is retained
 # only as the fallback for entries the inline backend rejects.
-#
-# The C source files live in the recorder repo's ``ct_inline_hook``
-# directory. Resolve their path at compile time, anchored on
-# ``currentSourcePath`` so a vendored copy under
-# ``libs/repro_monitor_shim/vendor/ct_inline_hook`` would also work
-# if the recorder sibling checkout is missing.
 
 # The shim used to {.compile.} the ct_inline_hook C sources directly out of
-# the codetracer-native-recorder sibling checkout. That entangled
+# the CodeTracer recorder's sibling checkout. That entangled
 # reprobuild's build with the recorder's source tree; with the
 # stackable-hooks split the inline-detour primitive now lives in
 # ``metacraft-labs/nim-stackable-hooks`` and we pull it via a Nim

@@ -3,7 +3,7 @@ when not defined(windows):
 
 # Windows: Standalone IAT (Import Address Table) patcher used by the
 # repro_monitor_shim Windows DLL. This is structurally identical to the
-# IAT patcher shipped in codetracer-native-recorder's ct_interpose, but
+# IAT patcher shipped in CodeTracer's ct_interpose, but
 # inlined here so the Reprobuild Windows shim has no cross-repo Nim
 # dependency on ct_runtime / ct_events / ct_ringbuf. The technique is
 # the documented Windows equivalent of macOS DYLD_INSERT_LIBRARIES

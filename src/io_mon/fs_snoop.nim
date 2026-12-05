@@ -644,8 +644,8 @@ when defined(windows):
 # shim's spawn hook (see repro_monitor_hooks/macos_interpose_runtime.nim)
 # rewrites SIP-protected exec paths to these drop-ins (``rewriteExecPathForSip``
 # → ``rewriteSipPath``) so that DYLD_INSERT_LIBRARIES is not stripped on the way
-# into /bin/sh, /bin/cat and friends — the path-rewriting bypass documented in
-# codetracer-native-recorder/ct_interpose/src/ct_interpose/library_init.nim.
+# into /bin/sh, /bin/cat and friends — the same path-rewriting bypass
+# CodeTracer's own interposer uses.
 #
 # WHY a drop-in and not a copy (SIP/AMFI rationale): on macOS 26 / Apple
 # Silicon, System Integrity Protection strips DYLD_INSERT_LIBRARIES when a

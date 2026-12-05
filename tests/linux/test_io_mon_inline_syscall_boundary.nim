@@ -10,8 +10,8 @@
 ## match ``0f 05`` at the BYTE level, with only two ad-hoc false-positive
 ## guards (trailing ``00`` immediate; a preceding ``e8``/``e9`` rel32
 ## branch). That cannot tell a real ``syscall`` instruction from the SAME
-## two bytes appearing MID-INSTRUCTION. The ``codetracer-visual-replay``
-## Vulkan-replay test binaries contain exactly such a site:
+## two bytes appearing MID-INSTRUCTION. Vulkan-replay test binaries built
+## for CodeTracer contain exactly such a site:
 ##
 ##   4b 0f b6 74 0f 05 44 ...
 ##   └─ REX.WXB ─ movzx r32, byte ptr [reg + reg*1 + 0x05] ─┘

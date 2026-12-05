@@ -38,11 +38,11 @@ nim-stackable-hooks
 # CI reads, this commit's committed `repro.lock` (see above), pins only
 # io-mon, nim-stackable-hooks and nim-cli-spec — its `deps` are io-mon's
 # develop set, and nim-shm-gset is not in it — so a bare `nim-shm-gset` entry
-# would be a named refusal instead of a clone. (The io-mon records published
-# to metacraft-manifests, 8b6d0b9b and ea5fa77a, which CI read before, had the
-# same gap.) The durable fix is to add nim-shm-gset to io-mon's develop set
-# (its `depends` edges in the workspace manifest), so `repro lock refresh`
-# pins it alongside its siblings; this pin should be dropped then.
+# would be a named refusal instead of a clone. (The workspace-lock records
+# CI read for io-mon before had the same gap.) The durable fix is to add
+# nim-shm-gset to io-mon's develop set (its `depends` edges in the workspace
+# manifest), so `repro lock refresh` pins it alongside its siblings; this pin
+# should be dropped then.
 # fbb5cf93 is the revision `flake.nix` pins `shm-gset-src` to, so the ordinary
 # checkout and `nix build .#default` compile the same nim-shm-gset (keep the
 # two in step, as for nim-stackable-hooks above). It moved from 43a61120 to
