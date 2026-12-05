@@ -64,10 +64,18 @@ sudo apt-get install metacraft-io-mon
 
 ### Fedora / RHEL (`rpm`)
 
-Configure the RPM repository and install with `dnf`:
+Add the repository, with signature checks on its metadata and on every package, and install with `dnf`:
 
 ```bash
-sudo dnf config-manager --add-repo https://rpm.metacraft-labs.com/metacraft.repo
+sudo tee /etc/yum.repos.d/metacraft-labs.repo <<'EOF'
+[metacraft-labs]
+name=Metacraft Labs
+baseurl=https://rpm.metacraft-labs.com
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://rpm.metacraft-labs.com/rpmkey.pub
+EOF
 sudo dnf install metacraft-io-mon
 ```
 
