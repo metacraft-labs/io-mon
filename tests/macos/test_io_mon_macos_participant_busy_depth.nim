@@ -8,14 +8,14 @@
 ## that is the action's input, yet recorded as such it changes every key and
 ## keeps every record from being shared. It cannot be told apart by the image
 ## that made the call, because the same tracer forwards the program's own
-## calls from inside its image. The coordination ABI v1 (§3a) therefore
+## calls from inside its image. The coordination ABI v1 therefore
 ## defines a per-thread "participant-busy depth": a participant raises it
 ## around its own work and forwards at depth zero. io-mon, while a blessed
 ## daemon is named (`REPRO_MONITOR_BLESSED_DAEMON`), writes an observation made
 ## at a non-zero depth as an `mrParticipantElision` record instead: no path,
 ## no detail, the elided kind in `flags`, its ordinal in `result`.
 ##
-## THE PARTICIPANT IS SYNTHETIC, and follows §3a exactly: it exports
+## THE PARTICIPANT IS SYNTHETIC, and follows the ABI's busy depth exactly: it exports
 ## `__STACKABLE_BUSY` (`{pthread_once_t; pthread_key_t}`), creates the key
 ## through `pthread_once`, raises the depth around its own work and restores
 ## it. Agent Harbor implements its side only after the ABI is approved, and

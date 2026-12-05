@@ -238,7 +238,8 @@ int repro_macos_real_fstatfs64_syscall(int fd, void *buf) {
  *
  * gnulib's atomic-write idiom (`chmod a-w $@t; mv $@t $@`) issues a rename(2) to
  * move a freshly-written temp file onto its final output path. Monitoring rename
- * lets the §16.7.8 closure record the output move; the forward MUST reach the
+ * lets the shim record the output move, so an output that only appears by a
+ * rename is not missing from the evidence; the forward MUST reach the
  * kernel directly (not via the named `rename`/`renameat` symbol or dlsym, which
  * the body-patch backend may have replaced — that would re-enter the hook).
  *

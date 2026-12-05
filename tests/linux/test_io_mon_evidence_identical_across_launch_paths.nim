@@ -39,7 +39,8 @@
 ##      unique BY CONSTRUCTION — that is what stops two concurrent
 ##      monitors fabricating each other's losses — so two runs can never agree on
 ##      it. The VALUE becomes `<RUN>`; the token, and everything around it, stay.
-##   4. **The `pids=` detail token**, which is how the §4.1 marker names the
+##   4. **The `pids=` detail token**, which is how the descendant guard's
+##      marker (event-transport-and-loss-freedom.md §4.1) names the
 ##      descendants it found. Each entry goes through the SAME bijection as (1),
 ##      so the COUNT and the identity-sharing survive.
 ##   5. **The kernel object id in a `localfd:<dev>:<ino>` pseudo-path** — the
@@ -98,7 +99,8 @@
 ##      any state a change puts after that early return runs on the batch path
 ##      and is skipped on the polled one. The headline case is what catches such
 ##      a change, exactly as a mutation of the descendant guard was caught.
-##   2. **A TIMING seam that needs no bug at all.** The §4.1 grace window opens
+##   2. **A TIMING seam that needs no bug at all.** The descendant guard's
+##      grace window (event-transport-and-loss-freedom.md §4.1) opens
 ##      when `collectMonitorEvidence` runs: immediately after `waitForExit` on
 ##      the batch path, but at a HOST-CHOSEN later moment on the polled one. A
 ##      descendant that dies inside that extra interval is graded `mcComplete` by
@@ -131,13 +133,15 @@ const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
   fsSnoopPath = repoRoot / "src" / "io_mon" / "fs_snoop.nim"
 
-  ## The §4.1 grace window, set in THIS process because the guard is a
+  ## The descendant guard's grace window (event-transport-and-loss-freedom.md
+  ## §4.1), set in THIS process because the guard is a
   ## LAUNCHER-side step and for a decomposed host the launcher IS this process.
   GraceMs = 300
   PollMs = 10
 
   ## How long the polled host deliberately dawdles between the root's exit and
-  ## `finishMonitor`, which is when its §4.1 grace window opens. Three grace
+  ## `finishMonitor`, which is when its descendant-guard grace window opens
+  ## (event-transport-and-loss-freedom.md §4.1). Three grace
   ## windows: long enough that a descendant merely SLEEPING would have died in
   ## the gap and the two paths would legitimately disagree. The sentinel is what
   ## makes them agree anyway.
@@ -354,7 +358,8 @@ proc firstDifference(a, b: string): string =
   "<no difference>"
 
 proc lossDetails(dep: MonitorDepFile): seq[string] =
-  ## Every §4.1 launcher-side loss marker in an edge's evidence. Both spellings
+  ## Every launcher-side loss marker of the descendant guard
+  ## (event-transport-and-loss-freedom.md §4.1) in an edge's evidence. Both spellings
   ## the guard can produce count: the grace-window timeout, and the `/proc` scan
   ## having failed outright (which is also an honest "I could not tell").
   result = @[]
@@ -693,7 +698,8 @@ proc runOneAction(path: LaunchPath; command: proc (runDir: string): seq[string];
   ## alone entirely.
   ##
   ## The polled arm deliberately dawdles `HostDelayMs` between the root's exit
-  ## and `finishMonitor` — the moment its §4.1 grace window opens. That is the guard's
+  ## and `finishMonitor` — the moment its descendant-guard grace window opens
+  ## (event-transport-and-loss-freedom.md §4.1). That is the guard's
   ## timing seam, driven on purpose rather than avoided.
   let runDir = workRoot / "run"
   removeDir(runDir)
@@ -962,7 +968,7 @@ suite "io-mon evidence is identical across launch paths":
           "linux injected descendants still live" in rec.detail:
         if lossIdx >= 0:
           raise newException(ValueError,
-            "expected exactly one §4.1 loss record, found at least two")
+            "expected exactly one descendant-guard loss record, found at least two")
         lossIdx = i
       if rec.kind == mrProcessSpawn and rec.childOsPid != 0 and spawnIdx < 0:
         spawnIdx = i
@@ -974,7 +980,7 @@ suite "io-mon evidence is identical across launch paths":
         negResultIdx = i
     if lossIdx < 0:
       raise newException(ValueError,
-        "expected a §4.1 loss record in the gated run's evidence, found none")
+        "expected a descendant-guard loss record in the gated run's evidence, found none")
     if spawnIdx < 0:
       raise newException(ValueError,
         "expected an mrProcessSpawn carrying a childOsPid, found none")
@@ -1016,7 +1022,7 @@ suite "io-mon evidence is identical across launch paths":
     block:
       var m = real
       m.records.delete(lossIdx)
-      checkDiffers("delete the §4.1 loss record", m)
+      checkDiffers("delete the descendant-guard loss record", m)
 
     # ---- (5) a REAL path changes by ONE character -------------------------
     block:
@@ -1177,7 +1183,7 @@ suite "io-mon evidence is identical across launch paths":
       let at = d.find(" run=")
       if at < 0:
         raise newException(ValueError,
-          "the §4.1 loss detail carries no ` run=` stamp — the exclusion this " &
+          "the descendant-guard loss detail carries no ` run=` stamp — the exclusion this " &
             "case is about does not exist as described")
       m.records[lossIdx].detail = d[0 ..< at] & " run=some-other-run-id"
       checkSame("replace the run id", m)

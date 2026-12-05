@@ -2,14 +2,14 @@
 ## records the atomic-output MOVE as a write on the destination, under BOTH the
 ## interpose and the body-patch backends.
 ##
-## # Why this matters (the gnulib/autotools atomic-write idiom — §16.7.8)
+## # Why this matters (the gnulib/autotools atomic-write idiom)
 ##
 ## gnulib/autotools makefiles materialise generated outputs atomically with the
 ## `chmod a-w $@t; mv $@t $@` idiom: write a temp file, drop its write bit, then
 ## `mv` (rename(2)) it onto the final path. Two things must hold for a monitored
 ## build:
 ##   1. The rename must be RECORDED — it is the output's materialisation, the
-##      §16.7.8 coverage-relevant fact. Before this change the shim documented
+##      coverage-relevant fact. Before this change the shim documented
 ##      "macOS interpose shim does not hook rename/renameat yet" (capabilities.nim
 ##      mcapRename was an unsupported gap); now rename/renameat are hooked.
 ##   2. The rename must still WORK — and not be BROKEN by the body-patch. This is
@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
       if rec.observationKind == moFileWrite and rec.path == fx.dstPath:
         result.destWrite = true
 
-suite "io-mon macOS rename/renameat hooks (atomic-output move, §16.7.8)":
+suite "io-mon macOS rename/renameat hooks (atomic-output move)":
   when defined(macosx):
     let shim = buildShim()
     let fx = buildFixture()

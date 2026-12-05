@@ -27,10 +27,11 @@ import shm_gset/transport as shmset
 
 when defined(linux) or defined(windows) or defined(macosx):
   proc envInt(name: string; defaultValue, minValue: int): int =
-    ## A §4.1 descendant-guard knob: unset or unparsable -> `defaultValue`,
-    ## below `minValue` -> `minValue`. Shared by the Linux scan, the Windows
-    ## job guard and the macOS census so every platform reads its knobs by one
-    ## rule.
+    ## A knob of the detached-descendant guard
+    ## (docs/contributors/event-transport-and-loss-freedom.md §4.1): unset or
+    ## unparsable -> `defaultValue`, below `minValue` -> `minValue`. Shared by
+    ## the Linux scan, the Windows job guard and the macOS census so every
+    ## platform reads its knobs by one rule.
     let raw = getEnv(name)
     if raw.len == 0:
       return defaultValue
@@ -200,8 +201,9 @@ when defined(linux):
   proc liveInjectedDescendants(runId, fragmentDir: string; rootPid: uint64;
                                minStartTicks: uint64):
       tuple[pids: seq[int]; scanFailed: bool] =
-    ## The §4.1 detector: which processes on this machine still carry THIS
-    ## monitor's injection markers in their environment?
+    ## The detached-descendant detector (event-transport-and-loss-freedom.md
+    ## §4.1): which processes on this machine still carry THIS monitor's
+    ## injection markers in their environment?
     ##
     ## ── THE PREDICATE (unchanged) ──────────────────────────────────────────
     ## A pid counts iff its `/proc/<pid>/stat` is readable, its run state is not
@@ -1599,8 +1601,9 @@ proc childEnv(request: FsSnoopRequest;
   ## passes; it is a parameter so a test can drive the WINDOWS discipline on a
   ## POSIX host (see `ChildEnvMode`).
   ##
-  ## **The §4.1 start-time prune depends on this proc being the ONLY route by
-  ## which an injection needle reaches a process.** `liveInjectedDescendants`
+  ## **The descendant guard's start-time prune (event-transport-and-loss-freedom.md
+  ## §4.1) depends on this proc being the ONLY route by which an injection
+  ## needle reaches a process.** `liveInjectedDescendants`
   ## skips every process that PREDATES the monitored root, which is sound only
   ## because `REPRO_MONITOR_SESSION` and `REPRO_MONITOR_FRAGMENT_DIR` travel
   ## exclusively through this child-only environment — so a carrier is
@@ -1674,7 +1677,8 @@ proc injectionValue(shimLib, existing: string): string =
 # the shard file names the chain is
 # `{appId}~{chainSeq}.{boot}.{pid}.shardN` and the run id lives in shard0's
 # HEADER, so two chains may legally share one (`shm_gset.createSetT`). The
-# load-bearing use is the §4.1 detached-descendant guard:
+# load-bearing use is the detached-descendant guard
+# (event-transport-and-loss-freedom.md §4.1):
 # `liveInjectedDescendants` walks ALL of `/proc` — not a process subtree — and
 # claims every process whose `environ` carries `REPRO_MONITOR_SESSION=<runId>`
 # (or `REPRO_MONITOR_FRAGMENT_DIR=<dir>`; `createLocalTempDir`'s nonce is atomic
@@ -1725,11 +1729,12 @@ proc renderStreamToPath(depfilePath: string; mode: FsSnoopOutputMode;
 
 type
   MonitorResult* = object
-    ## Result of a completed `runMonitored` host run (the §5 consumer-side
-    ## batch entry point). Carries the monitored command's exit status plus the
-    ## canonical depfile the host wrote — so a parent gets the depfile path, the
-    ## decoded records, and the honest completeness signal without re-reading the
-    ## file or reasoning about the shm/fragment lifecycle itself.
+    ## Result of a completed `runMonitored` host run (the batch entry point of
+    ## the parent-host library, event-transport-and-loss-freedom.md §6).
+    ## Carries the monitored command's exit status plus the canonical depfile
+    ## the host wrote — so a parent gets the depfile path, the decoded records,
+    ## and the honest completeness signal without re-reading the file or
+    ## reasoning about the shm/fragment lifecycle itself.
     exitCode*: int              ## the monitored command's exit status
     depFilePath*: string        ## where the canonical iomon depfile was written
     depFile*: MonitorDepFile    ## the merged depfile: `.records`, `.completeness`, …
@@ -1778,8 +1783,9 @@ proc monitorLifecycleCounts*():
   ## (past shim resolution); `finished` counts `finishMonitor` calls;
   ## `released` counts monitors whose consumer structure and scratch state have
   ## been torn down — by `finishMonitor` OR by a dropped handle's destructor.
-  ## `live` is `started - released`. `settled` counts monitors whose §4.1
-  ## detached-descendant guard has run (`settleMonitorDescendants`).
+  ## `live` is `started - released`. `settled` counts monitors whose
+  ## detached-descendant guard (event-transport-and-loss-freedom.md §4.1) has
+  ## run (`settleMonitorDescendants`).
   ##
   ## Three jobs, all real rather than test-only:
   ##
@@ -1820,8 +1826,9 @@ type
     ## monitor and then loses interest — an early `return`, a raised exception,
     ## a `break` out of its poll loop — would release (or, on process exit,
     ## simply abandon) the consumer while the monitored tree is still running
-    ## and still publishing. §4.1's incident is that shape: a descendant
-    ## appending to an unlinked `.iomon-frag` until it filled the root tmpfs.
+    ## and still publishing. The incident in event-transport-and-loss-freedom.md
+    ## §4.1 is that shape: a descendant appending to an unlinked `.iomon-frag`
+    ## until it filled the root tmpfs.
     ##
     ## A documented "you must always call `finishMonitor`" would not hold that
     ## line, so the type holds it instead. Three properties, none of them a rule
@@ -1862,7 +1869,8 @@ type
     ## from `runMonitored`.
     active: bool                   ## owns something releasable
     exited: bool                   ## the monitored root has been reaped
-    settled: bool                  ## the §4.1 descendant grace has run.
+    settled: bool                  ## the descendant grace has run
+                                   ## (event-transport-and-loss-freedom.md §4.1).
                                    ## Written ONLY by `settleMonitorDescendants`
                                    ## and read by `collectMonitorEvidence`'s
                                    ## gate — the mechanism that makes the
@@ -1886,7 +1894,9 @@ type
       rootStartTicks: uint64   ## The monitored ROOT's own start time (field 22
                                ## of `/proc/<rootPid>/stat`, USER_HZ ticks since
                                ## boot), captured immediately after the spawn.
-                               ## The §4.1 sweep uses it to skip processes that
+                               ## The detached-descendant sweep
+                               ## (event-transport-and-loss-freedom.md §4.1) uses it
+                               ## to skip processes that
                                ## PREDATE the root and therefore cannot be its
                                ## descendants — see `liveInjectedDescendants`.
                                ## `0` means "unknown", which disables the skip
@@ -1923,8 +1933,10 @@ type
       injection: WindowsInjectionResult
       spawned: bool
       treeJob: TreeJob         ## The root's tree-lifetime Job Object.
-                               ## Created at the spawn, read by the §4.1
-                               ## guard, closed by `releaseMonitor`.
+                               ## Created at the spawn, read by the
+                               ## detached-descendant guard
+                               ## (event-transport-and-loss-freedom.md §4.1), closed
+                               ## by `releaseMonitor`.
       treeJobFailure: string   ## Why the tree has no usable job (F1..F6),
                                ## without `run=`; empty when it has one.
                                ## Written only at the spawn.
@@ -2037,7 +2049,8 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
       recordRootExit(h, h.injection.exitCode)
 
 proc settleMonitorDescendants(h: var MonitorHandle) =
-  ## The §4.1 detached-descendant guard. Idempotent.
+  ## The detached-descendant guard (event-transport-and-loss-freedom.md §4.1).
+  ## Idempotent.
   ##
   ## This is an EVIDENCE step, not a safety step, which is why the evidence
   ## funnel runs it and a dropped handle's destructor does not: what it produces
@@ -2386,8 +2399,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         injected.add ("REPRO_MONITOR_DEP_SHM", h.depSet.path0)
         # Export the resolved appId too, so a producer that re-derives the
         # reaper scope (or an in-tree consumer that shares the segments dir)
-        # sees the SAME tag the host created shard0 under — part of the §5
-        # host owning the whole structure lifecycle, not just naming it.
+        # sees the SAME tag the host created shard0 under — part of the host
+        # owning the whole structure lifecycle, not just naming it
+        # (event-transport-and-loss-freedom.md §6).
         injected.add ("REPRO_MONITOR_APP_ID", depSetAppId)
     injected.add ("REPRO_MONITOR_SHIM_LIB", shimLib)
     # The inline site table, when the caller supplied a usable one: opened by
@@ -2447,8 +2461,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.rootPid = uint64(h.process.processID)
     # The root's own creation time, read the moment it exists. Every process
     # that can carry this monitor's injection markers is a descendant of this
-    # root, so none of them can be older than it — which is what lets the §4.1
-    # sweep skip the (overwhelming) majority of the machine's processes without
+    # root, so none of them can be older than it — which is what lets the
+    # detached-descendant sweep (event-transport-and-loss-freedom.md §4.1)
+    # skip the (overwhelming) majority of the machine's processes without
     # narrowing the guard by one pid. Reading it here rather than at settle time
     # is not an optimisation but a necessity: by then the root is gone.
     #
@@ -2665,7 +2680,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     # the guard unskippable rather than merely present, and it fails CLOSED.
     raise newException(ValueError,
       "io-mon internal invariant: refusing to produce evidence for a monitor " &
-        "whose §4.1 detached-descendant guard has not run — that would risk a " &
+        "whose detached-descendant guard has not run — that would risk a " &
         "false mcComplete over a set a detached descendant is still growing")
   when defined(macosx):
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
@@ -2867,7 +2882,8 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
   result.exitCode = h.exitCode
 
   # The evidence is produced HERE and only here, by the one funnel that
-  # runs the §4.1 descendant guard first and refuses to merge without it. There
+  # runs the detached-descendant guard (event-transport-and-loss-freedom.md
+  # §4.1) first and refuses to merge without it. There
   # is deliberately no per-arm merge in this proc: a second route to a
   # `MonitorDepFile` is a second route around the guard.
   result.depFile = collectMonitorEvidence(h)
@@ -2901,7 +2917,8 @@ proc runMonitored*(request: FsSnoopRequest): MonitorResult =
   ##      `REPRO_MONITOR_APP_ID`) and export `REPRO_MONITOR_DEP_SHM` +
   ##      `REPRO_MONITOR_APP_ID` so the shim's producers attach the RIGHT set;
   ##   3. inject the shim and SPAWN the monitored process tree;
-  ##   4. wait for the tree, run the §4.1 descendant grace, SNAPSHOT the deduped
+  ##   4. wait for the tree, run the descendant grace
+  ##      (event-transport-and-loss-freedom.md §4.1), SNAPSHOT the deduped
   ##      set, and write the canonical depfile via `mergeFragments` (passing the
   ##      spawned root pid as the R1 root-guard, so an un-monitored root
   ##      downgrades to `mcIncomplete` instead of a false `mcComplete`);

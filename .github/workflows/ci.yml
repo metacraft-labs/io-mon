@@ -71,6 +71,12 @@ jobs:
         # and a failing `just` was reported as a passing job. `shell: bash`
         # selects `bash --noprofile --norc -eo pipefail`.
         shell: bash
+        # The private-reference check needs to list the organisation's
+        # private repositories and planning documents. The app token lets it,
+        # and `required` makes a skipped rule fail the job instead of passing.
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          IO_MON_PRIVATE_RULES: required
         run: dev-exec just lint 2>&1 | tee lint.log
 
       - name: Upload logs
@@ -276,7 +282,7 @@ jobs:
         run: dev-exec just test-dev-shell 2>&1 | tee -a test.log
 
       - name: Run real-build completeness oracle
-        # The §4.5(h) cardinal-sin gate: real cmake+ninja and cargo builds run
+        # The cardinal-sin gate: real cmake+ninja and cargo builds run
         # under the monitor, and the captured inputs are checked against the
         # fixtures' known closure, the toolchains' own dep data and `strace -f`,
         # plus a SIGKILL-under-load battery. An under-captured input reported

@@ -2119,8 +2119,8 @@ proc stampRunId(record: var MonitorRecord) {.raises: [].} =
     record.detail.add " "
   record.detail.add "run=" & runId
 
-# The participant-busy depth of the stackable-hooks coordination ABI v1
-# (§3a). Every participant exports `__STACKABLE_BUSY`, a
+# The participant-busy depth of the stackable-hooks coordination ABI v1.
+# Every participant exports `__STACKABLE_BUSY`, a
 # `{pthread_once_t; pthread_key_t}` whose canonical instance is the one
 # `dlsym(RTLD_DEFAULT, ...)` returns; the depth of the current thread is
 # `(uintptr_t) pthread_getspecific(key)` after `pthread_once` has created the
@@ -2312,7 +2312,7 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   ## handed off. The resolution dedup remembers only a handed-off record.
   if not initialized or fragmentDir.len == 0 or shouldBypass():
     return false
-  # Event-interest gate (docs/contributors/event-interest-filter.md §4.1). Skip
+  # Event-interest gate (docs/contributors/event-interest-filter.md §4). Skip
   # the whole record — construction already happened at the call site, but the
   # expensive publish (gset insert + dedup, or fragment write) is avoided — for a
   # category the consumer did not ask for. `recordWanted` returns true for

@@ -387,6 +387,10 @@
               # under the production shim; absence must fail, never skip it.
               pkgs.python3
               pkgs.git
+              # `just lint` lists the organisation's private repositories and
+              # planning documents through the GitHub API, so that it can
+              # refuse any citation of them (scripts/check_private_references.sh).
+              pkgs.gh
               pkgs.nixfmt
               pkgs.nodejs
               # tests/linux/test_io_mon_library_load_closure.nim derives its
@@ -396,7 +400,7 @@
               # comparison cannot run, and CI failed with "Could not find
               # command: 'strace'" while it passed on developer machines that
               # happened to have it on PATH.
-              # The §4.5(h) REAL-BUILD COMPLETENESS ORACLE
+              # The REAL-BUILD COMPLETENESS ORACLE
               # (`just test-realbuild-oracle`, tests/realbuild/run_oracle.sh) —
               # the cardinal-sin gate: it drives real cmake+ninja and cargo
               # builds under the shim and checks io-mon's captured input set

@@ -57,7 +57,20 @@
 #               characters with a hyphen and a capital letter count, minus
 #               any name that is also a file name here. Where no such
 #               checkout exists (public CI), the line says so and this rule
-#               is skipped; the shape patterns still apply.
+#               is skipped; the shape patterns still apply. Without a
+#               checkout beside it, the names are read through the GitHub
+#               API from the organisation's private planning repositories
+#               when the private-repo rule (below) can list them.
+#               IO_MON_PRIVATE_RULES=required (CI sets it) turns a skip of
+#               this rule or the private-repo rule into a failure.
+#   section     a section reference (`§`) outside a Markdown document that
+#               does not say which document it means: within three lines of
+#               it there must be the name or path of one of this repository's
+#               tracked Markdown documents, a URL, or a named standard (RFC,
+#               FIPS, POSIX, ISO, IEEE). An unanchored `§4.5(h)` is how a
+#               section of a private specification gets cited after its name
+#               is gone. Inside a Markdown document a `§` names a section of
+#               that document.
 #   private-repo  WHERE THE GITHUB API ANSWERS: the name of any private
 #               repository of this repository's GitHub organisation, read at
 #               run time from the API (`gh`, with whatever credentials it
@@ -330,11 +343,10 @@ if [[ $control != "$(printf 'issue\tc:3:issues/2026-01-02-recorded-elsewhere.md'
   exit 1
 fi
 
-# private_names <workspace dir> <tracked files>: the spec and plan names
-# (file stems) of the planning checkouts in <workspace dir>, as described
-# under `name` above, one per line.
-private_names() {
-  local dir=$1 own=$2 repo
+# plan_paths <workspace dir>: the tracked paths under spec/ and milestones/
+# of the planning checkouts (`*-pm`, `*-specs`) in <workspace dir>.
+plan_paths() {
+  local dir=$1 repo
   local -a repos=()
   # The script runs with globbing off (`set -f`); this is its one glob.
   set +f
@@ -344,10 +356,23 @@ private_names() {
   set -f
   for repo in "${repos[@]}"; do
     git -C "$repo" ls-files -- spec milestones 2>/dev/null || true
-  done | sed -e 's#.*/##' -e 's/\.milestones\.org$//' -e 's/\.[^.]*$//' |
+  done
+}
+
+# name_stems <tracked files>: reads spec and plan paths on stdin and prints
+# their names (file stems), as described under `name` above, one per line,
+# minus any name that is also a file name here.
+name_stems() {
+  local own=$1
+  sed -e 's#.*/##' -e 's/\.milestones\.org$//' -e 's/\.[^.]*$//' |
     grep -E -e '-' | grep -E -e '[A-Z]' | awk 'length >= 8' | sort -u |
     grep -v -x -F -f <(sed -e 's#.*/##' -e 's/\.[^.]*$//' <<<"$own" | sort -u) ||
     true
+}
+
+# private_names <workspace dir> <tracked files>: name_stems over plan_paths.
+private_names() {
+  plan_paths "$1" | name_stems "$2"
 }
 
 # The name rule reads names from planning checkouts beside a workspace and
@@ -428,7 +453,7 @@ private_repos() {
     return 0
   fi
   listing=$(gh api --paginate "orgs/$1/repos?type=private&per_page=100" \
-    -q '.[].name' 2>"$scratch/gh.err") || status=$?
+    -q '.[].name' 2>"$scratch/gh.err" </dev/null) || status=$?
   if ((status != 0)); then
     repo_skip="the GitHub API refused to list $1's private repositories (gh exit $status: $(head -n 1 "$scratch/gh.err"))"
     return 0
@@ -437,6 +462,73 @@ private_repos() {
   if [[ -z $private_list ]]; then
     repo_skip="the GitHub API listed no private repository of $1 with a hyphen, dot or underscore in its name (are the credentials a member's?)"
   fi
+}
+
+# unanchored_sections <tracked .md names> <pathspec...>: the `§` lines
+# (`path:line:text`) of non-Markdown files whose ±3-line window names no
+# tracked Markdown document, URL or standard.
+unanchored_sections() {
+  local docs=$1 hits status=0 match path line from text
+  shift
+  hits=$(git grep --no-color -a -n -F -e '§' -- "$@" ':(exclude,glob)**/*.md' \
+    ':(exclude,glob)*.md') || status=$?
+  if ((status > 1)); then
+    echo "check_private_references: git grep failed (exit $status) for section references" >&2
+    return 2
+  fi
+  while IFS= read -r match; do
+    [[ -n $match ]] || continue
+    path=${match%%:*}
+    line=${match#*:}
+    line=${line%%:*}
+    from=$((line > 3 ? line - 3 : 1))
+    text=$(sed -n "${from},$((line + 3))p" -- "$path")
+    if ! LC_ALL=C grep -q -a -E -e 'https?://|\b(RFC|FIPS|POSIX|ISO|IEEE)\b' <<<"$text" &&
+      ! LC_ALL=C grep -q -a -F -f <(printf '%s\n' "$docs") <<<"$text"; then
+      printf 'section\t%s\n' "$match"
+    fi
+  done <<<"$hits"
+}
+
+# api_plan_paths <owner>: prints the spec/ and milestones/ paths of <owner>'s
+# private planning repositories (`*-pm`, `*-specs` in `private_list`), read
+# through the API from each default branch. Sets `name_skip` and prints
+# nothing if any repository cannot be read whole, so a partial list is never
+# reported as checked. The reason never names the repository: CI logs of a
+# public repository are public, and the name is what this script protects.
+name_skip=""
+# gh_err_redacted: the first line of the last gh error with any
+# `repos/<owner>/<name>` path redacted, since a transport error quotes the URL.
+gh_err_redacted() {
+  head -n 1 "$scratch/gh.err" | sed -E 's#repos/[^/[:space:]"]+/[^/[:space:]"?]+#repos/<private>#g'
+}
+api_plan_paths() {
+  local repo dirs dir sha status
+  while IFS= read -r repo; do
+    [[ $repo =~ -(pm|specs)$ ]] || continue
+    # The root tree names the spec/ and milestones/ subtrees; each is then
+    # read recursively on its own, because a whole repository can exceed
+    # what one recursive tree response returns (`truncated`).
+    status=0
+    dirs=$(gh api "repos/$1/$repo/git/trees/HEAD" \
+      -q '.tree[] | select(.type == "tree" and (.path == "spec" or .path == "milestones")) | .sha + " " + .path' \
+      2>"$scratch/gh.err" </dev/null) || status=$?
+    if ((status != 0)); then
+      name_skip="the GitHub API refused the top-level file list of one of $1's private planning repositories (gh exit $status: $(gh_err_redacted))"
+      return 0
+    fi
+    while read -r sha dir; do
+      [[ -n $sha ]] || continue
+      status=0
+      gh api "repos/$1/$repo/git/trees/$sha?recursive=1" \
+        -q "if .truncated then error(\"truncated\") else .tree[] | select(.type == \"blob\") | \"$dir/\" + .path end" \
+        2>"$scratch/gh.err" </dev/null || status=$?
+      if ((status != 0)); then
+        name_skip="the GitHub API refused the $dir/ file list of one of $1's private planning repositories (gh exit $status: $(gh_err_redacted))"
+        return 0
+      fi
+    done <<<"$dirs"
+  done <<<"$private_list"
 }
 
 # repo_exempt <path:line:text>: the text with the exempt phrases removed: a
@@ -515,6 +607,20 @@ if [[ $(grep -c -F "$(printf 'private-repo\tcites.txt:')" <<<"$control") != 7 ]]
   exit 1
 fi
 
+# The section rule reports an unanchored `§` and accepts an anchored one.
+mkdir -p "$scratch/sec"
+printf 'x\n' >"$scratch/sec/guide.md"
+printf '%s\n' '# the oracle (§4.5(h)) gates it' '' '' '' '' '' \
+  '# see guide.md §2 for why' '# FIPS 180-4 §6.2 defines it' >"$scratch/sec/a.nim"
+git -C "$scratch/sec" init -q
+git -C "$scratch/sec" add guide.md a.nim
+control=$(cd "$scratch/sec" && unanchored_sections 'guide.md' .) || exit 1
+if [[ $control != "$(printf 'section\ta.nim:1:# the oracle (§4.5(h)) gates it')" ]]; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: the section rule reported:" >&2
+  printf '%s\n' "${control:-<nothing>}" >&2
+  exit 1
+fi
+
 # --- The tree --------------------------------------------------------------
 tracked=$(git ls-files | wc -l)
 if ((tracked < TRACKED_FILE_FLOOR)); then
@@ -535,7 +641,33 @@ if ((status > 1)); then
   echo "check_private_references: git grep failed (exit $status) for issue names" >&2
   exit 1
 fi
+org=$(git remote get-url origin 2>/dev/null |
+  sed -E -n 's#^(https://([^/@]+@)?github\.com/|(ssh://)?git@github\.com[:/])([^/]+)/.*#\4#p')
+if [[ -z $org ]]; then
+  repo_skip="origin is not a GitHub repository"
+else
+  private_repos "$org"
+fi
+# Names come from both sources when both answer: the API covers every
+# private planning repository of the organisation, a checkout beside this
+# one may hold work its remote does not have yet.
 names=$(private_names .. "$(git ls-files)")
+names_from="planning checkouts beside this one"
+if [[ -n $private_list ]]; then
+  # Not a command substitution: api_plan_paths sets name_skip.
+  api_plan_paths "$org" >"$scratch/plan-paths"
+  if [[ -z $name_skip ]]; then
+    names=$( (printf '%s\n' "$names" | grep -v '^$' || true
+      name_stems "$(git ls-files)" <"$scratch/plan-paths") | sort -u)
+    names_from="$org's private planning repositories (GitHub API) and any checkout beside this one"
+    [[ -n $names ]] || name_skip="the GitHub API listed no spec or plan names in $org's planning repositories"
+  elif [[ -n $names ]]; then
+    # A checkout beside this one still answers; the skip stands for the API.
+    names_from="planning checkouts beside this one only ($name_skip)"
+  fi
+elif [[ -z $names ]]; then
+  name_skip="no planning checkout beside this one, and the GitHub API cannot list them ($repo_skip)"
+fi
 if [[ -n $names ]]; then
   status=0
   named=$(git grep --no-color -a -n -w -F -f <(printf '%s\n' "$names") -- . \
@@ -549,16 +681,15 @@ if [[ -n $names ]]; then
       printf 'name\t%s\n' "$line"
     done <<<"$named")" | grep -a -v '^$' || true)
   fi
-  echo "check_private_references: checked $(wc -l <<<"$names") spec and plan names from planning checkouts beside this one."
+  echo "check_private_references: checked $(wc -l <<<"$names") spec and plan names from $names_from."
 else
-  echo "check_private_references: no planning checkout beside this one; the name rule is skipped."
+  echo "check_private_references: $name_skip; the name rule is skipped."
 fi
-org=$(git remote get-url origin 2>/dev/null |
-  sed -E -n 's#^(https://([^/@]+@)?github\.com/|(ssh://)?git@github\.com[:/])([^/]+)/.*#\4#p')
-if [[ -z $org ]]; then
-  repo_skip="origin is not a GitHub repository"
-else
-  private_repos "$org"
+# CI sets IO_MON_PRIVATE_RULES=required and supplies credentials, so the two
+# rules that need private data run there and a skip is a failure, not a pass.
+if [[ ${IO_MON_PRIVATE_RULES:-} == required && (-n $name_skip || -z $private_list) ]]; then
+  echo "check_private_references: IO_MON_PRIVATE_RULES=required, but a rule that needs private data was skipped (${name_skip:-$repo_skip})" >&2
+  exit 1
 fi
 if [[ -n $private_list ]]; then
   repo_found=$(repo_hits "$private_list" -- . ":(exclude,literal)$self" "${not_prose[@]}") || exit 1
@@ -568,6 +699,11 @@ if [[ -n $private_list ]]; then
   echo "check_private_references: checked $(wc -l <<<"$private_list") private repository names of $org."
 else
   echo "check_private_references: $repo_skip; the private-repo rule is skipped."
+fi
+sections=$(unanchored_sections "$(git ls-files -- '*.md' | sed 's#.*/##' | sort -u)" \
+  . ":(exclude,literal)$self" "${not_prose[@]}") || exit 1
+if [[ -n $sections ]]; then
+  found=$(printf '%s\n%s' "$found" "$sections" | grep -a -v '^$' || true)
 fi
 undefined=$(undefined_ids "$lf_regex" "$lf_defs" '\*\*%s \(' . \
   ":(exclude,literal)$self" "${not_prose[@]}" &&

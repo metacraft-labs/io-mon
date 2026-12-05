@@ -1,7 +1,7 @@
 ## Every `test*` recipe in every Justfile runs in some GitHub workflow.
 ##
 ## WHY.  A test that no workflow runs is a test nobody runs.  The real-build
-## completeness oracle (`just test-realbuild-oracle`, the §4.5(h) cardinal-sin
+## completeness oracle (`just test-realbuild-oracle`, the cardinal-sin
 ## gate) sat in the Justfile with a header saying it was "suitable to keep in
 ## CI", and no workflow called it: the recipe, its script and its oracle binary
 ## appeared nowhere under `.github/`.  Nothing noticed, because nothing compared

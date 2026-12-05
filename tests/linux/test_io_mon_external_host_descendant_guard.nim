@@ -1,7 +1,8 @@
 ## test_io_mon_external_host_descendant_guard — the descendant guard runs for
 ## an external host too.
 ##
-## §4.1's incident is a monitored tree that leaves a DETACHED DESCENDANT behind:
+## The incident in docs/contributors/event-transport-and-loss-freedom.md §4.1 is
+## a monitored tree that leaves a DETACHED DESCENDANT behind:
 ## the root exits, the launcher tears the edge down, and a process that is still
 ## reading and writing files carries on outside the evidence. io-mon's answer is
 ## the descendant guard — `liveInjectedDescendants` walks `/proc/*/environ` for
@@ -73,7 +74,8 @@ const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
   fsSnoopPath = repoRoot / "src" / "io_mon" / "fs_snoop.nim"
 
-  ## The §4.1 grace window used by every case here, and the poll inside it.
+  ## The descendant guard's grace window (event-transport-and-loss-freedom.md
+  ## §4.1) used by every case here, and the poll inside it.
   ##
   ## Set in THIS process's environment because the guard is a LAUNCHER-side step:
   ## `waitForLinuxInjectedDescendants` reads these from the host that owns the
@@ -136,7 +138,8 @@ proc ensureShim(): string =
     raise newException(IOError, "findShimLibrary() resolved nothing after build")
 
 proc descendantLossDetails(dep: MonitorDepFile): seq[string] =
-  ## Every §4.1 launcher-side loss marker in an edge's evidence. Both spellings
+  ## Every launcher-side loss marker of the descendant guard
+  ## (event-transport-and-loss-freedom.md §4.1) in an edge's evidence. Both spellings
   ## the guard can produce count: the grace-window timeout, and the `/proc` scan
   ## having failed outright (which is also an honest "I could not tell").
   result = @[]
@@ -665,7 +668,7 @@ suite "io-mon external host descendant guard":
     # (A5b) …and that ONE writer runs on EVERY ARM, not just the one this host
     #       compiles. The guard deliberately hoisted the flag write (and the census
     #       counter) OUT of `settleMonitorDescendants`' `when defined(linux)`, so
-    #       that an arm which grows a real §4.1 guard later inherits the gate
+    #       that an arm which grows a real descendant guard later inherits the gate
     #       instead of having to remember to re-add it — and so that the gate is
     #       SATISFIED, not merely present, on macOS and Windows.
     #
@@ -767,7 +770,8 @@ suite "io-mon external host descendant guard":
     removeDir(work)
 
   test "t_a_late_orphan_emit_sees_the_consumer_gone":
-    ## LF-4, the other half of the §4.1 story. The guard makes a surviving
+    ## LF-4, the other half of the incident story
+    ## (event-transport-and-loss-freedom.md §4.1). The guard makes a surviving
     ## descendant VISIBLE in the evidence; `markConsumerGone` makes that
     ## descendant's later writes fail fast instead of growing a set nobody will
     ## ever read. The handle decomposition's verification found this pinned by NO test in this suite
@@ -821,7 +825,8 @@ suite "io-mon external host descendant guard":
     let afterGone = gsett.emit(prod, @[byte 0x11, 0x22, 0x33, 0x44, 0x55, 0x66])
     checkpoint("emit after the monitor was finished: " & $afterGone)
     # THE ASSERTION: a late orphan learns to stop, instead of growing a set with
-    # no reader — the structural replacement for §4.1's 61 GiB fragment file.
+    # no reader — the structural replacement for the 61 GiB fragment file of
+    # event-transport-and-loss-freedom.md §4.1.
     check afterGone == gsett.emConsumerGone
 
     gsett.detach(prod)

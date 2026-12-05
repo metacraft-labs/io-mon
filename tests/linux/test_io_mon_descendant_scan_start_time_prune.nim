@@ -1,4 +1,5 @@
-## test_io_mon_descendant_scan_start_time_prune — the §4.1 sweep's cost cut,
+## test_io_mon_descendant_scan_start_time_prune — the detached-descendant
+## sweep's cost cut (event-transport-and-loss-freedom.md §4.1),
 ## and the one thing that cut is not allowed to cost.
 ##
 ## The detached-descendant guard is O(processes on the machine): it asks, for

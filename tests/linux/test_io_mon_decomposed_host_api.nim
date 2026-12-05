@@ -25,11 +25,12 @@
 ##       left WITHOUT calling `finishMonitor`. The drop must reap the child
 ##       before releasing the consumer: the leave takes as long as the child's
 ##       remaining lifetime, the child completes rather than being killed, the
-##       fragment directory this run created is gone afterwards (the §4.1
-##       incident was a descendant appending to a fragment inside a directory
-##       the launcher had already deleted), and the module's live-monitor census
-##       returns to zero. Evidence is NOT produced — dropping costs you the
-##       depfile, never the safety.
+##       fragment directory this run created is gone afterwards (the
+##       incident of event-transport-and-loss-freedom.md §4.1 was a descendant
+##       appending to a fragment inside a directory the launcher had already
+##       deleted), and the module's live-monitor census returns to zero.
+##       Evidence is NOT produced — dropping costs you the depfile, never the
+##       safety.
 ##
 ##   t_n_monitors_interleave_in_one_poll_loop — the capability an engine that hosts
 ##       monitors in its own scheduler needs. THREE
@@ -125,7 +126,8 @@ proc awaitFile(path: string; ceilingMs = 30_000) =
 
 proc processIsRunning(pid: uint64): bool =
   ## Is `pid` a live (non-zombie) process? Read straight out of `/proc`, which
-  ## is the same place the §4.1 descendant guard looks.
+  ## is the same place the detached-descendant guard
+  ## (event-transport-and-loss-freedom.md §4.1) looks.
   if pid == 0:
     return false
   let statPath = "/proc" / $pid / "stat"
@@ -142,9 +144,10 @@ proc processIsRunning(pid: uint64): bool =
 proc fragmentDirsOfThisProcess(): seq[string] =
   ## Every `repro-fs-snoop-fragments-*` scratch directory `createLocalTempDir`
   ## could have made for THIS host process (the name carries our pid). This is
-  ## the §4.1 artefact: the incident was a descendant appending to a `.iomon-frag`
-  ## inside a directory the launcher had already removed, so "did the drop clean
-  ## up" is a question about exactly these directories.
+  ## the artefact of event-transport-and-loss-freedom.md §4.1: the incident was
+  ## a descendant appending to a `.iomon-frag` inside a directory the launcher
+  ## had already removed, so "did the drop clean up" is a question about
+  ## exactly these directories.
   result = @[]
   let prefix = "repro-fs-snoop-fragments-" & $getCurrentProcessId() & "-"
   try:
@@ -171,8 +174,10 @@ proc anyPathMentions(recs: seq[MonitorRecord]; needle: string): bool =
 ##             finished, was the consumer's fragment directory (the one named to
 ##             it by `REPRO_MONITOR_FRAGMENT_DIR`) still there?
 ##                 "present" — the launcher had not torn down under it
-##                 "missing" — the §4.1 shape: the fragment directory was
-##                             removed while this producer was still running
+##                 "missing" — the shape of the incident in
+##                             event-transport-and-loss-freedom.md §4.1: the
+##                             fragment directory was removed while this
+##                             producer was still running
 ##                 "unset"   — no injection at all, so the question is moot and
 ##                             the assertion must not be allowed to pass
 ##             That the file exists at all is the second signal: it means the
@@ -354,7 +359,8 @@ suite "io-mon decomposed host API":
     # (1) THE ORDERING, asked from the PRODUCER's own side. The consumer is
     #     released only after the monitored root has been reaped, so there is no
     #     window in which a live producer faces a deleted fragment directory —
-    #     which is precisely the §4.1 incident (a descendant appending to an
+    #     which is precisely the incident of event-transport-and-loss-freedom.md
+    #     §4.1 (a descendant appending to an
     #     unlinked `.iomon-frag` until it filled the root tmpfs). The child
     #     `stat`s its own `REPRO_MONITOR_FRAGMENT_DIR` as its last act and
     #     reports what it found.
@@ -369,7 +375,8 @@ suite "io-mon decomposed host API":
     #     It is also no longer running now that the scope has ended.
     check not processIsRunning(childPid)
 
-    # (2) The scratch state the §4.1 incident grew inside is GONE — released by
+    # (2) The scratch state the incident (event-transport-and-loss-freedom.md
+    #     §4.1) grew inside is GONE — released by
     #     the drop, not left for the next reboot.
     check fragmentDirsOfThisProcess().len == fragmentsBefore
 

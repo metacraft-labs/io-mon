@@ -279,7 +279,7 @@ int main(void) {
   proc buildSystemFixture(): SystemFixture =
     ## ``system("/bin/sh -c '/bin/cat /etc/services >/dev/null'")``. ``system(3)``
     ## issues a libsystem-INTERNAL ``posix_spawn`` of the SIP ``/bin/sh`` — the
-    ## exact shared-cache-internal SIP-child §16.7.8 targets. The probe imports
+    ## exact shared-cache-internal SIP child this test targets. The probe imports
     ## only ``system``, never ``posix_spawn``.
     let work = getTempDir() / ("io-mon-sipsys-" & $getCurrentProcessId())
     removeDir(work)
@@ -351,7 +351,7 @@ int main(void) {
           # have come from that fork+exec'd grandchild.
           result.sipReadCaptured = true
 
-suite "io-mon macOS genuine SIP-child capture (§16.7.8, drop-in)":
+suite "io-mon macOS genuine SIP-child capture (drop-in)":
   when defined(macosx):
     let shim = buildShim()
     let bundleDir = getTempDir() / ("io-mon-sip-bundle-" & $getCurrentProcessId())

@@ -16,7 +16,7 @@
 ## F3 and F7 have no honest trigger and live in the separately compiled
 ## `test_io_mon_windows_tree_lifetime_guard_faults.nim`.
 ##
-## Cases, numbered as in the spec's §6:
+## Cases:
 ##   1. a quiesced control (the child exits before the root) is complete, with
 ##      no loss and with every record present;
 ##   2. a detached descendant held past the window is incomplete, and the loss

@@ -18,7 +18,7 @@ build-snoop:
 test:
     nim e scripts/run_tests.nims
 
-# Real-build completeness oracle (§4.5(h)) — fast fixtures + class-(a) gate by
+# Real-build completeness oracle — fast fixtures + class-(a) gate by
 # default. `just test-realbuild-oracle --full` adds the B/C/D differentials
 # (toolchain dep data, `strace -f`, the SIGKILL battery); CI runs `--full` on
 # the Linux Nix leg of ci.yml's Test job.

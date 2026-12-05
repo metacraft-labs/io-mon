@@ -780,8 +780,8 @@ proc baseRecord(kind: MonitorRecordKind; observationKind: MonitorObservationKind
     threadId: currentThreadId(),
     probeResult: prUnknown)
 
-# The participant-busy depth of the stackable-hooks coordination ABI v1
-# (§3a). Every participant exports `__STACKABLE_BUSY`, a
+# The participant-busy depth of the stackable-hooks coordination ABI v1.
+# Every participant exports `__STACKABLE_BUSY`, a
 # `{pthread_once_t; pthread_key_t}` whose canonical instance is the one
 # `dlsym(RTLD_DEFAULT, ...)` returns; the depth of the current thread is
 # `(uintptr_t) pthread_getspecific(key)` after `pthread_once` has created the
@@ -862,7 +862,7 @@ proc emitRecord(record: MonitorRecord) {.raises: [].} =
   # Event-interest gate — skip a category the consumer did not ask for before the
   # fragment write. `recordWanted` returns true for META/loss kinds, so an
   # `mrEventLoss` is never suppressed (LF-1). See
-  # docs/contributors/event-interest-filter.md §4.1.
+  # docs/contributors/event-interest-filter.md §4.
   if not recordWanted(gInterest, record.kind):
     return
   # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
@@ -1836,8 +1836,8 @@ proc recordRename(callResult: cint; fromPath, toPath: cstring; detail: string) {
   ##
   ## A rename is an output move: the build's atomic-write idiom
   ## (`chmod a-w $@t; mv $@t $@`, ubiquitous in gnulib/autotools makefiles) writes
-  ## a temp file then rename(2)s it onto the final output path. For the §16.7.8
-  ## coverage closure the dependency that matters is the DESTINATION (the output
+  ## a temp file then rename(2)s it onto the final output path. For complete
+  ## output coverage the dependency that matters is the DESTINATION (the output
   ## that materialises), so — consistent with the existing write/output handling
   ## (recordOpen's moFileWrite, repro_hook_write) — we classify it as an
   ## moFileWrite on the destination. The source temp path is preserved in `detail`
@@ -3944,8 +3944,8 @@ proc repro_hook_fstatfs*(fd: cint; buf: pointer): cint
 #
 # gnulib/autotools makefiles materialise outputs atomically via the
 # `chmod a-w $@t; mv $@t $@` idiom (e.g. lib/configmake.h, version.c) — an
-# mv that issues rename(2)/renameat(2). Monitoring rename closes the §16.7.8
-# coverage envelope for these output moves AND ensures the body-patch backend
+# mv that issues rename(2)/renameat(2). Monitoring rename closes the coverage
+# gap these output moves would otherwise leave AND ensures the body-patch backend
 # does not BREAK the move (the keystone failure was the body-patch corrupting
 # subprocesses during exactly such a make). As with the stat family, each hook
 # forwards to the kernel via the RAW rename/renameat syscall
@@ -4787,7 +4787,7 @@ proc repro_hook_time*(tloc: pointer): clonglong {.exportc, cdecl, dynlib.} =
 #
 # There is exactly ONE hook per spawn-family call, used by BOTH the static
 # __DATA,__interpose tuples AND the body-patch install. They close the
-# SHARED-CACHE-INTERNAL spawn blind spot (spec §16.7.8): a
+# SHARED-CACHE-INTERNAL spawn blind spot: a
 # `system()`/`popen()`/`NSTask` launch issues its `posix_spawn`/`fork`+`execve`
 # INSIDE libsystem, never through the program's own import stubs, so the static
 # `__DATA,__interpose` section never sees it — the child (e.g. a SIP-protected
@@ -4837,7 +4837,8 @@ proc repro_hook_execve*(path: cstring; argv, envp: cstringArray): cint
   ## appends to the per-thread fragment BUFFER, which the new image never flushes
   ## (it loses the old image's in-flight batch); the buffered exec record would
   ## then be dropped, and with it the launched-binary dependency for this exec
-  ## (§16.7.8). We therefore flush the in-flight batch to disk before forwarding.
+  ## (an input the evidence must not lose). We therefore flush the in-flight
+  ## batch to disk before forwarding.
   ## (The fork+exec case is the important one: a forked child's exec record lives
   ## only in that child's buffer, which exec would otherwise discard.)
   if not initialized or disabled > 0:
@@ -4962,9 +4963,10 @@ proc repro_hook_fork*(): PidT {.exportc, cdecl, dynlib.} =
   ## libsystem_malloc. The trampoline bypasses the (possibly body-patched) named
   ## `fork` entry, so there is no re-entry under `both`. A fork child inherits the
   ## already-loaded shim + env, so NO propagation is needed — only recording
-  ## (spec §16.7.8 process-tree accounting). When no trampoline was built
-  ## (interpose-only, or the build was skipped) the C forwarder falls back to a
-  ## re-entry-free path (the named entry is not patched there).
+  ## (process-tree accounting: every process of the tree is in the evidence).
+  ## When no trampoline was built (interpose-only, or the build was skipped)
+  ## the C forwarder falls back to a re-entry-free path (the named entry is not
+  ## patched there).
   if not initialized or shouldBypass():
     return ct_macos_bodypatch_call_fork(bodypatchForkTramp)
   hookScope()
@@ -5426,9 +5428,10 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
     BodypatchHookSpec(
       names: @["symlinkat"],
       hook: cast[pointer](repro_hook_symlinkat)),
-    # Spawn family (spec §16.7.8): execve forwards via raw `SYS_execve` (it
-    # replaces the process image and never returns on success, so no trampoline
-    # and no malloc-fork concern); installed with the plain installer below.
+    # Spawn family (closes the shared-cache-internal spawn blind spot): execve
+    # forwards via raw `SYS_execve` (it replaces the process image and never
+    # returns on success, so no trampoline and no malloc-fork concern);
+    # installed with the plain installer below.
     # `fork` is NOT installed here — it needs a TRAMPOLINE into the libsystem fork
     # body so the malloc/atfork handlers run (a raw `SYS_fork` left the child's
     # libsystem_malloc state inconsistent → `brk` SIGTRAP in fork children, which
