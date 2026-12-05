@@ -798,7 +798,7 @@ suite "io-mon macOS shim: a signal handler never runs inside the shim":
       ## An unmodified shim. Children exit while the host reads in a loop, so
       ## SIGCHLD lands at every point of the read hook. No run may hang, and
       ## every run is complete. (Before the re-entry guard all three runs hung,
-      ## measured on m4, macOS 26.5.1.)
+      ## measured on an Apple-silicon macOS host, macOS 26.5.1.)
       let f = setUpFixture("storm")
       for attempt in 0 ..< contentionRuns:
         let o = capture(f, "storm-" & $attempt, "contention",

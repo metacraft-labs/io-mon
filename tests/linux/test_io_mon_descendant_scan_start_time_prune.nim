@@ -40,7 +40,7 @@
 ##       them is asserted as an exact COUNT (`== 1`, `== 0`) — a rename makes
 ##       the count wrong and the case red, never vacuously green. Measured
 ##       against a SECOND writer spelled `h.rootStartTicks=` with the spaces
-##       removed — the shape DH-4 recorded a sibling parser walking straight
+##       removed — the shape a sibling parser was once measured walking straight
 ##       past: the case still reddens, because a spelling the assignment
 ##       reader misses is a spelling the reads reader counts.
 
@@ -116,8 +116,9 @@ proc reportedTicks(path, key: string): uint64 =
     "fixture report " & path & " has no `" & key & " <ticks>` line; got:\n" &
       readFile(path))
 
-## The fixture. Same detached-descendant shape as the DH-3 guard test, plus one
-## thing that test has no reason to know: BOTH processes report their own start
+## The fixture. Same detached-descendant shape as the external-host
+## descendant guard test, plus one thing that test has no reason to know:
+## BOTH processes report their own start
 ## time (field 22 of `/proc/self/stat`, USER_HZ ticks since boot) so the harness
 ## can tell whether the run it just graded actually exercised the same-tick
 ## boundary the prune is one character away from getting wrong.

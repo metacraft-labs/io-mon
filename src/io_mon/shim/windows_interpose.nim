@@ -21,7 +21,7 @@ when appType == "lib" and not defined(useMalloc):
 # IAT patching to redirect calls to CreateFileW / ReadFile / WriteFile /
 # CloseHandle / GetFileAttributesExW / CreateProcessW / CreateProcessA.
 #
-# M26: the shim no longer wires its IAT-installed trampolines directly to
+# The shim no longer wires its IAT-installed trampolines directly to
 # bespoke hook bodies. Instead, each Win32 API is dispatched through
 # ct_interpose's ``hook_registry`` (see windows_hook_registry.nim and
 # ``codetracer-native-recorder/ct_interpose/src/ct_interpose/hook_registry.nim``).
@@ -50,7 +50,7 @@ import stackable_hooks/propagation_windows as shProp
 {.push raises: [].}
 
 # ---------------------------------------------------------------------------
-# M73 — dispatch-mechanism-agnostic install backend.
+# Dispatch-mechanism-agnostic install backend.
 #
 # IAT patching catches CRT-internal forwarding (statically-linked
 # ``__declspec(dllimport)`` callers like the C runtime's
@@ -65,9 +65,9 @@ import stackable_hooks/propagation_windows as shProp
 # any dispatch mechanism", and the only place a call ALWAYS converges
 # is the function body in kernel32 itself.
 #
-# M72 introduced inline hooking for CreateProcessW/A only; M73 promotes
-# every hooked Win32 API to the same install path. Mirror the
-# codetracer-native-recorder's M50.2 inline-hook primitive
+# Inline hooking started with CreateProcessW/A only; it now covers
+# every hooked Win32 API through the same install path. Mirror the
+# codetracer-native-recorder's inline-hook primitive
 # (``ct_inline_hook/install_windows.c``): install a 5-byte
 # ``JMP rel32`` at the start of each ``kernel32!Xxx`` function
 # redirecting to the existing trampolines. IAT patching is retained
@@ -79,7 +79,7 @@ import stackable_hooks/propagation_windows as shProp
 # ``libs/repro_monitor_shim/vendor/ct_inline_hook`` would also work
 # if the recorder sibling checkout is missing.
 
-# M73 used to {.compile.} the ct_inline_hook C sources directly out of
+# The shim used to {.compile.} the ct_inline_hook C sources directly out of
 # the codetracer-native-recorder sibling checkout. That entangled
 # reprobuild's build with the recorder's source tree; with the
 # stackable-hooks split the inline-detour primitive now lives in
@@ -126,7 +126,7 @@ template ctInlineHookAbortTransaction(): cint =
   inlineHookAbortTransaction()
 
 const
-  # M10 — geometry of the trampoline-side dedup table. Declared up here
+  # Geometry of the trampoline-side dedup table. Declared up here
   # because `EnvFastEntry` below is sized from it.
   EnvFastSlots = 1024           ## power of two
   EnvFastNameMax = 96
@@ -254,7 +254,7 @@ proc WideCharToMultiByte(CodePage: DWORD, dwFlags: DWORD,
   {.importc, stdcall, dynlib: "kernel32".}
 proc lstrlenW(lpString: LPCWSTR): int32
   {.importc, stdcall, dynlib: "kernel32".}
-# M10 -- used ONLY to enumerate the environment block from inside the
+# Used ONLY to enumerate the environment block from inside the
 # whole-block snoops, and always under `withShimMuted`.
 #
 # These resolve to the same kernel32 bodies the shim detours, so the call
@@ -321,14 +321,14 @@ proc QueryFullProcessImageNameW(hProcess: HANDLE; dwFlags: DWORD;
   {.importc, stdcall, dynlib: "kernel32".}
 
 # ---------------------------------------------------------------------------
-# M5 — Win32 imports for the IPC-connect / external-content / non-determinism
+# Win32 imports for the IPC-connect / external-content / non-determinism
 # observation surface.
 #
 # `LoadLibraryW` is used to FORCE the modules those hooks live in to be mapped
 # before the install pass runs. That is not a convenience: a hook can only be
 # installed into a module that is loaded, and a module loaded LATER would carry
 # an un-hooked entry point while the profile advertises the capability -- the
-# exact shape of over-claim M4 exists to prevent. Mapping ws2_32 / bcrypt /
+# exact shape of over-claim the capability profile exists to prevent. Mapping ws2_32 / bcrypt /
 # advapi32 up front makes "the entry point is hooked" true for the whole
 # lifetime of the process rather than only for processes that happened to
 # import them statically.
@@ -512,7 +512,7 @@ type
                                 ExitStatus: int32): NTSTATUS
                                 {.stdcall, raises: [].}
 
-  # M73 Phase 5 — extended hook surface ----------------------------------
+  # Extended hook surface ----------------------------------
 
   DeleteFileWProc = proc(lpFileName: LPCWSTR): BOOL {.stdcall, raises: [].}
   DeleteFileAProc = proc(lpFileName: LPCSTR): BOOL {.stdcall, raises: [].}
@@ -685,7 +685,7 @@ type
                              lpProcName: LPCSTR): pointer
                              {.stdcall, raises: [].}
 
-  # --- M5: IPC-connect (ws2_32.dll) --------------------------------------
+  # --- IPC-connect (ws2_32.dll) --------------------------------------
   #
   # SOCKET is UINT_PTR, i.e. pointer-sized in both bitnesses; `uint` matches.
   ConnectProc = proc(s: uint; name: pointer; namelen: int32): int32
@@ -695,7 +695,7 @@ type
                         lpSQOS: pointer; lpGQOS: pointer): int32
                         {.stdcall, raises: [].}
 
-  # --- M5: external content (kernel32.dll) --------------------------------
+  # --- External content (kernel32.dll) --------------------------------
   CreateFileMappingWProc = proc(hFile: HANDLE;
                                 lpAttributes: LPSECURITY_ATTRIBUTES;
                                 flProtect: DWORD;
@@ -731,7 +731,7 @@ type
                         nSize: DWORD): BOOL
                         {.stdcall, raises: [].}
 
-  # --- M5: non-determinism -----------------------------------------------
+  # --- Non-determinism -----------------------------------------------
   #
   # `SystemFunction036` (the export behind the documented `RtlGenRandom`)
   # returns BOOLEAN -- one BYTE in AL, with the rest of EAX undefined. It is
@@ -753,7 +753,7 @@ type
                                      {.stdcall, raises: [].}
   GetTickCount64Proc = proc(): uint64 {.stdcall, raises: [].}
 
-  # --- M10: observed environment -----------------------------------------
+  # --- Observed environment -----------------------------------------
   #
   # Two families, because Windows keeps TWO copies of the environment and a
   # program reads exactly one of them:
@@ -823,7 +823,7 @@ var
   origCreateProcessW: CreateProcessWProc
   origCreateProcessA: CreateProcessAProc
   origNtTerminateProcess: NtTerminateProcessProc
-  # M73 Phase 5 — extended hook surface.
+  # Extended hook surface.
   origDeleteFileW: DeleteFileWProc
   origDeleteFileA: DeleteFileAProc
   origCreateDirectoryW: CreateDirectoryWProc
@@ -851,7 +851,7 @@ var
   # the first GetProcAddress("NtQueryDirectoryFile") query so the
   # wrapper has the real function to forward to.
   realNtQueryDirectoryFile: NtQueryDirectoryFileProc
-  # M5 — IPC-connect / external-content / non-determinism surface.
+  # IPC-connect / external-content / non-determinism surface.
   origConnect: ConnectProc
   origWSAConnect: WSAConnectProc
   origCreateFileMappingW: CreateFileMappingWProc
@@ -868,7 +868,7 @@ var
   origQueryPerformanceCounter: QueryPerformanceCounterProc
   origGetSystemTimeAsFileTime: GetSystemTimeAsFileTimeProc
   origGetTickCount64: GetTickCount64Proc
-  # M10 — observed environment. Win32 side, then one set per CRT: the two
+  # Observed environment. Win32 side, then one set per CRT: the two
   # runtimes are distinct modules with distinct snapshots in the same
   # process, so a single pointer could not serve both.
   origGetEnvironmentVariableW: GetEnvironmentVariableWProc
@@ -903,13 +903,13 @@ var
   # ``LoadLibraryW`` argument when re-injecting into spawned children.
   selfDllPathW: seq[uint16] = @[]
   selfDllPathReady: bool = false
-  # M5 — external content: the source file behind a file-backed section, so a
+  # External content: the source file behind a file-backed section, so a
   # `MapViewOfFile` can be recorded as a READ of that file. A mapped view is
   # the one content channel on Windows that NEVER passes ReadFile, so without
   # this the bytes a compiler mmaps out of a header or an archive are invisible
   # to a capture that nonetheless grades complete.
   mappingPaths = initTable[uint64, string]()
-  # M5 — handles whose channel class has already been decided, so the
+  # Handles whose channel class has already been decided, so the
   # GetFileType/FileNameInfo probe on the ReadFile path runs once per handle
   # instead of once per read.
   channelClassified = initTable[uint64, bool]()
@@ -922,7 +922,7 @@ var
   # why `forgetMappingPath` exists at all. Not fixed here: hooking `NtClose`
   # puts a detour on one of the hottest exports in the process, and the
   # measurement that would justify it has not been made.
-  # M5 — non-determinism: per-source, per-caller-origin "already recorded"
+  # Non-determinism: per-source, per-caller-origin "already recorded"
   # flags. Entropy and clock entry points are called at a rate that makes a
   # per-call record both useless (the evidence is "this program consumed
   # randomness", not how often) and expensive, so each source is recorded ONCE
@@ -930,7 +930,7 @@ var
   # dispatch entirely.
   ndTimeSeen: array[3, bool]
   ndEntropySeen: array[8, bool]   ## [source * 2 + (1 if caller in program)]
-  # M10 — observed environment: the DISTINCT variable names this process has
+  # Observed environment: the DISTINCT variable names this process has
   # already recorded, upper-cased. Upper-cased because Windows environment
   # lookup is case-INSENSITIVE: `getenv("path")` and `GetEnvironmentVariableW
   # (L"PATH")` name one variable with one value, and keying the dedup on the
@@ -1173,7 +1173,7 @@ proc baseRecord(kind: MonitorRecordKind;
     probeResult: prUnknown)
 
 # ---------------------------------------------------------------------------
-# THREAD-EXIT FLUSH -- the Windows half of DEP-FLUSH-3
+# THREAD-EXIT FLUSH -- the Windows half of the per-thread exit flush
 # ---------------------------------------------------------------------------
 #
 # Each recording thread owns a `fragmentSlot` THREADVAR and registers its
@@ -1342,7 +1342,7 @@ proc probeFromBool(callResult: BOOL): ProbeResult =
     prAbsent
 
 # ---------------------------------------------------------------------------
-# M5 — IPC-connect, external-content and non-determinism helpers
+# IPC-connect, external-content and non-determinism helpers
 # ---------------------------------------------------------------------------
 
 proc initMainImageRange() {.raises: [].} =
@@ -1387,7 +1387,7 @@ proc callerInProgram(retAddr: pointer): bool {.inline, raises: [].} =
   ##   * With a STATICALLY LINKED mingw CRT the CRT's own startup randomness
   ##     sits inside the main image and reports `caller=program`.
   ##
-  ## CONSEQUENCE FOR A CONSUMER (M6's entropy blessing): `caller=program` may be
+  ## CONSEQUENCE FOR A CONSUMER (a caller's entropy blessing): `caller=program` may be
   ## treated as "definitely the main image", but `caller=system` must NOT be
   ## treated as "no program randomness". Doing so would grade an unblessed
   ## program deterministic when its randomness came through its own DLL --
@@ -1628,7 +1628,7 @@ proc emitNonDeterministic(source: string; inProgram: bool) {.raises: [].} =
   ## Evidence, not loss: `writer.nonDeterminismObservationCount` counts these
   ## and nothing downgrades on them, because io-mon DID observe the read. The
   ## caller decides what it means -- which is the half of the entropy-blessing
-  ## design (M6) that did not exist on Windows at all before this.
+  ## design that did not exist on Windows at all before this.
   var record = baseRecord(mrNonDeterministic, moNonDeterministic)
   record.path = source
   record.detail = "entropy source=" & source &
@@ -1644,7 +1644,7 @@ proc emitTimeRead(source: string) {.raises: [].} =
   emitRecord(record)
 
 # ---------------------------------------------------------------------------
-# M10 -- observed environment (mcapObservedEnv)
+# Observed environment (mcapObservedEnv)
 # ---------------------------------------------------------------------------
 #
 # THE CONTRACT, and it is deliberately the SAME one the POSIX arms implement,
@@ -2003,7 +2003,7 @@ proc mayBeNamedPipe(path: string): bool {.inline, raises: [].} =
 
 proc classifyOpenedPath(path: string; h: HANDLE; desiredAccess: DWORD;
                         spelledPath = "") {.raises: [].} =
-  ## M5 — classify what an open actually reached, on top of the file record the
+  ## Classify what an open actually reached, on top of the file record the
   ## caller already emitted.
   ##
   ## Only SUCCESSFUL opens are classified. A failed pipe open consumed nothing,
@@ -2358,7 +2358,7 @@ proc originalCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
                               lpProcessInfo)
   ctx.result = uint64(uint32(r))
 
-# --- M73 Phase 5: original-callback wrappers for the extended hook surface.
+# --- Original-callback wrappers for the extended hook surface.
 
 proc originalDeleteFileW(ctx: var hr.HookContext) {.raises: [].} =
   if origDeleteFileW == nil:
@@ -2710,8 +2710,8 @@ proc originalNtQueryDirectoryFile(ctx: var hr.HookContext) {.raises: [].} =
 #                              MonitorRecord, append to the fragment.
 #   4. Restore LastError     — caller sees what the kernel actually set.
 #
-# M11.7 outstanding follow-up: the Save/Restore dance can be retired once
-# the IAT fallback path is removed entirely (M73 Phase 6). Today the
+# Outstanding follow-up: the Save/Restore dance can be retired once
+# the IAT fallback path is removed entirely. Today the
 # trampoline (inline or IAT) still allocates inside the snoop body so
 # the dance is load-bearing regardless of which install path landed.
 
@@ -2736,7 +2736,7 @@ proc snoopCreateFileW(ctx: var hr.HookContext) {.raises: [].} =
     record.path = path
     record.detail = "CreateFileW"
     emitRecord(record)
-    # M5 — a Windows pipe CLIENT and an NTFS alternate data stream both arrive
+    # A Windows pipe CLIENT and an NTFS alternate data stream both arrive
     # here, as opens; neither was classified before, so a named-pipe peer was
     # indistinguishable from an in-tree process and a stream read looked like a
     # plain file read.
@@ -2802,7 +2802,7 @@ proc emitReadObservation(hFile: HANDLE; callOk: bool; bytesRead: int64;
   ## The single body behind both read hooks, so the two layers cannot drift
   ## into recording different things about the same read.
   let path = pathForHandle(hFile)
-  # M5 — external content: a read from a handle the shim never saw opened is
+  # External content: a read from a handle the shim never saw opened is
   # the Windows shape of the inherited-pipe channel (`chan=opaque`). The
   # bytes are a real INPUT and there is no file path anywhere in the capture
   # to fingerprint, so the merge has to decide provenance -- and it can,
@@ -2840,7 +2840,7 @@ proc snoopReadFile(ctx: var hr.HookContext) {.raises: [].} =
   # ReadFile preservation is load-bearing. Without it, cargo's
   # std::process::Command::spawn panics with
   # `Os { code: 183, kind: AlreadyExists }` on the rust-binary-with-build-rs
-  # fixture. (See M11 audit notes.)
+  # fixture.
   let savedLastError = GetLastError()
   if disabled > 0 or not initialized:
     SetLastError(savedLastError)
@@ -2891,7 +2891,7 @@ proc snoopCloseHandle(ctx: var hr.HookContext) {.raises: [].} =
   try:
     let hObject = cast[HANDLE](ctx.args[0])
     forgetHandlePath(hObject)
-    # M5 — a section handle is closed through the same call; drop its
+    # A section handle is closed through the same call; drop its
     # mapping->file association so a recycled handle value cannot attribute a
     # later view to the wrong file.
     forgetMappingPath(hObject)
@@ -3839,7 +3839,7 @@ proc snoopCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
       discard ResumeThread(childMainThread)
     SetLastError(savedLastError)
 
-# --- M73 Phase 5 snoop callbacks -------------------------------------------
+# --- Extended hook surface: snoop callbacks --------------------------------
 #
 # Schema decisions (no MonitorRecordKind additions — option (b) from the
 # Phase 5 milestone notes):
@@ -4164,7 +4164,7 @@ proc snoopNtCreateFile(ctx: var hr.HookContext) {.raises: [].} =
           let h = phPtr[]
           if h != nil and h != INVALID_HANDLE_VALUE:
             rememberHandlePath(h, path)
-            # M5 — the NT-layer arm of the named-pipe / ADS classification.
+            # The NT-layer arm of the named-pipe / ADS classification.
             # CreateFileW lowers to NtCreateFile, so a client that calls the NT
             # export directly (or whose kernel32 hook did not land) is still
             # seen. A duplicate record for the same open is harmless: the merge
@@ -4592,7 +4592,7 @@ proc trampolineCreateProcessA(lpApplicationName: LPCSTR,
   hr.dispatchShimHook(hr.HookCreateProcessA, ctx)
   result = BOOL(uint32(ctx.result))
 
-# --- M73 Phase 5 trampolines (matched stdcall signatures) ------------------
+# --- Extended hook surface: trampolines (matched stdcall signatures) -------
 
 proc trampolineDeleteFileW(lpFileName: LPCWSTR): BOOL {.stdcall.} =
   if origDeleteFileW == nil:
@@ -4935,10 +4935,10 @@ proc trampolineNtQueryDirectoryFile(FileHandle: HANDLE;
   result = cast[NTSTATUS](uint32(ctx.result and 0xFFFFFFFF'u64))
 
 # ---------------------------------------------------------------------------
-# M5 — original wrappers, snoop callbacks and trampolines for the IPC-connect,
+# Original wrappers, snoop callbacks and trampolines for the IPC-connect,
 # external-content and non-determinism surface.
 #
-# Three capabilities the M4 profile declared as gaps, each now backed by a
+# Three capabilities the first Windows profile declared as gaps, each now backed by a
 # record kind rather than by a hooked entry point that produces nothing:
 #
 #   mcapIpcConnect      -> mrIpcConnect      (connect / WSAConnect, plus the
@@ -5072,7 +5072,7 @@ proc originalGetTickCount64(ctx: var hr.HookContext) {.raises: [].} =
     return
   ctx.result = origGetTickCount64()
 
-# --- M10 original callbacks (observed environment) -------------------------
+# --- Original callbacks (observed environment) -----------------------------
 #
 # Every one of these returns the callee's value UNCHANGED. An environment read
 # is observed, never altered: a shim that answered a getenv itself would be
@@ -5175,7 +5175,7 @@ proc originalMsvcrtGetenvS(ctx: var hr.HookContext) {.raises: [].} =
 proc originalMsvcrtWGetenvS(ctx: var hr.HookContext) {.raises: [].} =
   crtWGetenvSOriginal(origMsvcrtWGetenvS, ctx)
 
-# --- M5 snoop callbacks ----------------------------------------------------
+# --- Snoop callbacks (IPC-connect, external content, non-determinism) ------
 
 proc snoopConnect(ctx: var hr.HookContext) {.raises: [].} =
   hr.callNext(ctx)
@@ -5399,8 +5399,8 @@ proc snoopEntropy(ctx: var hr.HookContext; slot: int; source: string;
                   inProgramArg: int) {.raises: [].} =
   ## Shared body of the four entropy snoops.
   ##
-  ## Recorded ONCE per (source, caller-origin) per process. The evidence M6
-  ## needs is "this program consumed randomness", not a count, and these entry
+  ## Recorded ONCE per (source, caller-origin) per process. The evidence an
+  ## entropy blessing needs is "this program consumed randomness", not a count, and these entry
   ## points are called at a rate where a per-call record would cost more than
   ## every file observation put together.
   hr.callNext(ctx)
@@ -5455,7 +5455,7 @@ proc snoopGetSystemTimeAsFileTime(ctx: var hr.HookContext) {.raises: [].} =
 proc snoopGetTickCount64(ctx: var hr.HookContext) {.raises: [].} =
   snoopTime(ctx, 2, "GetTickCount64")
 
-# --- M10 snoop callbacks (observed environment) ----------------------------
+# --- Snoop callbacks (observed environment) --------------------------------
 
 proc cstrToString(p: LPCSTR): string {.raises: [].} =
   if p == nil:
@@ -5568,7 +5568,7 @@ proc snoopMsvcrtGetenvS(ctx: var hr.HookContext) {.raises: [].} =
 proc snoopMsvcrtWGetenvS(ctx: var hr.HookContext) {.raises: [].} =
   snoopEnvName(ctx, 3, true, "_wgetenv_s")
 
-# --- M5 trampolines --------------------------------------------------------
+# --- Trampolines (IPC-connect, external content, non-determinism) ---------
 #
 # The non-determinism trampolines carry a FAST PATH the file trampolines do
 # not need: once a source has been recorded for a given caller origin, the call
@@ -5771,7 +5771,7 @@ proc trampolineGetTickCount64(): uint64 {.stdcall.} =
   hr.dispatchShimHook(hr.HookGetTickCount64, ctx)
   result = ctx.result
 
-# --- M10 trampolines (observed environment) --------------------------------
+# --- Trampolines (observed environment) ------------------------------------
 #
 # THE FAST PATH IS THE POINT. `getenv` is called at a rate no file API
 # approaches, and a build's reads are overwhelmingly REPEATS of names already
@@ -5954,7 +5954,7 @@ proc registerMonitorSnoopCallbacks*() =
   hr.registerMonitorHook(hr.HookCreateProcessW,     snoopCreateProcessW)
   hr.registerMonitorHook(hr.HookCreateProcessA,     snoopCreateProcessA)
   hr.registerMonitorHook(hr.HookNtTerminateProcess, snoopNtTerminateProcess)
-  # M73 Phase 5 — extended hook surface.
+  # Extended hook surface.
   hr.registerMonitorHook(hr.HookDeleteFileW,        snoopDeleteFileW)
   hr.registerMonitorHook(hr.HookDeleteFileA,        snoopDeleteFileA)
   hr.registerMonitorHook(hr.HookCreateDirectoryW,   snoopCreateDirectoryW)
@@ -6000,11 +6000,11 @@ proc registerMonitorSnoopCallbacks*() =
   hr.registerMonitorHook(hr.HookGetProcAddress, snoopGetProcAddress)
   # hr.registerMonitorHook(hr.HookNtQueryDirectoryFileEx,
   #                        snoopNtQueryDirectoryFileEx)
-  # M5 — IPC-connect (socket arm; the named-pipe arm is classified inside the
+  # IPC-connect (socket arm; the named-pipe arm is classified inside the
   # CreateFile / NtCreateFile snoops above).
   hr.registerMonitorHook(hr.HookConnect, snoopConnect)
   hr.registerMonitorHook(hr.HookWSAConnect, snoopWSAConnect)
-  # M5 — external content.
+  # External content.
   hr.registerMonitorHook(hr.HookCreateFileMappingW, snoopCreateFileMappingW)
   hr.registerMonitorHook(hr.HookCreateFileMappingA, snoopCreateFileMappingA)
   hr.registerMonitorHook(hr.HookOpenFileMappingW, snoopOpenFileMappingW)
@@ -6012,7 +6012,7 @@ proc registerMonitorSnoopCallbacks*() =
   hr.registerMonitorHook(hr.HookMapViewOfFile, snoopMapViewOfFile)
   hr.registerMonitorHook(hr.HookMapViewOfFileEx, snoopMapViewOfFileEx)
   hr.registerMonitorHook(hr.HookCreatePipe, snoopCreatePipe)
-  # M5 — non-determinism.
+  # Non-determinism.
   hr.registerMonitorHook(hr.HookBCryptGenRandom, snoopBCryptGenRandom)
   hr.registerMonitorHook(hr.HookProcessPrng, snoopProcessPrng)
   hr.registerMonitorHook(hr.HookSystemFunction036, snoopSystemFunction036)
@@ -6022,7 +6022,7 @@ proc registerMonitorSnoopCallbacks*() =
   hr.registerMonitorHook(hr.HookGetSystemTimeAsFileTime,
                          snoopGetSystemTimeAsFileTime)
   hr.registerMonitorHook(hr.HookGetTickCount64, snoopGetTickCount64)
-  # M10 — observed environment. Both halves of the Windows environment: the
+  # Observed environment. Both halves of the Windows environment: the
   # PEB block through kernel32, and each C runtime's own startup snapshot
   # through its `getenv` family.
   hr.registerMonitorHook(hr.HookGetEnvironmentVariableW,
@@ -6046,7 +6046,7 @@ proc registerMonitorSnoopCallbacks*() =
   hr.registerMonitorHook(hr.HookMsvcrtGetenvS, snoopMsvcrtGetenvS)
   hr.registerMonitorHook(hr.HookMsvcrtWGetenvS, snoopMsvcrtWGetenvS)
 
-# --- Unified install backend (M73 Phase 1) ---------------------------------
+# --- Unified install backend -----------------------------------------------
 #
 # The install backend must be dispatch-mechanism-agnostic: it MUST catch every
 # call to a hooked Win32 API regardless of how the caller resolved the entry
@@ -6077,18 +6077,18 @@ type
     origStorage: ptr pointer    # cast[ptr pointer](addr origCreateFileW)
     origCallback: hr.HookCallback
     iatDlls: seq[string]        # Fallback search list when inline rejects.
-    moduleDll: string           # M73 Phase 5: target module the inline +
+    moduleDll: string           # Target module the inline +
                                 # audit paths resolve the function from
                                 # (default "kernel32.dll"). NtCreateFile
                                 # sets this to "ntdll.dll".
-    optionalModule: bool        # M5: the entry point may legitimately not
+    optionalModule: bool        # The entry point may legitimately not
                                 # exist on a supported host (a newer-Windows
                                 # export). A missing module is then NOT an
                                 # unhooked entry point, because there is no
                                 # API for a call to escape through -- as
                                 # opposed to a module that IS present and
                                 # whose hook failed, which stays a loss.
-    exportName: string          # M10: the UNDECORATED export to resolve, when
+    exportName: string          # The UNDECORATED export to resolve, when
                                 # it differs from the registry key. The
                                 # registry is keyed by name and BOTH C
                                 # runtimes export `getenv`, so the two chains
@@ -6112,7 +6112,7 @@ const kernel32FileIatDlls = @[
 # different ExportName, so the IAT-fallback list can stay minimal here.
 const ntdllNtIatDlls = @["ntdll.dll"]
 
-# M5 — the modules the IPC / entropy entry points live in. They are
+# The modules the IPC / entropy entry points live in. They are
 # force-loaded before the install pass (see `forceLoadObservedModules`) so the
 # hook is in place before any user code can call through them.
 const ws2IatDlls = @["ws2_32.dll", "wsock32.dll"]
@@ -6124,7 +6124,7 @@ const bcryptPrimitivesIatDlls = @["bcryptprimitives.dll"]
 # a caller may import from whichever module its SDK headers pointed at.
 const advapi32IatDlls = @["advapi32.dll", "cryptbase.dll", "cryptsp.dll"]
 
-# M10 — the environment surface.
+# The environment surface.
 #
 # kernel32's environment APIs are re-exported through the `api-ms-win-core-
 # processenvironment-*` sets, so a caller's IAT may name either. The inline
@@ -6243,7 +6243,7 @@ let hookTable {.global.}: seq[HookSpec] = @[
     origCallback: originalNtTerminateProcess,
     iatDlls: ntdllNtIatDlls,
     moduleDll: "ntdll.dll"),
-  # M73 Phase 5 — extended Win32 entry points (kernel32.dll).
+  # Extended Win32 entry points (kernel32.dll).
   HookSpec(name: hr.HookDeleteFileW,
     trampoline: cast[pointer](trampolineDeleteFileW),
     origStorage: cast[ptr pointer](addr origDeleteFileW),
@@ -6388,7 +6388,7 @@ let hookTable {.global.}: seq[HookSpec] = @[
     origCallback: originalGetProcAddress,
     iatDlls: kernel32FileIatDlls,
     moduleDll: "kernel32.dll"),
-  # --- M5: IPC-connect (ws2_32.dll) ---------------------------------------
+  # --- IPC-connect (ws2_32.dll) ---------------------------------------
   HookSpec(name: hr.HookConnect,
     trampoline: cast[pointer](trampolineConnect),
     origStorage: cast[ptr pointer](addr origConnect),
@@ -6401,7 +6401,7 @@ let hookTable {.global.}: seq[HookSpec] = @[
     origCallback: originalWSAConnect,
     iatDlls: ws2IatDlls,
     moduleDll: "ws2_32.dll"),
-  # --- M5: external content (kernel32.dll) --------------------------------
+  # --- External content (kernel32.dll) --------------------------------
   HookSpec(name: hr.HookCreateFileMappingW,
     trampoline: cast[pointer](trampolineCreateFileMappingW),
     origStorage: cast[ptr pointer](addr origCreateFileMappingW),
@@ -6444,7 +6444,7 @@ let hookTable {.global.}: seq[HookSpec] = @[
     origCallback: originalCreatePipe,
     iatDlls: kernel32FileIatDlls,
     moduleDll: "kernel32.dll"),
-  # --- M5: non-determinism ------------------------------------------------
+  # --- Non-determinism ------------------------------------------------
   HookSpec(name: hr.HookBCryptGenRandom,
     trampoline: cast[pointer](trampolineBCryptGenRandom),
     origStorage: cast[ptr pointer](addr origBCryptGenRandom),
@@ -6491,7 +6491,7 @@ let hookTable {.global.}: seq[HookSpec] = @[
     origCallback: originalGetTickCount64,
     iatDlls: kernel32FileIatDlls,
     moduleDll: "kernel32.dll"),
-  # --- M10: observed environment (kernel32.dll) ---------------------------
+  # --- Observed environment (kernel32.dll) ---------------------------
   HookSpec(name: hr.HookGetEnvironmentVariableW,
     trampoline: cast[pointer](trampolineGetEnvironmentVariableW),
     origStorage: cast[ptr pointer](addr origGetEnvironmentVariableW),
@@ -6522,12 +6522,12 @@ let hookTable {.global.}: seq[HookSpec] = @[
     origCallback: originalGetEnvironmentStrings,
     iatDlls: kernel32EnvIatDlls,
     moduleDll: "kernel32.dll"),
-  # --- M10: observed environment (the UCRT) -------------------------------
+  # --- Observed environment (the UCRT) -------------------------------
   #
   # `optionalModule` on every UCRT entry, because a process built against the
   # legacy msvcrt need not have `ucrtbase.dll` mapped at all. `forceLoad
   # ObservedModules` asks for it, but an absent module means there is no
-  # entry point for a call to escape through -- the same judgement M5 made for
+  # entry point for a call to escape through -- the same judgement already made for
   # `bcryptprimitives.dll`.
   HookSpec(name: hr.HookUcrtGetenv,
     trampoline: cast[pointer](trampolineUcrtGetenv),
@@ -6577,7 +6577,7 @@ let hookTable {.global.}: seq[HookSpec] = @[
     moduleDll: "ucrtbase.dll",
     optionalModule: true,
     exportName: "_wdupenv_s"),
-  # --- M10: observed environment (the legacy CRT) -------------------------
+  # --- Observed environment (the legacy CRT) -------------------------
   #
   # `msvcrt.dll` exports NEITHER `_dupenv_s` NOR `_wdupenv_s` (probed on this
   # host, Win11 26200), so there is nothing to hook and nothing to escape
@@ -6623,20 +6623,20 @@ proc specExportName(spec: HookSpec): string {.raises: [].} =
   if spec.exportName.len > 0: spec.exportName else: spec.name
 
 proc forceLoadObservedModules() {.raises: [].} =
-  ## Map the modules the M5 entry points live in, before the install pass.
+  ## Map the modules the IPC-connect / entropy entry points live in, before the install pass.
   ##
   ## A hook can only be installed into a LOADED module. ws2_32 / bcrypt /
   ## advapi32 / bcryptprimitives are not part of every process's static import
   ## closure, so without this the install would skip them in exactly the
   ## processes that later `LoadLibrary` one and call through it -- an entry
-  ## point advertised as hooked and in fact not, which is the M4 over-claim in
-  ## a new place. Forcing them in makes "hooked for the whole process
+  ## point advertised as hooked and in fact not, which is the capability over-claim
+  ## in a new place. Forcing them in makes "hooked for the whole process
   ## lifetime" true rather than incidental.
   ##
   ## The cost is that these images join the process's recorded module set, so
   ## they appear as library-load reads. That is not a fiction -- they really
   ## are mapped -- and it is the same status the shim's own DLL already has.
-  ## M10 adds the two C runtimes for the same reason. `ucrtbase.dll` and
+  ## The environment surface adds the two C runtimes for the same reason. `ucrtbase.dll` and
   ## `msvcrt.dll` each keep their OWN copy of the environment, and a process
   ## may map either, both, or one of them late (a plugin DLL built against the
   ## other runtime). Mapping both up front makes "the `getenv` family is
@@ -6653,8 +6653,8 @@ proc forceLoadObservedModules() {.raises: [].} =
 
 proc queueInlineInstall(spec: HookSpec; hModule: HANDLE): cint =
   ## Queue an inline JMP rel32 install for ``spec.name`` against
-  ## ``hModule``'s function body (kernel32 for the M73 Phase 1-4 surface;
-  ## ntdll for the M73 Phase 5 NtCreateFile backstop). Under an active
+  ## ``hModule``'s function body (kernel32 for the core surface;
+  ## ntdll for the NtCreateFile backstop of the extended surface). Under an active
   ## transaction, the call returns 0 as soon as the op is queued; the
   ## trampoline pointer is written into ``spec.origStorage[]`` at commit
   ## time.
@@ -6953,7 +6953,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       else: testSpawnEscape = tseNone
   let dbgMsg = "[repro_monitor_shim] fragmentDir=" & fragmentDir & "\n"
   dbg(cstring(dbgMsg))
-  # M26: initialise the hook registry + register the monitor's snoop
+  # Initialise the hook registry + register the monitor's snoop
   # callbacks BEFORE installing the inline/IAT patches. installAllHooks
   # wires the captured origXxx into the chain's ``original`` slot once
   # the inline-hook trampoline (or IAT-captured real pointer) is in
@@ -6961,7 +6961,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   # hooked call sees a fully-built chain.
   hr.initShimRegistry()
   registerMonitorSnoopCallbacks()
-  # M5 — caller attribution for the entropy hooks needs the program's own image
+  # Caller attribution for the entropy hooks needs the program's own image
   # bounds, and the IPC / entropy entry points need their modules mapped before
   # the install pass can patch them. Both are cheap and must precede
   # installAllHooks.
@@ -6971,7 +6971,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   initialized = true
   release(initLockVar)
   recordProcessStart()
-  # M73 Phase 1: single dispatch-mechanism-agnostic install pass.
+  # Single dispatch-mechanism-agnostic install pass.
   # Prefers ct_inline_hook (5-byte JMP rel32 at the kernel32 function
   # body — catches every dispatch mechanism), falls back to IAT
   # patching only for entry points the inline backend rejects. The
@@ -7008,14 +7008,14 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       flushFragmentBatch()
     except CatchableError:
       discard
-  # M73 Phase 4: post-install audit. Walk the hookTable, resolve each
+  # Post-install audit. Walk the hookTable, resolve each
   # spec's kernel32 address, and classify the first five bytes at the
   # target. The audit MUST run synchronously here: the post-install state
   # must be captured before any other code can uninstall hooks. Cost is ~11 *
   # (GetProcAddress + 5-byte read) = microseconds, well within the
   # loader's critical-path budget.
   block:
-    # M73 Phase 5: every spec carries its own ``moduleDll`` so the audit
+    # Every spec carries its own ``moduleDll`` so the audit
     # can resolve kernel32 + ntdll entries through one walk. Cache the
     # module handles to keep the GetModuleHandleA calls minimal.
     var auditModules = initTable[string, HANDLE]()
@@ -7113,7 +7113,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
         # batch died with it.
         #
         # `flushAllRegisteredSlots` is the same sweep the Linux shim has run
-        # at shutdown since DEP-FLUSH-1, over the same registry; it ends by
+        # at shutdown, over the same registry; it ends by
         # closing the caller's own slot, so it SUBSUMES the call it replaces.
         # It now also retires the swept thread's read-tail sentinel, but ONLY
         # where the sweep's own write proves the batch became durable -- see

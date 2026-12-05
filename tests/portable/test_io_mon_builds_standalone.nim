@@ -6,7 +6,7 @@
 ## including `fs_snoop`, which is the one that referenced `repro_core/paths` and
 ## `stackable_hooks/propagation`). It is built with `--path:../nim-stackable-hooks/src`
 ## and WITHOUT any reprobuild path on the search path (see the nimble `test`
-## task / the M5 build instructions), so a lingering `repro_*` import would fail
+## task / the standalone build instructions), so a lingering `repro_*` import would fail
 ## to resolve and break the build.
 ##
 ## On top of that compile-time proof, the runtime checks below exercise the

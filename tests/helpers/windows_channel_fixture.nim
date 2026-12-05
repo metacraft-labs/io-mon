@@ -1,6 +1,6 @@
-## Win32 channel exercises shared by the M5 live tests.
+## Win32 channel exercises shared by the Windows capability live tests.
 ##
-## The M5 capabilities -- IPC-connect, external content, non-determinism -- can
+## The three capabilities -- IPC-connect, external content, non-determinism -- can
 ## only be tested by RUNNING a program that actually uses each channel under
 ## the monitor, because the defect class they close is "the call happened and
 ## nothing recorded it". A source-shape assertion cannot see that, and neither
@@ -153,7 +153,7 @@ proc GetExitCodeProcess(h: H; code: ptr DW): BL
 proc SetHandleInformation(h: H; mask, flags: DW): BL
   {.importc, stdcall, dynlib: "kernel32".}
 
-# --- M10: the environment surfaces -----------------------------------------
+# --- Observed environment: the environment surfaces ------------------------
 #
 # Two families, declared separately on purpose, because Windows keeps TWO
 # copies of the environment and a program reads exactly one of them:
@@ -690,9 +690,9 @@ proc fxAds(path: string): int =
     return 83
   0
 
-# --- M10 fixture modes: observed environment --------------------------------
+# --- Fixture modes: observed environment ------------------------------------
 #
-# Every mode below ASSERTS THE OUTCOME IT NEEDS, for the reason the M5 modes
+# Every mode below ASSERTS THE OUTCOME IT NEEDS, for the reason the channel modes
 # do: a lookup that silently failed would produce a run with no env record,
 # and a records-only assertion in the test would then pass for the wrong
 # reason -- the same shape as the monitoring failure being tested.
@@ -1010,7 +1010,7 @@ proc channelFixtureMain*(mode: string; arg: string): int =
   of "anon-pipe-child": fxAnonPipeChild(arg)
   of "open-as-spelled": fxOpenAsSpelled(arg)
   of "ads": fxAds(arg)
-  # M10 — observed environment.
+  # Observed environment.
   of "env-win32": fxEnvWin32(arg)
   of "env-one": fxEnvOne(arg)
   of "env-block": fxEnvBlock()

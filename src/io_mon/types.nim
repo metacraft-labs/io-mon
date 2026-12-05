@@ -254,7 +254,8 @@ type
     ## exactly one reader per shim and it is that funnel (swept, not assumed),
     ## so every interposition is still put in place whatever the interest is.
     ##
-    ## DA-5 — ONE CATEGORY PER CONSUMER, NOT PER SYNTACTIC FAMILY. The five
+    ## ONE CATEGORY PER CONSUMER, NOT PER SYNTACTIC FAMILY — "the consumer
+    ## split" wherever this module refers back to it. The five
     ## categories this replaced grouped record kinds that LOOK alike, and the
     ## result was a switch no consumer could use: `ecNonDeterminism` alone
     ## carried `mrEnvRead` (which reaches an action's CACHE KEY),
@@ -283,10 +284,11 @@ type
     ##     therefore does not hide a record the consumer declined to see: it
     ##     deletes the input a loss marker would have been derived from and turns
     ##     an `mcIncomplete` edge into an `mcComplete` one. Measured on Linux
-    ##     with one out-of-tree `socat` peer, BEFORE DA-5: `io-mon run` graded
+    ##     with one out-of-tree `socat` peer, BEFORE THE CONSUMER SPLIT:
+    ##     `io-mon run` graded
     ##     `mcIncomplete` (1 loss, 32 records) while `--interest file,proc,lib`
     ##     graded **`mcComplete`** (0 losses, 23 records). Re-measured on the
-    ##     same shape AFTER DA-5 (2026-09-25, this build's shim and CLI, one
+    ##     same shape AFTER IT (2026-09-25, this build's shim and CLI, one
     ##     `socat UNIX-LISTEN` peer started outside the monitored tree):
     ##
     ##       io-mon run                       mcIncomplete  1 loss  31 records
@@ -360,14 +362,14 @@ type
                      ## record fold and land on its `else: discard` arm; they
                      ## are record-only diagnostics. This is the one category a
                      ## reprobuild edge can drop today without losing anything a
-                     ## consumer reads — i.e. the safe subset DA-5 exists to
+                     ## consumer reads — i.e. the safe subset the consumer split exists to
                      ## make expressible. Stated as an absence that is true
                      ## NOW: a consumer that starts reading clock or sysctl
                      ## observations must stop dropping it, and the place to say
                      ## so is here.
 
   LegacyEventCategory* = enum
-    ## READ SIDE ONLY — the pre-DA-5 `EventCategory`, kept so the tokens already
+    ## READ SIDE ONLY — the pre-split `EventCategory`, kept so the tokens already
     ## written into `.iomon` depfiles (and into any command line or
     ## `REPRO_MONITOR_INTEREST` value that predates the split) still decode.
     ##
@@ -392,13 +394,13 @@ type
     lecLibraryLoads   ## `lib`    -> mrLibraryLoad (unsplit; still canonical)
     lecNonDeterminism ## `nondet` -> mrNonDeterministic, mrTimeRead, mrEnvRead,
                       ##             mrSysctlRead, mrExternalContent
-    lecIpc            ## `ipc`    -> mrIpcConnect, which DA-5 made ungate-able.
+    lecIpc            ## `ipc`    -> mrIpcConnect, which the consumer split made ungate-able.
                       ##             The token still parses; it expands to no
                       ##             category, because there is no longer one to
                       ##             expand to.
 
   EvidenceScope* = enum
-    ## DA-1i — HOW MUCH OF WHAT THE MONITOR OBSERVES IS WRITTEN DOWN.
+    ## HOW MUCH OF WHAT THE MONITOR OBSERVES IS WRITTEN DOWN.
     ##
     ## A DIFFERENT AXIS FROM `EventCategory`, and the difference is structural
     ## rather than a matter of degree. `EventCategory` gates on the KIND of an
@@ -417,7 +419,7 @@ type
     ## NOT a completeness input. Narrowing the scope is the operator answering a
     ## narrower question honestly, not the monitor failing to observe something,
     ## and `mcIncomplete` means the latter. Conflating them corrupts exactly the
-    ## signal DA-2/DA-4 exist to make trustworthy — see `MonitorCompleteness`.
+    ## signal the IPC-trust decisions exist to make trustworthy — see `MonitorCompleteness`.
     ##
     ## NOT a cache-key component either. Trust here is a PARTIAL ORDER, not a
     ## partition: full evidence is strictly STRONGER than reads-only evidence, so
@@ -525,7 +527,7 @@ type
     mcapAdversarialRawSyscall
     mcapExecutableMappingLifecycle
     mcapPathIdentity
-    # DA-1b follow-up — does the capture FOLD repeated observations of one fact
+    # Does the capture FOLD repeated observations of one fact
     # into one record? See `backendFoldsObservationIdentity`, which carries the
     # per-family answer and the argument for it.
     #
@@ -639,7 +641,7 @@ type
     profile*: MonitorBackendProfile
     capabilityGaps*: seq[MonitorCapabilityGap]
     summary*: MonitorSummary
-    ## DA-1j — WHAT THIS CAPTURE WAS ASKED TO RECORD.
+    ## WHAT THIS CAPTURE WAS ASKED TO RECORD.
     ##
     ## `completeness` says whether the monitor could observe everything it
     ## tried to. It does NOT say what it was asked to try, and until this field
@@ -653,7 +655,7 @@ type
     ## having been narrowed. That was the false complete this project calls "one
     ## flag away at all times", reachable with a shipped flag.
     ##
-    ## DA-5 CLOSED THAT PARTICULAR DOOR AND THIS FIELD IS STILL NEEDED. The
+    ## THE CONSUMER SPLIT CLOSED THAT PARTICULAR DOOR AND THIS FIELD IS STILL NEEDED. The
     ## measurement above is past tense because `mrIpcConnect` and
     ## `mrExternalContent` are no longer gate-able at all (see `categoryOf`), so
     ## no interest set can reproduce it. What a narrowing can still do is answer
@@ -703,7 +705,7 @@ type
     ## attribution-not-suppression rule the unnamable-capability diagnostic
     ## follows in `profileFromRecords`.
     observedInterestTokens*: string
-    ## DA-1i — HOW MUCH OF WHAT WAS OBSERVED THIS CAPTURE WROTE DOWN.
+    ## HOW MUCH OF WHAT WAS OBSERVED THIS CAPTURE WROTE DOWN.
     ##
     ## `observedInterest` above says which KINDS the capture was asked for; this
     ## says which RESULTS it was asked to keep. Two axes, because a category gate
@@ -881,7 +883,7 @@ type
     # captures everything (the safe, back-compatible default) rather than
     # silently disabling all observation. META/loss records are never gated.
     interest*: set[EventCategory]
-    # DA-1i — how much of what is observed this capture writes down. `esFull`
+    # How much of what is observed this capture writes down. `esFull`
     # (the zero value) records everything, which is what every caller got before
     # this field existed. `esReadsOnly` drops FAILED existence lookups: io-mon
     # still observes them, the shim skips publishing them and the host filter
@@ -995,7 +997,7 @@ proc defaultMonitorDepFileReaderOptions*(): MonitorDepFileReaderOptions =
     allowUnknownOptionalRecords: false,
     requireTrailerChecksum: true,
     maxPathTableBytes: 64'u64 * 1024'u64 * 1024'u64,
-    # M9.R.15a.8 — qt6-base cmake configure produces > 10M file
+    # A qt6-base cmake configure produces > 10M file
     # observations when fs-snoop captures every probe under the
     # 50+-entry WSL-inherited Windows PATH (each ``find_program()``
     # call multiplies). Bumping to 100M unblocks the qt6-base configure
@@ -1152,7 +1154,7 @@ func recordWanted*(interest: set[EventCategory]; kind: MonitorRecordKind): bool 
   else: c.get in normalizeInterest(interest)
 
 # ---------------------------------------------------------------------------
-# Evidence scope — DA-1i. A predicate on the RESULT of a lookup, composed with
+# Evidence scope. A predicate on the RESULT of a lookup, composed with
 # (never folded into) the event-interest predicate on its KIND.
 # ---------------------------------------------------------------------------
 
@@ -1174,7 +1176,7 @@ func recordIsFailedExistenceLookup*(record: MonitorRecord): bool =
   ##     someone classifies it. It cannot inherit an answer by default.
   ##   * The guard on the first line asks `categoryOf`, the one definition of
   ##     which kinds no narrowing may suppress, so the two cannot drift apart
-  ##     even if the arms below were mis-edited. Since DA-5 that guard covers the
+  ##     even if the arms below were mis-edited. Since the consumer split that guard covers the
   ##     completeness-bearing kinds (`mrIpcConnect`, `mrExternalContent`) as well
   ##     as META, so this axis inherits their protection from the same
   ##     definition the interest axis uses. It is deliberately REDUNDANT with the
@@ -1258,7 +1260,7 @@ func recordIsFailedExistenceLookup*(record: MonitorRecord): bool =
   ##   * AND THERE IS NO SPARE FIELD THAT IS ALSO FREE. Stated carefully,
   ##     because the obvious objection to the previous wording is correct:
   ##     "carrying errno grows the `full` arm" is true of ONE carrier and false
-  ##     of the other, and `full` is the BASELINE DA-1i exists to measure the
+  ##     of the other, and `full` is the BASELINE the evidence-scope mode exists to measure the
   ##     per-record cost against, so which carrier is meant decides the
   ##     argument. MEASURED on the real encoder, over a real failed-open record:
   ##       - `detail` — the free string the paragraph above says the wire would
@@ -1475,7 +1477,7 @@ func statesUnevaluableEvidenceScope*(dep: MonitorDepFile): bool =
   ## The capture STATED an evidence scope and this build could not name it. The
   ## file is not silent about its scope and it is not full scope: it is a
   ## narrowing written in a vocabulary this build does not have. The
-  ## `interest=gpu` residual DA-1j closed, on the evidence axis.
+  ## `interest=gpu` residual the capture-scope stamp closed, on the evidence axis.
   dep.observedEvidenceScopeStated and
     dep.observedEvidenceScope == esUnrecognized
 
@@ -1513,7 +1515,7 @@ func evidenceScopeCovers*(have, required: EvidenceScope): bool =
 func observedEvidenceScopeCovers*(dep: MonitorDepFile;
                                   required: EvidenceScope): bool =
   ## Does this capture's stated evidence scope meet what a consumer needs? The
-  ## consumer-side half of the DA-1i contract, in one place so that no consumer
+  ## consumer-side half of the evidence-scope contract, in one place so that no consumer
   ## has to rediscover the not-stated / unrecognised distinction for itself.
   evidenceScopeCovers(effectiveObservedEvidenceScope(dep), required)
 
@@ -1539,10 +1541,11 @@ func interestToken*(category: EventCategory): string =
   ## axis the same omission produces a depfile every consumer refuses, or (with
   ## a duplicated token) one a full-evidence consumer wrongly ACCEPTS.
   ##
-  ## Closed with the identical construction, and DA-5's split kept it: a token
+  ## Closed with the identical construction, and the consumer split kept it: a token
   ## per category, derived in both directions from this one `case`.
   ##
-  ## TWO TOKENS ARE UNCHANGED FROM BEFORE DA-5 AND THAT IS DELIBERATE.
+  ## TWO TOKENS ARE UNCHANGED FROM BEFORE THE CONSUMER SPLIT AND THAT IS
+  ## DELIBERATE.
   ## `ecProcessTree` and `ecLibraryLoads` did not split — their membership is
   ## the same set of record kinds it always was — so reusing `proc` and `lib`
   ## states an EXACT equivalence rather than reusing a name loosely. The split
@@ -1561,7 +1564,7 @@ func interestToken*(category: EventCategory): string =
   of ecAmbientReads: "ambient"
 
 func legacyInterestToken*(legacy: LegacyEventCategory): string =
-  ## The wire token the pre-DA-5 vocabulary used for `legacy`. An exhaustive
+  ## The wire token the pre-split vocabulary used for `legacy`. An exhaustive
   ## `case` for the same reason `interestToken` is one.
   case legacy
   of lecFileDeps: "file"
@@ -1571,7 +1574,7 @@ func legacyInterestToken*(legacy: LegacyEventCategory): string =
   of lecIpc: "ipc"
 
 func legacyMemberKinds*(legacy: LegacyEventCategory): set[MonitorRecordKind] =
-  ## The record kinds `legacy` gated before DA-5 — a HISTORICAL FACT about bytes
+  ## The record kinds `legacy` gated before the consumer split — a HISTORICAL FACT about bytes
   ## already on disk, which is why it is written out by hand and why it must
   ## never be "updated" to match a later `categoryOf`. It is frozen; the
   ## expansion derived from it is not.
@@ -1589,7 +1592,7 @@ func legacyMemberKinds*(legacy: LegacyEventCategory): set[MonitorRecordKind] =
     {mrIpcConnect}
 
 func legacyInterestExpansion*(legacy: LegacyEventCategory): set[EventCategory] =
-  ## What a pre-DA-5 token means in today's vocabulary — DERIVED from
+  ## What a pre-split token means in today's vocabulary — DERIVED from
   ## `categoryOf` over `legacyMemberKinds`, never written out.
   ##
   ## THE DERIVATION IS THE SAFETY PROPERTY, not a convenience. A hand-written
@@ -1614,7 +1617,7 @@ func legacyInterestExpansion*(legacy: LegacyEventCategory): set[EventCategory] =
 const LegacyPaddingToken* = "legacy-padding"
   ## The one token in this vocabulary that names no category. It marks where the
   ## canonical part of a `REPRO_MONITOR_INTEREST` value ends and the BACK-COMPAT
-  ## PADDING for a pre-DA-5 shim begins (see `interestToShimTokens`).
+  ## PADDING for a pre-split shim begins (see `interestToShimTokens`).
   ##
   ## It is not a version number and it is not read by any consumer: it is a
   ## fence. A reader that knows it takes only the canonical part; a reader that
@@ -1656,7 +1659,7 @@ func interestToShimTokens*(interest: set[EventCategory]): string =
   ##
   ## THE FAILURE THIS EXISTS TO PREVENT. The depfile stamp is read by a consumer
   ## that can only be made to accept too much; the env value is read by a shim
-  ## that can only be made to capture too little. A shim built before DA-5 knows
+  ## that can only be made to capture too little. A shim built before the consumer split knows
   ## eight spellings, of which this build still emits two (`proc`, `lib`). Handed
   ## a canonical-only value it recognises those two, decides the caller asked for
   ## process tree and library loads and nothing else, and gates away every file
@@ -1698,9 +1701,9 @@ func interestToShimTokens*(interest: set[EventCategory]): string =
   ## so both rules emit everything) and leaves the flagged case broken: under it
   ## `--interest file-reads` sends `file-reads,ipc`, an old shim recognises only
   ## `ipc`, and the capture comes back with no file records under a stamp saying
-  ## `interest=file-reads` — the same cardinal sin, one flag away. DA-5's own
-  ## safe subset (`FullInterest - {ecAmbientReads}`) would likewise lose
-  ## `mrEnvRead`, which keys the action cache. Every set this rule covers, the
+  ## `interest=file-reads` — the same cardinal sin, one flag away. The consumer
+  ## split's own safe subset (`FullInterest - {ecAmbientReads}`) would
+  ## likewise lose `mrEnvRead`, which keys the action cache. Every set this rule covers, the
   ## ALL rule also covers; the converse fails, so this is the rule.
   ##
   ## AND WHY IT DOES NOT COST A CURRENT SHIM ITS NARROWING. The padding would be
@@ -1738,12 +1741,12 @@ func parseInterestTokens*(s: string): set[EventCategory] =
   ## codec that can be forgotten separately from the other is two tables that
   ## drift, and the drift is silent.
   ##
-  ## DA-5 — pre-split spellings are accepted too, and for the same
+  ## Pre-split spellings are accepted too, and for the same
   ## forward/backward-compatibility reason unknown tokens are ignored. They are
   ## tried AFTER the canonical vocabulary, and they are `LegacyEventCategory`'s
   ## DERIVED expansions rather than a second hand-written table; see
   ## `legacyInterestExpansion`. Where a legacy spelling is also a canonical one
-  ## (`proc`, `lib` — the two categories DA-5 did not split) both arms produce
+  ## (`proc`, `lib` — the two categories the consumer split left whole) both arms produce
   ## the identical set, and the `static:` block below proves it rather than
   ## leaving it to reading order.
   ##
@@ -1826,7 +1829,7 @@ static:
       ": two categories share a wire token, or the codec's two directions " &
       "have drifted. See interestToken."
 
-  # DA-5 — THE ALIAS VOCABULARY, held to the same standard and to one more.
+  # THE ALIAS VOCABULARY, held to the same standard and to one more.
   #
   # The extra one is the whole reason aliases are safe to have. On this axis a
   # missing token can only shrink a stamp and therefore points at rejection —
@@ -1868,7 +1871,7 @@ static:
       "one the two arms must agree; where it is not, the alias arm must be " &
       "reached. See parseInterestTokens."
 
-  # DA-5 FOLLOW-UP — THE TOKEN↔LEGACY-CATEGORY PAIRING ITSELF.
+  # THE TOKEN↔LEGACY-CATEGORY PAIRING ITSELF.
   #
   # Everything above grades the EXPANSION and none of it grades the PAIRING, and
   # the gap is reachable by a one-character edit: SWAP the `file` and `nondet`
@@ -1908,7 +1911,7 @@ static:
       "carrying either token decode to the other one's categories. " &
       "See legacyInterestToken."
 
-  # DA-5 FOLLOW-UP — THE ENV CHANNEL'S ENCODER, whose safe direction is the
+  # THE ENV CHANNEL'S ENCODER, whose safe direction is the
   # OPPOSITE of the stamp's. `interestToShimTokens` must round-trip exactly
   # through this build's own decoder (so the padding never widens a CURRENT
   # shim's gate) while still naming every legacy category an OLD shim needs in
@@ -1938,7 +1941,8 @@ static:
     doAssert (wanted - emitted) == {},
       "interestToShimTokens(" & $s & ") = `" & wire & "` leaves " &
       $(wanted - emitted) & " outside every legacy category it names, so a " &
-      "shim built before DA-5 gates those kinds away while the host stamps " &
+      "shim built before the event-interest categories were split by " &
+      "consumer gates those kinds away while the host stamps " &
       "the depfile as having asked for them. The host filter cannot repair " &
       "this — it only ever removes records. See interestToShimTokens."
 
@@ -1975,7 +1979,7 @@ func effectiveObservedInterest*(dep: MonitorDepFile): set[EventCategory] =
 func observedInterestCovers*(dep: MonitorDepFile;
                              required: set[EventCategory]): bool =
   ## Does this capture's stated scope cover what a consumer needs? The
-  ## consumer-side half of the DA-1j contract, in one place so that no consumer
+  ## consumer-side half of the capture-scope contract, in one place so that no consumer
   ## has to rediscover the `{}` ambiguity for itself. `required = {}` (a consumer
   ## that needs no particular category) accepts anything, including an
   ## unevaluable stamp — it asked for nothing, so nothing can be missing.

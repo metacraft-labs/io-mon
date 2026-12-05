@@ -29,8 +29,12 @@ Refer to the documents below to understand how the codebase works, how tests are
 
 io-mon is public. Do not cite a private repository, or its specifications,
 milestone plans or issues, from any file here: not by repository name, not by
-spec or plan file name, and not by a dated issue name that is not one of this
-repository's own `issues/` files. Write the reason in the comment, doc or test
-header itself, in words a reader of this repository can check.
+spec or plan file name, not by a dated issue name that is not one of this
+repository's own `issues/` files, and not by a private milestone or
+requirement id (the check's header lists the forms). Name hosts by role ("a Linux CI
+host"), never by host or account name. Write the reason in the comment, doc
+or test header itself, in words a reader of this repository can check. The
+`LF-<n>` loss-freedom invariants are io-mon's own and are defined in
+docs/contributors/event-transport-and-loss-freedom.md §7.
 `just lint` runs `scripts/check_private_references.sh`, which refuses any such
 citation; its header lists exactly what it matches.

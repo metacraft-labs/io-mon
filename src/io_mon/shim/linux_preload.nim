@@ -659,7 +659,7 @@ var
   # is never told an interest captures everything (back-compat). See
   # docs/contributors/event-interest-filter.md.
   gInterest: set[EventCategory] = FullInterest
-  # DA-1i — the consumer's evidence scope (REPRO_MONITOR_EVIDENCE). Same
+  # The consumer's evidence scope (REPRO_MONITOR_EVIDENCE). Same
   # discipline as `gInterest`: set ONCE at init and only read thereafter, so the
   # concurrent reads in `emitRecord` need no lock. `esFull` until init runs and
   # if the var is absent, so a shim that is never told a scope writes everything
@@ -709,7 +709,7 @@ var
   # parent (`repro_hook_fork`). The forking thread is the child's only
   # thread, so a threadvar carries it from the handler to the hook.
   forkChildLocksFree {.threadvar.}: bool
-  # DEP-FLUSH-3 — set once per thread after it first arms the pthread-key
+  # Set once per thread after it first arms the pthread-key
   # thread-exit flush, so the arming call stays off the steady-state hot
   # path (one branch on a threadvar bool per emit).
   threadExitArmed {.threadvar.}: bool
@@ -1059,10 +1059,10 @@ int repro_linux_self_exe_path(void *raw_buf, size_t len) {
 extern int repro_monitor_shim_init(char *configPath);
 extern int repro_monitor_shim_shutdown(void);
 
-/* M9.R.62.2 — async-signal-safe kill-before-flush recovery.
+/* Async-signal-safe kill-before-flush recovery.
  *
- * Phase A characterisation (see recipes/reproos-image/run-evidence/m9r62/
- * m9r62_phaseA_attribution.txt) proved every remaining pixman escape
+ * Attributing every remaining escape in a ReproOS image build's pixman
+ * workload showed that each one
  * carries diag-ctx=[phase=init bypassed=0 inForkChild=0 disabled=0]. The
  * escape class is a process that (a) loaded the shim, (b) buffered reads,
  * (c) died WITHOUT entering fork / execve / exit hooks AND without the
@@ -1189,7 +1189,7 @@ static void repro_linux_sig_safe_flush_impl(int commit) {
  * `linux_preload_runtime.nim` can invoke the same async-signal-safe flush
  * before replaying an inline-asm SYS_exit_group / SYS_exit that would
  * otherwise terminate the process with an un-flushed read batch (the
- * M9.R.62.4 pixman residual, closed by M9.R.63.3). All other callers
+ * pixman kill-before-flush residual, closed by this export). All other callers
  * remain inside this translation unit; the external symbol is only
  * consumed by the runtime's SIGTRAP handler through a matching extern
  * declaration. */
@@ -1255,7 +1255,7 @@ static void repro_linux_terminating_signal_handler(int signum) {
    * under the hood; async-signal-safe per POSIX.1-2017 Table 2-4 and
    * simpler than piecing together kill(getpid(),sig) via raw syscalls
    * (which had a SYS_kill / SYS_getpid nesting artefact that mis-fired
-   * on the first M9.R.62.2 attempt). With SA_RESETHAND, disposition
+   * on the first attempt). With SA_RESETHAND, disposition
    * has already reverted to whatever we sigaction()'d above (SIG_DFL
    * for a default-terminating signal), so the raise delivers the
    * default termination. */
@@ -1294,11 +1294,11 @@ static int repro_linux_install_one_signal_handler(int signum) {
  *     SIGALRM: default terminates, but real-world tracee code often
  *     installs its own handlers (POSIX timers, profiler probes,
  *     user-defined IPC). Hooking these would shadow legitimate user
- *     handlers via SA_RESETHAND. Deferred to a future milestone if
- *     evidence surfaces (M9.R.62 evidence carries none of these).
+ *     handlers via SA_RESETHAND. Deferred until evidence surfaces (the
+ *     kill-before-flush attribution runs recorded none of these).
  *
- * The retained set is the DEFAULT=TERMINATE class that the M9.R.62 Phase
- * A characterisation shows is empirically triggered by the pixman /
+ * The retained set is the DEFAULT=TERMINATE class that the kill-before-flush
+ * attribution runs show is empirically triggered by the pixman /
  * meson / clang workload (shell pipelines → SIGPIPE, parent-driven
  * cancellations → SIGTERM/SIGINT/SIGHUP/SIGQUIT, crashes → SIGSEGV /
  * SIGABRT / SIGBUS / SIGFPE / SIGILL). */
@@ -1425,10 +1425,11 @@ int repro_linux_monitor_shim_is_active(void) {
   return ct_linux_preload_image_active();
 }
 
-/* M9.R.62.2 addendum — interpose libc's `syscall(3)` wrapper so raw
- * `syscall(SYS_exit_group, N)` and `syscall(SYS_exit, N)` calls flush
- * the fragment slot before the kernel tears the process down. Phase A
- * characterisation on pixman proved 182/182 escapees carry
+/* Addendum to the kill-before-flush recovery — interpose libc's
+ * `syscall(3)` wrapper so raw `syscall(SYS_exit_group, N)` and
+ * `syscall(SYS_exit, N)` calls flush the fragment slot before the kernel
+ * tears the process down. The
+ * attribution run on pixman proved 182/182 escapees carry
  * `phase=emit kind=N` (a real captured mrFileOpen etc) with no
  * subsequent transition, i.e. the process died via a path outside every
  * hooked libc entry point AND outside every default-terminating signal
@@ -1589,7 +1590,7 @@ extern void ct_linux_note_final_inline_drain(void);
 
 __attribute__((destructor))
 static void repro_linux_monitor_destructor(void) {
-  /* DEP-FLUSH-2 — flush EVERY registered thread's buffered fragment batch
+  /* Flush EVERY registered thread's buffered fragment batch
      on process exit (via the registry sweep in repro_monitor_shim_shutdown)
      so a short-lived process (or the trailing batch of any process) does
      not drop its records — which would otherwise make a fast child look
@@ -1603,7 +1604,7 @@ static void repro_linux_monitor_destructor(void) {
   ct_linux_note_final_inline_drain();
 }
 
-/* DEP-FLUSH-3 — per-thread exit flush via a pthread_key destructor.
+/* Per-thread exit flush via a pthread_key destructor.
  *
  * The FragmentSlot is POD per-thread state (heap-resident on Linux, reached
  * through a threadvar pointer; see `fragmentSlotOnHeap` in writer.nim); Nim
@@ -1686,7 +1687,7 @@ void repro_linux_disarm_thread_exit_flush_c(void) {
     pthread_setspecific(repro_thread_exit_key, NULL);
 }
 
-/* DEP-FLUSH-4 — pthread_atfork child handler.
+/* The pthread_atfork child handler.
  *
  * The libc `fork` interpose hook (repro_hook_fork) already resets the
  * child's inherited fragment slot + registry. This atfork child handler is
@@ -1740,7 +1741,7 @@ proc c_raw_syscall6(nr, a1, a2, a3, a4, a5, a6: clong): clong
   ## (``getcwd`` at minimum) — so binding it directly left an undefined symbol
   ## in an LD_PRELOADed object on aarch64.
 
-# M9.R.62.2 — bridge procs the C-side signal handler calls to reach into
+# Bridge procs the C-side signal handler calls to reach into
 # writer.nim's threadvar-resident fragment slot. Every proc is a pure POD
 # read (no allocation, no lock acquisition), so calling from a signal
 # context is async-signal-safe. Return-type mapping: `bool` → `int`
@@ -1783,7 +1784,7 @@ proc repro_linux_sig_safe_mark_slot_closed() {.exportc, cdecl, raises: [].} =
 
 proc repro_linux_sig_safe_note_signal(signum: clong)
     {.exportc, cdecl, raises: [].} =
-  ## M9.R.64.1 — bridge to record the last terminating signum in the
+  ## Bridge to record the last terminating signum in the
   ## per-thread deep-diag slot. Async-signal-safe: `setKillDiagDeepSignalCode`
   ## does a single POD integer store into a threadvar. Ignored when
   ## deep mode is off.
@@ -1792,7 +1793,7 @@ proc repro_linux_sig_safe_note_signal(signum: clong)
 proc repro_linux_install_terminating_signal_handlers(): cint
   {.importc, cdecl, raises: [].}
 
-# DEP-FLUSH-3/4 — C-side bridges (imported). The exported Nim halves that
+# C-side bridges (imported). The exported Nim halves that
 # libc calls back into (`repro_linux_thread_exit_flush`,
 # `repro_linux_atfork_child`) are defined AFTER `withShimMuted` below.
 proc repro_linux_arm_thread_exit_flush_c()
@@ -1874,7 +1875,7 @@ proc bypassEvidence(): bool {.inline, raises: [].} =
   false
 
 proc repro_linux_thread_exit_flush() {.exportc, cdecl, raises: [].} =
-  ## DEP-FLUSH-3 — invoked by libc from the pthread-key value-destructor on
+  ## Invoked by libc from the pthread-key value-destructor on
   ## thread exit. Flushes + closes + unregisters the calling thread's slot
   ## so a short-lived worker thread's buffered batch is durable before its
   ## TLS is torn down. Muted so the teardown emits no new records.
@@ -1892,7 +1893,7 @@ proc repro_linux_thread_exit_flush() {.exportc, cdecl, raises: [].} =
   threadExitArmed = false
 
 proc armThreadExitFlush() {.raises: [].} =
-  ## DEP-FLUSH-3 — set the pthread key to a non-NULL sentinel so libc fires
+  ## Set the pthread key to a non-NULL sentinel so libc fires
   ## the thread-exit destructor for THIS thread. Called once per thread,
   ## right after it first opens its fragment slot (see emitRecord).
   repro_linux_arm_thread_exit_flush_c()
@@ -1989,7 +1990,7 @@ proc repro_linux_atfork_parent() {.cdecl, raises: [].} =
 proc shimLocksFreeInForkChild(): bool {.raises: [].}
 
 proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
-  ## DEP-FLUSH-4 — reset the child's inherited slot + registry so it never
+  ## Reset the child's inherited slot + registry so it never
   ## replays the parent's buffered frames or writes through the COW-shared
   ## fd. Muted so no record is emitted during the reset.
   # FUP-K — the child has a fresh pid/ppid/tid; drop the inherited (COW) caches
@@ -2024,7 +2025,7 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
     except CatchableError: discard
 
 proc sampleKillDiag(phase: string) {.raises: [].} =
-  ## M9.R.62.1 — precise-attribution instrumentation for the parent-side
+  ## Precise-attribution instrumentation for the parent-side
   ## kill-before-flush residual. Publishes the calling thread's current
   ## shim state ("phase=<name> bypassed=<0|1> inForkChild=<0|1>
   ## disabled=<N>") to the writer's per-thread diag context slot so any
@@ -2073,7 +2074,7 @@ proc readProcFile(path: cstring): string {.raises: [].} =
   result.setLen(used)
 
 proc sampleKillDiagArgvOnce() {.raises: [].} =
-  ## M9.R.64.1 — one-shot per-thread /proc/self/cmdline snapshot. The
+  ## One-shot per-thread /proc/self/cmdline snapshot. The
   ## cmdline stays constant after the last execve, so subsequent calls
   ## are no-ops (guarded inside `setKillDiagDeepArgv`). Silently returns
   ## on read failure so the shim never depends on procfs for
@@ -2329,7 +2330,7 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
     # A map of a blessed client's own image: the client's, though no depth
     # could mark it.
     return publishRecord(participantElision(record))
-  # DA-1i — evidence-scope gate, RIGHT HERE and not at the host, because the
+  # Evidence-scope gate, RIGHT HERE and not at the host, because the
   # whole point of `--evidence=reads-only` is to MEASURE what the records cost:
   # a mode that publishes the record and filters it later saves nothing and
   # measures nothing. So the expensive part — the gset insert + dedup, or the
@@ -2349,20 +2350,20 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # `tests/portable/test_io_mon_evidence_scope.nim`, not left to this comment.
   if not recordInEvidenceScope(gEvidenceScope, record):
     return false
-  # M9.R.62.2 — refresh the diagnostic context on every emit so an
+  # Refresh the diagnostic context on every emit so an
   # unmatched pending marker carries the LAST-observed record kind
   # instead of the stale "phase=init" from the constructor. A process
   # that reads then dies via raw exit_group (bypassing every hook AND
   # the destructor AND the signal handler) will have the final pending
   # marker's ctx reflect the most recent record's `kind` — a class
-  # signal for the M9.R.62.5 evidence + a target for future
+  # signal for kill-before-flush attribution + a target for future
   # instrumentation. Cheap no-op when IO_MON_KILL_DIAG is off.
   when defined(io_mon_kill_diag_hot):
     sampleKillDiag("emit kind=" & $ord(record.kind))
   else:
     if killDiagIsOn():
       sampleKillDiag("emit kind=" & $ord(record.kind))
-  # M9.R.64.1 — always refresh the deep-diag last-emit slots when
+  # Always refresh the deep-diag last-emit slots when
   # deep mode is on. This runs OUTSIDE `withShimMuted` so the ctx and
   # last-path/kind slot both reflect the same emit even when the
   # process dies before the batch flushes. Non-deep mode: single
@@ -2380,7 +2381,7 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
       appendFragmentRecord(fragmentDir, stamped)
     finally:
       release(recordLock)
-    # DEP-FLUSH-3 — arm the pthread-key thread-exit flush once per thread,
+    # Arm the pthread-key thread-exit flush once per thread,
     # right after this thread's slot is open (appendFragmentRecord opened /
     # registered it above). libc then fires the value-destructor on this
     # thread's exit, flushing + closing + unregistering its slot. This lets
@@ -3504,12 +3505,12 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       useInlineSiteTable(siteTablePath)
   initialized = true
   mainThreadId = currentThreadId()
-  # M9.R.64.1 — publish the deep shim-state bitmap early so a
+  # Publish the deep shim-state bitmap early so a
   # pending marker written by the FIRST captured-dep emit already
   # carries "initialized=1", "sigHandlersInstalled=0",
   # "inlinePatchesInstalled=0", and any subsequent sample refines it.
   setKillDiagDeepShimState(KillDiagShimStateInitialized)
-  # M9.R.64.1 — snapshot argv[] before any of the sub-installers
+  # Snapshot argv[] before any of the sub-installers
   # can spawn a child. `sampleKillDiagArgvOnce` is a cheap no-op when
   # deep mode is off.
   sampleKillDiagArgvOnce()
@@ -3550,15 +3551,15 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     setKillDiagDeepShimState(
       KillDiagShimStateInitialized or
       KillDiagShimStateInlinePatchesInstalled)
-  # M9.R.62.2 — install async-signal-safe terminating-signal handlers so
+  # Install async-signal-safe terminating-signal handlers so
   # a process that dies via SIGPIPE / SIGTERM / SIGSEGV / SIGABRT / …
   # (default-terminating dispositions) still gets its ROUND-5 F pending
   # sentinel retired via a raw-syscall write of the pre-encoded committed
-  # marker + close of the fragment fd. Falsifies M9.R.60/61's residual
-  # "182 kill-before-flush event-loss" class (see Phase A attribution).
+  # marker + close of the fragment fd. Falsifies the earlier residual
+  # "182 kill-before-flush event-loss" class.
   # SIGKILL / SIGSTOP are uncatchable by design; losses through those
   # paths remain inherent-loss and are correctly counted.
-  # DEP-FLUSH-4 — register the pthread_atfork child handler once. Defensive
+  # Register the pthread_atfork child handler once. Defensive
   # second line behind the libc `fork` interpose hook: fires in any child,
   # including those spawned through a clone(2) path the hook does not see,
   # resetting the inherited slot + registry so the child never replays the
@@ -3568,7 +3569,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     cast[pointer](repro_linux_atfork_child_c))
   let sigInstalled = repro_linux_install_terminating_signal_handlers()
   if killDiagDeepIsOn() and sigInstalled > 0:
-    # M9.R.64.1 (correction): install returns the COUNT of successfully
+    # Correction: install returns the COUNT of successfully
     # installed handlers (>0 on any success), not a boolean. Refresh the
     # bitmap only when at least one handler landed.
     var state = KillDiagShimStateInitialized or
@@ -3586,7 +3587,7 @@ proc repro_monitor_shim_flush*(): cint {.exportc, dynlib, raises: [].} =
     except CatchableError: discard
   result = 0
 proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
-  ## DEP-FLUSH-1/2 — process shutdown: flush the in-flight batch of EVERY
+  ## Process shutdown: flush the in-flight batch of EVERY
   ## thread's registered fragment slot, then close the calling thread's own
   ## slot. Invoked by the process-exit `__attribute__((destructor))` and the
   ## `exit`/`_exit` hook on the main thread. Sweeping the process-global
@@ -4217,7 +4218,7 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # effects, no filesystem interaction, no observation to record. Classify
     # as supported so callers like meson's Python runtime (which invokes
     # `syscall(SYS_gettid)` per-thread) do not trip `unsupported nr=186`
-    # event-loss. Documented by M9.R.65 close-out as the residual
+    # event-loss. That was measured as the residual
     # `libc raw syscall unsupported nr=186` class on mesonbin-setup.
     true
   of LinuxSysGetrandom:
@@ -4351,16 +4352,15 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # probes. XZ uses these raw syscalls to install its optional sandbox.
     true
   of LinuxSysIoUringSetup, LinuxSysIoUringEnter:
-    # M9.R.67.2 — Python 3.13's stdlib uses io_uring under the hood for
+    # Python 3.13's stdlib uses io_uring under the hood for
     # its internal buffering / signal-fd / eventfd wake-ups when the
     # kernel supports it (WSL2 with recent kernels + native Linux since
     # ~5.19). The io_uring_setup+io_uring_enter pair fires 47× per meson
     # invocation on the pixman recipe alone, tripping
     # `libc raw syscall unsupported nr=425 / 426` with the fail-closed
-    # policy that M9.R.66.1 added for SYS_gettid.
+    # policy that SYS_gettid used to get.
     #
-    # Classify as supported without recording. The tradeoff is
-    # documented in the M9.R.67 close-out:
+    # Classify as supported without recording. The tradeoff:
     #
     #   * Python's own io_uring usage in the stdlib does NOT perform
     #     file-open / file-read / file-write against sources or outputs
@@ -4372,7 +4372,7 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     #     `io_mon/capabilities.nim`'s `linux-preload-hooks` backend
     #     profile. A future `-During:on` extension can decode SQEs.
     #
-    # Documented in the M9.R.67 close-out and pinned by
+    # Pinned by
     # `tests/linux/test_io_mon_linux_stdio_ipc.nim`'s "raw libc
     # io_uring_setup probe (failing) is supported (no event-loss)"
     # test (which now also runs on kernels that succeed — the return
@@ -4716,7 +4716,7 @@ proc recordFopen(path, mode: cstring; stream: pointer) {.raises: [].} =
   ## `"a+"` and `"r+"` genuinely ARE both, and the set transport dedups them
   ## under distinct element keys.
   ##
-  ## DA-1d — WHY `result` IS NO LONGER THE `FILE*`.
+  ## WHY `result` IS NO LONGER THE `FILE*`.
   ##
   ## These three records used to store `cast[int64](stream)`: the raw stdio
   ## handle, a per-process HEAP ADDRESS, in a field that is part of the
@@ -4740,8 +4740,8 @@ proc recordFopen(path, mode: cstring; stream: pointer) {.raises: [].} =
   ## Deliberately 0 and NOT `if stream == nil: -1 else: 0`: a failed `fopen`
   ## already encoded as 0 (`cast[int64](nil)`), and `result < 0` is what
   ## `types.nim`'s reads-only evidence gate reads as "absent". Making failure
-  ## visible here would move that gate, which is DA-1i's axis and not this
-  ## milestone's call — recorded as a finding instead of changed in passing.
+  ## visible here would move that gate, which is the evidence-scope axis and not
+  ## this change's call — recorded as a finding instead of changed in passing.
   let resolved = pathForAt(LinuxAtFdcwd, path)
   if stream != nil:
     updateStreamPath(stream, cstring(resolved))
@@ -5694,7 +5694,7 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
   ensureInitializedPreservingErrno()
   # Sampled in the parent, before the fork, and inherited by the child.
   let parentSingleThreaded = processIsSingleThreaded()
-  # DEP-FLUSH-4 — flush the parent's in-flight batch BEFORE the fork so no
+  # Flush the parent's in-flight batch BEFORE the fork so no
   # buffered frames straddle the boundary: after the fork the child holds a
   # COW copy of any un-flushed batch bytes + the shared fd, and (in the
   # single-threaded-parent path) discards them. Flushing here guarantees the
@@ -5900,7 +5900,7 @@ proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   discard repro_monitor_shim_flush()
   sampleKillDiag("execve-post-flush")
   callNext(ctx)
-  # M9.R.68.3 — control only returns here if the execve syscall FAILED
+  # Control only returns here if the execve syscall FAILED
   # (successful execve replaces the address space; the caller never
   # comes back). Capture the failure so the writer's T0 signal (b)
   # invariant does not falsely count this as a "last exec was un-

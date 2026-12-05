@@ -1,15 +1,15 @@
 when not defined(windows):
   {.error: "repro_monitor_shim/windows_hook_registry is Windows-only".}
 
-## M26: ct_interpose hook_registry integration for the Windows monitor shim.
+## ct_interpose hook_registry integration for the Windows monitor shim.
 ##
-## Before M26 the monitor shim wired its IAT patches directly to its own
+## Before this integration the monitor shim wired its IAT patches directly to its own
 ## ``hookCreateFileW`` / ``hookReadFile`` / etc. bodies — one IAT slot, one
 ## hard-coded hook body. That worked but baked the monitoring policy into
 ## the hook body itself, leaving no seam for other interposers (e.g. the
 ## codetracer recorder loaded into the same process) to participate.
 ##
-## M26 inserts ct_interpose's ``hook_registry`` between the IAT slot and
+## This module inserts ct_interpose's ``hook_registry`` between the IAT slot and
 ## the monitor's snoop logic. Each hooked Win32 API now has:
 ##
 ##   1. A *trampoline* — the function that gets stored in the IAT. Its
@@ -82,7 +82,7 @@ proc shimRegistryReady*(): bool {.inline.} =
 # source of truth across the chain. ct_interpose's recorder uses the same
 # names for its own hook registrations (when active in the same process),
 # which is precisely the "single point of interpose maintenance" benefit
-# M26 set out to capture.
+# this integration set out to capture.
 
 const
   HookCreateFileW* = "CreateFileW"
@@ -102,7 +102,7 @@ const
   # where the shim gets its last chance to make buffered records durable. See
   # `windows_interpose.snoopNtTerminateProcess`.
   HookNtTerminateProcess* = "NtTerminateProcess"
-  # M73 Phase 5 — additional Win32 entry points of the Windows hook surface
+  # Additional Win32 entry points of the Windows hook surface
   # (file deletion, directory creation, copy and move).
   HookDeleteFileW* = "DeleteFileW"
   HookDeleteFileA* = "DeleteFileA"
@@ -160,14 +160,14 @@ const
   # stub prologue), so we have to intercept the pointer LOOKUP
   # instead of the function body.
   HookGetProcAddress* = "GetProcAddress"
-  # M5 — IPC-connect (mcapIpcConnect). The socket half lives in ws2_32.dll;
+  # IPC-connect (mcapIpcConnect). The socket half lives in ws2_32.dll;
   # the named-pipe half needs no new entry point at all, because a Windows
   # pipe CLIENT connects by opening `\\.\pipe\<name>` through the already
   # hooked CreateFileW/A + NtCreateFile. That half is therefore a
   # CLASSIFICATION change in those snoops, not a new hook.
   HookConnect* = "connect"
   HookWSAConnect* = "WSAConnect"
-  # M5 — external content (mcapExternalContent). Windows' analogues of the
+  # External content (mcapExternalContent). Windows' analogues of the
   # POSIX shm / FIFO / inherited-fd channels the macOS arm covers:
   #   * file mappings — a NAMED section is the shm analogue, and a view of a
   #     FILE-backed section is a content read that NEVER passes ReadFile;
@@ -183,7 +183,7 @@ const
   HookMapViewOfFile* = "MapViewOfFile"
   HookMapViewOfFileEx* = "MapViewOfFileEx"
   HookCreatePipe* = "CreatePipe"
-  # M5 — non-determinism (mcapNonDeterminism). Entropy sources live in
+  # Non-determinism (mcapNonDeterminism). Entropy sources live in
   # bcrypt.dll / advapi32.dll / bcryptprimitives.dll; clock sources in
   # kernel32.dll.
   HookBCryptGenRandom* = "BCryptGenRandom"
@@ -193,7 +193,7 @@ const
   HookQueryPerformanceCounter* = "QueryPerformanceCounter"
   HookGetSystemTimeAsFileTime* = "GetSystemTimeAsFileTime"
   HookGetTickCount64* = "GetTickCount64"
-  # M10 — observed environment (mcapObservedEnv). Windows reaches its
+  # Observed environment (mcapObservedEnv). Windows reaches its
   # environment through TWO independent copies, and a hook on either one alone
   # sees only half the programs:
   #

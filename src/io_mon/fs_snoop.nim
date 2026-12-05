@@ -401,15 +401,15 @@ when defined(linux):
       prod.detach()
       return false
     #
-    # DA-1d — the element key is composed by `writer.encodeDepSetElement`, the
+    # The element key is composed by `writer.encodeDepSetElement`, the
     # ONE site that decides what a key carries, rather than by calling the
     # identity encoder directly and hard-coding "no incarnation suffix" here.
     # The bytes are unchanged: this runs in the HOST process, which loads no
     # shim, so `setDepSetIncarnationImage` was never called and the incarnation
     # is empty — the difference is that the emptiness is now a fact ABOUT THIS
     # PROCESS that the shared rule reads, instead of an answer this site
-    # asserted on its own. `mrEventLoss` keeps an incarnation, so before DA-1d
-    # this site and `rebuildDepSetLossElem` gave OPPOSITE answers to the same
+    # asserted on its own. `mrEventLoss` keeps an incarnation, so before the element
+    # key had a single composer this site and `rebuildDepSetLossElem` gave OPPOSITE answers to the same
     # question for the same kind.
     var buf {.noinit.}: array[512, byte]
     let n = encodeDepSetElement(rec, buf)
@@ -425,8 +425,8 @@ when defined(linux):
   proc appendLauncherEventLoss*(fragmentDir, runId, detail: string;
       depSetPath0 = "") =
     ## Record a launcher-side event-loss for THIS run. On Linux the loss is
-    ## published into the consumer-owned `nim-shm-gset` at `depSetPath0` (M7 Linux
-    ## slice — file-free), so `writer.hostUsesFileFallback` is `false` and no
+    ## published into the consumer-owned `nim-shm-gset` at `depSetPath0` (the
+    ## file-free Linux transport), so `writer.hostUsesFileFallback` is `false` and no
     ## `.iomon-frag` is written. The `.iomon-frag` writer is used ONLY as the fallback
     ## when the set is unavailable (the `REPRO_MONITOR_DEP_SHM_DISABLE` pure-file
     ## baseline) — matching the shared file producer that macOS/Windows still use.
@@ -634,7 +634,7 @@ when defined(windows):
   import io_mon/windows_job_guard
 
   const
-    ## WG-6: the same defaults as the Linux §4.1 window, so a descendant gets
+    ## The same defaults as the Linux grace window, so a descendant gets
     ## the same chance to exit on both platforms.
     WindowsDescendantGraceMsDefault = 500
     WindowsDescendantPollMsDefault = 25
@@ -1299,13 +1299,13 @@ proc parseOutputMode*(value: string): FsSnoopOutputMode =
 proc parseInterestFlag*(value: string): set[EventCategory] =
   ## Decode `--interest`'s value — the SAME comma-separated token vocabulary
   ## `REPRO_MONITOR_INTEREST` uses (`file-reads`, `path-probes`, `file-writes`,
-  ## `proc`, `lib`, `env`, `entropy`, `ambient`, plus the pre-DA-5 aliases
+  ## `proc`, `lib`, `env`, `entropy`, `ambient`, plus the pre-split aliases
   ## `file` / `nondet` / `ipc`), decoded by the one codec both channels share
   ## (`parseInterestTokens`; see
   ## `docs/contributors/event-interest-filter.md` §3).
   ##
   ## One VOCABULARY, two ENCODERS — the env channel additionally carries
-  ## back-compat padding for a pre-DA-5 shim (`interestToShimTokens`), which is
+  ## back-compat padding for a pre-split shim (`interestToShimTokens`), which is
   ## why `--interest`'s value and the child's `REPRO_MONITOR_INTEREST` are not
   ## expected to be the same string. The vocabulary quoted to an operator in the
   ## diagnostics below is `interestToTokens(FullInterest)`, the canonical one:
@@ -1333,11 +1333,12 @@ proc parseInterestFlag*(value: string): set[EventCategory] =
   ## is the exact class of silent discard this flag exists to end.
   ##
   ## THAT SENTENCE USED TO READ "that cannot be version skew (skew keeps the
-  ## tokens it already had and adds one)", AND DA-5 RETIRED THE ASSUMPTION. Skew
+  ## tokens it already had and adds one)", AND THE CONSUMER SPLIT OF THE
+  ## CATEGORIES RETIRED THE ASSUMPTION. Skew
   ## kept the tokens it already had until a release RENAMED six of the eight, and
   ## a value written entirely in a vocabulary this build has dropped is exactly a
   ## value naming no known token. The aliases are what keep the claim true for
-  ## THIS rename — every pre-DA-5 spelling still parses, so no pre-DA-5 command
+  ## THIS rename — every pre-split spelling still parses, so no pre-split command
   ## line reaches the refusal — but "no known token ⇒ typo" is now a property the
   ## alias table maintains, not one the shape of version skew guarantees. Retire
   ## a spelling without an alias and this refusal starts rejecting correct
@@ -1346,7 +1347,7 @@ proc parseInterestFlag*(value: string): set[EventCategory] =
   ## honouring a renamed vocabulary cost every file record. See
   ## `types.interestToShimTokens`.
   ##
-  ## DA-5 — A VALUE NAMING ONLY RETIRED CATEGORIES IS REFUSED TOO, and gets its
+  ## A VALUE NAMING ONLY RETIRED CATEGORIES IS REFUSED TOO, and gets its
   ## own sentence rather than the typo one. `--interest ipc` used to be a legal
   ## request; today `mrIpcConnect` is ungate-able (see `categoryOf`), so the
   ## value is recognised, expands to no category, and there is nothing this
@@ -1635,13 +1636,13 @@ proc childEnv(request: FsSnoopRequest;
   # MUST NOT BE MERGED. The depfile stamp is a claim a consumer can be made to
   # ACCEPT too readily, so it is spelled only in this build's own vocabulary; the
   # env value is an instruction a shim can be made to obey too NARROWLY, so it
-  # additionally carries the pre-DA-5 spellings for every legacy category holding
+  # additionally carries the pre-split spellings for every legacy category holding
   # a kind this interest wants. A shim built before the split then over-captures
   # and the filter below narrows it, instead of recognising two of eight tokens
   # and gating away every file read under a stamp claiming full scope. The two
   # channels want opposite answers; one encoder cannot give both.
   result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(request.interest)
-  # DA-1i — the evidence scope, on the same io-mon injection channel and for the
+  # The evidence scope, on the same io-mon injection channel and for the
   # same reason: it is the SHIM's to read at init, not the caller's to set in
   # this process's environment, so the injection deliberately wins over any
   # inherited value. Always written (never empty, even for `esFull`) so the shim
@@ -1669,7 +1670,8 @@ proc injectionValue(shimLib, existing: string): string =
 # read the same value.
 #
 # What that costs is a FABRICATED event loss, not a naming clash. The run id no
-# longer names anything on disk — since nim-shm-gset HM-1 the chain is
+# longer names anything on disk — since nim-shm-gset moved the run id out of
+# the shard file names the chain is
 # `{appId}~{chainSeq}.{boot}.{pid}.shardN` and the run id lives in shard0's
 # HEADER, so two chains may legally share one (`shm_gset.createSetT`). The
 # load-bearing use is the §4.1 detached-descendant guard:
@@ -1920,7 +1922,7 @@ type
       spawnEnv: StringTableRef
       injection: WindowsInjectionResult
       spawned: bool
-      treeJob: TreeJob         ## The root's Job Object (spec WG-1..WG-4).
+      treeJob: TreeJob         ## The root's tree-lifetime Job Object.
                                ## Created at the spawn, read by the §4.1
                                ## guard, closed by `releaseMonitor`.
       treeJobFailure: string   ## Why the tree has no usable job (F1..F6),
@@ -2003,7 +2005,8 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
     # that costs and why it is still the honest shape.
     if not h.spawned:
       h.spawned = true
-      # THE TREE-LIFETIME JOB (spec WG-1..WG-4). One fresh job per spawn,
+      # THE TREE-LIFETIME JOB. One fresh, unnamed job per spawn, refusing
+      # breakaway, entered before the root runs its first instruction;
       # created here because this is the module's only Windows spawn site, so
       # no launch path can reach a root that was not offered one. The launcher
       # assigns the root while it is still suspended — before the loader, the
@@ -2166,9 +2169,9 @@ proc releaseMonitor(h: var MonitorHandle) =
       h.sandboxDir = ""
       h.ownsSandboxDir = false
   when defined(windows):
-    # Release the tree-lifetime job (WG-11). Closing the handle does NOT
+    # Release the tree-lifetime job, which this handle owns. Closing the handle does NOT
     # terminate a surviving descendant: the job has no KILL_ON_JOB_CLOSE, so
-    # it lives on for as long as members remain and they keep running (WG-8),
+    # it lives on for as long as members remain and they keep running,
     # exactly as a Linux descendant outlives its scan.
     closeTreeJob(h.treeJob)
   if h.fragmentDir.len > 0:
@@ -2356,7 +2359,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # element back to a `MonitorRecord`. The set lives in consumer-owned memory
     # that outlives every producer, so a producer SIGKILLed after publishing loses
     # ZERO records (LF-3). DISABLED (env left unset) when REPRO_MONITOR_DEP_SHM_DISABLE
-    # is set — the pure-file baseline used by the LF-6 byte-identical regression.
+    # is set — the pure-file baseline that LF-6 (the set route's depfile is
+    # equivalent to the file route's, not byte-identical to it) is measured against.
     let depSetEnabled = shmGSetSupported and
       requestEnvValue(request, "REPRO_MONITOR_DEP_SHM_DISABLE").len == 0
     if depSetEnabled:
@@ -2785,12 +2789,12 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   # be, because there is nothing to restore a record the shim never emitted.
   # "The host is the source of truth" is therefore a statement about what the
   # depfile CONTAINS and says nothing about what it is MISSING — which is how a
-  # shim honouring REPRO_MONITOR_INTEREST in a pre-DA-5 vocabulary produced a
+  # shim honouring REPRO_MONITOR_INTEREST in a pre-split vocabulary produced a
   # 14-record capture graded `mcComplete` with no file records in it at all. The
   # encoder in `childEnv` (`interestToShimTokens`) is what keeps that shim on the
   # over-capture side; nothing downstream of here could have.
   #
-  # DA-1i — THE SAME ARGUMENT ON THE OTHER AXIS, and the reason both filters are
+  # THE SAME ARGUMENT ON THE OTHER AXIS, and the reason both filters are
   # one pass. The shim also skips FAILED EXISTENCE LOOKUPS under
   # `--evidence=reads-only`, so with a current shim nothing is dropped here
   # either; but the host is equally the source of truth for what the depfile
@@ -2798,7 +2802,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   # yield a correctly narrowed result. The two predicates are COMPOSED, never
   # conflated: `recordWanted` gates on the record's KIND, `recordInEvidenceScope`
   # on its RESULT, and no category gate can express the second (success is not a
-  # kind — DA-1j measured a category split reaching 41,736 records where
+  # kind — a category split was measured reaching 41,736 records where
   # `reads-only` means 23,049).
   #
   # `completeness` IS DELIBERATELY NOT RECOMPUTED. Both predicates keep every

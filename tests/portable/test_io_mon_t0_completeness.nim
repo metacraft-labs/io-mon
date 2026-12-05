@@ -6,9 +6,10 @@
 ## `mergeFragments` downgrades completeness to `mcIncomplete` — while a
 ## fully-monitored tree stays clean.
 ##
-## ── DA-1d: TEETH, NOT A RENAME ────────────────────────────────────────────
+## ── TEETH, NOT A RENAME ───────────────────────────────────────────────────
 ##
-## DA-1b reported this file as naming an invariant it does not protect. Its M6b
+## The dependency-identity scope's verification reported this file as naming an
+## invariant it does not protect. Its incarnation-drop
 ## mutation — `depIdentityKeepsIncarnation ≡ false`, dropping the per-exec
 ## incarnation from every element key — breaks `startCount == 1 + execCount` for
 ## every real process, because a pid's pre-exec and post-exec `mrProcessStart`
@@ -20,17 +21,17 @@
 ##
 ## The name was the honest one, so the file was given the teeth rather than
 ## renamed: the final suite publishes synthetic records through the REAL producer
-## composition (`writer.encodeDepSetElement`, DA-1d's single element-key site),
+## composition (`writer.encodeDepSetElement`, the single element-key site),
 ## unions the element bytes the only way a G-Set can (an idempotent claim on the
 ## whole element), sorts by raw bytes as the consumer does, decodes with the REAL
-## `decodeDepRecord`, and only THEN runs the T0 algorithm. Under M6b the two
+## `decodeDepRecord`, and only THEN runs the T0 algorithm. Under that mutation the two
 ## process-starts of one pid arrive as one record and the suite goes red.
 ##
 ## What this is NOT: the real container. The union here is a `HashSet` of element
 ## bytes, which is the G-Set's algebra but not `nim-shm-gset` itself — the real
 ## shared-memory container is exercised by `tests/linux/test_io_mon_dep_set` and
 ## the live shim tests, which cannot run in the portable tier. What is real here
-## is the composition, the codec and the algorithm, i.e. everything M6b touches.
+## is the composition, the codec and the algorithm, i.e. everything that mutation touches.
 
 import foreign_preload_isolation
 
@@ -106,7 +107,7 @@ suite "io-mon T0 earned-completeness (unmonitoredSubtreeLossCount)":
     # 100 starts then execs (SETEXEC or execve) into a hardened image — no
     # post-exec start, so execCount(100)=1 >= startCount(100)=1.
     #
-    # M9.R.66.3: the root-spawn synthetic (mrProcessSpawn osPid=0
+    # The root-spawn synthetic (mrProcessSpawn osPid=0
     # childOsPid=100 that mergeFragments injects for the launcher-expected
     # root pid) anchors pid 100's initial-start invariant, so the strict
     # `execs >= starts` T0 signal (b) trips as before. Without the
@@ -156,19 +157,19 @@ suite "io-mon T0 earned-completeness (unmonitoredSubtreeLossCount)":
     let records = @[spawn(0, 100), start(100), execRec(100), start(100)]
     check unmonitoredSubtreeLossCount(records) == 0
 
-  test "M9.R.66.3: vfork-style child with no spawn record + wrapper chain (execs==starts) yields NO loss":
+  test "vfork-style child with no spawn record + wrapper chain (execs==starts) yields NO loss":
     # Python's `_posixsubprocess.fork_exec` uses vfork+execvp on Linux; the
     # vfork isn't hooked so no spawn record fires. The child then execs
     # gcc-wrapper (bash reading shebang), the wrapper's bash execs real gcc.
     # Each successful exec transition emits one process-start (shim reload).
-    # Without the M9.R.66.3 loosening this pattern trips T0 signal (b)
-    # spuriously (2 execs >= 2 starts). See reprobuild's m9r66_phaseB_subtree
-    # evidence.
+    # Without the vfork loosening this pattern trips T0 signal (b)
+    # spuriously (2 execs >= 2 starts), as measured on the pixman meson
+    # setup of a ReproOS image build.
     let records = @[start(200), start(200), execRec(200), execRec(200)]
     check unmonitoredSubtreeLossCount(records) == 0
 
-  test "M9.R.66.4: unanchored pid with genuinely trailing exec (no spawn) is NOT tripped":
-    # M9.R.66.4 policy: T0 signal (b) applies only to anchored pids
+  test "unanchored pid with genuinely trailing exec (no spawn) is NOT tripped":
+    # Policy: T0 signal (b) applies only to anchored pids
     # (those with a matching mrProcessSpawn record). Unanchored pids —
     # typically vfork'd children where Python's fork_exec emits N
     # spurious PATH-search execs before the successful one — are
@@ -180,7 +181,7 @@ suite "io-mon T0 earned-completeness (unmonitoredSubtreeLossCount)":
     let records = @[start(200), execRec(200), execRec(200)]
     check unmonitoredSubtreeLossCount(records) == 0
 
-  test "M9.R.66.4: unanchored pid with any exec is exempt from signal (b)":
+  test "unanchored pid with any exec is exempt from signal (b)":
     # A subsumed test: unanchored + one exec + one start (the classical
     # un-injectable exec case that would trip if pid 200 was anchored)
     # does not trip because signal (b) is disabled for unanchored pids.
@@ -190,7 +191,7 @@ suite "io-mon T0 earned-completeness (unmonitoredSubtreeLossCount)":
     let records = @[start(200), execRec(200)]
     check unmonitoredSubtreeLossCount(records) == 0
 
-  test "M9.R.68.3: bash configure platform-probe (fork + failed exec) yields NO loss":
+  test "bash configure platform-probe (fork + failed exec) yields NO loss":
     # Bash's Autotools ./configure script forks 12+ children that
     # attempt to execve platform-detection binaries (``/bin/uname``,
     # ``/usr/bin/oslevel``, ``/usr/bin/hostinfo``,
@@ -213,12 +214,12 @@ suite "io-mon T0 earned-completeness (unmonitoredSubtreeLossCount)":
       failedExec]
     check unmonitoredSubtreeLossCount(records) == 0
 
-  test "M9.R.68.3: bash configure regression pin (12 platform probes)":
-    # The evidence file (m9r68 phaseB) shows 12 anchored pids each
+  test "bash configure regression pin (12 platform probes)":
+    # A bash configure run in a ReproOS image build showed 12 anchored pids each
     # with ``execs=1, starts=1`` for platform-probe execve calls
     # that fail ENOENT. Without the failed-exec follow-up handling,
     # this class trips signal (b) 12 times per bash configure. With
-    # the M9.R.68.3 handling in place, all 12 are exempted because
+    # the failed-exec handling in place, all 12 are exempted because
     # each has a matching ``execstatus=failed`` follow-up.
     proc probe(child: uint64): seq[MonitorRecord] =
       @[spawn(100, child), start(child), execRec(child),
@@ -229,16 +230,16 @@ suite "io-mon T0 earned-completeness (unmonitoredSubtreeLossCount)":
       records.add probe(200'u64 + i.uint64)
     check unmonitoredSubtreeLossCount(records) == 0
 
-  test "M9.R.68.3: successful exec into un-injectable image STILL trips":
+  test "successful exec into un-injectable image STILL trips":
     # A pid that spawns + starts + execs into an un-injectable image
     # (no post-exec start, no failed-exec follow-up) STILL trips
     # signal (b) — the classical un-injectable-exec detection
-    # remains active. The M9.R.68.3 exemption ONLY applies when a
+    # remains active. The failed-exec exemption ONLY applies when a
     # matching ``execstatus=failed`` follow-up marker is present.
     let records = @[start(100), spawn(100, 200), start(200), execRec(200)]
     check unmonitoredSubtreeLossCount(records) == 1
 
-  test "M9.R.68.3: mix of successful un-injectable + failed execs counted correctly":
+  test "mix of successful un-injectable + failed execs counted correctly":
     # Two anchored pids: pid 200 hits an un-injectable image (should
     # trip); pid 300 hits a nonexistent path (failed exec, exempt).
     # Expected: 1 loss total (pid 200 only).
@@ -329,7 +330,7 @@ suite "io-mon T3a IPC-breakaway downgrade (unmonitoredSubtreeLossCount)":
     check unmonitoredSubtreeLossCount(records2, trusted) == 1
 
   test "IPC and spawn/exec losses accumulate independently":
-    # M9.R.66.3: the root-spawn synthetic anchors pid 100's initial-start
+    # The root-spawn synthetic anchors pid 100's initial-start
     # invariant so the strict `execs >= starts` T0 signal (b) still trips.
     let records = @[spawn(0, 100), start(100), spawn(100, 300),
       ipc(100, 999), execRec(100)]
@@ -1028,7 +1029,7 @@ suite "io-mon S3c warm-restart stale-fragment guard (mergeFragments run-id)":
     removeDir(work)
 
 # ---------------------------------------------------------------------------
-# DA-1d — the element key, exercised.
+# The element key, exercised.
 #
 # Everything above reasons over records that were never published. The producer
 # does not publish records: it publishes ELEMENT KEYS, and two records with the
@@ -1051,7 +1052,7 @@ proc throughTheDepSet(published: openArray[
     tuple[rec: MonitorRecord; image: string]]): seq[MonitorRecord] =
   ## Publish → union → snapshot → decode, the way the Linux arm really does it.
   ##
-  ##   * publish: `writer.encodeDepSetElement`, DA-1d's single element-key site,
+  ##   * publish: `writer.encodeDepSetElement`, the single element-key site,
   ##     with the publishing incarnation installed the way the shim installs it
   ##     at init and after every exec;
   ##   * union: an idempotent claim keyed on the WHOLE element — the only
@@ -1090,9 +1091,9 @@ const
   imageA = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bash-5.2/bin/bash\x1f0"
   imageB = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-13.2.0/bin/gcc\x1f1"
 
-suite "io-mon T0 completeness THROUGH the dep-set element key (DA-1d)":
+suite "io-mon T0 completeness THROUGH the dep-set element key":
 
-  test "startCount == 1 + execCount survives the element key (M6b's target)":
+  test "startCount == 1 + execCount survives the element key (the incarnation-drop mutation's target)":
     # pid 100 starts under image A, execs into image B, and the new incarnation
     # emits its own process-start. The two starts are byte-identical records —
     # same pid/ppid/tid, empty path, same detail — so the ONLY thing that can
@@ -1106,7 +1107,7 @@ suite "io-mon T0 completeness THROUGH the dep-set element key (DA-1d)":
 
     let starts = countKind(decoded, mrProcessStart, 100)
     let execs = countKind(decoded, mrProcessExec, 100)
-    echo "DA-1d/T0: published 4 records -> ", decoded.len,
+    echo "T0: published 4 records -> ", decoded.len,
       " elements; pid 100 starts=", starts, " execs=", execs
     check starts == 1 + execs        # the named invariant, on published data
     check decoded.len == 4
@@ -1139,7 +1140,7 @@ suite "io-mon T0 completeness THROUGH the dep-set element key (DA-1d)":
     check unmonitoredSubtreeLossCount(decoded) == 0
 
   test "a fact-scoped observation folds across processes AND incarnations":
-    # The other side of the same predicate (DA-1b's M6). A DSO's identity is its
+    # The other side of the same predicate (another of the dependency-identity scope's mutations). A DSO's identity is its
     # path and contents; keeping either the pid or the incarnation in the key
     # would split one fact into one element per observer — measured on a real
     # `nim c` as ~7,200 duplicate library-load records created by the suffix
@@ -1152,7 +1153,7 @@ suite "io-mon T0 completeness THROUGH the dep-set element key (DA-1d)":
       (dso(100), imageA), (dso(200), imageB), (dso(300), imageA),
       (dso(100), imageB)]
     let decoded = throughTheDepSet(published)
-    echo "DA-1d/T0: 4 library-loads over 3 pids x 2 incarnations -> ",
+    echo "T0: 4 library-loads over 3 pids x 2 incarnations -> ",
       decoded.len, " element(s)"
     check decoded.len == 1
     check decoded[0].osPid == 0
@@ -1173,7 +1174,7 @@ suite "io-mon T0 completeness THROUGH the dep-set element key (DA-1d)":
         published.add (probe(pid, "/usr/include/absent.h", false), imageA)
     published.add (probe(400'u64, "/usr/include/stdio.h", true), imageB)
     let decoded = throughTheDepSet(published)
-    echo "DA-1d/T0: 3001 probes -> ", decoded.len, " elements"
+    echo "T0: 3001 probes -> ", decoded.len, " elements"
     # 2 facts under incarnation A, plus the same present-file fact seen from a
     # DIFFERENT incarnation, which path-scoping deliberately does NOT fold.
     check decoded.len == 3

@@ -46,8 +46,8 @@
 ## mapping runs through a substring test on the message:
 ## `classifyEnvelopeError` calls an `eeMalformed` whose text contains
 ## "truncated" `mrTruncated`, anything else `mrSemanticValidationFailed`, and
-## every `eeUnknownType` `mrSemanticValidationFailed` regardless of text. DA-1c
-## moved one case across that line (a sub-60-byte payload whose leading bytes
+## every `eeUnknownType` `mrSemanticValidationFailed` regardless of text. The
+## compact-codec rewrite moved one case across that line (a sub-60-byte payload whose leading bytes
 ## are not a legal kind used to be `eeUnknownType` -> `mrSemanticValidationFailed`
 ## and is now `eeMalformed`/"truncated" -> `mrTruncated`), which is precisely
 ## why asserting the message would have been asserting the wrong thing.
@@ -156,7 +156,7 @@ proc truncatedTo(payload: seq[byte]; n: int): seq[byte] =
 
 proc headerOnly(kindBytes: uint16; n: int): seq[byte] =
   ## `n` bytes of payload (n < RecordFixedHeaderLen) whose first two bytes are
-  ## `kindBytes`. Used for the two sub-header cases whose verdicts DA-1c moved.
+  ## `kindBytes`. Used for the two sub-header cases whose verdicts the compact-codec rewrite moved.
   result = newSeq[byte](n)
   if n >= 2:
     storeU16Le(result, 0, kindBytes)
@@ -320,12 +320,13 @@ proc negativeCases(): seq[NegCase] =
       p.truncatedTo(RecordFixedHeaderLen - 1), eeMalformed, mrTruncated),
     payloadCase("payload_short_with_legal_leading_kind",
       "8 bytes, leading bytes = mrFileRead. Rejected as truncated both before " &
-      "and after DA-1c.",
+      "and after the compact-codec rewrite.",
       headerOnly(uint16(ord(mrFileRead)), 8), eeMalformed, mrTruncated),
     payloadCase("payload_short_with_illegal_leading_kind",
       "8 bytes whose leading bytes (0xFFFF) are NOT a legal kind. THE CASE " &
-      "DA-1c MOVED: pre-DA-1c the per-field reads got as far as the kind bound " &
-      "and gave eeUnknownType -> mrSemanticValidationFailed; post-DA-1c the " &
+      "THE COMPACT-CODEC REWRITE MOVED: before it the per-field reads got " &
+      "as far as the kind bound " &
+      "and gave eeUnknownType -> mrSemanticValidationFailed; after it the " &
       "up-front length check gives eeMalformed/'truncated' -> mrTruncated. " &
       "Pinned here so the next move of this line is a decision, not a drift.",
       headerOnly(0xFFFF'u16, 8), eeMalformed, mrTruncated),

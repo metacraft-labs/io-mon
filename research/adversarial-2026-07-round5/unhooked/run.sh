@@ -1,6 +1,6 @@
 #!/bin/bash
 # run.sh <probe-binary> <marker-file-or-dir> [extra-arg]
-IOMON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 name=$(basename "$1")
 dep=/tmp/r5_unhooked/${name}.rdep
 "$IOMON" run --depfile "$dep" -- "$@" 2>/dev/null

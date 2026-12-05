@@ -21,7 +21,7 @@
 ##     forced to 0; path-scoped and fact-scoped observations normalize
 ##     process-local coordinates; trailing per-exec image bytes are ignored by
 ##     the decoder.
-##   * DA-1b `depIdentityScope` / `depIdentityKeepsIncarnation`: EVERY
+##   * `depIdentityScope` / `depIdentityKeepsIncarnation`: EVERY
 ##     `MonitorRecordKind` is classified, the three classes partition the enum,
 ##     a fact-scoped kind folds two observers into one element, and a
 ##     process-scoped kind still separates them. The decision table is restated
@@ -44,7 +44,7 @@ const CodecBufCap = 8192
   ## plus any appended identity-image suffix.
 
 const
-  # DA-1b — the decision table, restated as literal sets. This is deliberately a
+  # The dependency-identity decision table, restated as literal sets. This is deliberately a
   # SECOND statement of the classification rather than a call into
   # `depIdentityScope`: a test that asks the implementation what it decided
   # cannot notice a kind being moved. Adding a `MonitorRecordKind` without
@@ -219,7 +219,7 @@ suite "io-mon dep record codec round-trip":
     startB.osPid = 200
     check identityBytes(startA) != identityBytes(startB)
 
-    # DA-1b joined `mrDirectoryEnumerate` to this class: a directory's entries
+    # The dependency-identity scope joined `mrDirectoryEnumerate` to this class: a directory's entries
     # are a property of the directory, not of whoever listed them.
     let dirA = MonitorRecord(kind: mrDirectoryEnumerate,
       observationKind: moDirectoryEnumerate, osPid: 100, parentOsPid: 10,
@@ -234,7 +234,7 @@ suite "io-mon dep record codec round-trip":
     check identityBytes(dirA) != identityBytes(dirOther)
 
   test "t_fact_scoped_identity_folds_the_observer":
-    # DA-1b's headline at the codec: one fact observed by many processes is one
+    # The dependency-identity scope's headline at the codec: one fact observed by many processes is one
     # element. The measured shape is `library-load` — 33,128 records over 26
     # DSOs on a real `nim c`, `libpthread.so.0` alone 4,040 times, every field
     # byte-identical but for `osPid`.
@@ -277,7 +277,7 @@ suite "io-mon dep record codec round-trip":
       check identityBytes(a) != identityBytes(otherFlags)
 
   test "t_process_scoped_identity_still_separates_observers":
-    # The assertion that keeps DA-1b from erasing evidence. For every kind the
+    # The assertion that keeps the dependency-identity scope from erasing evidence. For every kind the
     # completeness machinery reads a pid from, two observers must remain two
     # elements — and a different PEER/CHILD must too, since `mrProcessSpawn`,
     # `mrIpcConnect` and `mrExternalContent` are matched on `childOsPid`.

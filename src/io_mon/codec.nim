@@ -71,7 +71,7 @@ proc readU64Le*(bytes: openArray[byte]; pos: var int): uint64 =
   pos += 8
 
 # --------------------------------------------------------------------------
-# DA-1c — FIXED-OFFSET little-endian accessors.
+# FIXED-OFFSET little-endian accessors.
 #
 # The `writeU*Le` / `readU*Le` pair above is a CURSOR codec: it appends to (or
 # walks) a growing `seq[byte]` one byte at a time, which is the right shape for
@@ -136,7 +136,7 @@ proc loadU64Le*(bytes: openArray[byte]; off: int): uint64 {.inline.} =
       result = result or (uint64(bytes[off + i]) shl (8 * i))
 
 proc writeString*(outp: var seq[byte]; value: string) =
-  ## DA-1c FOLLOW-ON — the string BODY is a bulk copy, not a byte loop.
+  ## The string BODY is a bulk copy, not a byte loop.
   ##
   ## The `u32` length prefix stays on the cursor codec: it is four bytes and its
   ## byte order is the wire's, not the host's. Only the BODY changes, and a
@@ -155,7 +155,7 @@ proc writeString*(outp: var seq[byte]; value: string) =
     copyMem(addr outp[base], unsafeAddr value[0], value.len)
 
 proc readString*(bytes: openArray[byte]; pos: var int): string =
-  ## DA-1c FOLLOW-ON — the decode-side twin of `writeString` above.
+  ## The decode-side twin of `writeString` above.
   ##
   ## THE BOUNDS CHECK BELOW IS LATERALLY LOAD-BEARING and is deliberately
   ## unchanged. It is the ONLY thing standing between this `copyMem` and an
@@ -191,7 +191,7 @@ proc readString*(bytes: openArray[byte]; pos: var int): string =
   pos += length
 
 proc toBytes*(text: string): seq[byte] =
-  ## DA-1c — bulk copy, not a byte loop.
+  ## Bulk copy, not a byte loop.
   ##
   ## `readMonitorDepFile` calls this on the WHOLE depfile, so the previous
   ## `for ch in text: result.add(byte(ord(ch)))` paid a per-byte bounds/capacity
@@ -208,7 +208,7 @@ proc toBytes*(text: string): seq[byte] =
     copyMem(addr result[0], unsafeAddr text[0], text.len)
 
 proc fromBytes*(bytes: openArray[byte]): string =
-  ## DA-1c FOLLOW-ON — `toBytes`' inverse, bulk for the same reason and with the
+  ## `toBytes`' inverse, bulk for the same reason and with the
   ## same byte-identity argument: `char(b)` is the byte `b`, so the copy and the
   ## loop produce the same string. The reader calls this on the whole depfile in
   ## several places, and the writer on every record's `path`/`detail`.

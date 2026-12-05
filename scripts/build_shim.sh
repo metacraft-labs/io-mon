@@ -4,7 +4,7 @@
 # This is the RELOCATED counterpart of reprobuild's
 # scripts/build_apps.sh shim section. It produces a shared library named
 # `librepro_monitor_shim.{dylib,so,dll}` — the name is kept BYTE-IDENTICAL
-# to reprobuild's historical shim so the M7 swap is drop-in: every consumer
+# to reprobuild's historical shim so swapping to it is drop-in: every consumer
 # that locates the shim by that filename (including io-mon's own
 # `fs_snoop.findShimLibrary`) keeps working unchanged.
 #

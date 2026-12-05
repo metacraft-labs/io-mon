@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 cd /tmp/r3_residual/res4_forge
-IO_MON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IO_MON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 export IO_MON_BREAKAWAY_REPORT_DIR=/tmp/r3_residual/res4_forge/reports
 REPRO_MONITOR_SESSION="r3-session-$(uuidgen)"
 export REPRO_MONITOR_SESSION

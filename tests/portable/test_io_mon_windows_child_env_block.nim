@@ -67,7 +67,7 @@ proc decodeEnvBlock(blk: seq[uint16]): seq[string] =
     else:
       cur.add chr(int(unit) and 0xFF)
 
-suite "io-mon Windows child environment block (DH-1 Windows residual)":
+suite "io-mon Windows child environment block (per-call env, Windows residual)":
   test "envPairs' empty-named entries rejoin to their real `=`-prefixed names":
     # The three hidden shapes a real Windows process carries. In each case the
     # value below is what `envPairs` hands `childEnv` after its index-0 split.

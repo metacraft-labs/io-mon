@@ -2,8 +2,8 @@
 set -u
 
 ROOT=/tmp/io_mon_campaign_identity_kill
-IOMON=/home/zahary/m/dev/io-mon-hardening-work/build/bin/io-mon
-SHIM=/home/zahary/m/dev/io-mon-hardening-work/build/lib/librepro_monitor_shim.so
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
+SHIM=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/lib/librepro_monitor_shim.so
 
 run_capture() {
   local name=$1

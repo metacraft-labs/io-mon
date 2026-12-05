@@ -1,4 +1,4 @@
-## test_io_mon_cli_interest_stamp — DA-1j's WRITE side, graded by a LIVE CAPTURE.
+## test_io_mon_cli_interest_stamp — the capture-scope stamp's WRITE side, graded by a LIVE CAPTURE.
 ##
 ## WHY THIS FILE EXISTS, stated bluntly because it is a verification finding and
 ## not a design preference: the capture-scope stamp shipped with FOUR read-side
@@ -17,7 +17,7 @@
 ## line. That closes the whole chain: `--interest` -> `parseInterestFlag` ->
 ## `FsSnoopRequest.interest` -> `normalizeInterest` at the merge -> the
 ## `interest=` token on the backend-profile record -> `readMonitorDepFile` ->
-## the consumer's verdict. Nothing in DA-1j is graded end to end without it.
+## the consumer's verdict. Nothing in the stamp is graded end to end without it.
 ##
 ## NO MOCKS. A freshly compiled CLI binary, the real `LD_PRELOAD`/`DYLD` shim
 ## built from source, a freshly compiled C fixture doing real file I/O, and every
@@ -46,7 +46,7 @@ const
   snoopSrc = repoRoot / "cmd" / "io_mon_snoop.nim"
   fixtureC = repoRoot / "tests" / "fixtures" / "fs_snoop_tool" / "fs_snoop_tool.c"
   NarrowTokens = "file-reads,path-probes,file-writes"
-    ## The narrowing under test — DA-5's spelling of what used to be `file`. The
+    ## The narrowing under test — the category split's spelling of what used to be `file`. The
     ## three file categories and nothing else is deliberate: every other
     ## category is then gated, and one of them — `ecProcessTree` — is guaranteed
     ## to be present in ANY successful capture on ANY backend (the monitored root
@@ -54,7 +54,7 @@ const
     ## cannot pass by the narrowing having had nothing to remove, without relying
     ## on which optional hooks a given platform advertises.
     ##
-    ## It also keeps the narrowing SAFE in the sense DA-5 added: the two
+    ## It also keeps the narrowing SAFE in the sense the category split added: the two
     ## completeness-bearing kinds (`mrIpcConnect`, `mrExternalContent`) are no
     ## longer gate-able at all, so this reduction can no longer flip an
     ## `mcIncomplete` capture to `mcComplete`. The grade is still reported
@@ -62,7 +62,7 @@ const
     ## legitimately differ for other reasons.
   NarrowInterest = {ecFileReads, ecPathProbes, ecFileWrites}
   LegacyNarrowTokens = "file"
-    ## The pre-DA-5 spelling of exactly that set, still accepted on the command
+    ## The pre-split spelling of exactly that set, still accepted on the command
     ## line. The live arm below proves an old command line reaches the same
     ## capture — and that the depfile records it in TODAY's vocabulary.
 
@@ -75,7 +75,7 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
   p.close()
   (output, code)
 
-suite "io-mon CLI capture-scope stamp (DA-1j, live)":
+suite "io-mon CLI capture-scope stamp (live)":
   let work = getTempDir() / ("io-mon-cli-scope-" & $getCurrentProcessId())
   removeDir(work)
   createDir(work)
@@ -175,7 +175,7 @@ suite "io-mon CLI capture-scope stamp (DA-1j, live)":
 
     # ── THE CONSUMER'S VERDICT, which is the point of stating it at all ─────
     # The two files are now distinguishable by a consumer, which they were not
-    # before DA-1j: both used to report the scope as absent and both were
+    # before the stamp: both used to report the scope as absent and both were
     # accepted by a full-scope consumer.
     check observedInterestCovers(full, FullInterest)
     check not observedInterestCovers(narrow, FullInterest)
@@ -205,7 +205,7 @@ suite "io-mon CLI capture-scope stamp (DA-1j, live)":
     # The two GRADES are reported and deliberately NOT asserted against each
     # other. A narrowed capture can honestly grade `mcComplete` where the full
     # capture grades `mcIncomplete` — gating a category removes the records a
-    # loss is derived from — and that divergence is exactly the phenomenon DA-1j
+    # loss is derived from — and that divergence is exactly the phenomenon the stamp
     # exists to make visible in the file. Pinning the two equal here would be
     # asserting the absence of the thing this milestone is about, so the grades
     # are evidence in the log and the SCOPE is what is asserted.
@@ -213,7 +213,7 @@ suite "io-mon CLI capture-scope stamp (DA-1j, live)":
       " narrow=" & $narrow.completeness)
 
   test "t_a_pre_DA5_command_line_captures_the_same_thing_and_stamps_the_new_names":
-    # DA-5, LIVE. The alias is a read-side vocabulary, and the only way to know
+    # The category split, LIVE. The alias is a read-side vocabulary, and the only way to know
     # it survives the whole chain — argv -> `parseInterestFlag` ->
     # `FsSnoopRequest.interest` -> `REPRO_MONITOR_INTEREST` -> the shim's gate ->
     # `mergeFragments`' stamp -> the bytes on disk — is to run the real binary
@@ -238,7 +238,7 @@ suite "io-mon CLI capture-scope stamp (DA-1j, live)":
         check categoryCount(legacy, category) == 0
 
   test "t_a_narrowed_capture_can_no_longer_gate_away_a_completeness_bearing_kind":
-    # THE DEFECT DA-5 CLOSED, graded on a real capture rather than on the
+    # THE DEFECT THE CATEGORY SPLIT CLOSED, graded on a real capture rather than on the
     # predicate. Before the split, `--interest file,proc,lib` gated `ecIpc` and
     # `ecNonDeterminism`, which deleted the `mrIpcConnect` / `mrExternalContent`
     # records BEFORE `mergeFragments` could derive a synthetic `mrEventLoss`
@@ -267,7 +267,7 @@ suite "io-mon CLI capture-scope stamp (DA-1j, live)":
 
 
   test "t_the_env_channels_back_compat_padding_never_reaches_the_bytes":
-    # The env value the host hands the child carries the pre-DA-5 spellings
+    # The env value the host hands the child carries the pre-split spellings
     # behind a `legacy-padding` fence, so a shim built before the split does not
     # gate away every file record. The DEPFILE must carry none of that: a stamp
     # is a claim a consumer compares against its requirement, and a legacy

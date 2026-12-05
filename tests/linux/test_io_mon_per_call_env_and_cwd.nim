@@ -19,7 +19,7 @@
 ##       and none of the other's. Simultaneity is not assumed, it is ENFORCED:
 ##       each monitored program publishes a ready marker and then blocks until
 ##       it sees the peer's marker, so if the two runs were serialised the first
-##       would time out and exit non-zero. Under the pre-DH-1 process-global
+##       would time out and exit non-zero. Under the former process-global
 ##       `putEnv` the two runs shared one `LD_PRELOAD` /
 ##       `REPRO_MONITOR_FRAGMENT_DIR` / `REPRO_MONITOR_DEP_SHM`, so this shape
 ##       was not merely unproven, it was impossible.
@@ -258,7 +258,7 @@ proc runJob(idx: int) {.thread.} =
     except CatchableError as err:
       jobs[idx].error = err.msg
 
-suite "io-mon per-call injection env and cwd (DH-1)":
+suite "io-mon per-call injection env and cwd":
 
   test "t_two_concurrent_monitors_do_not_clobber_each_other":
     check shmGSetSupported

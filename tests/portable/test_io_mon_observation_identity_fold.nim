@@ -1,5 +1,5 @@
 ## test_io_mon_observation_identity_fold — the per-backend fold declaration, and
-## the capture-scope stamp (DA-1j).
+## the capture-scope stamp.
 ##
 ## THREE CLAIMS, ALL GRADED FROM ANY HOST. (Claim 3 is stated after the fold-gap
 ## digression below, which belongs with claim 1.)
@@ -38,7 +38,7 @@
 ## Pure `io_mon/types` + `io_mon/capabilities` + the codec, plus `io_mon/writer`'s
 ## `mergeFragments` — which is a pure merge over a fragment directory, so this
 ## file still needs no live shim and no platform API and runs on every OS. The
-## write side is imported deliberately: DA-1j's stamp is WRITTEN there, and a
+## write side is imported deliberately: the capture-scope stamp is WRITTEN there, and a
 ## milestone graded only on the read side survived deleting the writer entirely.
 
 import foreign_preload_isolation
@@ -59,14 +59,14 @@ suite "io-mon observation-identity fold declaration":
     # for every family, so the answer for a platform this host is not still
     # gets graded here.
     check backendFoldsObservationIdentity(mbfLinuxPreloadHooks)
-    # DA-10 — the four file-transport families answered `false` until the fold
+    # With the merge-time fold, the four file-transport families answered `false` until the fold
     # moved out of the transport and into `mergeFragments`, which every depfile
     # from every one of them is written through.
     check backendFoldsObservationIdentity(mbfMacosHooks)
     check backendFoldsObservationIdentity(mbfMacosEndpointSecurity)
     check backendFoldsObservationIdentity(mbfMacosHybrid)
     check backendFoldsObservationIdentity(mbfWindowsInterposeHooks)
-    # An unnamed backend must still default to "no fold", and DA-10 does not
+    # An unnamed backend must still default to "no fold", and the merge-time fold does not
     # change that: the fold reaches a capture because THIS build's merge wrote
     # it, and a capture whose backend this build cannot name is not one it can
     # claim to have written. Promising a reduction we have not verified is the
@@ -92,7 +92,7 @@ suite "io-mon observation-identity fold declaration":
     check (mcapObservationIdentityFold in
       WindowsInterposeSupportedCapabilities) ==
       backendFoldsObservationIdentity(mbfWindowsInterposeHooks)
-    # DA-10 — and it is no longer declared a GAP anywhere. A capability that is
+    # With the merge-time fold it is no longer declared a GAP anywhere. A capability that is
     # both advertised and declared missing is the mismatch this pairing exists
     # to catch, so assert the removal rather than leaving it implied.
     check mcapObservationIdentityFold notin
@@ -113,7 +113,7 @@ suite "io-mon observation-identity fold declaration":
     # through it, so a declared gap must render with `inputChannel = false`.
     check mcapObservationIdentityFold notin InputChannelCapabilities
 
-    # DA-10 — the runtime visibility half, INVERTED. A macOS profile used to
+    # The merge-time fold — the runtime visibility half, INVERTED. A macOS profile used to
     # declare this as a gap; it now ADVERTISES the capability, and the gap must
     # be gone from the emitted profile rather than merely from the set literal.
     # Asserting only the set membership above would pass even if the profile
@@ -134,7 +134,7 @@ suite "io-mon observation-identity fold declaration":
     # `depFileFromOwnedRecords` derives with `InputEvidenceCapabilities`
     # instead, so that is what this asserts against.
     #
-    # DA-10 kept this assertion and had to give it a SUBJECT again. A macOS
+    # The merge-time fold kept this assertion and had to give it a SUBJECT again. A macOS
     # profile no longer declares the fold gap, so deriving from the real profile
     # would now assert "the gap that is not there did not cost completeness" —
     # true of every capability, including one that genuinely should force
@@ -163,7 +163,7 @@ suite "io-mon observation-identity fold declaration":
     check not derivedFoldGapRequired
     check macosDep.completeness == mcComplete
 
-    # DA-10 — THE CONFIGURATION macOS ACTUALLY PRODUCES, and the one place this
+    # The merge-time fold — THE CONFIGURATION macOS ACTUALLY PRODUCES, and the one place this
     # change could have turned every macOS capture `mcIncomplete`.
     # `mergeFragments` calls `defaultHooksMonitorProfile(...)` with
     # `MacosMonitorShimTaxonomyCapabilities` as the REQUIRED set (not as the
@@ -216,7 +216,7 @@ suite "io-mon observation-identity fold declaration":
     check tryCapabilityFromId("no-such-capability-id").isNone
     check tryCapabilityFromId("observation-identity-fold").isSome
 
-suite "io-mon merge-time observation-identity fold (DA-10)":
+suite "io-mon merge-time observation-identity fold":
   ## The BEHAVIOUR behind the declaration above, graded from any host.
   ##
   ## `foldObservationIdentity` is where the file/merge path acquired the fold
@@ -254,7 +254,7 @@ suite "io-mon merge-time observation-identity fold (DA-10)":
         # ones are not an oversight: their SET element key carries the
         # observer's per-exec incarnation (`setElemImage`), the fragment writer
         # carries no incarnation coordinate, and folding them without it would
-        # be a dedup decision DA-1b did not take.
+        # be a dedup decision the dependency-identity scope did not take.
         check folded.len == 3
         check folded == three            # untouched, not merely uncollapsed
       else:
@@ -354,7 +354,7 @@ suite "io-mon merge-time observation-identity fold (DA-10)":
     # processes are twelve facts about the build, not one.
     check writes == 12
     # The depfile ON DISK agrees with the returned value — the fold runs before
-    # the write, for the same reason the DA-1i/DA-1j stamps do.
+    # the write, for the same reason the evidence-scope and capture-scope stamps do.
     let onDisk = readMonitorDepFile(work / "folded.iomon")
     var diskLoads = 0
     for r in onDisk.records:
@@ -415,7 +415,7 @@ suite "io-mon depfile tolerance of a writer from the future":
         check diag.level == mdlWarning
     check named
 
-suite "io-mon depfile capture-scope stamp (DA-1j)":
+suite "io-mon depfile capture-scope stamp":
 
   proc profileRecordWith(extraTokens: string): MonitorRecord =
     ## A REAL backend-profile record (so the derived profile advertises a real
@@ -496,7 +496,7 @@ suite "io-mon depfile capture-scope stamp (DA-1j)":
     check observedInterestCovers(dep, {ecFileReads, ecProcessTree})
 
   test "t_a_stamp_naming_only_unknown_categories_is_not_read_as_full_scope":
-    # THE RESIDUAL DA-1j's own verification named, closed. `interest=gpu` is what
+    # THE RESIDUAL the capture-scope stamp's own verification named, closed. `interest=gpu` is what
     # a FUTURE io-mon writes for a capture narrowed to a category added after
     # this build — and it parses to `{}` here, the same value an ABSENT stamp
     # produces. Reading the two the same way meant a NARROWED capture was
@@ -628,8 +628,8 @@ suite "io-mon depfile capture-scope stamp (DA-1j)":
 
     removeDir(work)
 
-suite "io-mon depfile capture-scope stamp: both wire directions (DA-5)":
-  # DA-5 SPLIT `EventCategory`, WHICH MAKES THE STAMP'S VOCABULARY CHANGE. That
+suite "io-mon depfile capture-scope stamp: both wire directions after the category split":
+  # The category split divided `EventCategory`, WHICH MAKES THE STAMP'S VOCABULARY CHANGE. That
   # is a wire event, and a wire event has two directions that fail differently:
   #
   #   OLD BYTES -> NEW READER  must keep reading, and must not read WIDER than
@@ -642,7 +642,7 @@ suite "io-mon depfile capture-scope stamp: both wire directions (DA-5)":
   # Both are graded here over REAL DEPFILE BYTES — written with `writeCanonical`
   # and read back with `readMonitorDepFile` — because the stamp rides inside a
   # `;`-joined record detail and an in-memory equality has twice now been green
-  # while the encoded form was wrong (DA-1i's `writes;only`, DA-1j's
+  # while the encoded form was wrong (the evidence scope's `writes;only`, the capture scope's
   # `interest=`).
 
   proc profileRecordWith(extraTokens: string): MonitorRecord =
@@ -684,8 +684,8 @@ suite "io-mon depfile capture-scope stamp: both wire directions (DA-5)":
     check graded == 8
 
   test "t_an_unrecognised_token_is_stated_kept_verbatim_and_rejected":
-    # THE NEGATIVE CONTROL for the case above, and the DA-1j degrade restated
-    # for DA-5's vocabulary: present-but-unrecognised is NOT full scope. Without
+    # THE NEGATIVE CONTROL for the case above, and the capture-scope degrade restated
+    # for the category split's vocabulary: present-but-unrecognised is NOT full scope. Without
     # it the loop above would also pass against a reader that answered
     # `FullInterest` for everything it could not name.
     let (dep, bytes) = roundTrip(";interest=file-reads-and-more", "unknown")
@@ -702,7 +702,7 @@ suite "io-mon depfile capture-scope stamp: both wire directions (DA-5)":
     check ecFileReads notin dep.observedInterest
 
   test "t_old_bytes_new_reader_a_full_old_capture_still_reads_as_full_scope":
-    # THE OLD -> NEW DIRECTION, on the exact string every unnarrowed pre-DA-5
+    # THE OLD -> NEW DIRECTION, on the exact string every unnarrowed pre-split
     # capture carries. This is the whole argument for keeping the old tokens as
     # aliases: without them this file states a scope this build cannot evaluate
     # and every consumer rejects evidence that is in fact complete.
@@ -749,7 +749,7 @@ suite "io-mon depfile capture-scope stamp: both wire directions (DA-5)":
 
   test "t_new_bytes_old_reader_reads_narrower_never_wider":
     # THE NEW -> OLD DIRECTION, over the bytes this build actually writes and
-    # through the pre-DA-5 token table (`legacyInterestToken`, kept in
+    # through the pre-split token table (`legacyInterestToken`, kept in
     # `types.nim` for exactly this reason — it is the shipped old vocabulary,
     # not a reconstruction).
     #

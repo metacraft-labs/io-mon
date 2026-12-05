@@ -18,7 +18,7 @@
 ## exec hooks add it to `LD_PRELOAD` again in every child, whatever
 ## environment the parent passed, unless the shim was told not to when it was
 ## initialised. The test then measures two interposers. Measured on
-## nixos-ci-bare-001, io-mon `e774151`, agent-harbor-cli 0.6.17: eleven tests
+## a Linux CI host, io-mon `e774151`, agent-harbor-cli 0.6.17: eleven tests
 ## in seven files fail that way and pass once the shim is gone:
 ##
 ##   * its `close` hook registers a thread-local destructor

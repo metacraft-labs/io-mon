@@ -14,7 +14,7 @@
 ## `macro_rules!`. Flipping that single byte in a copy of the library, with no
 ## shim loaded, reproduces the crash; the 16 real `syscall` instructions of
 ## the image all lie in `.bolt.org.text` and the 7 false sites all in
-## `.eh_frame` and `.rodata` (measured 2026-10-31 on nixos-ci-bare-004).
+## `.eh_frame` and `.rodata` (measured 2026-10-31 on a Linux CI host).
 ##
 ## THE FIX. A file-backed mapping is scanned over the runtime ranges of the
 ## image's `SHF_EXECINSTR` sections only (`linux_image_code_ranges` in

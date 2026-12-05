@@ -353,7 +353,7 @@ application cannot reap another's segments when they share a directory and
 cross-app pid reuse can no longer misfire. This is the existing boot-guarded
 staleness lifted to directory scope, then narrowed to per-app scope.
 
-**Open questions for M1:** (1) **variable-length keys** — a shared append-only
+**Open questions for the transport choice:** (1) **variable-length keys** — a shared append-only
 **intern arena** (buckets store an offset) vs fixed `PATH_MAX` buckets;
 (2) **membership sufficiency** — confirm every record class is derivable from set
 membership at the single-threaded final merge, needing no arrival order.
@@ -473,7 +473,7 @@ library API**, not only a CLI:
 - **Protocol** is one shared library (`nim-shm-gset`), with io-mon's record
   codec in `src/io_mon/shm/dep_queue.nim` — the wire format is not duplicated
   per repo.
-- **Consumer/host side** is now exported (**M6 part A landed**, Linux x86-64).
+- **Consumer/host side** is now exported (Linux x86-64).
   The batch host API is public in `fs_snoop.nim` and re-exported from `io_mon`:
 
   ```nim
@@ -640,13 +640,42 @@ is inherent to owning the wait and is documented for callers in
 
 ## 7. Invariants checklist (for reviewers)
 
-- **LF-1** every event reaches the consumer or becomes an `mcIncomplete` marker;
-  no silent drop, no write-only spill.
-- **LF-2** unattached ring ⇒ hard fail, never a spill file.
+These are the loss-freedom invariants that code, tests and the other documents
+in this repository cite as `LF-<n>`. This list is where each number is defined;
+a new citation of a number not listed here is a defect.
+
+- **LF-1 (loss-freedom)** every event reaches the consumer or becomes an
+  `mcIncomplete` marker; no silent drop, no write-only spill (§1).
+- **LF-2 (no orphan spill)** unattached ring ⇒ hard fail, never a spill file
+  (§4).
 - **Transport** is the `nim-shm-gset` set (§3); §1/§4 hold on it.
-- **Liveness** a blocked/waiting producer waits only while the consumer is alive;
-  dead consumer ⇒ `prConsumerGone` (or native `EPIPE`), never a hang.
-- **Oversize** handled by worst-case slot sizing or jumbo framing, else
-  `mcIncomplete` — never a silent drop.
+- **LF-3 (consumer-owned durability)** the set lives in memory the consumer
+  owns and maps for the whole run, and a producer's store lands directly in
+  those shared pages. A record is durable the moment its insert returns
+  `emInserted` / `emExists`: a producer killed after that loses nothing, with
+  no flush, `fsync` or page-cache window in between. This is what lets LF-7
+  drop shim-side buffering.
+- **LF-4 (consumer liveness)** a blocked/waiting producer waits only while the
+  consumer is alive; dead consumer ⇒ `prConsumerGone` / `emConsumerGone` (or
+  native `EPIPE`), never a hang. A descendant that outlives its monitor
+  therefore fails fast on its next insert instead of growing the set.
+- **LF-5 (oversize is not loss)** handled by worst-case slot sizing or jumbo
+  framing, else `mcIncomplete` — never a silent drop (§3.2).
+- **LF-6 (consumer-invariant depfile)** the canonical depfile written from the
+  set is equivalent, as its consumer reads it, to the one the file transport
+  writes for the same run: the same records once exact duplicates (records that
+  differ only in their per-thread `seq`) are folded, so the same cache key and
+  the same invalidation decision. It is not byte-identical to the append-only
+  stream, and need not be. The pure-file baseline
+  (`REPRO_MONITOR_DEP_SHM_DISABLE`) exists to measure this.
+- **LF-7 (unbuffered publish-before-return)** on the set route the shim does
+  not batch: each observation is published into the set BEFORE the hooked call
+  hands its result back to the monitored process. The thread that made the
+  call can therefore never act on data whose dependency is not already durable
+  (LF-3), and the file-era machinery that compensated for a buffer — the
+  read-tail pending/committed markers and their netting in `mergeFragments`, and
+  the exit-time flush — has nothing to do on that route. Idempotent inserts,
+  not batching, are what keep it fast: a re-observed path is one
+  compare-and-swap that finds the element present.
 - **No file producer on a platform whose set producer exists** (Linux today;
   macOS/Windows tracked per-OS in §5).

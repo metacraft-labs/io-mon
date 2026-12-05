@@ -1,4 +1,4 @@
-## M73 Phase 4 — Install-audit module.
+## Install-audit module.
 ##
 ## Walks every hookTable entry from ``windows_interpose.nim`` after
 ## ``installAllHooks`` returns and verifies that the first five bytes of
@@ -11,7 +11,8 @@
 ## by definition either:
 ##   (a) on the IAT-fallback path (the kernel32 body was never patched,
 ##       so dynlib-resolved callers like Nim's ``{.importc, dynlib:
-##       "kernel32".}`` bypass the shim — exactly the M73 bypass class),
+##       "kernel32".}`` bypass the shim — exactly the bypass class inline
+##       hooking exists to close),
 ##       or
 ##   (b) was uninstalled by a co-resident party.
 ##

@@ -16,8 +16,8 @@
 ##                                     ``repro build`` (no positional target).
 ##   * ``repro build io-mon:shim``   — build the interpose shim shared library
 ##                                     ``build/lib/librepro_monitor_shim.{dylib,
-##                                     so,dll}`` (the drop-in reprobuild's M7 swap
-##                                     and io-mon's own ``fs_snoop`` locate).
+##                                     so,dll}`` (the drop-in for reprobuild's own
+##                                     shim, which io-mon's ``fs_snoop`` locates too).
 ##   * ``repro build io-mon:test``   — compile + run the full io-mon test suite
 ##                                     (wraps the existing ``nimble test`` task).
 ##

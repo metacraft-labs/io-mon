@@ -1303,7 +1303,7 @@ extern void ct_trapsig_before_sigreturn(unsigned long sp)
  * closed. Safe to call from a SIGTRAP handler that is about to replay
  * an inline-asm SYS_exit_group / SYS_exit — retires the pending
  * read-tail sentinel so mergeFragments does not inject a synthetic
- * kill-before-flush event-loss (M9.R.63.3 wiring). No-op when the slot
+ * kill-before-flush event-loss (the SIGTRAP-flush wiring). No-op when the slot
  * is not open (e.g. shim not initialised) so the handler stays safe on
  * every code path. */
 extern void repro_linux_sig_safe_flush(void);
@@ -1331,7 +1331,7 @@ extern int repro_linux_sig_safe_slot_identity_matches(void)
  * async-signal-safe. 1 when the capture will now read incomplete. */
 extern int repro_dep_set_signal_loss(void) __attribute__((weak));
 /* Provided by shim/linux_preload.nim beside the flush: records the signal a
- * dying image is about to be terminated by (M9.R.64.1). Weak: it is a Nim
+ * dying image is about to be terminated by (deep kill diagnostics). Weak: it is a Nim
  * exportc proc, hidden in the shim's dynamic table, so a program that links
  * this runtime against the built shim
  * (tests/helpers/owned_capture_environment_body.nim) cannot resolve it and
@@ -3879,13 +3879,13 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   ct_inline_syscall_last_nr_value = (sig_atomic_t)regs.nr;
   ct_inline_syscall_last_address_value = regs.syscall_address;
 
-  /* M9.R.63.3 — exit-family syscalls REPLAYED HERE never return; the
+  /* Exit-family syscalls REPLAYED HERE never return; the
    * kernel tears the thread/process down inside
    * stackable_linux_replay_syscall_regs. If we did not flush the
    * fragment slot FIRST, the buffered read frames + the pre-encoded
    * committed marker would die with the process and mergeFragments
    * would inject a synthetic kill-before-flush event-loss. Mirrors the
-   * M9.R.62.2b libc syscall(3) interposer contract: catch SYS_exit_group
+   * libc syscall(3) interposer's contract: catch SYS_exit_group
    * / SYS_exit, run the async-signal-safe flush, then delegate. Every
    * other syscall replays normally so its result can be written back to
    * the trapped ucontext.
@@ -8533,11 +8533,11 @@ int execle(const char *path, const char *arg, ...) {
   return ct_linux_preload_dispatch_execve(path, argv, envp);
 }
 
-/* M9.R.65.2 — the path-searching exec family (execvp / execvpe / execlp);
+/* The path-searching exec family (execvp / execvpe / execlp);
  * fexecve and execveat are below (ct_linux_preload_dispatch_execveat).  glibc's execvp/execvpe/execlp perform PATH lookup then
  * internally call execve via a hidden reference that BYPASSES the
  * LD_PRELOAD PLT.  Callers on this route therefore missed the shim's
- * execve hook entirely — the M9.R.65 kill-before-flush residual on
+ * execve hook entirely — a measured kill-before-flush residual on
  * NixOS-WSL's wrapped-sh Rust binary was 100 % this gap.  Fire the
  * shim's execve hook logic (emit mrProcessExec + flush the pending
  * read-tail marker) BEFORE handing off to glibc's real execvp so the
@@ -8561,7 +8561,7 @@ void ct_linux_preload_register_exec_env(ct_exec_env_for_fn prepare,
 
 /* glibc's PATH-searching execvpe with the prepared environment. Bracketed so
  * the internal execve() calls glibc makes per PATH candidate see CT_BYPASS()
- * (M9.R.66.2) and so the preparation's own libc calls (getenv) are not
+ * (no double-counted exec) and so the preparation's own libc calls (getenv) are not
  * recorded. The prepared array is the shim's and is freed by the shim if the
  * exec fails; the host's `environ` is never replaced. */
 static int ct_linux_preload_exec_with_prepared_env(const char *file,
@@ -8607,14 +8607,14 @@ static int ct_linux_preload_dispatch_execvp(const char *file,
    * The bracket bookkeeping (enter_hook / exit_hook) is done by
    * CT_CALL_HOOK.
    *
-   * M9.R.66.2: glibc's real_execvp does PATH lookup by calling
+   * Glibc's real_execvp does PATH lookup by calling
    * execve() internally, once per candidate directory, until a
    * matching image is found.  Each of those internal execve() calls
    * lands on OUR execve interposer above, which — outside a bracket
    * — would re-fire the execve hook and emit ANOTHER mrProcessExec
    * per candidate.  On a NixOS-WSL host with per-tool $PATH entries
-   * that yields 4× exec records for the same pid (see
-   * m9r66_phaseB_subtree.txt) which trips the T0 `execCount(pid) >=
+   * that yields 4× exec records for the same pid (measured on the
+   * pixman meson setup of a ReproOS image build), which trips the T0 `execCount(pid) >=
    * startCount(pid)` unmonitored-subtree loss.  Bracket the
    * real_execvp call so those internal execve interposers see
    * CT_BYPASS() and delegate straight to real_execve without
@@ -8635,7 +8635,7 @@ static int ct_linux_preload_dispatch_execvpe(const char *file,
                                           (char **)envp);
   }
   ct_announce_exec((char *)file, (char **)argv, (char **)envp);
-  /* M9.R.66.2: same PATH-lookup double-count guard as dispatch_execvp. */
+  /* Same PATH-lookup double-count guard as dispatch_execvp. */
   return ct_linux_preload_exec_with_prepared_env(file, argv, envp);
 }
 
@@ -8699,7 +8699,7 @@ static int ct_linux_preload_dispatch_execveat(int dirfd, const char *path,
   redirect.fexecve = is_fexecve;
   ct_exec_redirect_state = redirect;
   /* The bracket also keeps glibc's fallback for an old kernel, an execve of
-   * /proc/self/fd/<fd>, from running the hook a second time (M9.R.66.2). */
+   * /proc/self/fd/<fd>, from running the hook a second time. */
   int rc = CT_CALL_EXEC_HOOK(ct_execve_hook(image, (char **)argv,
                                             (char **)envp));
   ct_exec_redirect_state.active = 0;
@@ -10869,8 +10869,8 @@ proc scanInlineSyscallPatchesForTrackedMprotectRange*(start: pointer;
   inlineSyscallPatchStatus = status
   status
 
-# M9.R.64.2 — `patchLibcExitFamilySyscalls` was removed as a real
-# regression. See the M9.R.64.2 note at the (former) call site in
+# `patchLibcExitFamilySyscalls` was removed as a real
+# regression. See the note at the (former) call site in
 # `installInlineSyscallPatches` below.
 
 proc runtimeOwnImage(mappings: openArray[LinuxExecutableMapping]): OwnImage
@@ -10932,27 +10932,25 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
       continue
     patchInlineSyscallMapping(mapping, status)
-  # M9.R.64.2 revert of M9.R.63.5 — the targeted INT3 patch on libc's
+  # REVERTED: the targeted INT3 patch on libc's
   # `_exit` / `_Exit` inline syscalls caused clang to die with SIGTRAP
   # (WIFSIGNALED, exit code 128+5) on its LLVM crash-handler path, which
   # calls `_exit(N)` from within an already-active SIGSEGV handler
   # (nested signal delivery). The nested SIGTRAP was NOT dispatched by
   # our handler on all pixman `cc` invocations — clang exited with the
   # raw signal, breaking every Nim provider compile. Reproduced 24
-  # crashes per pixman build with the M9.R.63.5 pin against the pixman
-  # workload on WSL; falsified as regression by testing the M9.R.63.3
-  # baseline in the same environment (zero clang crashes).
+  # crashes per pixman build with that patch against the pixman
+  # workload on WSL; confirmed as the regression by testing the build
+  # without it in the same environment (zero clang crashes).
   #
-  # The M9.R.63.5 patch was defensive — it targeted an escape class that
-  # M9.R.63.7's close-out already documented as NOT closing the 182
-  # kill-before-flush residual. The M9.R.64 attribution phase (with
-  # `IO_MON_KILL_DIAG_DEEP=1`) attributes the residual to a DIFFERENT
-  # class (parent-driven SIGKILL of bash+cc children from nim's
-  # parallel-compile driver — see recipes/reproos-image/run-evidence/
-  # m9r64/m9r64_complete.txt). So the M9.R.63.5 patch is retired: it
+  # The patch was defensive — it targeted an escape class already known
+  # NOT to account for the 182-event kill-before-flush residual. Attribution
+  # with `IO_MON_KILL_DIAG_DEEP=1` put the residual in a DIFFERENT class
+  # (parent-driven SIGKILL of bash+cc children from nim's parallel-compile
+  # driver). So the patch is retired: it
   # never closed any real escape and it broke every clang invocation.
   #
-  # The M9.R.63.3 SIGTRAP-flush wiring in
+  # The SIGTRAP-flush wiring in
   # `ct_linux_inline_syscall_sigtrap_handler` stays — it correctly
   # handles inline-asm `syscall #exit_group` from USER-CODE mappings
   # (tests/linux/test_io_mon_linux_inline_asm_exit_group.nim regression

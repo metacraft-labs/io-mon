@@ -1,7 +1,7 @@
 ## `mcapExternalContent` on Windows: the content channels that are not file
 ## reads.
 ##
-## M4 declared this a gap in one line -- "shared-memory, pipe and
+## The Windows backend profile declared this a gap in one line -- "shared-memory, pipe and
 ## alternate-data-stream content channels are not covered" -- and each of those
 ## is a way for BYTES to reach a monitored program without a `ReadFile` the
 ## shim could see. A capture that misses them is not merely less detailed: the
@@ -13,7 +13,7 @@
 ## covered here as a genuine `moFileRead` on the underlying path, because
 ## recording it under any other observation kind would leave the dependency
 ## visible to inspection and absent from the cache key -- the same distinction
-## M4 drew for library loads.
+## the backend profile drew for library loads.
 ##
 ## The provenance half is tested in both directions on purpose. A channel a
 ## monitored process produced itself must NOT downgrade (a normal build makes

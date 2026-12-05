@@ -1,5 +1,5 @@
 ## test_io_mon_snoop_cli_capture — POSIX LIVE half of the standalone `io-mon` CLI
-## (M8): EMPIRICALLY run a freshly-built USER binary (a tiny C program that
+## EMPIRICALLY run a freshly-built USER binary (a tiny C program that
 ## `fopen()`s + reads a known file) UNDER the snoop CLI with the shim injected,
 ## then assert the captured depfile CONTAINS the input read.
 ##
@@ -41,7 +41,7 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
   p.close()
   (output, code)
 
-suite "io-mon CLI (M8) — POSIX live capture":
+suite "io-mon CLI — POSIX live capture":
   let work = getTempDir() / ("io-mon-cli-cap-" & $getCurrentProcessId())
   createDir(work)
   let snoopBin = work / "io-mon"

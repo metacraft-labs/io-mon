@@ -1,7 +1,7 @@
 #!/bin/bash
 # race2.sh <label> <mode> <K> <N>   (uses child2: marker mode K junk)
 LABEL="$1"; MODE="$2"; K="$3"; N="${4:-80}"
-IOMON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 cap=0; BREAK=0; held_dg=0; brk_ps=0
 for i in $(seq 1 "$N"); do
   MARK="/tmp/r4_proc/rm_${LABEL}_${i}.txt"; echo "TK_${LABEL}_${i}_$RANDOM" > "$MARK"

@@ -1,4 +1,4 @@
-## test_io_mon_snoop_cli_smoke — PORTABLE half of the standalone `io-mon` CLI (M8)
+## test_io_mon_snoop_cli_smoke — PORTABLE half of the standalone `io-mon` CLI
 ## coverage: the CLI BUILDS from source with ONLY io-mon's modules +
 ## nim-stackable-hooks (the standalone, no-reprobuild contract), and its
 ## `inspect` subcommand round-trips a depfile. Neither arm needs the live shim,
@@ -37,7 +37,7 @@ proc run(cmd: string; args: seq[string]):
   p.close()
   (output, code)
 
-suite "io-mon CLI (M8) — portable build + inspect":
+suite "io-mon CLI — portable build + inspect":
   let work = createTempDir("io-mon-cli-smoke", "")
   let snoopBin = work /
     (when defined(windows): "io-mon.exe" else: "io-mon")

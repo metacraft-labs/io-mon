@@ -46,7 +46,7 @@ const
     ## Linux build would delete ~90 [OK] of verifiable coverage. Leaving that code
     ## compiled-but-runtime-dead on Linux is deliberate conservative under-guarding.
 
-# DSL-port M9.R.15c.1 (fs-snoop fragment-log perf): the fragment log
+# Fragment-log performance: the fragment log
 # was opened, written, and closed once per emitted record. cmake's
 # qt6-base configure issues tens of thousands of probes, so the per-
 # record open/close traffic itself doubled the syscalls the monitor
@@ -68,12 +68,12 @@ const
 # The fragment-log frame format already starts with a u32 length
 # prefix, so a partial write is detected by ``pos + length > bytes.len``.
 #
-# DSL-port M9.R.15f.1 (fs-snoop fragment-log write batching): qt6-base
+# Fragment-log write batching: qt6-base
 # configure issues millions of file probes, and even with the
-# M9.R.15c.1 single-fd-per-thread cache the per-record
+# single-fd-per-thread cache above the per-record
 # ``writeBuffer`` + ``flushFile`` call pair drives two syscalls per
 # emit (write + fdatasync-style fflush). Throughput plateaued around
-# 946K emits/s in the M9.R.15c.1 microbench; for qt6-base + the KF6
+# 946K emits/s in the single-fd microbench; for qt6-base + the KF6
 # cascade we need another 10x.
 #
 # Fix: accumulate up to ``FragmentBatchBufLen`` bytes (64 KiB) of
@@ -127,7 +127,7 @@ const
     ## never approaches this. Overridable per process via
     ## `IO_MON_FRAGMENT_MAX_BYTES` (bytes) or `setFragmentByteCap` (tests).
   SigSafeCommittedBufLen* = 256
-    ## M9.R.62.2 — max bytes of the pre-encoded async-signal-safe
+    ## Max bytes of the pre-encoded async-signal-safe
     ## `read-tail-committed` marker frame stored per fragment slot. The
     ## frame is `4 (length prefix) + 58 (fixed record header) + 4
     ## (empty path len) + 4 (detail len) + detail-bytes`. With
@@ -380,7 +380,7 @@ else:
 
 type
   FragmentSlot = object
-    # M9.R.15c.3 — the slot is per-thread state; with ``--mm:orc`` + the
+    # The slot is per-thread state; with ``--mm:orc`` + the
     # ``--app:lib`` LD_PRELOAD shim build, a Nim ``string`` field on
     # a threadvar can trip the orc collector when cmake spawns and
     # tears down hundreds of worker threads (the qtbase configure
@@ -411,7 +411,7 @@ type
       ## The process that OPENED this slot. A fork child inherits the slot
       ## (the parent's descriptor and its in-flight batch) with a different
       ## pid; see `slotInheritedAcrossFork`.
-    # M9.R.15f.1 — per-thread batch buffer. ``batchLen`` records how
+    # Per-thread batch buffer. ``batchLen`` records how
     # many bytes of ``batchBuf`` are currently populated; flush
     # consumes the populated prefix and resets ``batchLen`` to 0.
     # ``batchOpenedAtNs`` records the monotone-clock timestamp at
@@ -420,7 +420,7 @@ type
     # ``FragmentBatchMaxAgeNs``.
     batchLen: int
     batchOpenedAtNs: int64
-    # M9.R.15f.1 — amortise the staleness clock-read over many emits.
+    # Amortise the staleness clock-read over many emits.
     # Reading the monotone clock on every emit costs ~20 ns/call which
     # is the dominant per-record cost once the inlined encoder lands;
     # we instead skip the staleness check entirely until at least
@@ -441,7 +441,7 @@ type
     # makes the create/remove cost ONE pair of file ops per dirty→clean cycle (≈ per
     # 64 KiB batch on the main thread), not per record.
     readingSentinelActive: bool
-    # M9.R.62.2 — async-signal-safe kill-before-flush recovery. The
+    # Async-signal-safe kill-before-flush recovery. The
     # `committedFrame` buffer holds a pre-encoded `read-tail-committed`
     # marker frame for THIS slot's (osPid, threadId), sized to hold the
     # header + a modest run-token suffix. `openFragmentSlot` fills it
@@ -450,7 +450,7 @@ type
     # A signal-death path uses `committedFrameLen` to bound the write.
     committedFrameLen: int32
     committedFrame: array[SigSafeCommittedBufLen, byte]
-    # DEP-FLUSH-1 — index (1-based) of this slot's entry in the process-
+    # Index (1-based) of this slot's entry in the process-
     # global open-slot registry, or 0 when the slot is not registered. The
     # registry lets `repro_monitor_shim_shutdown` reach EVERY live thread's
     # batch at process exit (a single call otherwise sees only its own
@@ -471,7 +471,7 @@ type
     batchBuf: array[FragmentBatchBufLen, byte]
 
 const
-  # DEP-FLUSH-1 — fixed-size process-global registry of open fragment
+  # Fixed-size process-global registry of open fragment
   # slots. A fixed table (per the milestone spec's "fixed table" option)
   # allocates NO Nim heap on the hot path: registration happens once per
   # thread at first slot open, and each entry is a raw `ptr FragmentSlot`
@@ -532,7 +532,7 @@ var
   fragmentWriteCount: Atomic[uint64]
   fragmentFlushCount: Atomic[uint64]
   fragmentHandleProbeCount: Atomic[uint64]
-  # DEP-FLUSH-1 — the registry itself. Guarded by `registryLock`; entries
+  # The registry itself. Guarded by `registryLock`; entries
   # hold the address of a thread's slot (nil == free).
   # `registryCount` is the high-water mark of used indices so the sweep
   # only scans the populated prefix.
@@ -558,8 +558,8 @@ var
   # golden pure-file baseline).
   setProducer: shmset.SetProducerT[IoMonKey]
   setProducerAttached = false
-  # M3 part 2a — the per-process-INCARNATION identity appended to a SET element
-  # (DA-1b: to every element EXCEPT a fact-scoped kind's — see
+  # The per-process-INCARNATION identity appended to a SET element
+  # (to every element EXCEPT a fact-scoped kind's — see
   # `depIdentityKeepsIncarnation`, and `appendFragmentRecord` for why):
   # the process's real on-disk image path (`/proc/self/exe`, set by the shim via
   # `setDepSetIncarnationImage` at init and re-captured after every exec). This is
@@ -573,8 +573,8 @@ var
   # a random tag. Because the image is per-INCARNATION-constant, a probe storm
   # WITHIN one incarnation still collapses (Candidate-C source-dedup), while a
   # DIFFERENT exec'd image yields a distinct element. It is NOT part of the decoded
-  # `MonitorRecord` (`decodeDepRecord` ignores the trailing bytes). M3 (exec-gen):
-  # the shim now also folds a per-pid EXEC GENERATION (REPRO_MONITOR_EXEC_GEN,
+  # `MonitorRecord` (`decodeDepRecord` ignores the trailing bytes). Exec
+  # generation: the shim now also folds a per-pid EXEC GENERATION (REPRO_MONITOR_EXEC_GEN,
   # incremented across each exec through the child env) into this identity, so a
   # pid that re-execs the SAME image path (the Nix gcc/rustc bash-wrapper that
   # re-execs the real compiler in-place) keeps those byte-identical process-starts
@@ -582,7 +582,7 @@ var
   # caching for every Nix-toolchain build. The generation is opaque identity bytes
   # here (the shim composes `<image>\x1f<gen>`); the writer stays image-agnostic.
   setElemImage: string
-  # M3 part 2a — a pre-encoded event-loss SET element (built once at attach, so the
+  # A pre-encoded event-loss SET element (built once at attach, so the
   # rare oversize/hard-fail path allocates nothing): inserted when a real record
   # cannot be framed for the set, so the consumer's merge sees `mrEventLoss` and
   # downgrades the edge to `mcIncomplete` (LF-2), never a silent drop.
@@ -706,7 +706,7 @@ proc fragmentSlotIsOverCap*(): bool =
 
 type
   DepSetElemFit* = enum
-    ## DA-1d — what an element-key call site does when the key does not fit the
+    ## What an element-key call site does when the key does not fit the
     ## buffer it supplied. This is an OVERFLOW policy and nothing else; it says
     ## nothing about what belongs in the key.
     dseRequireFit      ## the whole key must fit or the record is unframable
@@ -719,7 +719,7 @@ type
 
 proc encodeDepSetElement*(record: MonitorRecord; buf: var openArray[byte];
                           fit = dseRequireFit): int =
-  ## DA-1d — **THE** composer of a dep-set element key. Returns the number of
+  ## **THE** composer of a dep-set element key. Returns the number of
   ## bytes written to `buf`, or -1 if the key does not fit (`dseRequireFit`) or
   ## the record itself cannot be framed.
   ##
@@ -733,10 +733,10 @@ proc encodeDepSetElement*(record: MonitorRecord; buf: var openArray[byte];
   ##
   ## That was harmless only because the latter two publish `mrEventLoss` alone,
   ## which is process-scoped either way — an accident of one kind's
-  ## classification, not a property anyone had arranged. DA-1b's landing comment
-  ## first claimed `depIdentityScope` was "the one place the decision lives",
+  ## classification, not a property anyone had arranged. The per-fact dedup's
+  ## landing comment first claimed `depIdentityScope` was "the one place the decision lives",
   ## review found that false, and the comment was corrected to describe the
-  ## duplication. DA-1d makes the original claim TRUE instead: all three sites
+  ## duplication. This proc makes the original claim TRUE instead: all three sites
   ## now call this proc, so the answer to "does this kind's key carry the
   ## observer's incarnation?" is derived from `depIdentityKeepsIncarnation`
   ## exactly once, and a kind that changes class moves all three together.
@@ -748,7 +748,8 @@ proc encodeDepSetElement*(record: MonitorRecord; buf: var openArray[byte];
   ## `setDepSetIncarnationImage` at init and after every exec. In the HOST
   ## process (`fs_snoop`'s launcher-side loss marker) it is EMPTY, because the
   ## host loads no shim and nothing sets it there — so the host's key is the
-  ## bare identity, which is byte-for-byte what that site produced before DA-1d.
+  ## bare identity, which is byte-for-byte what that site produced before this
+  ## composer existed.
   ##
   ## NO HEAP: the caller supplies a stack buffer, keeping this fork/orc-safe on
   ## the shim's publish-before-return hot path.
@@ -756,7 +757,7 @@ proc encodeDepSetElement*(record: MonitorRecord; buf: var openArray[byte];
   if n < 0:
     return -1
   if not depIdentityKeepsIncarnation(record.kind):
-    # DA-1b — a fact-scoped kind drops the incarnation for the same reason it
+    # A fact-scoped kind drops the incarnation for the same reason it
     # drops the pid: appending it would defeat the dedup with the very
     # coordinate `depIdentityScope` just ruled incidental.
     return n
@@ -803,14 +804,14 @@ proc emitDepSetElement(record: MonitorRecord): bool {.raises: [].} =
   c_free(big)
 
 proc rebuildDepSetLossElem*() =
-  ## M3 part 2a (LF-2) — pre-encode the event-loss SET element ONCE per attach so
+  ## (LF-2) Pre-encode the event-loss SET element ONCE per attach so
   ## the hot oversize/hard-fail path allocates nothing. The element is a compact
   ## `mrEventLoss` identity record plus whatever of the incarnation-image suffix
   ## the predicate calls for; when a real record cannot be framed for the set,
   ## the producer inserts this so the consumer's merge downgrades the edge to
   ## `mcIncomplete` (never a silent drop).
   ##
-  ## DA-1d — the suffix is no longer appended unconditionally here. Composition
+  ## The suffix is no longer appended unconditionally here. Composition
   ## goes through `encodeDepSetElement`, so this site derives the answer from
   ## `depIdentityKeepsIncarnation` like every other. It is byte-identical today
   ## (`mrEventLoss` is process-scoped, so the predicate says "keep"), and it
@@ -818,7 +819,8 @@ proc rebuildDepSetLossElem*() =
   ##
   ## Exported for `tests/portable/test_io_mon_dep_set_element_key`, which grades
   ## this site against the shared composer: dropping the incarnation here used to
-  ## redden nothing at all (DA-1b reported it INERT).
+  ## redden nothing at all (the per-fact dedup's mutation pass reported
+  ## it INERT).
   let lossRec = MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
     detail: "dep-set-capture-loss")
   var buf {.noinit.}: array[DepFixedHeaderLen + 64, byte]
@@ -871,7 +873,7 @@ proc depSetIncarnationImage*(): string =
   setElemImage
 
 proc setDepSetIncarnationImage*(image: string) =
-  ## M3 part 2a — record THIS incarnation's real on-disk image path
+  ## Record THIS incarnation's real on-disk image path
   ## (`/proc/self/exe`), the per-incarnation identity appended to every SET
   ## element key (see `setElemImage`). Called by the shim at init and after every
   ## exec (the constructor re-runs), BEFORE the incarnation's process-start is
@@ -930,7 +932,7 @@ proc depSetIsActive*(): bool =
   setProducerAttached and setProducer.available
 
 proc ensureRegistryLock() {.raises: [].} =
-  ## DEP-FLUSH-1 — lazily initialise the registry lock. Idempotent; called
+  ## Lazily initialise the registry lock. Idempotent; called
   ## under the same one-time-init discipline as the shim's other locks.
   if not registryLockReady:
     initLock(registryLock)
@@ -962,7 +964,7 @@ when defined(ioMonShimForkLockTest):
     if take: acquire(registryLock) else: release(registryLock)
 
 proc registerFragmentSlot(slot: ptr FragmentSlot) {.raises: [].} =
-  ## DEP-FLUSH-1 — self-register the CALLING thread's slot in the process-
+  ## Self-register the CALLING thread's slot in the process-
   ## global registry on first open. Idempotent (a slot already carrying a
   ## registryIndex is left untouched). One lock acquisition per thread per
   ## open, never per emit, so the hot path stays alloc- and contention-free.
@@ -985,7 +987,7 @@ proc registerFragmentSlot(slot: ptr FragmentSlot) {.raises: [].} =
   release(registryLock)
 
 proc unregisterFragmentSlot() {.raises: [].} =
-  ## DEP-FLUSH-1 — self-unregister the calling thread's slot (close /
+  ## Self-unregister the calling thread's slot (close /
   ## fork-child reset / thread-exit). Clears the table entry so the
   ## process-exit sweep never dereferences a stale slot pointer — and, on the
   ## ELF arm, so `releaseFragmentSlot` may free the block once this returns.
@@ -1047,7 +1049,7 @@ proc setFragmentRunToken*(token: string) =
   ## writer so the kill-before-flush markers are run-scoped. Idempotent; call once.
   fragmentRunToken = token
 
-# M9.R.62.1 — precise-attribution diagnostic for kill-before-flush residuals.
+# Precise-attribution diagnostic for kill-before-flush residuals.
 #
 # The two shim-side upstream fixes (direct-exit + pre-exec flush) cover ONE
 # class of escape. Pixman's __repro_provider_compile reproducibly leaves 182
@@ -1070,13 +1072,13 @@ proc setFragmentRunToken*(token: string) =
 # state). writeReadTailMarker embeds it in the marker's detail when
 # IO_MON_KILL_DIAG=1 is set. mergeFragments extracts the last-seen ctx from
 # each mismatched pending and copies it into the synthetic event-loss detail.
-# The M9.R.62 evidence file then counts markers by ctx to identify the
+# The kill-before-flush attribution then counts markers by ctx to identify the
 # dominant candidate.
 
 const
   KillDiagEnvVar* = "IO_MON_KILL_DIAG"
   KillDiagDeepEnvVar* = "IO_MON_KILL_DIAG_DEEP"
-    ## M9.R.64.1 — opt-in super-set of KillDiagEnvVar. When set, the shim's
+    ## Opt-in super-set of KillDiagEnvVar. When set, the shim's
     ## per-thread diagnostic ctx is augmented with much richer state:
     ## argv[0] + full-argv snapshot at shim init, per-thread last-emit
     ## `record.kind` + `record.path` head, per-thread emit counter,
@@ -1102,7 +1104,7 @@ proc killDiagIsOn*(): bool =
   killDiagEnabled
 
 proc killDiagDeepIsOn*(): bool =
-  ## M9.R.64.1 — TRUE when `IO_MON_KILL_DIAG_DEEP` was set to a non-empty,
+  ## TRUE when `IO_MON_KILL_DIAG_DEEP` was set to a non-empty,
   ## non-`0` value at first `killDiagIsOn()` evaluation. Same
   ## check-once-cache semantics as `killDiagIsOn`.
   discard killDiagIsOn()
@@ -1114,7 +1116,7 @@ var killDiagContext {.threadvar.}: string
   ## this into the pending marker so kill-before-flush event-loss records
   ## carry attribution when the process later dies un-flushed.
 
-# M9.R.64.1 — extra per-thread deep-attribution slots. All fixed-size POD
+# Extra per-thread deep-attribution slots. All fixed-size POD
 # so they survive on threadvar without any Nim runtime allocation and
 # they refresh cheaply on every emitRecord. Each is opt-in behind
 # `killDiagDeepIsOn()` so the base kill-diag path stays cheap.
@@ -1154,7 +1156,7 @@ proc setKillDiagContext*(ctx: string) =
 
 proc setKillDiagDeepArgv*(cstrBuf: ptr UncheckedArray[byte]; len: int)
     {.raises: [].} =
-  ## M9.R.64.1 — copy up to DeepArgvBufLen-1 bytes of the raw
+  ## Copy up to DeepArgvBufLen-1 bytes of the raw
   ## /proc/self/cmdline snapshot into the thread's argv slot. NUL bytes
   ## are rewritten to spaces on copy so the resulting string is a
   ## single space-separated token. `sampled` toggles TRUE so subsequent
@@ -1174,7 +1176,7 @@ proc setKillDiagDeepArgv*(cstrBuf: ptr UncheckedArray[byte]; len: int)
   killDiagDeepArgvSampled = true
 
 proc setKillDiagDeepLastPath*(path: string; kind: int) {.raises: [].} =
-  ## M9.R.64.1 — remember the last captured-dependency path (up to
+  ## Remember the last captured-dependency path (up to
   ## DeepLastPathBufLen-1 bytes) + the record kind, so a subsequent
   ## pending marker carries the last-seen emit target. Overwrites on
   ## every call (the marker only needs the latest one).
@@ -1191,7 +1193,7 @@ proc setKillDiagDeepLastPath*(path: string; kind: int) {.raises: [].} =
   inc killDiagDeepEmitCount
 
 proc setKillDiagDeepLastHook*(hook: string) {.raises: [].} =
-  ## M9.R.64.1 — remember the last shim hook the thread entered.
+  ## Remember the last shim hook the thread entered.
   ## Kept separate from the string ctx (phase=) so a hook that
   ## doesn't own a sampleKillDiag call site can still populate this.
   if not killDiagDeepIsOn():
@@ -1205,7 +1207,7 @@ proc setKillDiagDeepLastHook*(hook: string) {.raises: [].} =
   killDiagDeepLastHookLen = n
 
 proc setKillDiagDeepSignalCode*(signum: int) {.raises: [].} =
-  ## M9.R.64.1 — remember the last terminating-signal number the
+  ## Remember the last terminating-signal number the
   ## async-signal-safe handler saw before flushing. Zero means no
   ## signal has arrived.
   if not killDiagDeepIsOn():
@@ -1213,7 +1215,7 @@ proc setKillDiagDeepSignalCode*(signum: int) {.raises: [].} =
   killDiagDeepSignalCode = signum
 
 proc setKillDiagDeepShimState*(state: int) {.raises: [].} =
-  ## M9.R.64.1 — refresh the shim's state bitmap (initialized /
+  ## Refresh the shim's state bitmap (initialized /
   ## sig-handlers installed / inline patches installed) at each
   ## setup milestone in the shim's constructor.
   if not killDiagDeepIsOn():
@@ -1260,7 +1262,7 @@ proc killDiagContextForMarker(): string =
       result.add " argv="
       appendDeepAscii(result, killDiagDeepArgvBuf, killDiagDeepArgvLen)
 
-# M9.R.62.2 — async-signal-safe accessors. A shim signal handler (see
+# Async-signal-safe accessors. A shim signal handler (see
 # `installTerminatingSignalHandlers` in linux_preload.nim) can query these
 # to write the calling thread's pre-encoded committed-marker frame + any
 # in-flight batch buffer to the fragment fd via raw write(2), then close
@@ -1362,7 +1364,7 @@ proc writeReadTailMarker(detail: string) =
     discard
 
 proc kindCarriesCapturedDependency(k: MonitorRecordKind): bool {.inline.} =
-  ## M9.R.62.2 — the kill-before-flush pending sentinel is a CACHE-KEY
+  ## The kill-before-flush pending sentinel is a CACHE-KEY
   ## soundness guard: an unmatched pending means the process died with
   ## un-flushed CAPTURED-DEPENDENCY records, so `mergeFragments`
   ## downgrades to `mcIncomplete` (re-run the build). But process-
@@ -1376,8 +1378,8 @@ proc kindCarriesCapturedDependency(k: MonitorRecordKind): bool {.inline.} =
   ## path outside our reach (raw syscall(SYS_exit_group), etc.) writes
   ## a pending it never retires, and mergeFragments false-downgrades
   ## the whole build to mcIncomplete on 182 identical shim-only pids in
-  ## the pixman workload (see recipes/reproos-image/run-evidence/m9r62/
-  ## m9r62_phaseA_attribution.txt for the empirical characterisation).
+  ## the pixman workload of a ReproOS image build (measured by
+  ## attributing each of those pids to the shim's exit path).
   ##
   ## Fire the pending sentinel ONLY for records that would actually
   ## lose captured dependencies. The dependency-emitting kinds are the
@@ -1418,7 +1420,7 @@ proc markReadingSentinel(record: MonitorRecord) =
   ## marker INTO the fragment ONCE per dirty cycle (see
   ## ReadTailPendingDetail for why in-fragment, not a sidecar file).
   ##
-  ## M9.R.62.2 refinement: gate on `kindCarriesCapturedDependency` so a
+  ## Refinement: gate on `kindCarriesCapturedDependency` so a
   ## process-lifecycle-only batch (e.g. shim init emitted its
   ## process-start and the process then died via raw exit_group) does
   ## not fire a pending sentinel it can never retire. The flag itself
@@ -1428,7 +1430,7 @@ proc markReadingSentinel(record: MonitorRecord) =
   ## Recording local-fd creates extends the same reasoning from record KIND to a record whose loss is
   ## provably fail-safe: a `localfd create` (see
   ## `recordSuppressesOnlyADowngrade`). Without this, arming the sentinel for a
-  ## create re-creates the M9.R.62.2 over-netting in a new place — a process that
+  ## create re-creates the original sentinel's over-netting in a new place — a process that
   ## calls `pipe()` and then loses its fragment descriptor (the
   ## `test_io_mon_linux_fragment_fd_reuse` tracee hijacks it with `dup2`) writes a
   ## pending it can never retire, and the run false-downgrades on a record that
@@ -1454,7 +1456,7 @@ proc clearReadingSentinel() =
   slot.readingSentinelActive = false
 
 proc fragmentLogOpenCount*(): uint64 =
-  ## DSL-port M9.R.15c.1 — return the lifetime number of fragment-log
+  ## Return the lifetime number of fragment-log
   ## ``open()`` calls observed in this process. Tests assert this stays
   ## constant across a burst of ``appendFragmentRecord`` calls on the
   ## same (osPid, threadId, fragmentDir) — the previous implementation
@@ -1481,7 +1483,7 @@ proc resetFragmentLogCloseCount*() =
   fragmentCloseCount.store(0, moRelaxed)
 
 proc fragmentLogWriteCount*(): uint64 =
-  ## DSL-port M9.R.15f.1 — return the lifetime number of underlying
+  ## Return the lifetime number of underlying
   ## ``writeBuffer`` calls the batched fragment writer issued. Tests
   ## assert this rises slowly relative to record count (a burst of N
   ## records that fit in the batch buffer should issue ceil(N / B)
@@ -1493,7 +1495,7 @@ proc resetFragmentLogWriteCount*() =
   fragmentWriteCount.store(0, moRelaxed)
 
 proc fragmentLogFlushCount*(): uint64 =
-  ## DSL-port M9.R.15f.1 — return the lifetime number of
+  ## Return the lifetime number of
   ## ``flushFile`` calls the batched writer issued. One flush per
   ## batch write.
   fragmentFlushCount.load(moRelaxed)
@@ -1508,7 +1510,7 @@ proc fragmentLogHandleProbeCount*(): uint64 =
   ## issued. Every probe is a syscall, so tests assert it scales with the
   ## number of flushes and markers, never with the number of appended
   ## records: a per-record probe puts a syscall back on the batched hot path
-  ## that M9.R.15f.1 exists to keep syscall-free.
+  ## that write batching exists to keep syscall-free.
   fragmentHandleProbeCount.load(moRelaxed)
 
 proc resetFragmentLogHandleProbeCount*() =
@@ -1645,7 +1647,7 @@ proc slotInheritedAcrossFork(slot: ptr FragmentSlot): bool {.inline.} =
     slot.ownerPid != getCurrentProcessId()
 
 proc flushFragmentBatch*() =
-  ## DSL-port M9.R.15f.1 — flush the in-flight batch buffer (if any)
+  ## Flush the in-flight batch buffer (if any)
   ## to the cached fragment file. Public so external code (close,
   ## merge, test teardown) can force a sync point without closing the
   ## file handle. If the slot is not open or the batch is empty, the
@@ -1688,7 +1690,7 @@ proc flushFragmentBatch*() =
 proc closeFragmentSlot*(retainIdentity = false) =
   ## Force the calling thread's cached fragment-log handle (if any) to
   ## close. Called on shim shutdown / thread exit / test teardown.
-  ## M9.R.15f.1 — flush any in-flight batch buffer before closing so
+  ## Flush any in-flight batch buffer before closing so
   ## the on-disk fragment includes every appended frame.
   ## `retainIdentity` releases a macOS worker's resources after an emit while
   ## retaining its cumulative byte budget for the next emit on that thread.
@@ -1784,7 +1786,7 @@ proc discardFragmentSlotAfterFork*() {.raises: [].} =
     # identity. `closeFragmentSlot` (line 346) already does this on the
     # parent's flush path; parity below matches it on the fork-child path.
     slot.readingSentinelActive = false
-  # DEP-FLUSH-4 — the child inherited a COW copy of the WHOLE registry
+  # The child inherited a COW copy of the WHOLE registry
   # table (holding the addresses of the PARENT's per-thread slots, which
   # in the child belong to threads that do not exist and must never be
   # swept). Reset the
@@ -1802,13 +1804,13 @@ proc discardFragmentSlotAfterFork*() {.raises: [].} =
     slot.registryIndex = 0
 
 proc flushAllRegisteredSlots*() =
-  ## DEP-FLUSH-1 — flush the in-flight batch of EVERY slot currently in the
+  ## Flush the in-flight batch of EVERY slot currently in the
   ## process-global registry (including the caller's), then, for the
   ## caller's own slot, close it. Invoked by `repro_monitor_shim_shutdown`
   ## on the process-exit path so a short-lived multi-threaded process does
   ## not strand any thread's buffered tail. Best-effort: a slot whose owning
   ## thread already exited went through the pthread-key destructor
-  ## (DEP-FLUSH-3) and is no longer registered, so the sweep only touches
+  ## (the per-thread exit flush) and is no longer registered, so the sweep only touches
   ## still-live threads' batches.
   ##
   ## Cross-thread flush safety: each entry is a raw `ptr FragmentSlot` to
@@ -1895,7 +1897,7 @@ proc flushAllRegisteredSlots*() =
   closeFragmentSlot()
 
 proc threadExitFlushSlot*() =
-  ## DEP-FLUSH-3 — flush + close + unregister the CALLING thread's slot.
+  ## Flush + close + unregister the CALLING thread's slot.
   ## Wired to a `pthread_key_create` destructor in the shim so a worker
   ## thread that emits records then exits (returns from its start routine
   ## or calls `pthread_exit`) durably writes its batch BEFORE its TLS is
@@ -1928,7 +1930,7 @@ proc fragmentPath*(fragmentDir: string; osPid, threadId: uint64): string =
   fragmentDir / ("repro-monitor-" & $osPid & "-" & $threadId & ".iomon-frag")
 
 proc precomputeSigSafeCommittedFrame(slot: var FragmentSlot) =
-  ## M9.R.62.2 — pre-encode the `read-tail-committed` marker frame for
+  ## Pre-encode the `read-tail-committed` marker frame for
   ## this slot's (osPid, threadId) into a fixed byte buffer inside the
   ## slot itself. An async-signal-safe kill-before-flush recovery handler
   ## can then write this frame verbatim via raw `write(2)` — no
@@ -1975,8 +1977,8 @@ proc precomputeSigSafeCommittedFrame(slot: var FragmentSlot) =
   # Frame length prefix.
   putU32Le(uint32(payloadLen))
   # Record header — MUST match `encode.storeRecordFixedHeader`'s `Off*` layout
-  # (DA-1c moved the field order out of `encodeRecordPayload`'s statement order
-  # and into named offsets; the bytes are unchanged) / appendFragmentRecord.
+  # (the compact-encoding work moved the field order out of
+  # `encodeRecordPayload`'s statement order and into named offsets; the bytes are unchanged) / appendFragmentRecord.
   putU16Le(uint16(ord(mrEventLoss)))
   putU16Le(uint16(ord(moEventLoss)))
   putU64Le(0'u64)                          # seq
@@ -2028,14 +2030,14 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
     slot.fragmentBytes = 0
     slot.overCap = false
   precomputeSigSafeCommittedFrame(slot[])
-  # DEP-FLUSH-1 — join the process-global registry so a shutdown sweep on
+  # Join the process-global registry so a shutdown sweep on
   # ANY thread can reach this batch. No-op after the first open per thread.
   registerFragmentSlot(slot)
   discard fragmentOpenCount.fetchAdd(1, moRelaxed)
   true
 
 proc monoNowNs(): int64 =
-  ## DSL-port M9.R.15f.1 — monotone-clock read used to time-bound
+  ## Monotone-clock read used to time-bound
   ## batch staleness. ``std/monotimes.getMonoTime`` calls
   ## ``clock_gettime(CLOCK_MONOTONIC)`` on POSIX and
   ## ``QueryPerformanceCounter`` on Windows; both are vDSO-resolved /
@@ -2067,13 +2069,13 @@ proc appendFragmentRecordUnbuffered(path: string; record: MonitorRecord) =
     close(f)
 
 proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
-  ## DSL-port M9.R.15c.1 — emit ``record`` to the (osPid, threadId)
+  ## Emit ``record`` to the (osPid, threadId)
   ## fragment under ``fragmentDir``. The file handle is cached in a
   ## per-thread slot; the directory is only ``createDir``-ed on the
   ## open path. Truncated trailing bytes are tolerated by
   ## ``decodeFragmentRecordsTolerant`` (used by ``mergeFragments``).
   ##
-  ## DSL-port M9.R.15f.1 — frames are appended to a per-thread
+  ## Frames are appended to a per-thread
   ## ``FragmentBatchBufLen``-byte stack buffer; the batch is flushed
   ## to the file in a single ``writeBuffer`` + ``flushFile`` pair
   ## when (a) the next frame would overflow the buffer, (b) the
@@ -2098,7 +2100,7 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   # collapse) into a STACK buffer (no heap — fork/orc-safe), append this
   # incarnation's real image path (`setElemImage`, the per-exec identity that keeps
   # the pre/post-exec process-starts distinct without any synthetic tag) FOR THE
-  # KINDS WHOSE IDENTITY KEEPS ONE (DA-1b, `depIdentityKeepsIncarnation`), then
+  # KINDS WHOSE IDENTITY KEEPS ONE (`depIdentityKeepsIncarnation`), then
   # `emit` the opaque bytes with a SINGLE idempotent insert. No batch, no flush:
   # the hook has already run the syscall but returns the result to the process only
   # AFTER this publish, so the dependency is recorded before the observed data is
@@ -2122,7 +2124,7 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   # consumer's root-spawn completeness guard downgrades the edge. Still no file.
   if setProducerAttached:
     if setProducer.available:
-      # DA-1b/DA-1d — the incarnation suffix is a process-local coordinate, so it
+      # The incarnation suffix is a process-local coordinate, so it
       # is appended only for the kinds whose identity keeps one. Appending it to
       # a FACT-scoped kind would defeat that kind's dedup with exactly the
       # coordinate `depIdentityScope` just ruled incidental: measured on a real
@@ -2130,7 +2132,7 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
       # records, i.e. ~7,200 records were duplicates the suffix alone created,
       # before any pid was considered.
       #
-      # DA-1d: that decision is no longer made HERE. `encodeDepSetElement` is the
+      # That decision is no longer made HERE. `encodeDepSetElement` is the
       # single composer of an element key — this site, `rebuildDepSetLossElem`
       # and `fs_snoop.emitLauncherLossToSet` all go through it — so
       # `depIdentityKeepsIncarnation` is consulted in exactly one place and no
@@ -2216,7 +2218,7 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
       raiseEnvelopeError(eeMalformed,
         "cannot open iomon fragment for append: " & path)
 
-  # M9.R.15f.1 — compute exact frame size first (4-byte length prefix
+  # Compute exact frame size first (4-byte length prefix
   # + fixed 58-byte header + 4 + path-bytes + 4 + detail-bytes) so we
   # can encode straight into the batch buffer without an intermediate
   # ``seq[byte]`` allocation. The frame layout matches
@@ -2321,8 +2323,8 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   # Frame length prefix.
   putU32Le(uint32(payloadLen))
   # Record header — order MUST match `encode.storeRecordFixedHeader`'s `Off*`
-  # layout exactly (DA-1c moved the field order out of `encodeRecordPayload`'s
-  # statement order and into named offsets; the bytes are unchanged).
+  # layout exactly (the compact-encoding work moved the field order out of
+  # `encodeRecordPayload`'s statement order and into named offsets; the bytes are unchanged).
   putU16Le(uint16(ord(record.kind)))
   putU16Le(uint16(ord(record.observationKind)))
   putU64Le(record.seq)
@@ -2341,13 +2343,13 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   # sentinel (once per dirty cycle). A subsequent flush retires it; an uncatchable
   # SIGKILL leaves it behind for `mergeFragments` to detect.
   #
-  # M9.R.62.2 — only mark the sentinel when the record actually carries
+  # Only mark the sentinel when the record actually carries
   # captured-dependency evidence (mrFileRead / mrFileOpen / mrPathProbe /
   # …). A process-lifecycle-only batch (e.g. shim init emitted only
   # recordProcessStart before the process died via raw exit_group) does
   # NOT need to be nettable: losing the batch omits only a redundant
   # restatement of the process tree already recorded via its parent's
-  # process-spawn + the ancestor exec chain. Fixes the pixman M9.R.62
+  # process-spawn + the ancestor exec chain. Fixes the pixman kill-before-flush
   # residual of 182 shim-only escapees; regression pin in
   # tests/portable/test_io_mon_sig_safe_committed_frame.nim.
   markReadingSentinel(record)
@@ -2358,7 +2360,7 @@ proc readFragmentRecords*(path: string): seq[MonitorRecord] =
 
 proc readFragmentRecordsTolerant*(path: string; cleanEof: var bool):
     seq[MonitorRecord] =
-  ## DSL-port M9.R.15c.1 — crash-recovery sibling of
+  ## Crash-recovery sibling of
   ## ``readFragmentRecords``. Stops at the first truncated frame
   ## instead of raising, so a SIGKILL'd producer's fragment can still
   ## be merged into the canonical depfile. ``cleanEof`` reports whether
@@ -2435,7 +2437,7 @@ const
   NonceToken = "nonce"              ## ipc-connect: per-connection nonce (R8)
   ChanToken = "chan"                ## ROUND-3 S1: external-content channel class
   RoleToken = "role"                ## ROUND-3 S1: external-content channel side
-  ExecStatusToken = "execstatus"    ## M9.R.68.3: process-exec follow-up marker
+  ExecStatusToken = "execstatus"    ## Process-exec follow-up marker
                                     ## (``failed`` = execve returned an error,
                                     ## e.g. ENOENT for bash configure's platform
                                     ## probes into /bin/uname, /usr/bin/oslevel,
@@ -2658,7 +2660,7 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
     of mrProcessStart:
       startCount.inc r.osPid
     of mrProcessExec:
-      # M9.R.68.3 — a follow-up mrProcessExec with
+      # A follow-up mrProcessExec with
       # ``execstatus=failed`` is emitted by the shim WHEN execve
       # returned to the caller (i.e. failed). Successful execve
       # replaces the address space so control never returns; those
@@ -2709,15 +2711,14 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   # `execCount >= startCount` means the last exec had no post-exec shim
   # reload → un-injectable image.
   #
-  # M9.R.66.3: this invariant assumed the initial process-image load
+  # This invariant assumed the initial process-image load
   # always emits a mrProcessStart. In practice, Python's
   # `_posixsubprocess.fork_exec` uses `vfork+execve` on Linux which —
   # because vfork temporarily shares the parent's memory and Python's
   # C code short-circuits the exec discovery loop — can produce a child
   # whose recorded starts + execs come out matched (starts == execs)
   # for a fully-monitored wrapper chain (bash-wrapping-gcc → real gcc).
-  # See reprobuild recipes/reproos-image/run-evidence/m9r66/
-  # m9r66_phaseB_subtree.txt for the pixman mesonbin-setup evidence.
+  # Measured on the pixman meson setup of a ReproOS image build.
   #
   # Distinguish the vfork case from the classical un-injectable case
   # (`start(100), exec(100)` in tests) by whether the pid has a
@@ -2748,12 +2749,11 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   # successful one — each of those hits our LD_PRELOAD execve
   # interposer OUTSIDE our dispatch_execvp bracket (Python doesn't call
   # libc's execvp), so N-1 spurious `mrProcessExec` records land in the
-  # depfile per successful transition. See reprobuild
-  # recipes/reproos-image/run-evidence/m9r66/m9r66_phaseB_subtree.txt
-  # for pixman meson data (pid emits 4 execs for 1 real transition
-  # because $PATH has ~4 candidates).
+  # depfile per successful transition. On the pixman meson setup of a
+  # ReproOS image build one pid emitted 4 execs for 1 real transition,
+  # because $PATH had ~4 candidates.
   #
-  # Rather than pre-check execs in the shim (M9.R.66.3's access(X_OK)
+  # Rather than pre-check execs in the shim (an access(X_OK)
   # attempt regressed gcc-14.3.0's cc1 startup with an internal
   # compiler error), disable T0 signal (b) entirely for unanchored
   # pids. The classical un-injectable-exec case that signal (b)
@@ -2776,7 +2776,7 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   for pid, execs in execCount:
     if pid notin pidsWithAnchoredSpawn:
       continue
-    # M9.R.68.3 — subtract failed execs (execve returned an error) from
+    # Subtract failed execs (execve returned an error) from
     # the tally: the exec never landed in an un-injectable image, so
     # it must not falsely trip signal (b). The pre-flush mrProcessExec
     # record is always emitted (needed for durability across a
@@ -3450,7 +3450,7 @@ proc armedInlineLossRecord*(fileName: string): MonitorRecord =
 
 proc foldObservationIdentity*(records: openArray[MonitorRecord]):
     seq[MonitorRecord] =
-  ## DA-10 — THE IDENTITY FOLD ON THE FILE/MERGE PATH, so a backend that has no
+  ## THE IDENTITY FOLD ON THE FILE/MERGE PATH, so a backend that has no
   ## set producer stops writing one fact down once per observing process.
   ##
   ## WHY THIS EXISTS AT ALL. `encodeDepRecordIdentity` is reached only under
@@ -3459,7 +3459,7 @@ proc foldObservationIdentity*(records: openArray[MonitorRecord]):
   ## `threadId` / `childOsPid` verbatim with the record's real `seq`. So every
   ## backend on the `.iomon-frag` transport — macOS, Windows, and Linux with
   ## `REPRO_MONITOR_DEP_SHM_DISABLE` set — got NO identity dedup whatsoever.
-  ## MEASURED on the DA-1b fan-out fixture (12 children across two images, one
+  ## MEASURED on the per-fact dedup fan-out fixture (12 children across two images, one
   ## shared object, one environment variable), io-mon `9c1d52b`: the SET
   ## transport yields **1** `library-load` + **1** `env-read` record for the
   ## marked fact, the FILE transport yields **12 + 12**, both with the same 13
@@ -3467,7 +3467,7 @@ proc foldObservationIdentity*(records: openArray[MonitorRecord]):
   ## fact was missing, each was simply written down twelve times.
   ##
   ## WHICH KINDS ARE FOLDED, AND WHY THE LINE IS EXACTLY THERE. The fold keys on
-  ## `encodeDepSetElement` — DA-1b's element key through DA-1d's SINGLE composer,
+  ## `encodeDepSetElement` — the per-fact element key through its SINGLE composer,
   ## unchanged and reused, not a second opinion about what makes two
   ## observations the same fact. It is
   ## applied to exactly the kinds for which `depIdentityKeepsIncarnation` is
@@ -3479,10 +3479,10 @@ proc foldObservationIdentity*(records: openArray[MonitorRecord]):
   ## and the fragment writer carries no incarnation coordinate at all — so the
   ## SET key is not reconstructible here, and folding without it would collapse
   ## observations the SET transport deliberately keeps apart. That would be a
-  ## NEW dedup decision DA-1b never took, taken silently, on the platform with
+  ## NEW dedup decision the per-fact dedup never took, taken silently, on the platform with
   ## the least coverage. It is not taken here either.
   ##
-  ## AND IT GOES THROUGH THE COMPOSER, NOT AROUND IT. DA-1d's whole point is
+  ## AND IT GOES THROUGH THE COMPOSER, NOT AROUND IT. The single composer's whole point is
   ## that `encodeDepSetElement` is the ONE site that answers "does this kind's
   ## key carry the observer's incarnation?", enforced by measurement in
   ## `test_io_mon_dep_set_element_key :: `
@@ -3499,7 +3499,7 @@ proc foldObservationIdentity*(records: openArray[MonitorRecord]):
   ## is a dropped fact.
   ##
   ## WHY IT DOES NOT WEAKEN LF-1. A record is dropped only when another record
-  ## already in the output encodes to the SAME DA-1b identity key, i.e. the same
+  ## already in the output encodes to the SAME per-fact identity key, i.e. the same
   ## kind, observation kind, path, detail (run stamp included), result, flags and
   ## probe result, with the observer coordinates ruled incidental FOR THAT KIND
   ## by an argument that is written out per kind in `depIdentityScope` and tested
@@ -3643,7 +3643,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## merge fragment dirs without having spawned a single known root (e.g. tests
   ## merging hand-built fragments).
   #
-  # DSL-port M9.R.15c.1 — close the calling thread's cached fragment
+  # Close the calling thread's cached fragment
   # handle before merging so any post-SIGKILL or pre-close buffered
   # bytes are visible to the read path. ``readFragmentRecordsTolerant``
   # then surfaces all complete frames, dropping only the last partial
@@ -3738,10 +3738,10 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
       detail: BlessingPinLossDetail & " " & $forgedPinReads &
         " record(s) differ from the host's")
-  # DA-10 — FOLD THE FACT-SCOPED OBSERVATIONS, whichever transport carried them.
+  # FOLD THE FACT-SCOPED OBSERVATIONS, whichever transport carried them.
   # The `.iomon-frag` writer has no dedup step at all, so every backend without a
   # set producer wrote one record per observing process; `foldObservationIdentity`
-  # applies DA-1b's element key to exactly the kinds whose key needs no
+  # applies the per-fact element key to exactly the kinds whose key needs no
   # incarnation coordinate. See that proc for the per-kind argument, for why no
   # completeness signal is reachable from the folded kinds, and for why running it
   # unconditionally leaves a Linux SET capture's bytes unchanged.
@@ -3787,7 +3787,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   block readTailNet:
     var pendingByThread = initCountTable[(uint64, uint64)]()
     var committedByThread = initCountTable[(uint64, uint64)]()
-    # M9.R.62.1 — remember the most-recent ctx tag observed on each thread's
+    # Remember the most-recent ctx tag observed on each thread's
     # pending markers so an unmatched leftover carries the shim's last-seen
     # diagnostic attribution into the synthetic event-loss detail. Empty when
     # IO_MON_KILL_DIAG was off at capture time.
@@ -3898,7 +3898,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     elif defined(windows): WindowsInterposeSupportedCapabilities
     else: MacosMonitorShimTaxonomyCapabilities))
 
-  # DA-1j — STAMP WHAT THIS CAPTURE WAS ASKED TO RECORD, before the write, so
+  # STAMP WHAT THIS CAPTURE WAS ASKED TO RECORD, before the write, so
   # the on-disk depfile and the returned value cannot disagree.
   #
   # The HOST's normalized interest, never the shim's: the host-side filter is
@@ -3924,7 +3924,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
       if record.kind == mrBackendProfile:
         record.detail.add interestToken
 
-  # DA-1i — STAMP HOW MUCH OF WHAT WAS OBSERVED THIS CAPTURE WROTE DOWN, in the
+  # STAMP HOW MUCH OF WHAT WAS OBSERVED THIS CAPTURE WROTE DOWN, in the
   # same place and before the same write, so the on-disk depfile and the
   # returned value cannot disagree about it either.
   #

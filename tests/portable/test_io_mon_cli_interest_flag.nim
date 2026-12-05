@@ -52,13 +52,13 @@ import io_mon/cli
 const
   BuildEdge = {ecFileReads, ecPathProbes, ecFileWrites, ecProcessTree,
                ecLibraryLoads}
-    ## What reprobuild's engine used to spell `file,proc,lib`. After DA-5 the
+    ## What reprobuild's engine used to spell `file,proc,lib`. After the category split the
     ## same request needs five tokens, because `ecFileDeps` split three ways by
     ## consumer — and it is written out here rather than as an alias so a case
     ## below can assert the flag emits the CURRENT vocabulary to the child.
   BuildEdgeTokens = "file-reads,path-probes,file-writes,proc,lib"
   LegacyBuildEdgeTokens = "file,proc,lib"
-    ## The pre-DA-5 spelling of exactly that set. Still accepted on the command
+    ## The pre-split spelling of exactly that set. Still accepted on the command
     ## line (see `LegacyEventCategory`), and it must reach the child re-encoded
     ## in the new vocabulary — the shim is always this build's shim.
   AllTokens = "file-reads,path-probes,file-writes,proc,lib,env,entropy,ambient"
@@ -68,7 +68,7 @@ const
 ## OF THIS REVISION. Every case below used to compare
 ## `REPRO_MONITOR_INTEREST` against the exact string of canonical tokens — and
 ## every one of them passed while the build shipped a defect that lost every
-## file record: a shim built before DA-5 recognises two of the eight canonical
+## file record: a shim built before the category split recognises two of the eight canonical
 ## spellings, gates away the other six categories, and reports `mcComplete`.
 ## Measured on Linux, same command line, NO flag, only the shim differing:
 ## current shim 20 records / `mcIncomplete`, shim built at `0c312f2` **14
@@ -111,7 +111,7 @@ func wantedKinds(interest: set[EventCategory]): set[MonitorRecordKind] =
     if recordWanted(interest, kind): result.incl(kind)
 
 func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
-  ## WHAT A SHIM BUILT BEFORE DA-5 WOULD EMIT under `value`. Not a mock and not
+  ## WHAT A SHIM BUILT BEFORE THE CATEGORY SPLIT WOULD EMIT under `value`. Not a mock and not
   ## a reimplementation from memory: the token table is `legacyInterestToken`
   ## and the membership is `legacyMemberKinds`, both of which this build still
   ## ships precisely because they describe bytes and binaries that exist; the
@@ -122,7 +122,7 @@ func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   ##
   ## Verified against a REAL pre-rename shim rather than trusted: a shim built
   ## at `0c312f2` and run by the current host produces, kind for kind, the
-  ## records this function predicts — in the default arm, under DA-5's safe
+  ## records this function predicts — in the default arm, under the category split's safe
   ## subset, and under `--interest file-reads`.
   var cats: set[LegacyEventCategory] = {}
   for raw in value.split(','):
@@ -137,7 +137,7 @@ func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   result.incl({mrEventLoss, mrBackendProfile, mrCapabilityGap})
 
 const KindsNoLegacyShimHasAHookFor = {mrConnectAttempt, mrParticipantElision}
-  ## Kinds added after DA-5 whose HOOK a pre-DA-5 shim does not have at all
+  ## Kinds added after the category split whose HOOK a pre-split shim does not have at all
   ## (`mrConnectAttempt`: the failed-connect arm; `mrParticipantElision`: the
   ## count of a blessed participant's elided work, `.iomon` version 3). No interest value
   ## can make an old shim emit them, so their absence from its output is
@@ -171,7 +171,7 @@ template checkChildIsTold(argv: seq[string]; want: set[EventCategory];
     #     fence stopped working, the padding would widen a current shim's gate
     #     and `--interest` would quietly stop narrowing anything.
     check parseInterestTokens(value) == normalizeInterest(want)
-    # (3) A PRE-DA-5 SHIM UNDER-CAPTURES NOTHING. The one property that grades
+    # (3) A PRE-SPLIT SHIM UNDER-CAPTURES NOTHING. The one property that grades
     #     the defect: every kind the host asked for must be a kind the old shim
     #     would still emit. Superset is fine — the host filter removes the
     #     extras — a SUBSET is the false `mcComplete`.
@@ -220,7 +220,7 @@ suite "io-mon CLI event-interest flag":
     #
     # This is also the case the WEAKER padding rule fails. "Emit the legacy
     # token when ALL of a legacy category's members are requested" sends
-    # `file-reads,ipc` here; a pre-DA-5 shim recognises only `ipc` and the
+    # `file-reads,ipc` here; a pre-split shim recognises only `ipc` and the
     # capture comes back with no file records under a stamp saying
     # `interest=file-reads`. Property (3) reddens on that rule and passes on the
     # shipped one, which is the difference between repairing the default and
@@ -296,7 +296,7 @@ suite "io-mon CLI event-interest flag":
       discard parseFsSnoopArgs(@["run", "--interest"])
 
   test "t_a_pre_DA5_command_line_still_works_and_is_re_encoded_for_the_child":
-    # DA-5. An operator (or a caller's stored command line) that still says
+    # The category split. An operator (or a caller's stored command line) that still says
     # `--interest file,proc,lib` must get the set that value always meant — and
     # the CURRENT part of what the child is told must be in TODAY's vocabulary,
     # because the shim it is talking to is *probably* this build's shim.
@@ -323,7 +323,7 @@ suite "io-mon CLI event-interest flag":
     let allArgv = @["run", "--interest", LegacyAllTokens, "--", "true"]
     check parsedInterest(allArgv) == FullInterest
     checkChildIsTold(allArgv, FullInterest, AllTokens)
-    # A pre-DA-5 shim under the default request reads FULL scope — the exact
+    # A pre-split shim under the default request reads FULL scope — the exact
     # arm that measured 14 records / `mcComplete` before this fix, and which now
     # measures 20 / `mcIncomplete`, byte-identical to the current shim's.
     check preDA5ShimKinds(childInterest(allArgv)) ==
@@ -368,7 +368,7 @@ suite "io-mon CLI event-interest flag":
       {ecLibraryLoads}
 
   test "t_the_safe_subset_is_expressible_on_the_command_line":
-    # DA-5's deliverable, at the surface an operator actually uses. Before the
+    # The category split's deliverable, at the surface an operator actually uses. Before the
     # split there was no non-empty proper subset of the categories that dropped
     # only records no consumer reads; now there is exactly one, and it has to be
     # sayable.
@@ -380,9 +380,9 @@ suite "io-mon CLI event-interest flag":
     checkChildIsTold(argv, FullInterest - {ecAmbientReads}, SafeSubsetTokens)
     # AND IT HAS TO BE SAYABLE TO A SHIM THAT IS NOT THIS BUILD'S, which is the
     # part the literal could not express. The safe subset is not a union of
-    # pre-DA-5 categories — it asks for two of `nondet`'s three — so the weaker
+    # pre-split categories — it asks for two of `nondet`'s three — so the weaker
     # "only when ALL members are requested" padding rule omits `nondet` here and
-    # a pre-DA-5 shim then drops `mrEnvRead` (which keys the action cache),
+    # a pre-split shim then drops `mrEnvRead` (which keys the action cache),
     # `mrNonDeterministic` (which gates publication) and `mrExternalContent`
     # (from which the merge derives an event-loss marker). Measured live against
     # a shim built at `0c312f2`: 19 records / `mcIncomplete`, `env-read` and

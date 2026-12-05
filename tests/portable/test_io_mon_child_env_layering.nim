@@ -88,11 +88,11 @@ when defined(windows):
 else:
   static: doAssert ChildEnvMode == modeCaseSensitive
 
-suite "io-mon child-environment layering (DH-1 childEnv)":
+suite "io-mon child-environment layering (childEnv)":
   test "host env, then request.env, then io-mon's injection — injection WINS":
     # A host entry the caller does not mention must survive into the child.
     # Read out of the live environment rather than `putEnv`'d, so this test
-    # mutates nothing process-global — which is the property DH-1 is about.
+    # mutates nothing process-global — which is the property per-call injection is about.
     var hostKey, hostValue: string
     for key, value in envPairs():
       if key.len > 0 and key != "PATH" and not key.startsWith("REPRO_MONITOR_"):
@@ -191,7 +191,7 @@ suite "io-mon child-environment layering (DH-1 childEnv)":
     check posix["repro_monitor_shim_lib"] == "/caller/attempt/to/disarm.so"
 
   test "composing a child environment leaves the host's untouched":
-    # DH-1's headline property, asserted against the composition helper itself
+    # Per-call injection's headline property, asserted against the composition helper itself
     # rather than only end-to-end through a spawn: a variable that exists ONLY
     # in `request.env` reaches the child's table and never the host's.
     const probe = "IO_MON_LAYERING_HOST_UNTOUCHED"
@@ -201,7 +201,7 @@ suite "io-mon child-environment layering (DH-1 childEnv)":
     check composed[probe] == "child-only"
     check not existsEnv(probe)
 
-suite "io-mon per-call preload extension (DH-1 requestEnvValue/injectionValue)":
+suite "io-mon per-call preload extension (requestEnvValue/injectionValue)":
   # FOUND BY THE SAME MUTATION SWEEP AS THE SUITE ABOVE, and inert for the same
   # single reason: no test in io-mon constructed an `FsSnoopRequest` with an
   # `env` field, so EVERY read of `request.env` was a read of an empty seq.
@@ -228,7 +228,7 @@ suite "io-mon per-call preload extension (DH-1 requestEnvValue/injectionValue)":
 
   test "with no request.env entry the hosting process's value is used":
     # Read out of the live environment rather than `putEnv`'d: this suite must
-    # not mutate the host, which is the property DH-1 is about.
+    # not mutate the host, which is the property per-call injection is about.
     var hostKey, hostValue: string
     for key, value in envPairs():
       if key.len > 0 and value.len > 0 and not key.startsWith("REPRO_MONITOR_"):

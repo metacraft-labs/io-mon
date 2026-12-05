@@ -43,7 +43,7 @@
 ##       deterministic.
 ##
 ##   t_runMonitored_is_the_decomposed_form — `runMonitored` must not be a second
-##       implementation of the lifecycle, because DH-4's premise is that the
+##       implementation of the lifecycle, because the launch-path evidence test assumes the
 ##       batch and decomposed paths agree. Pinned twice: at RUNTIME through
 ##       `monitorLifecycleCounts` (one `runMonitored` call moves the
 ##       `startMonitor` and `finishMonitor` counters by exactly one each, which
@@ -290,7 +290,7 @@ proc runMonitoredBodyLines(): seq[string] =
       continue
     result.add stripped
 
-suite "io-mon decomposed host API (DH-2)":
+suite "io-mon decomposed host API":
 
   test "t_a_dropped_handle_cannot_orphan_a_producer":
     check shmGSetSupported
@@ -604,9 +604,10 @@ suite "io-mon decomposed host API (DH-2)":
 
     # ---- (B) The decomposed path answers the same for the same action.
     # NOTE this is a SHAPE agreement (exit status, completeness, the captured
-    # input), not DH-4's byte-identical evidence diff, which is a separate
-    # milestone. What it adds here is that the delegation is not merely
-    # book-keeping: driving the two halves by hand reproduces the batch result.
+    # input), not the byte-identical evidence diff, which
+    # test_io_mon_evidence_identical_across_launch_paths makes. What it adds
+    # here is that the delegation is not merely book-keeping: driving the two
+    # halves by hand reproduces the batch result.
     let ready2 = work / "decomposed.ready"
     let done2 = work / "decomposed.done"
     var req2: FsSnoopRequest

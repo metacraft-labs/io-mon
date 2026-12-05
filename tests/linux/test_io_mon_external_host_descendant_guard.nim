@@ -10,7 +10,7 @@
 ## `mrEventLoss` that `summarizeRecords` counts into `eventLossCount` and that
 ## downgrades the edge to `mcIncomplete`.
 ##
-## Both procs are PRIVATE, and DH-3 keeps them private ON PURPOSE. The
+## Both procs are PRIVATE, and they are kept private ON PURPOSE. The
 ## alternative the milestone weighed — exporting them so a host can call them —
 ## hands the host a proc it may forget, which reproduces the false-`mcComplete`
 ## hazard one level up instead of closing it. Instead the guard is folded into
@@ -47,11 +47,11 @@
 ##       the five exported routes to a `MonitorDepFile`, not `mergeFragments`
 ##       alone. RUNTIME: the lifecycle census shows the guard ran
 ##       once per finished monitor on BOTH launch paths, and — the deliberate
-##       asymmetry DH-2 recorded and nothing read — did NOT run for a handle that
+##       asymmetry the handle decomposition recorded and nothing read — did NOT run for a handle that
 ##       was dropped rather than finished.
 ##
-##   t_a_late_orphan_emit_sees_the_consumer_gone — LF-4, recorded by DH-2's
-##       verification as pinned by NO test in this suite and assigned to DH-3.
+##   t_a_late_orphan_emit_sees_the_consumer_gone — LF-4, recorded by the handle decomposition's
+##       verification as pinned by NO test in this suite and assigned to this guard.
 ##       It is the other half of the same story: the guard makes a surviving
 ##       descendant VISIBLE in the evidence, and `markConsumerGone` makes that
 ##       descendant's later writes fail fast instead of growing a set nobody will
@@ -180,8 +180,8 @@ proc hasFileRead(dep: MonitorDepFile; path: string): bool =
 ##         not tidiness: without it the sentinel and the `removeDir` are a race
 ##         the descendant loses about half the time, and a descendant that never
 ##         observes its release polls a vanished path at 500Hz forever. Measured
-##         while verifying DH-4: three leaked spinners out of five runs of this
-##         file, and 35 accumulated across the DH-3/DH-4 campaigns.
+##         while verifying the launch-path evidence test: three leaked spinners out of five runs of this
+##         file, and 35 accumulated across the two changes' verification runs.
 ##
 ## The gated arm closes every fd but the pipe: the shim dups its own channels
 ## onto inherited descriptors, and a blocking daemon holding them can keep a
@@ -443,7 +443,7 @@ proc exportedProcsReturning(lines: seq[string]; typeName: string): seq[string] =
 putEnv("IO_MON_LINUX_DESCENDANT_GRACE_MS", $GraceMs)
 putEnv("IO_MON_LINUX_DESCENDANT_POLL_MS", $PollMs)
 
-suite "io-mon external host descendant guard (DH-3)":
+suite "io-mon external host descendant guard":
 
   test "t_an_external_host_reports_mcIncomplete_for_a_detached_descendant":
     check shmGSetSupported
@@ -488,7 +488,7 @@ suite "io-mon external host descendant guard (DH-3)":
 
     # ---- HEADLINE: the descendant outlives the grace window ---------------
     # Run the SAME action twice, once by each launch path, and demand the same
-    # grade. `runMonitored` is the reference DH-4 will diff against; the
+    # grade. `runMonitored` is the reference the launch-path evidence test diffs against; the
     # decomposed host is what a build engine's scheduler will actually be.
     let batchProof = work / "batch.proof"
     let batchRelease = work / "batch.release"
@@ -540,7 +540,7 @@ suite "io-mon external host descendant guard (DH-3)":
 
     # (2) …and the reference path agrees, on the same fixture, in the same
     #     process. Disagreement here would mean the two paths grade differently,
-    #     which is precisely the false-complete hazard DH-3 exists to close.
+    #     which is precisely the false-complete hazard this guard exists to close.
     check batchRes.completeness == mcIncomplete
     check descendantLossDetails(batchRes.depFile).len > 0
     check hostRes.completeness == batchRes.completeness
@@ -663,7 +663,7 @@ suite "io-mon external host descendant guard (DH-3)":
     check flagWrites[0] >= guardSpan.first and flagWrites[0] <= guardSpan.last
 
     # (A5b) …and that ONE writer runs on EVERY ARM, not just the one this host
-    #       compiles. DH-3 deliberately hoisted the flag write (and the census
+    #       compiles. The guard deliberately hoisted the flag write (and the census
     #       counter) OUT of `settleMonitorDescendants`' `when defined(linux)`, so
     #       that an arm which grows a real §4.1 guard later inherits the gate
     #       instead of having to remember to re-add it — and so that the gate is
@@ -743,7 +743,7 @@ suite "io-mon external host descendant guard (DH-3)":
     checkpoint("batch: " & $beforeBatch & " -> " & $afterBatch)
     check afterBatch.settled == beforeBatch.settled + 1
 
-    # (B3) A DROPPED handle does NOT settle — the deliberate asymmetry DH-2
+    # (B3) A DROPPED handle does NOT settle — the deliberate asymmetry the handle decomposition
     #      recorded and no test read. The guard is an EVIDENCE step and a
     #      dropped handle publishes no edge for a loss marker to downgrade, so
     #      running it there would only cost the drop the grace window. What a
@@ -770,8 +770,8 @@ suite "io-mon external host descendant guard (DH-3)":
     ## LF-4, the other half of the §4.1 story. The guard makes a surviving
     ## descendant VISIBLE in the evidence; `markConsumerGone` makes that
     ## descendant's later writes fail fast instead of growing a set nobody will
-    ## ever read. DH-2's verification found this pinned by NO test in this suite
-    ## and assigned it to DH-3.
+    ## ever read. The handle decomposition's verification found this pinned by NO test in this suite
+    ## and assigned it to this guard.
     ##
     ## A REAL producer is attached to the REAL consumer-owned set — the same
     ## `attachProducerT(path0, IoMonKey)` the shim's producers use, on the path the

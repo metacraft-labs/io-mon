@@ -21,7 +21,7 @@
 ## and corrupted the containing instruction, which manifested as
 ## device-memory-readback zeroing and executor/snapshot-teardown
 ## SIGSEGV/SIGBUS under the monitor (the 8 ``test_vk_*`` visual-replay
-## tests). Same class the M9.R.67.1 ``/nix/store`` cc1 exclusion was a
+## tests). Same class the ``/nix/store`` cc1 exclusion was a
 ## partial band-aid for — but the main monitored executable is never
 ## ``/nix/store``-excluded, so a length-aware scan is the real fix.
 ##

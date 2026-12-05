@@ -1,4 +1,4 @@
-## test_io_mon_evidence_scope_older_shim — DA-1i's HOST-SIDE filter, graded.
+## test_io_mon_evidence_scope_older_shim — the evidence-scope HOST-SIDE filter, graded.
 ##
 ## THE CONTRACT THIS EXISTS FOR IS A DECLARED ONE AND NOTHING CHECKED IT: "the
 ## host is the source of truth for what the depfile contains — an OLDER SHIM
@@ -8,7 +8,7 @@
 ##
 ## MEASURED: deleting the host filter's evidence clause left the ENTIRE suite
 ## green — the portable cases, the shim-gate case, the live CLI case and the
-## DA-1j fold case. Not because the filter is wrong, but because on Linux with a
+## capture-scope stamp fold case. Not because the filter is wrong, but because on Linux with a
 ## CURRENT shim it is unreachable: the shim has already dropped everything the
 ## host would drop. The clause is live on macOS and Windows, whose shims do not
 ## gate, and there it is the ONLY mechanism — so "unreachable here" would leave
@@ -99,7 +99,7 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
   p.close()
   (output, code)
 
-suite "io-mon evidence-scope filter on the host (DA-1i, older shim)":
+suite "io-mon evidence-scope filter on the host (older shim)":
   when defined(linux):
     let work = getTempDir() / ("io-mon-older-shim-" & $getCurrentProcessId())
     removeDir(work)
@@ -132,7 +132,7 @@ suite "io-mon evidence-scope filter on the host (DA-1i, older shim)":
     require conditions == 1
     require occurrences == 1
     writeFile(preload, before.replace(GateAnchor,
-      "  # OLDER SHIM (test fixture): the DA-1i evidence gate does not exist.\n"))
+      "  # OLDER SHIM (test fixture): the shim's evidence gate does not exist.\n"))
     require readFile(preload).count(GateAnchor) == 0
 
     # `IO_MON_SHIM_NIMCACHE_DIR` is set EXPLICITLY, and privately: Nim's object

@@ -13,13 +13,12 @@
 ## requires the platform interpose shim shared library
 ## (`librepro_monitor_shim.{so,dylib,dll}`) to be present and the host to allow
 ## `DYLD_INSERT_LIBRARIES` / `LD_PRELOAD` style injection. That artifact is NOT
-## built in io-mon's standalone tree (it belongs to the consumer / the M7
+## built in io-mon's standalone tree (it belongs to the consumer / the
 ## reprobuild integration), so this test asserts parity at the
 ## **record / encode / decode / fragment-merge** level — the exact layers
 ## reprobuild's own fs-snoop unit + integration tests exercise
-## (`tests/integration/t_monitor_depfile_reader.nim`,
-## `tests/unit/t_m9r15f_1_fs_snoop_batched_writes.nim`,
-## `tests/unit/t_m9r15c_1_fs_snoop_fragment_log_perf.nim`). It does NOT fake a
+## (`tests/integration/t_monitor_depfile_reader.nim` and its fs-snoop
+## batched-write and fragment-log performance tests). It does NOT fake a
 ## passing live interpose run.
 ##
 ## The capture format is the parity boundary: if io-mon encodes/decodes the

@@ -163,8 +163,8 @@ type
       ## the `run=` token.
 
 proc openTreeJob*(): TreeJob =
-  ## Create a fresh, unnamed, non-inheritable job (WG-1) and verify it refuses
-  ## breakaway (WG-2). Never raises: a job that cannot be established is a
+  ## Create a fresh, unnamed, non-inheritable job and verify it refuses
+  ## breakaway, so no member can leave it. Never raises: a job that cannot be established is a
   ## reported `failure`, which the caller turns into a loss — the command
   ## itself still runs.
   ##
@@ -223,7 +223,7 @@ proc closeTreeJob*(job: var TreeJob) =
   ## Release the job handle. Idempotent. Does NOT terminate members: there is
   ## no JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, so a descendant still alive keeps
   ## running in the (now unnamed, unreferenced) job, exactly as a Linux
-  ## descendant keeps running after the scan (spec WG-8).
+  ## descendant keeps running after the scan.
   if job.handle != nil:
     discard CloseHandle(job.handle)
     job.handle = nil
@@ -288,7 +288,8 @@ proc memberImage(job: HANDLE; pid: uint64): string =
   if name.len == 0: "unknown" else: sanitizeToken(name)
 
 proc describeMembers(job: HANDLE): string =
-  ## `pids=<p,...> images=<i,...>` for the job's current members (spec WG-7),
+  ## `pids=<p,...> images=<i,...>` for the job's current members, named in the
+  ## loss detail when the grace window ends with members still alive,
   ## or `pids=unavailable pid-list-err=<n>` when the list cannot be read.
   var capacity = PidListInitialCapacity
   while true:
@@ -316,7 +317,7 @@ proc describeMembers(job: HANDLE): string =
 
 proc waitForTreeJobQuiescence*(job: pointer; graceMs, pollMs: int):
     JobQuiescence =
-  ## WG-5/WG-6/WG-7: after the root has exited, poll `ActiveProcesses` until it
+  ## After the root has exited, poll `ActiveProcesses` until it
   ## reads 0 or the grace window ends. The first query is immediate.
   ##
   ## The COUNT is the proof, not `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`: Microsoft

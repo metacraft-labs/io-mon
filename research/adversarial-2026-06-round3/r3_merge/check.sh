@@ -1,7 +1,7 @@
 #!/bin/bash
 # Rigorous checker via inspect TEXT output. Args: prog, nmarkers, runs, label
 PROG="$1"; NMARK="$2"; RUNS="$3"; LABEL="$4"; ARG="${5:-/tmp/r3_merge/markers}"
-IOMON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 breaks=0; fincomplete=0; ok=0
 for run in $(seq 1 "$RUNS"); do
   dep=/tmp/r3_merge/chk_$run.rdep

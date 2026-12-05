@@ -1,13 +1,13 @@
 ## test_io_mon_fragment_batch_syscall_amortization — the batched fragment
 ## writer's append hot path must not issue a syscall per record.
 ##
-## M9.R.15f.1 batches frames in a per-thread 64 KiB buffer so a burst of N
+## The fragment writer batches frames in a per-thread 64 KiB buffer so a burst of N
 ## records costs O(N / batch) ``writeBuffer`` + ``flushFile`` pairs instead
 ## of N. The replaced-descriptor recovery (``fragmentHandleIsCurrent``, one
 ## ``fstat`` per call) was later added at the top of ``appendFragmentRecord``,
 ## which put one syscall per record back on that path: on macOS / APFS the
-## batched writer then ran only ~2.2x faster than the unbatched one (reprobuild
-## ``t_m9r15f_1_io_monitor_batched_writes`` requires 4x) although the write and
+## batched writer then ran only ~2.2x faster than the unbatched one (reprobuild's
+## batched-write throughput test requires 4x) although the write and
 ## flush counts were still amortised.
 ##
 ## The throughput gate in reprobuild is a wall-clock ratio. This test pins the

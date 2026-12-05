@@ -1,4 +1,4 @@
-## test_io_mon_cli_evidence_scope — DA-1i's HEADLINE, graded by a LIVE CAPTURE.
+## test_io_mon_cli_evidence_scope — the evidence scope's HEADLINE, graded by a LIVE CAPTURE.
 ##
 ## THE REAL CLI RUNS TWICE ON ONE COMMAND — once at full evidence, once with
 ## `--evidence=reads-only` — and the two depfiles it actually wrote must differ
@@ -12,7 +12,7 @@
 ## `collectMonitorEvidence` → the `evidence=` token on the backend-profile
 ## record → `readMonitorDepFile` → the consumer's verdict.
 ##
-## WRITTEN BECAUSE DA-1j'S EQUIVALENT WAS MISSING AND THE HOLE WAS REAL, not
+## WRITTEN BECAUSE THE CAPTURE-SCOPE STAMP'S EQUIVALENT WAS MISSING AND THE HOLE WAS REAL, not
 ## hypothetical: the capture-scope stamp shipped with four read-side cases over
 ## hand-built records and NOTHING on the write side, and deleting the entire
 ## stamp write left the portable suite green while the rebuilt CLI reproduced the
@@ -70,7 +70,7 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
   p.close()
   (output, code)
 
-suite "io-mon CLI evidence scope (DA-1i, live)":
+suite "io-mon CLI evidence scope (live)":
   let work = getTempDir() / ("io-mon-cli-evidence-" & $getCurrentProcessId())
   removeDir(work)
   createDir(work)
@@ -214,7 +214,7 @@ suite "io-mon CLI evidence scope (DA-1i, live)":
     # case, which reports the two grades without comparing them because gating a
     # category removes the records a loss is derived from. This axis cannot:
     # no completeness-bearing record is an existence lookup, so the grade is
-    # invariant under the narrowing, and DA-1i's withdrawn first draft — which
+    # invariant under the narrowing, and the evidence scope's withdrawn first draft — which
     # forced `mcIncomplete` — would redden here on Linux. On platforms that
     # already fail closed, compare the remaining evidence grade as well.
     checkpoint("completeness: full=" & $full.completeness &

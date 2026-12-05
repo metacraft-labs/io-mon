@@ -21,7 +21,7 @@ proc isSystemRuntimeMappingPath*(path: string): bool {.raises: [].} =
   ## broad runtime-library patching would turn ordinary libc/loader internals
   ## into false raw-syscall event-loss for every monitored process.
   ##
-  ## Exported for M9.R.67.1's regression test
+  ## Exported for a regression test
   ## (`tests/linux/test_io_mon_inline_patch_predicate.nim`) so the
   ## precedence order between this predicate and the
   ## `executable-mapping-short-circuit` in
@@ -48,7 +48,7 @@ proc isMonitorShimMappingPath*(path: string): bool {.raises: [].} =
   ## enumerated mapping, and a second, inactive shim image in the same
   ## process (a nested monitor's distinct copy).
   ##
-  ## Exported alongside `isSystemRuntimeMappingPath` for the same M9.R.67.1
+  ## Exported alongside `isSystemRuntimeMappingPath` for the same
   ## regression test.
   path.contains("/librepro_monitor_shim.") or
     path.endsWith("/librepro_monitor_shim.so") or
@@ -153,16 +153,16 @@ proc shouldPatchInlineSyscallMapping*(mapping: LinuxExecutableMapping;
   if executablePath.len == 0:
     return false
   let normalized = normalizeMappingPath(mapping.path)
-  # M9.R.67.1 — the system-runtime / monitor-shim exclusions MUST take
+  # The system-runtime / monitor-shim exclusions MUST take
   # precedence over the executable short-circuit. When a monitored
   # subtree's top-of-tree exec is itself a toolchain binary (e.g. Nix's
   # `/nix/store/…-gcc-14.3.0/…/cc1`) we still want the `isSystemRuntime`
   # policy to apply: patching a `/nix/store/…/cc1` false-positive `0F 05
   # XX` byte sequence (from `looksLikeLinuxX8664Syscall`) mid-instruction
   # corrupts cc1 and crashes it at `init_emit_regs` on the FIRST
-  # sanitycheckc.c meson build. See
-  # `recipes/reproos-image/run-evidence/m9r67/m9r67_phaseA_byte_identity.txt`
-  # for the byte-identity + path-dependence characterization.
+  # sanitycheckc.c meson build. The crash was byte-identical across runs
+  # and depended only on the path the compiler was loaded from, which is
+  # what pins it on the mapping rather than on the program.
   if isMonitorShimMappingPath(normalized) or isSystemRuntimeMappingPath(normalized):
     return false
   if normalized == executablePath:

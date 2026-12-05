@@ -1,6 +1,6 @@
 # io-mon Linux non-file/path fidelity campaign
 
-Target: /home/zahary/m/dev/io-mon-hardening-work, dev d2c451d5e009cc6ccd74b5eb5388e2b525825651.
+Target: an io-mon checkout, dev d2c451d5e009cc6ccd74b5eb5388e2b525825651.
 OS: Linux.
 Scratch: /tmp/io_mon_campaign_nonfile_path.
 

@@ -9,12 +9,12 @@
 ## child and asserts the merged depfile is COMPLETE — i.e. every record the
 ## child appended survived process/thread/fork teardown.
 ##
-## Work items exercised:
-##   DEP-FLUSH-1  t_shim_flush_drains_calling_thread
-##   DEP-FLUSH-2  t_short_lived_process_records_survive
-##   DEP-FLUSH-3  t_worker_thread_records_survive_thread_exit
-##   DEP-FLUSH-4  t_fork_child_does_not_duplicate_parent_batch
-##   DEP-FLUSH-5  t_exit_flush_depfile_byte_identical_to_lazy
+## Cases exercised:
+##   t_shim_flush_drains_calling_thread
+##   t_short_lived_process_records_survive
+##   t_worker_thread_records_survive_thread_exit
+##   t_fork_child_does_not_duplicate_parent_batch
+##   t_exit_flush_depfile_byte_identical_to_lazy
 
 import foreign_preload_isolation
 
@@ -79,7 +79,7 @@ suite "io-mon DEP-FLUSH dependency-flush robustness":
   createDir(work)
 
   test "t_shim_flush_drains_calling_thread":
-    # DEP-FLUSH-1 — a monitored child that reads N distinct files and then
+    # A monitored child that reads N distinct files and then
     # calls the exported repro_monitor_shim_flush() (via a dlsym lookup)
     # must have all N reads durable in the merged depfile. Proves the
     # exported flush now drains the calling thread's batch (was a no-op).
@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
       check hasFileRead(dep, m)
 
   test "t_short_lived_process_records_survive":
-    # DEP-FLUSH-2 — a monitored child that opens+reads N files then exit(0)s
+    # A monitored child that opens+reads N files then exit(0)s
     # immediately (well under the 100 ms staleness flush and the 64 KiB
     # batch cap) must still have all N reads in the merged depfile, proving
     # the __attribute__((destructor)) → shutdown sweep flushed the buffered
@@ -177,7 +177,7 @@ int main(int argc, char **argv) {
       "kill-before-flush" in it.detail)
 
   test "t_worker_thread_records_survive_thread_exit":
-    # DEP-FLUSH-3 — worker threads that each read a distinct file then RETURN
+    # Worker threads that each read a distinct file then RETURN
     # (thread exit) BEFORE the process exits. The parent joins them and then
     # exits. Every worker's read must be present, proving the
     # pthread_key_create thread-exit destructor flushed each worker's slot
@@ -233,7 +233,7 @@ int main(int argc, char **argv) {
       check hasFileRead(dep, m)
 
   test "t_fork_child_does_not_duplicate_parent_batch":
-    # DEP-FLUSH-4 — the parent reads a file (buffering a batch), then forks.
+    # The parent reads a file (buffering a batch), then forks.
     # The child reads a DIFFERENT file and exits; the parent reads a THIRD
     # file and exits. The parent's pre-fork read must appear EXACTLY ONCE
     # (not replayed by the child through the COW-shared fd/batch), the
@@ -304,7 +304,7 @@ int main(int argc, char **argv) {
     check dep.records.countIt(it.kind == mrProcessStart) >= 2
 
   test "t_exit_flush_depfile_byte_identical_to_lazy":
-    # DEP-FLUSH-5 — determinism guard. The SAME workload is captured twice:
+    # Determinism guard. The SAME workload is captured twice:
     #  (lazy)  the child sleeps > 100 ms after each read so the staleness
     #          timer flushes each batch lazily during the run.
     #  (exit)  the child reads back-to-back and exits fast so the batch is

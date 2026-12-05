@@ -11,7 +11,7 @@
 ## of `path`/`detail` never reach 256. A codec defect that reads or writes such
 ## a field at the WRONG WIDTH (a `u64` load narrowed to 8/16/32 bits) or in the
 ## WRONG BYTE ORDER therefore produces EXACTLY THE SAME BYTES on a real capture
-## and stays green. DA-1c's first mutation round measured this directly: four
+## and stays green. The first mutation round run against the compact wire codec measured this directly: four
 ## mutations survived the entire committed suite for no other reason.
 ##
 ## This fixture removes that blindness for every field whose value the wire

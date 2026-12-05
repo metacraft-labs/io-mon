@@ -305,10 +305,10 @@ handler's `sa_mask` added cannot be told from the shim's hold and is not
 passed on.
 
 The cost is one `pthread_sigmask` pair, about 0.2 us on an M-series host, per
-outermost section, muted region or recorded hook. Measured on m4 (macOS
-26.5.1, load about 25), median ns per call over five runs of 200 000 calls,
-unmonitored / previous shim / this shim: `pread` of a tracked file 289 / 879 /
-1199, `write` to `/dev/null` 356 / 735 / 818, `stat` 845 / 1729 / 1922. A
+outermost section, muted region or recorded hook. Measured on an Apple-silicon
+macOS host (macOS 26.5.1, load about 25), median ns per call over five runs of
+200 000 calls, unmonitored / previous shim / this shim: `pread` of a tracked
+file 289 / 879 / 1199, `write` to `/dev/null` 356 / 735 / 818, `stat` 845 / 1729 / 1922. A
 wall-clock read is recorded once per process and source, so a repeat
 forwards before the hook's scope opens: `clock_gettime` 11 / 42 / 14.
 `tests/macos/test_io_mon_macos_signal_reentry.nim` grades all of it: handlers

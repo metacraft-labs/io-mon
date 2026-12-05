@@ -2,7 +2,7 @@
 ## a variable the program never touched must not.
 ##
 ## THIS IS THE ONE WINDOWS CAPABILITY GAP THAT COULD PRODUCE A FALSE
-## `mcComplete` OVER AN UNSEEN INPUT. M5 closed three of eight declared gaps
+## `mcComplete` OVER AN UNSEEN INPUT. The channel work closed three of eight declared gaps
 ## and left five; four of those five are output-side or identity fidelity, and
 ## `test_io_mon_windows_backend_profile.nim` pinned in a record that exactly
 ## one of them -- this one -- was an INPUT channel. A build reads a variable,
@@ -17,7 +17,7 @@
 ## record that meant something subtly different would be worse than the honest
 ## gap it replaces.
 ##
-## THE TWO DIRECTIONS. For the M5 channels the pair was in-tree/out-of-tree.
+## THE TWO DIRECTIONS. For the IPC and content channels the pair was in-tree/out-of-tree.
 ## An environment read has no peer and no provenance, so the pair that carries
 ## the same weight here is READ/NOT-READ:
 ##
@@ -59,7 +59,7 @@ const
   # Set in the test process and inherited by every monitored fixture child.
   # None of these starts with a denylisted prefix -- `IOMON_` is deliberately
   # NOT `IO_MON_`, which is one of the prefixes the shim refuses to record.
-  Base = "IOMON_M10"
+  Base = "IOMON_OBSENV"
   # ONE VARIABLE PER ENTRY POINT. A fixture that read a single variable
   # through a whole API family could not tell the family's members apart: the
   # records are deduped by NAME, so the first entry point to fire produces the
@@ -450,7 +450,7 @@ suite "Windows observed-env: the capability declaration":
     ## array directly -- and no detour can see a program walking an array. That
     ## limit is stated in the profile rather than papered over, and a future
     ## change that dropped the caveat while leaving coverage unchanged would be
-    ## the M4 over-claim in a new place.
+    ## the backend-profile over-claim in a new place.
     let profile = defaultHooksMonitorProfile()
     var sawLimit = false
     for diag in profile.diagnostics:

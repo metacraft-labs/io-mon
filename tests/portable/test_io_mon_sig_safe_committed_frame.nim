@@ -1,4 +1,4 @@
-## test_io_mon_sig_safe_committed_frame — M9.R.62.2 regression pin.
+## test_io_mon_sig_safe_committed_frame — async-signal-safe marker regression pin.
 ##
 ## The kill-before-flush recovery path installed in the Linux shim
 ## (`repro_linux_terminating_signal_handler` in linux_preload.nim) writes
@@ -13,7 +13,7 @@
 ## A byte drift would either (a) skip the netting (leaving an unmatched
 ## pending → false event-loss) or (b) leave a corrupt frame at the tail
 ## of the fragment (`decodeFramesTolerant` drops it + flags the fragment
-## dirty). Either failure mode reopens the M9.R.61 residual.
+## dirty). Either failure mode reopens the kill-before-flush residual.
 
 import foreign_preload_isolation
 
@@ -26,7 +26,7 @@ import io_mon
 import io_mon/codec
 import io_mon/writer
 
-suite "M9.R.62.2 async-signal-safe committed-marker pre-encoding":
+suite "async-signal-safe committed-marker pre-encoding":
 
   test "pre-encoded frame decodes to the same MonitorRecord as encodeFrame":
     # Open a fragment slot the way the shim does — write ONE record so
@@ -77,7 +77,7 @@ suite "M9.R.62.2 async-signal-safe committed-marker pre-encoding":
     #      raw-write the committedFrame + close the fd + mark closed.
     #   3. Merge the fragment dir and check summary.eventLossCount == 0.
     #
-    # Without the M9.R.62.2 fix, the signal-death path would leave
+    # Without the pre-encoding fix, the signal-death path would leave
     # ONLY the pending marker (no committed), and mergeFragments would
     # inject a synthetic kill-before-flush event-loss.
     let dir = createTempDir("io_mon_sigsafe_flush_", "")

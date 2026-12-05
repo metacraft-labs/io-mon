@@ -135,7 +135,7 @@ static int repro_intree_fd_has(int fd) {
 }
 
 /*
- * ROUND-7 M1 — PURE-C mprotect/munmap range gate for file-backed MAP_SHARED
+ * PURE-C mprotect/munmap range gate for file-backed MAP_SHARED
  * mappings. The common mprotect path is crash-sensitive for the same reason as
  * mmap: libmalloc/dyld use it internally, and entering Nim there can first-touch a
  * dyld TLV and re-enter malloc. So the mprotect thunk forwards first, then checks
@@ -426,7 +426,7 @@ var
   # fd is instead given its resolved path via updateFdPath, so it naturally takes
   # the fast (non-empty) path thereafter. Guarded by `fdLock`.
   classifiedEmptyFds = initHashSet[cint]()
-  # ROUND-7 M1 — Nim side of the C-gated file-backed MAP_SHARED range table. The
+  # Nim side of the C-gated file-backed MAP_SHARED range table. The
   # C table decides whether mprotect/munmap may enter Nim; this table carries the
   # stable path and the per-mapping "promotion write already emitted" bit.
   sharedMmaps: seq[SharedMmapRange] = @[]
@@ -2643,7 +2643,7 @@ proc recoverNamedFdFile(fd: cint; kind: FdKind; detail: string): bool
 
 proc rememberSharedMmap(callResult: pointer; length: csize_t; prot: cint;
     path: string) {.raises: [].} =
-  ## ROUND-7 M1 — after a successful file-backed MAP_SHARED mmap with a stable
+  ## After a successful file-backed MAP_SHARED mmap with a stable
   ## path, publish the range to the pure-C mprotect gate and remember the path in
   ## Nim. The C publish can fail when the fixed table is full; that fails closed
   ## (no later mprotect write evidence) rather than risking a false attribution.
@@ -2734,7 +2734,7 @@ proc recordMmap(callResult: pointer; length: csize_t; prot, flags, fd: cint)
   ##  * ROUND-2 R9 — a MAP_SHARED|PROT_WRITE mapping mutates the file's CONTENT with
   ##    NO write(2)/pwrite(2) (ld64 writes its output executable this way; r2_mmap
   ##    probeC), so the open alone does not convey the write.
-  ##  * ROUND-7 M1 — a MAP_SHARED mapping made read-only at mmap time can be turned
+  ##  * A MAP_SHARED mapping made read-only at mmap time can be turned
   ##    writable LATER via `mprotect(PROT_WRITE)` and mutated with no write(2) and no
   ##    PROT_WRITE-at-mmap. We still do NOT over-record read-only MAP_SHARED here:
   ##    that would misclassify a genuine INPUT as an output. Instead, when a stable
@@ -5752,7 +5752,7 @@ void repro_macos_set_interpose_disabled(int value) {
  * inside `emitRecord` — while the thread is still alive and its Nim runtime is
  * intact — for every record whose `threadId` differs from the main/constructor
  * thread. The main thread keeps the full batching win (the single-threaded
- * configure probe storm the M9.R.15f.1 optimization targeted); worker-thread I/O
+ * configure probe storm the write-batching optimization targeted); worker-thread I/O
  * is comparatively rare, so per-record flushing there is an acceptable trade for
  * capture and bounded descriptor ownership. A flush alone leaves the cached
  * FILE and registry pointer behind after TLS destruction, leaking one handle
@@ -6020,7 +6020,7 @@ static void *repro_wrap_mmap(void *addr, size_t len, int prot, int flags,
 }
 
 /*
- * ROUND-7 M1 — mprotect promotion hook. The common path forwards via the raw
+ * The mprotect promotion hook. The common path forwards via the raw
  * syscall and returns without touching Nim. Only after a successful PROT_WRITE
  * call does the pure-C fixed range table decide whether the protected range
  * intersects a file-backed MAP_SHARED mapping recorded by repro_hook_mmap.
@@ -6042,7 +6042,7 @@ static int repro_wrap_mprotect(void *addr, size_t len, int prot) {
 }
 
 /*
- * ROUND-7 M1 — munmap cleanup. Forward first; after a successful unmap, clean
+ * The munmap cleanup. Forward first; after a successful unmap, clean
  * only if the C range table says the unmapped range intersects tracked MAP_SHARED
  * state. Removing all intersecting ranges is fail-closed for partial unmaps and
  * prevents same-address reuse from inheriting stale path attribution.
@@ -7277,7 +7277,7 @@ static struct {
   /* ROUND-2 R9 — mmap output-via-memory hook (MAP_SHARED|PROT_WRITE content
    * write with no write() syscall). Interpose-only (not body-patched). */
   { (const void *)repro_wrap_mmap, (const void *)mmap },
-  /* ROUND-7 M1 — C-gated mprotect promotion + munmap cleanup for file-backed
+  /* C-gated mprotect promotion + munmap cleanup for file-backed
    * MAP_SHARED mappings. Interpose-only; the common paths stay in C. */
   { (const void *)repro_wrap_mprotect, (const void *)mprotect },
   { (const void *)repro_wrap_munmap, (const void *)munmap },

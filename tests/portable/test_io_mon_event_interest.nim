@@ -1,15 +1,15 @@
 ## Event-interest category API — docs/contributors/event-interest-filter.md.
 ##
 ## Pure/portable: exercises `categoryOf`, the interest token codec,
-## normalization, `recordWanted`, and DA-5's legacy-alias vocabulary. No
+## normalization, `recordWanted`, and the category split's legacy-alias vocabulary. No
 ## monitoring, no platform hooks, and NO MOCKS — every assertion below is over
-## the shipped `io_mon/types` functions. (The pre-DA-5 reader modelled in
+## the shipped `io_mon/types` functions. (The pre-split reader modelled in
 ## `oldReaderCategories` is not a mock either: it is built from
 ## `legacyInterestToken`, which is the real token table this build still ships,
 ## applied by the same "match the token, ignore the rest" rule
 ## `parseInterestTokens` has always used.)
 ##
-## WHAT DA-5 CHANGED, AND WHY THE SHAPE OF THIS FILE CHANGED WITH IT. The five
+## WHAT THE CATEGORY SPLIT CHANGED, AND WHY THE SHAPE OF THIS FILE CHANGED WITH IT. The five
 ## pre-split categories grouped record kinds that LOOK alike; they are now
 ## grouped by the CONSUMER that reads them, and `ecIpc` is gone entirely because
 ## its one kind is completeness-bearing and therefore ungate-able. The
@@ -68,7 +68,7 @@ func expectedCategory(kind: MonitorRecordKind): Option[EventCategory] =
   of mrParticipantElision: none(EventCategory) # an elision's count
 
 func oldReaderCategories(s: string): set[LegacyEventCategory] =
-  ## THE PRE-DA-5 DECODER, in the pre-DA-5 vocabulary. Not a reimplementation
+  ## THE PRE-SPLIT DECODER, in the pre-split vocabulary. Not a reimplementation
   ## from memory and not a mock: the token table is `legacyInterestToken`, which
   ## this build still ships precisely because those bytes exist on disk, and the
   ## rule ("split on `,`, strip, keep what matches, ignore the rest") is the one
@@ -85,7 +85,7 @@ func wantedKinds(interest: set[EventCategory]): set[MonitorRecordKind] =
     if recordWanted(interest, kind): result.incl(kind)
 
 func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
-  ## WHAT A SHIM BUILT BEFORE DA-5 EMITS under a `REPRO_MONITOR_INTEREST` value.
+  ## WHAT A SHIM BUILT BEFORE THE CATEGORY SPLIT EMITS under a `REPRO_MONITOR_INTEREST` value.
   ## `oldReaderCategories` answers the same question in the pre-split
   ## vocabulary; this one carries it through to the kinds, which is the level the
   ## harm is measured at — a category an old shim fails to name is a record that
@@ -96,7 +96,7 @@ func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   ## old build had: ignore unknown tokens, and normalise an empty result to
   ## "capture everything". Checked against a REAL shim built at `0c312f2`: its
   ## records match this prediction kind for kind, in the default arm, under
-  ## DA-5's safe subset and under `--interest file-reads`.
+  ## the category split's safe subset and under `--interest file-reads`.
   var cats = oldReaderCategories(value)
   if cats == {}:
     for legacy in LegacyEventCategory: cats.incl(legacy)
@@ -105,12 +105,12 @@ func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   result.incl({mrEventLoss, mrBackendProfile, mrCapabilityGap})
 
 const KindsNoLegacyShimHasAHookFor = {mrConnectAttempt, mrParticipantElision}
-  ## Kinds added after DA-5 whose HOOK a pre-DA-5 shim does not have at all
+  ## Kinds added after the category split whose HOOK a pre-split shim does not have at all
   ## (`mrConnectAttempt`). No token can make an old shim emit them, so
   ## their absence from its output is version skew, not under-capture by the
   ## wire encoding graded below; they are ungate-able in a current shim.
 
-suite "event-interest categories (DA-5: one category per consumer)":
+suite "event-interest categories (category split: one category per consumer)":
 
   test "t_categoryOf_is_exhaustive_and_every_kind_states_its_own_answer":
     # THE EXHAUSTIVENESS PROOF, in two halves that fail for different reasons.
@@ -166,7 +166,7 @@ suite "event-interest categories (DA-5: one category per consumer)":
     # It covers `mrIpcConnect` and `mrExternalContent` for the SAME reason and
     # not by analogy: `mergeFragments` derives the synthetic `mrEventLoss` from
     # them, and the shim's gate runs first, so gating them deletes the loss
-    # marker one step earlier in the chain. Measured before DA-5 on Linux with
+    # marker one step earlier in the chain. Measured before the category split on Linux with
     # one out-of-tree `socat` peer: full interest graded `mcIncomplete` (1 loss,
     # 32 records), `--interest file,proc,lib` graded `mcComplete` (0 losses, 23
     # records).
@@ -196,7 +196,7 @@ suite "event-interest categories (DA-5: one category per consumer)":
             (c.get in normalizeInterest(interest))
 
   test "t_the_split_separates_the_cache_key_from_the_publish_gate":
-    # THE DEFECT DA-5 CLOSED, stated as the property that was false before.
+    # THE DEFECT THE CATEGORY SPLIT CLOSED, stated as the property that was false before.
     # `mrEnvRead` reaches an action's CACHE KEY and `mrNonDeterministic` gates
     # cache PUBLICATION; before the split one bit controlled both, so no
     # consumer could keep one and drop the other. Now it can.
@@ -273,7 +273,7 @@ suite "event-interest categories (DA-5: one category per consumer)":
       {ecFileReads, ecLibraryLoads}
     check parseInterestTokens("nope") == {}   # nothing valid -> empty, NOT full
 
-suite "event-interest legacy aliases (DA-5: old depfiles must still read)":
+suite "event-interest legacy aliases (category split: old depfiles must still read)":
 
   test "t_every_legacy_token_expands_to_where_its_kinds_actually_went":
     # THE ALIAS SAFETY PROPERTY, and the only one on this axis whose failure
@@ -306,7 +306,7 @@ suite "event-interest legacy aliases (DA-5: old depfiles must still read)":
     check parseInterestTokens("ipc") == {}
 
   test "t_an_old_full_interest_stamp_still_reads_as_full_interest":
-    # THE REASON THE ALIASES EXIST. Every depfile written before DA-5 by a
+    # THE REASON THE ALIASES EXIST. Every depfile written before the category split by a
     # caller that did not narrow carries this exact string. Without the aliases
     # it would read as a scope this build cannot evaluate and every consumer
     # would reject work that was done correctly.
@@ -459,7 +459,7 @@ suite "event-interest env channel (the value a SHIM is told)":
 
   test "t_a_pre_DA5_shim_under_capture_is_impossible_over_every_interest_set":
     # THE DELIVERABLE, as a property. Let `K` be the kinds the host wants and `E`
-    # the kinds a shim built before DA-5 emits under the value the host writes.
+    # the kinds a shim built before the category split emits under the value the host writes.
     # `E ⊇ K` must hold for EVERY interest set: the old shim over-captures and
     # the host filter narrows `E` back to `K`, which is the safe direction
     # because that filter only ever REMOVES records and can never restore one
@@ -544,14 +544,14 @@ suite "event-interest env channel (the value a SHIM is told)":
     # The fence changes how a value decodes, so it must be unreachable for every
     # value that was ever written. It is not a category, so no operator asks for
     # it (the CLI refuses it — see the interest-flag file); `interestToTokens`
-    # does not emit it, so no depfile stamp has it; and no pre-DA-5 build knew
+    # does not emit it, so no depfile stamp has it; and no pre-split build knew
     # it. Every historical value therefore decodes exactly as it always did.
     check LegacyPaddingToken notin interestToTokens(FullInterest)
     for legacy in LegacyEventCategory:
       check legacyInterestToken(legacy) != LegacyPaddingToken
     for cat in EventCategory:
       check interestToken(cat) != LegacyPaddingToken
-    # The pre-DA-5 stamps, decoding unchanged.
+    # The pre-split stamps, decoding unchanged.
     check parseInterestTokens("file,proc,lib,nondet,ipc") == FullInterest
     check parseInterestTokens("file,proc,lib") ==
       {ecFileReads, ecPathProbes, ecFileWrites, ecProcessTree, ecLibraryLoads}

@@ -26,7 +26,7 @@ the shim enters, but that exits quickly, is often already a zombie by then: a
 zombie's `exe` and `cwd` links cannot be read, so the re-check fails closed
 and grades a fully observed child as a loss.
 
-Measured on nixos-ci-bare-002 (x86_64-linux, load average 140–160) against
+Measured on a Linux CI host (x86_64-linux, load average 140–160) against
 io-mon `b60947c`, with the shim from `just build`. The program spawned
 `./t` (`int main(void){return 0;}`, an ordinary dynamic executable) 300
 times with an `addchdir_np` file action into its directory, waiting for each

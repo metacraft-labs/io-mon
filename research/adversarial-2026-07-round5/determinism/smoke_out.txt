@@ -1,1 +1,1 @@
-HOME=/Users/zahary
+HOME=/Users/tester
