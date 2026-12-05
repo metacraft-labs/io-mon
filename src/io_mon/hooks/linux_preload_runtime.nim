@@ -1515,8 +1515,50 @@ static void ct_raw_owner_after_raw_fork(long nr, long a1, long result) {
 #endif
 }
 
+/* Resolution never re-enters itself on a thread.
+ *
+ * dlsym is not reentrant through the host: glibc's _dlerror_run frees the
+ * thread's previous dlerror string with the process's free before it looks a
+ * symbol up. When that free belongs to a runtime linked into the executable
+ * (a static AddressSanitizer runtime, -static-libasan), it comes first in
+ * symbol lookup and can call a hooked function before it returns: ASan's
+ * quarantine refill reads clock_gettime. If that hook resolved its own real
+ * function here, the nested dlsym would free the same dlerror string again,
+ * and ASan aborts with "attempting double-free" before the host's main runs
+ * (tests/linux/test_io_mon_shim_static_asan_host).
+ *
+ * So a resolution requested while another one is running on the same thread
+ * returns NULL without calling dlsym. The slot stays empty and is resolved on
+ * a later call; meanwhile the caller fails the call as for a missing symbol,
+ * except the clock reads, which fall back to the raw system call
+ * (ct_raw_clock_gettime) because allocators make them. Priming the clock
+ * slots first does not avoid the nested call (measured: with the priming
+ * reordered and no guard the test above still aborts), so the guard is what
+ * stops it. The guard is a plain __thread int: the
+ * shim's static TLS is set up before any hook runs, so reading it allocates
+ * nothing. */
+static __thread int ct_resolve_active = 0;
+
 static void *ct_resolve(const char *name) {
-  return stackable_linux_preload_resolve_next(name);
+  if (ct_resolve_active) return NULL;
+  ct_resolve_active = 1;
+  void *found = stackable_linux_preload_resolve_next(name);
+  ct_resolve_active = 0;
+  return found;
+}
+
+/* clock_gettime through the system call itself, for a clock read made while
+ * the real function cannot be resolved (see ct_resolve). Returns -1 with
+ * errno set on failure, as libc does. */
+static int ct_raw_clock_gettime(clockid_t clock_id, struct timespec *tp) {
+  long nr = SYS_clock_gettime;
+#if defined(SYS_clock_gettime64) && __SIZEOF_LONG__ == 4
+  /* A 32-bit build with a 64-bit time_t passes the 64-bit layout. */
+  if (sizeof(tp->tv_sec) == 8) nr = SYS_clock_gettime64;
+#endif
+  long rc = ct_raw_syscall6(nr, (long)clock_id, (long)tp, 0, 0, 0, 0);
+  if (rc < 0 && rc > -4096) { errno = (int)-rc; return -1; }
+  return (int)rc;
 }
 
 /* Reserve `max` bytes of the capture arena; -1 when they do not fit. */
@@ -5993,20 +6035,44 @@ long ct_linux_preload_real_sysconf(int name) {
   return real_sysconf_ptr(name);
 }
 
+/* The clock reads fall back to the system call when their real function
+ * cannot be resolved, which happens for a read made inside a resolution
+ * (see ct_resolve): an allocator reads the clock from the free that dlsym
+ * makes. The fallback reads the same clock; only the vDSO shortcut is lost. */
 int ct_linux_preload_real_clock_gettime(int clock_id, void *tp) {
-  CT_REAL("clock_gettime", real_clock_gettime_ptr, ct_clock_gettime_real_fn);
+  if (real_clock_gettime_ptr == NULL)
+    real_clock_gettime_ptr = (ct_clock_gettime_real_fn)ct_resolve("clock_gettime");
+  if (real_clock_gettime_ptr == NULL)
+    return ct_raw_clock_gettime((clockid_t)clock_id, (struct timespec *)tp);
   return real_clock_gettime_ptr((clockid_t)clock_id, (struct timespec *)tp);
 }
 
 int ct_linux_preload_real_gettimeofday(void *tv, void *tz) {
-  CT_REAL("gettimeofday", real_gettimeofday_ptr, ct_gettimeofday_real_fn);
+  if (real_gettimeofday_ptr == NULL)
+    real_gettimeofday_ptr = (ct_gettimeofday_real_fn)ct_resolve("gettimeofday");
+  if (real_gettimeofday_ptr == NULL) {
+    /* tz is obsolete; glibc (2.31 and later, time/gettimeofday.c) zeroes a
+     * non-NULL one, and so does this fallback. */
+    if (tz != NULL) memset(tz, 0, sizeof(struct timezone));
+    if (tv == NULL) return 0;
+    struct timespec ts;
+    if (ct_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    ((struct timeval *)tv)->tv_sec = ts.tv_sec;
+    ((struct timeval *)tv)->tv_usec = ts.tv_nsec / 1000;
+    return 0;
+  }
   return real_gettimeofday_ptr((struct timeval *)tv, tz);
 }
 
 long ct_linux_preload_real_time(void *tloc) {
   if (real_time_ptr == NULL)
     real_time_ptr = (ct_time_real_fn)ct_resolve("time");
-  if (real_time_ptr == NULL) { errno = ENOSYS; return -1; }
+  if (real_time_ptr == NULL) {
+    struct timespec ts;
+    if (ct_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    if (tloc != NULL) *(time_t *)tloc = ts.tv_sec;
+    return (long)ts.tv_sec;
+  }
   return (long)real_time_ptr((time_t *)tloc);
 }
 
