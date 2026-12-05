@@ -58,6 +58,25 @@
 #               any name that is also a file name here. Where no such
 #               checkout exists (public CI), the line says so and this rule
 #               is skipped; the shape patterns still apply.
+#   private-repo  WHERE THE GITHUB API ANSWERS: the name of any private
+#               repository of this repository's GitHub organisation, read at
+#               run time from the API (`gh`, with whatever credentials it
+#               has) and never published. Only names with a hyphen, dot or
+#               underscore count: a one-word name (`infra`, `website`) is an
+#               ordinary word. A name matches in any case, as GitHub treats
+#               it, and only whole: a character that can continue a
+#               repository name (letter, digit, `-`, `_`) on either side
+#               makes it part of a longer, different name. Two phrases are
+#               exempt, phrase by phrase: the
+#               organisation's public web domain, which a private repository
+#               happens to share its name with (`<name>.com` preceded by a
+#               dot or `//`), and the WinLibs toolchain directory
+#               `\repo-workspaces\toolchains` that CI probes on Windows, a
+#               path an installer creates and not a pointer at a repository.
+#               Where `gh` is missing, origin is not on GitHub, the API
+#               refuses any page of the listing or lists no such name, the
+#               line says which and this rule is skipped: a partial list is
+#               never reported as checked.
 #   id          a private plan's milestone or requirement id: `M13`, `M9.R.4`,
 #               the lower-case tags derived from them (`m9r66`, in file
 #               and variable names), and the requirement families of the private specs and plans
@@ -393,6 +412,109 @@ if [[ $control != "$(printf 'undefined\tuse.txt:1:LF-9\nundefined\tuse.txt:1:ROU
   exit 1
 fi
 
+# private_repos <owner>: sets `private_list` to the hyphen/dot/underscore
+# names of <owner>'s private repositories, one per line. When the list cannot
+# be read whole it leaves `private_list` empty and sets `repo_skip` to the
+# reason. `gh api --paginate` exits non-zero when any page fails, so a list
+# cut short on a later page is discarded rather than reported as checked.
+# It sets globals instead of printing because a command substitution would
+# run it in a subshell and lose the reason.
+private_list=""
+repo_skip=""
+private_repos() {
+  local listing status=0
+  if ! command -v gh >/dev/null 2>&1; then
+    repo_skip="gh is not installed"
+    return 0
+  fi
+  listing=$(gh api --paginate "orgs/$1/repos?type=private&per_page=100" \
+    -q '.[].name' 2>"$scratch/gh.err") || status=$?
+  if ((status != 0)); then
+    repo_skip="the GitHub API refused to list $1's private repositories (gh exit $status: $(head -n 1 "$scratch/gh.err"))"
+    return 0
+  fi
+  private_list=$(grep -E -e '[-._]' <<<"$listing" | sort -u || true)
+  if [[ -z $private_list ]]; then
+    repo_skip="the GitHub API listed no private repository of $1 with a hyphen, dot or underscore in its name (are the credentials a member's?)"
+  fi
+}
+
+# repo_exempt <path:line:text>: the text with the exempt phrases removed: a
+# web domain (`<name>.com` after a dot or `//`, and not running on into a
+# longer word such as `.compile`) and the WinLibs toolchain directory.
+repo_exempt() {
+  local text=${1#*:}
+  text=${text#*:}
+  LC_ALL=C sed -E -e 's#(\.|//)[[:alnum:]-]+\.com([^[:alnum:]_-]|$)#\2#g' \
+    -e 's#\\repo-workspaces\\toolchains##g' <<<"$text"
+}
+
+# repo_regex <names>: an extended regular expression matching any of
+# <names> as a whole name. A name's boundary is any character that cannot
+# continue a repository name, so a private `some-repo` does not match inside
+# a public `some-repo-extended`, and `some-repo/`, `some-repo.git` and
+# `` `some-repo` `` all match. GitHub allows only letters, digits, `.`, `-`
+# and `_` in a name; anything else in the listing is dropped, and `.` is
+# escaped.
+repo_regex() {
+  local alternatives
+  alternatives=$(grep -E -x -e '[[:alnum:]._-]+' <<<"$1" | sed -e 's/\./\\./g' | paste -s -d '|' -)
+  printf '(^|[^[:alnum:]_-])(%s)([^[:alnum:]_-]|$)' "$alternatives"
+}
+
+# repo_hits <names> [git-grep options] -- <pathspec...>: every tracked line
+# citing one of <names> (case-insensitively, as GitHub treats repository
+# names) once the exempt phrases are removed, as
+# `private-repo<TAB>path:line:text`. Returns 2 if `git grep` failed outright.
+repo_hits() {
+  local regex hits line status=0
+  regex=$(repo_regex "$1")
+  shift
+  # NUL bytes of binary files are dropped here, not by the command
+  # substitution, which would warn about each one.
+  hits=$(
+    git grep --no-color -a -n -i -E -e "$regex" "$@" | tr -d '\0'
+    exit "${PIPESTATUS[0]}"
+  ) || status=$?
+  if ((status > 1)); then
+    echo "check_private_references: git grep failed (exit $status) for private repository names" >&2
+    return 2
+  fi
+  while IFS= read -r line; do
+    [[ -n $line ]] || continue
+    if LC_ALL=C grep -q -a -i -E -e "$regex" <<<"$(repo_exempt "$line")"; then
+      printf 'private-repo\t%s\n' "$line"
+    fi
+  done <<<"$hits"
+}
+
+# The private-repo rule finds a name however it is written, and its
+# exemptions remove only the domain and toolchain phrases, so neither can
+# hide a citation on the same line.
+mkdir -p "$scratch/repo"
+printf '%s\n' \
+  'see acme-site for it' \
+  'https://github.com/org/acme-site/blob/x' \
+  "the \`Acme-Site\` repository" \
+  '../acme-site/src/x.nim' \
+  'curl https://install.acme-site.com/x and see acme-site' \
+  'x.acme-site.compile' \
+  'C:\x\repo-workspaces\toolchains\gcc and ../repo-workspaces/docs' >"$scratch/repo/cites.txt"
+printf '%s\n' \
+  'curl https://install.acme-site.com/x | sh' \
+  'see https://acme-site.com.' \
+  'C:\Users\x\AppData\Local\repo-workspaces\toolchains\gcc' \
+  'acme-sites, acme_site, xacme-site and acme-site-kit are other names' \
+  'acmexsit, which an unescaped dot in a name would match' >"$scratch/repo/clean.txt"
+control=$(cd "$scratch/repo" &&
+  repo_hits "$(printf 'acme-site\nrepo-workspaces\nacme.sit\n')" --no-index -- .) || exit 1
+if [[ $(grep -c -F "$(printf 'private-repo\tcites.txt:')" <<<"$control") != 7 ]] ||
+  grep -q -F 'clean.txt:' <<<"$control"; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: the private-repo rule reported:" >&2
+  printf '%s\n' "${control:-<nothing>}" >&2
+  exit 1
+fi
+
 # --- The tree --------------------------------------------------------------
 tracked=$(git ls-files | wc -l)
 if ((tracked < TRACKED_FILE_FLOOR)); then
@@ -430,6 +552,22 @@ if [[ -n $names ]]; then
   echo "check_private_references: checked $(wc -l <<<"$names") spec and plan names from planning checkouts beside this one."
 else
   echo "check_private_references: no planning checkout beside this one; the name rule is skipped."
+fi
+org=$(git remote get-url origin 2>/dev/null |
+  sed -E -n 's#^(https://([^/@]+@)?github\.com/|(ssh://)?git@github\.com[:/])([^/]+)/.*#\4#p')
+if [[ -z $org ]]; then
+  repo_skip="origin is not a GitHub repository"
+else
+  private_repos "$org"
+fi
+if [[ -n $private_list ]]; then
+  repo_found=$(repo_hits "$private_list" -- . ":(exclude,literal)$self" "${not_prose[@]}") || exit 1
+  if [[ -n $repo_found ]]; then
+    found=$(printf '%s\n%s' "$found" "$repo_found" | grep -a -v '^$' || true)
+  fi
+  echo "check_private_references: checked $(wc -l <<<"$private_list") private repository names of $org."
+else
+  echo "check_private_references: $repo_skip; the private-repo rule is skipped."
 fi
 undefined=$(undefined_ids "$lf_regex" "$lf_defs" '\*\*%s \(' . \
   ":(exclude,literal)$self" "${not_prose[@]}" &&
