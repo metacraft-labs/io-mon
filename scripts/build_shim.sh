@@ -230,13 +230,24 @@ case "${io_mon_host_platform_name}" in
     # in src/io_mon/shim/linux_preload.nim.cfg, which every compile of the
     # shim reads, so a consumer that compiles linux_preload.nim without this
     # script links the same way (that file says why each is needed).
-    linux_shim_link_flags=()
-    if getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
-      linux_shim_link_flags+=(
-        "-d:ioMonGlibcPrivateHeap"
-        "--passL:-Wl,--version-script=${here}/src/io_mon/hooks/linux_preload_versions.map"
-      )
-    fi
+    #
+    # The Linux shim is glibc-only (docs/contributors/architecture.md, "glibc
+    # only"), so its private heap and its symbol-version script are passed on
+    # every Linux build, with no probe of the build host. The shim's C code
+    # decides glibc at compile time, from the libc headers the compiler uses:
+    # the hook runtime and the private heap stop with an `#error` naming the
+    # reason under any other libc, and the runtime always emits
+    # `.symver ...,dlsym@@GLIBC_2.34`, which needs the version node the map
+    # defines. A host test such as `getconf GNU_LIBC_VERSION` asks a different
+    # question; when it failed against a glibc compiler (no `getconf` on a
+    # hermetic action PATH), the map was dropped and `ld` stopped on
+    # "version node not found for symbol dlsym@@GLIBC_2.34", and the private
+    # heap was dropped without a word.
+    # Test: tests/linux/test_io_mon_build_shim_needs_no_getconf.nim.
+    linux_shim_link_flags=(
+      "-d:ioMonGlibcPrivateHeap"
+      "--passL:-Wl,--version-script=${here}/src/io_mon/hooks/linux_preload_versions.map"
+    )
     # Each concurrent constructor owns its compiler cache and publishes only
     # a complete canonical image. Readers of the prior inode remain valid.
     linux_cache_parent="${nimcache_dir}/io-mon-shim-so"

@@ -118,8 +118,13 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   names the reason, so the build stops on that message and not on an
   unrelated glibc-only type. The check reads `__GLIBC__` from the libc
   headers the compiler uses, not from the build host, so a musl compiler on a
-  glibc host is refused too. The refusal is deliberate: nothing builds or tests the
-  shim against another libc, and the one path once written for one found the
+  glibc host is refused too. For the same reason `scripts/build_shim.sh`
+  passes the glibc-only link inputs (the private heap and the symbol-version
+  script for `dlsym`) on every Linux build without probing the build host,
+  so a build PATH without `getconf` links the same shim
+  (`tests/linux/test_io_mon_build_shim_needs_no_getconf.nim`). The refusal
+  is deliberate: nothing builds or tests the shim against another libc, and
+  the one path once written for one found the
   real `dlsym` through the shim's own exported `dlsym`, which never returns.
   The shim reaches the real `dlsym` with glibc's `dlvsym`, which avoids that
   loop. Supporting a second libc is a spec change: it needs a way to find the

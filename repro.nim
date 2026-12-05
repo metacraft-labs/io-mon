@@ -87,7 +87,6 @@ when defined(macosx):
 when defined(windows):
   import repro_dsl_stdlib/packages/coreutils_install
 when defined(linux):
-  import ./repro_support/getconf
   when defined(amd64):
     import ./repro_support/i686_shell
   when defined(amd64) or defined(arm64):
@@ -133,7 +132,6 @@ package io_mon:
       # ``just test``; this entry is what puts it on the action's PATH under
       # ``repro test``, where an undeclared tool is simply not found.
       "node"
-      "getconf"
       "grep"
       # scripts/build_shim.sh reads the Linux shim's dynamic section with
       # `readelf` and extracts any DT_RUNPATH with `sed`, and refuses to
@@ -252,7 +250,7 @@ package io_mon:
       appendRegisteredActionToolIdentityRefs(shimBuild.id, ["cctools"])
     when defined(linux):
       appendRegisteredActionToolIdentityRefs(shimBuild.id,
-        ["getconf", "mv", "rmdir", "sed", "readelf"])
+        ["mv", "rmdir", "sed", "readelf"])
     discard collect("shim", @[shimBuild])
     when defined(linux):
       # Keep the monitor used for this project's tests separate from the
@@ -266,7 +264,7 @@ package io_mon:
           ("IO_MON_SHIM_OUT_DIR", "build/monitor-test-runtime"),
           ("IO_MON_SHIM_NIMCACHE_DIR", "build/nimcache/monitor-test-runtime")])
       appendRegisteredActionToolIdentityRefs(testMonitor.id,
-        ["bash", "nim", backendCompiler, "mkdir", "dirname", "uname", "getconf", "mv", "rmdir",
+        ["bash", "nim", backendCompiler, "mkdir", "dirname", "uname", "mv", "rmdir",
          "sed", "readelf"])
       discard collect("test-monitor-runtime", @[testMonitor])
 
@@ -533,7 +531,7 @@ package io_mon:
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["python3"])
       when defined(linux):
         appendRegisteredActionToolIdentityRefs(executeEdge.id,
-          ["strace", "nm", "getconf", "grep", "mv", "rmdir", "sed", "readelf"])
+          ["strace", "nm", "grep", "mv", "rmdir", "sed", "readelf"])
         if usesUserNamespaces:
           appendRegisteredActionToolIdentityRefs(executeEdge.id,
             ["unshare", "mount"])
