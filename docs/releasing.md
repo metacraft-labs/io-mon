@@ -65,8 +65,14 @@ and a passing full native suite.
    being released and its installed files equal the released archive's bytes;
    an older version served by a stale index or cache fails it. The producer
    carries no package repository keys or bucket credentials.
-6. Download the published archives, verify `SHA256SUMS` (and its Sigstore bundle for signed releases),
-   and record the tag SHA, dry-run/tag/publisher URLs and installation evidence.
+6. Download the published archives and verify them against `SHA256SUMS`. For a
+   signed release, first verify the Sigstore bundle of `SHA256SUMS` against the
+   certificate identity, OIDC issuer and workflow repository that the
+   installation page's GitHub Releases section names; a bundle that does not
+   verify, or cannot be checked, fails the step, and so does a published asset,
+   other than `SHA256SUMS` and its bundle, that `SHA256SUMS` does not list.
+   Then record the tag SHA, dry-run/tag/publisher URLs and installation
+   evidence.
    Only then fast-forward `stable` to the published tag.
 
 Do not reuse a published version to repair an artifact. Do not treat a queued
