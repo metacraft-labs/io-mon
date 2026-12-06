@@ -55,13 +55,15 @@ io-mon run --interest file-writes,proc -- ninja
 | Token         | Captures                                                                             |
 | :------------ | :----------------------------------------------------------------------------------- |
 | `file-reads`  | File open/read operations (`open`, `read`, `pread`).                                 |
-| `path-probes` | File existence checks and metadata queries (`stat`, `lstat`, `access`).              |
-| `file-writes` | File creation, modification, truncation, and deletion (`write`, `unlink`, `rename`). |
+| `path-probes` | File existence checks, metadata queries and directory listings (`stat`, `lstat`, `access`, `readdir`). |
+| `file-writes` | File creation, modification, truncation, and deletion (`write`, `unlink`, `rename`), including writes through a shared writable mapping (`mmap`). |
 | `proc`        | Process lifecycle events (`fork`, `execve`, `spawn`, `exit`).                        |
 | `lib`         | Dynamic library loading (`dlopen`, `LoadLibraryW`).                                  |
 | `env`         | Environment variable accesses.                                                       |
 | `entropy`     | Reads from random number sources (`/dev/urandom`, `getrandom`).                      |
 | `ambient`     | Clock reads, hostname lookups, and host identity queries.                            |
+
+A token selects record kinds, not system calls: the calls in parentheses are examples, and every call that produces a record of that kind is kept or dropped with it. Some records are kept whatever the interest set: event-loss markers, IPC connections and external-content channels, from which completeness is derived, and failed network connects and elided-participant counts. Process start, exec and spawn records are always captured and graded; leaving out `proc` removes them from the depfile only after grading.
 
 ### Filter Semantics & Safety
 
