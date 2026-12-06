@@ -91,7 +91,9 @@
 ##     child) gets the virtual block, and so does the child it execs; the
 ##     host's patched site still works once the call has returned;
 ##   - system-window / wordexp-window: while system / wordexp wait for a
-##     shell that signals the host, a SIGUSR1 handler installed before the
+##     shell that execs a child which signals the host (the shell forks
+##     nothing first: dash 0.5.12 clears its signal mask once it has started
+##     a child, see `window_command`), a SIGUSR1 handler installed before the
 ##     call and an SA_RESETHAND SIGUSR2 handler it installs during the call
 ##     each reach the patched site on the waiting thread, and both read
 ##     their own actions back (sigaction(3) and a raw rt_sigaction at the
@@ -326,6 +328,7 @@ const hostSource = """
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/signalfd.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include <wordexp.h>
@@ -620,11 +623,18 @@ static void on_window_usr2(int sig) {
                       (o.sa_flags & SA_SIGINFO) == 0 &&
                       (o.sa_flags & SA_RESETHAND) != 0;
 }
+/* The shell only `exec`s this program (mode "window-signal"), which signals
+ * the host and then reports. The shell must start no child of its own before
+ * that exec: dash 0.5.12 (Debian's and Ubuntu's /bin/sh) clears its signal
+ * mask once it has forked or vforked a child, so a `kill ...; sleep 0.5; ...`
+ * script there exec'd the report child with SIGTRAP unblocked even with no
+ * shim at all (measured in ubuntu:24.04: SigBlk 0x10 before `sleep 0`, 0
+ * after it). bash and dash 0.5.13 keep the mask, so what the child read
+ * depended on the host's shell rather than on what system and wordexp gave
+ * it. An `exec` alone keeps the mask in every one of them. */
 static void window_command(char *buf, size_t size, const char *self,
                            const char *dir) {
-  snprintf(buf, size,
-           "kill -USR1 $PPID; sleep 0.5; kill -USR2 $PPID; sleep 0.5; "
-           "exec '%s' report '%s'", self, dir);
+  snprintf(buf, size, "exec '%s' window-signal '%s'", self, dir);
 }
 static void window_report(void) {
   struct sigaction o1, o2;
@@ -1453,6 +1463,18 @@ int main(int argc, char **argv) {
   if (argc < 3 || chdir(argv[2]) != 0) return 2;
   const char *mode = argv[1];
   setvbuf(stdout, NULL, _IONBF, 0);
+  if (strcmp(mode, "window-signal") == 0) {
+    /* The shell of system-window / wordexp-window, exec'd in its place, so
+     * its parent is the host waiting in system or wordexp: SIGUSR1, then
+     * SIGUSR2 half a second later (the SIGUSR1 handler installs SIGUSR2's
+     * handler), then the report of what this child inherited. */
+    struct timespec half = {0, 500000000L};
+    if (kill(getppid(), SIGUSR1) != 0) return 30;
+    nanosleep(&half, NULL);
+    if (kill(getppid(), SIGUSR2) != 0) return 31;
+    nanosleep(&half, NULL);
+    mode = "report";
+  }
   if (strcmp(mode, "report") == 0) {
     struct sigaction o;
     sigaction(SIGTRAP, NULL, &o);

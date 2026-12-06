@@ -53,6 +53,11 @@ proc pathWithout(binDir, excluded: string): string =
       let name = path.extractFilename
       if name == excluded or name in seen: continue
       if kind notin {pcFile, pcLinkToFile}: continue
+      # A link whose target is missing (GitHub's Ubuntu image has a dangling
+      # /usr/local/bin/now) runs nothing, and an exec's PATH search moves on
+      # past it, so it is no tool of this PATH. `fileExists` follows the link;
+      # `getFilePermissions` would raise on it.
+      if not fileExists(path): continue
       if fpUserExec notin getFilePermissions(path) and
           fpOthersExec notin getFilePermissions(path):
         continue
