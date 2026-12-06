@@ -493,7 +493,14 @@ package io_mon:
         # no `msys-2.0.dll` beside it, so both cases skipped. Reprobuild
         # 53ddb5bc names the MSYS `usr/bin/sh.exe` instead (io-mon run
         # 43289512869, Windows x64).
-        "test_io_mon_windows_msys_fallback.nim"])
+        "test_io_mon_windows_msys_fallback.nim",
+        # The same borrowed init: it spawns monitored children with THIS
+        # checkout's shim (`build/lib`), and under `repro test` the engine's
+        # shim reaches each suspended child first, so the case fails with
+        # "the shim loaded into the child but repro_runtime_init could not
+        # be called on its parked main thread" (io-mon job 145878768283,
+        # Windows x64).
+        "test_io_mon_windows_dll_initialiser_reads_are_covered.nim"])
       var executeAfter = after
       var executePolicy = automaticMonitorPolicy()
       if isolatesMonitor:
