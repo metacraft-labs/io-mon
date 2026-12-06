@@ -4178,8 +4178,10 @@ int ct_linux_inline_syscall_overflowed(void) {
 }
 
 /* vfork shares TLS with its suspended parent. A successful exec never returns
- * through CT_CALL_HOOK, leaving that parent's guard raised. Remember the
- * guard depth before an exec dispatch and restore it when the parent resumes.
+ * through CT_CALL_HOOK, leaving that parent's guard raised, and neither does
+ * the `_exit` that ends a vfork child whose exec failed. Remember the
+ * guard depth before an exec or `_exit` dispatch and restore it when the
+ * parent resumes.
  * Keep the guard during libc PATH lookup to suppress duplicate exec records.
  * Only an outstanding exec bracket needs the live PID check. */
 static __thread pid_t ct_exec_guard_pid = 0;
@@ -8949,8 +8951,14 @@ FILE *popen(const char *command, const char *mode) {
 
 void _exit(int status) __attribute__((visibility("default"), noreturn));
 void _exit(int status) {
+  /* Bracketed like an exec: a vfork child that leaves here (the usual end of
+   * one whose exec failed) dies with the hook depth raised in the TLS it
+   * shares with its parent, and under plain CT_CALL_HOOK the parent resumed
+   * inside a hook and recorded nothing more (measured: a host's open after
+   * its child's failed exec was missing from the capture, on the set and on
+   * the file transport alike). The exec bracket lets the parent unwind it. */
   if (!CT_BYPASS() && ct_exit_hook != NULL) {
-    CT_CALL_HOOK((ct_exit_hook(status), 0));
+    CT_CALL_EXEC_HOOK((ct_exit_hook(status), 0));
   }
   ct_linux_preload_real_exit(status);
 }

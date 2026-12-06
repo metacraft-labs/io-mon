@@ -1643,6 +1643,13 @@ proc slotInheritedAcrossFork(slot: ptr FragmentSlot): bool {.inline.} =
   ## Checked where a batch would be flushed, because a fork child can emit
   ## (and exit) before any fork hook of its own runs: on macOS, libsystem's
   ## fork child handlers read the environment, which the shim records.
+  ##
+  ## On Linux the slot may instead be the parent's OWN memory: a `vfork`
+  ## child (and a CLONE_VM process) runs in the suspended parent's address
+  ## space and sees its thread's slot under the parent's pid. Nothing here
+  ## can tell that from a private copy, so on Linux such a slot is never
+  ## flushed, dropped or closed by the child (the FOREIGN SLOT note in
+  ## `appendFragmentRecord`).
   slot.isOpen and slot.ownerPid != 0 and
     slot.ownerPid != getCurrentProcessId()
 
@@ -1656,9 +1663,16 @@ proc flushFragmentBatch*() =
   if slot == nil or not slot.isOpen or slot.batchLen == 0:
     return
   if slotInheritedAcrossFork(slot):
-    # A fork child flushing the parent's batch: drop it, never write it.
-    discardFragmentSlotAfterFork()
-    return
+    when defined(linux):
+      # Another process's batch: the parent flushes it, from its private copy
+      # after a fork or from this very memory after a vfork child's exec or
+      # exit. Leave it exactly as it is (the FOREIGN SLOT note in
+      # `appendFragmentRecord`).
+      return
+    else:
+      # A fork child flushing the parent's batch: drop it, never write it.
+      discardFragmentSlotAfterFork()
+      return
   if not fragmentHandleIsCurrent() and not reopenFragmentHandle():
     raiseEnvelopeError(eeMalformed,
       "cannot recover externally replaced iomon fragment handle")
@@ -1699,6 +1713,14 @@ proc closeFragmentSlot*(retainIdentity = false) =
     # ELF arm: this thread never opened a fragment, so there is nothing to
     # flush, close or unregister.
     return
+  when defined(linux):
+    if slotInheritedAcrossFork(slot):
+      # Another process's slot, possibly its own memory under a vfork child
+      # (the exec hook and the `_exit` hook both come here): closing it would
+      # mark the parent's descriptor closed while the parent still holds it
+      # open, and the parent's batch would never be written. The parent
+      # closes it itself (the FOREIGN SLOT note in `appendFragmentRecord`).
+      return
   if slot.isOpen:
     if not fragmentHandleIsCurrent() and not reopenFragmentHandle():
       return
@@ -2052,8 +2074,10 @@ proc appendFragmentRecordUnbuffered(path: string; record: MonitorRecord) =
   ## frame is durable when this returns, so no read-tail sentinel is needed,
   ## and the descriptor is never cached, so fd-reuse cannot touch it. It does
   ## not count toward the LEAK-GUARD byte cap (that budget lives in the slot);
-  ## a thread only takes this path while allocation keeps failing. A failure
-  ## here raises exactly like a failed fragment open on the normal path.
+  ## a thread only takes this path while allocation keeps failing, or, on
+  ## Linux, while its slot belongs to another process (the FOREIGN SLOT note
+  ## in `appendFragmentRecord`). A failure here raises exactly like a failed
+  ## fragment open on the normal path.
   let frame = encodeFrame(record)
   var f: FragFile
   if not open(f, extendedPath(path), fmAppend):
@@ -2153,6 +2177,27 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
     # Active set path: do NOT fall through to the dormant file writer (LF-2).
     return
 
+  # FOREIGN SLOT (Linux): this thread's slot was opened by another process.
+  # After `vfork` (dash starts its external commands that way, and glibc's
+  # `vfork` runs no atfork handler to reset the slot) it is the suspended
+  # parent's own memory, batch and all; dropping it to open the child's
+  # fragment, as a fork child did, destroyed the parent's unflushed records
+  # (its process-start among them) and left its read-tail sentinel pending,
+  # so the capture read as a kill-before-flush loss. So
+  # neither the batch nor the descriptor is touched, and the record is
+  # appended straight to its own fragment file; the parent finds its slot as
+  # it left it. A private copy after a fork is left alone the same way: every
+  # glibc fork child resets the slot in the atfork child handler before it
+  # emits, so only a fork made where the shim sees nothing writes this way,
+  # one write per record until it execs.
+  var slot = peekFragmentSlot()
+  when defined(linux):
+    if slot != nil and slotInheritedAcrossFork(slot):
+      createDir(extendedPath(fragmentDir))
+      appendFragmentRecordUnbuffered(
+        fragmentPath(fragmentDir, record.osPid, record.threadId), record)
+      return
+
   # LEAK-GUARD — this producer thread already blew the per-fragment byte cap for
   # THIS (osPid, threadId, fragmentDir); its fd is closed. Drop the record rather
   # than reopen the fragment and resume unbounded growth (the run is already
@@ -2160,7 +2205,6 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   # thread) falls through and opens a fresh, uncapped fragment below.
   # `slot` is nil on the ELF arm until this thread's first open (see
   # `fragmentSlotOnHeap`); it is obtained on the open path below.
-  var slot = peekFragmentSlot()
   if slot != nil and slot.overCap and
       slotFragmentDirEquals(slot[], fragmentDir) and
       slot.osPid == record.osPid and
