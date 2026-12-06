@@ -89,6 +89,19 @@ A `#!` script whose interpreter is one of these is in the same position. Wheneve
 
 ---
 
+## Windows: Injection and the Process Tree
+
+On Windows, `io-mon` starts the command suspended, places it in a job object of its own, and injects its monitor library into the command and into every process the tree creates. A 32-bit (WOW64) child gets a 32-bit build of the library.
+
+- A process the library does not enter, such as a native ARM64 child on Windows ARM64, records no process start, and the run is `mcIncomplete`.
+- Every process a member of the job creates joins the job, injected or not, and the job permits no breakaway: a monitored program that passes `CREATE_BREAKAWAY_FROM_JOB` gets `ERROR_ACCESS_DENIED`.
+- After the command exits, the run is `mcComplete` only when no member of the job is still alive at the end of a short grace window. A member that is still running makes the run `mcIncomplete` and is left running.
+- If the job cannot be created, assigned or counted, the command still runs and the run is `mcIncomplete`.
+
+Work that a member hands to a process that was already running, or to an OS service (a COM server, WMI, the Task Scheduler, a service), runs outside the job. Which of these requests a capture records is set out in [The Windows tree-lifetime guard](https://github.com/metacraft-labs/io-mon/blob/dev/docs/usage.md).
+
+---
+
 ## Compiler Daemons & Breakaway Processes
 
 Some build environments use long-running daemon processes (such as Gradle daemon or local compilation caches). If a child connects via IPC to an unmonitored external process, `io-mon` detects the socket connection (`mrIpcConnect`) and conservatively flags the run as `mcIncomplete` to avoid missing out-of-band dependencies.
