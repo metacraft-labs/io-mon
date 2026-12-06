@@ -95,7 +95,7 @@ brew install io-mon
 Install using Scoop on Windows:
 
 ```powershell
-scoop bucket add metacraft https://github.com/metacraft-labs/scoop-bucket.git
+scoop bucket add metacraft https://github.com/metacraft-labs/metacraft-desktop-packages
 scoop install io-mon
 ```
 
@@ -122,7 +122,7 @@ Each package manager checks what it downloads against an anchor of its own:
 | `apt`    | Repository metadata and packages                  | The repository signing key, by the fingerprint above                         |
 | `dnf`    | Repository metadata and packages                  | The repository signing key, by the fingerprint above                         |
 | Homebrew | The release archive, against the SHA-256 in the formula | The tap repository, `metacraft-labs/homebrew-metacraft`                 |
-| Scoop    | The release archive, against the SHA-256 in the manifest | The bucket repository                                                  |
+| Scoop    | The release archive, against the SHA-256 in the manifest | The bucket repository, `metacraft-labs/metacraft-desktop-packages`     |
 | Nix      | The release archive, against the hash in the package     | The `metacraft-labs/nixpkgs` revision you install from (your `flake.lock`) |
 
 The Homebrew, Scoop and Nix definitions pin the hashes of the published release archives, but none of these three checks a Metacraft signature itself. To verify the publisher's artifact independently, verify the release archive as described under [GitHub Releases](#github-releases) and compare its SHA-256 with the one the formula, manifest or package names.
@@ -131,7 +131,7 @@ The Homebrew, Scoop and Nix definitions pin the hashes of the published release 
 
 ## GitHub Releases
 
-Standalone release binaries and companion shim libraries for Linux (x86_64, aarch64), macOS (Apple Silicon, Intel), and Windows (x86_64) are available directly on GitHub:
+Standalone release binaries and companion shim libraries for Linux (x86_64), macOS (Apple Silicon) and Windows (x86_64) are available directly on GitHub:
 
 👉 [metacraft-labs/io-mon Releases](https://github.com/metacraft-labs/io-mon/releases)
 
