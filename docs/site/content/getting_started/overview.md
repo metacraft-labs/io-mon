@@ -70,7 +70,7 @@ Completeness is necessary for reusing an action's result, and not sufficient. A 
 
 `io-mon` supports two evidence capture modes:
 
-1. **`full` (Default)**: Records every filesystem observation, including _failed lookups_ (e.g. searching for include files across search directories that returned `ENOENT`). This provides mathematically airtight cache invalidation: if a file is later created where an earlier lookup failed, the cache is invalidated.
+1. **`full` (Default)**: Records every filesystem observation, including _failed lookups_ (e.g. searching for include files across search directories that returned `ENOENT`). A consumer therefore also invalidates a result when a file is later created where an earlier lookup failed.
 2. **`reads-only`**: Records only files that were successfully opened or read. This reduces depfile size significantly (often 70%+ fewer records) and matches the behaviour of traditional compiler-emitted depfiles. However, it carries a specific hazard regarding newly created shadowing files. See [Evidence Scope & Hazards](/guides/evidence-scope) for details.
 
 ---
