@@ -11,8 +11,8 @@ on:
 
 # No MANIFESTS_REF pin: setup-dev-env defaults to `latest`, which is where the
 # workspace-lock publishing tooling (`repro workspace lock` / the pre-push hook)
-# actually writes. The previous `io-mon-fixes` pin pointed at a campaign branch
-# of metacraft-manifests that is now 591 commits behind `latest` and carries no
+# actually writes. The previous `io-mon-fixes` pin pointed at a branch of the
+# workspace-lock repository that is now 591 commits behind `latest` and carries no
 # non-lock content of its own, so every io-mon commit failed `Setup Dev
 # Environment` with "No workspace lock for io-mon" — the lock existed, just not
 # on the pinned branch. `ci-reprobuild.yml` was never pinned and resolves fine.
@@ -28,8 +28,8 @@ concurrency:
 jobs:
   choose-macos:
     # Native macOS jobs retain their full gates while the fleet repair lands.
-    # Owner: zah. Follow-up (internal tracker):
-    # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
+    # Owner: zah. Follow-up (tracked internally): the shared macOS host runs
+    # near full CPU use, so load-sensitive gates need an isolated host first.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: macos-26
@@ -60,7 +60,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
           gh-token: ${{ steps.app-token.outputs.token }}
@@ -71,6 +71,12 @@ jobs:
         # and a failing `just` was reported as a passing job. `shell: bash`
         # selects `bash --noprofile --norc -eo pipefail`.
         shell: bash
+        # The private-reference check needs to list the organisation's
+        # private repositories and planning documents. The app token lets it,
+        # and `required` makes a skipped rule fail the job instead of passing.
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          IO_MON_PRIVATE_RULES: required
         run: dev-exec just lint 2>&1 | tee lint.log
 
       - name: Upload logs
@@ -122,7 +128,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
           gh-token: ${{ steps.app-token.outputs.token }}
@@ -184,17 +190,12 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: ${{ matrix.env }}
-          repro-from-source: ${{ matrix.env == 'reprobuild' }}
-          # The same engine, and its own flake-lock RunQuota and io-mon
-          # bootstrap inputs, as ci-reprobuild.yml: reprobuild v0.2.36 (37a109c4). An
-          # older engine rejects the committed v3 `repro.lock`
+          # The reprobuild leg runs the fleet pin, the action's default, as
+          # ci-reprobuild.yml does: no override, so both run one engine
           # (tests/test_ci_engine_reads_committed_lock.py checks both files).
-          repro-build-pin: 37a109c4e1cf650e6eb79b11d9fadf6e49e64614
-          repro-runquota-pin: 83d89e581d01c96eadb157bee48cecab6aba1866
-          repro-io-mon-pin: 1365943692eedfb0699ce90e59c4602d90317561
           gh-token: ${{ steps.app-token.outputs.token }}
 
       - name: Point sibling source overrides at the locked checkouts
@@ -206,11 +207,12 @@ jobs:
         # nim-stackable-hooks pin, not its own: at 327e7ab that pin lacks
         # stackable_hooks/platform/linux_image_code_ranges. Name the checkouts
         # setup-dev-env cloned at this commit's lock, as the dev shell does.
+        # io-mon reads no SHM_QUEUE_SRC: it does not use nim-shm-queue.
         if: matrix.env == 'reprobuild'
         shell: bash
         run: |
           parent="$(cd .. && pwd)"
-          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-queue:SHM_QUEUE_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
+          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
             dir="$parent/${pair%%:*}/src"
             test -d "$dir"
             echo "${pair##*:}=$dir" >> "$GITHUB_ENV"
@@ -223,8 +225,7 @@ jobs:
         # `unshare --user --map-root-user` cannot write /proc/self/uid_map, so
         # the pid-namespace cases of tests/linux/test_io_mon_linux_tree_ledger.nim
         # (7, 13, 14, 16) skipped on every Linux run and the guarantee they cover
-        # was checked on no lane (reprobuild-pm issue
-        # 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+        # was checked on no lane.
         # Hosted runners grant passwordless sudo; self-hosted classes are
         # configured by their image instead, so the step is limited to hosted
         # Linux, and to kernels that have the setting at all.
@@ -237,6 +238,20 @@ jobs:
           else
             echo "$knob is absent; unprivileged user namespaces are not restricted by AppArmor here"
           fi
+
+      - name: Require unprivileged user namespaces in the Linux tests
+        # The Linux tests that need an unprivileged user namespace
+        # (tests/helpers/userns_requirement.nim) skip where the host refuses
+        # one. A Linux CI lane must provide them, so a refusal here is a runner
+        # defect: IO_MON_TEST_REQUIRE_USERNS=1 makes those cases fail with the
+        # cause instead of skipping. Without it the four tree-ledger
+        # pid-namespace cases skipped unnoticed on every hosted run, and a later
+        # runner change would bring the skips back the same way. This applies
+        # to self-hosted Linux classes too: their images must allow
+        # unprivileged user namespaces.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "IO_MON_TEST_REQUIRE_USERNS=1" >> "$GITHUB_ENV"
 
       - name: Run tests
         # See the note on `Run lint`: without pipefail, `| tee` masks failure.
@@ -265,6 +280,22 @@ jobs:
         if: matrix.env == 'nix'
         shell: bash
         run: dev-exec just test-dev-shell 2>&1 | tee -a test.log
+
+      - name: Run real-build completeness oracle
+        # The cardinal-sin gate: real cmake+ninja and cargo builds run
+        # under the monitor, and the captured inputs are checked against the
+        # fixtures' known closure, the toolchains' own dep data and `strace -f`,
+        # plus a SIGKILL-under-load battery. An under-captured input reported
+        # as complete is the one failure io-mon exists to prevent, and no other
+        # test drives a real build. Linux only: differential C is `strace -f`,
+        # which macOS does not have. Nix flavour only: the
+        # oracle needs this repo's dev shell (cc, cmake, ninja, cargo, rustc,
+        # strace from flake.nix). The full tier costs about 6 s over --fast.
+        # tests/portable/test_ci_runs_every_test_recipe.nim fails if no
+        # workflow runs this recipe.
+        if: matrix.env == 'nix' && matrix.slug == 'linux-x64'
+        shell: bash
+        run: dev-exec just test-realbuild-oracle --full 2>&1 | tee -a test.log
 
       - name: Upload logs
         if: always()
@@ -310,21 +341,17 @@ jobs:
         with:
           repository: metacraft-labs/nim-stackable-hooks
           # Keep in lockstep with stackable-hooks-src in flake.nix.
-          ref: ec6b02d45180735d08611c5cece842d57f941966
+          ref: 88de09a62b23204bac9ca3dd2660822213221863
           path: nim-stackable-hooks
-          token: ${{ steps.app-token.outputs.token }}
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-shm-queue
-          ref: dev
-          path: nim-shm-queue
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/nim-shm-gset
           # Same revision as .github/sibling-repos and shm-gset-src in flake.nix
-          # (src/io_mon/writer.nim calls `emitNoGrow`, which arrived in 7bc81ad2).
-          ref: 803a4faa23f985ad9697437603436f2f784072be
+          # (src/io_mon/writer.nim calls `emitNoGrow`, which arrived in 7bc81ad2;
+          # src/io_mon/shm/blessed_pin_words.nim calls a producer's
+          # `readPolicyWord`, which arrived in fbb5cf93).
+          ref: fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7
           path: nim-shm-gset
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
@@ -332,7 +359,7 @@ jobs:
           repository: metacraft-labs/nim-cli-spec
           # Same revision as .github/sibling-repos and cli-spec-src in flake.nix:
           # the `io-mon` binary's command line is a clispec description.
-          ref: 6e0b4e78d96c4118103f2be571e1edd6ff0c938d
+          ref: 4b25b3fda304a567be036dfadbe4ef42b0c93924
           path: nim-cli-spec
           token: ${{ steps.app-token.outputs.token }}
 

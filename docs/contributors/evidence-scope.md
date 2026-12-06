@@ -25,7 +25,9 @@ category — does not deliver it, and the gap was measured on one `nim c`:
 The category gate discards **2,066 successful probes** it should keep and leaves
 **20,753 failed `mrFileOpen`s** it should drop.
 
-DA-5 has since split the file categories three ways by consumer, and
+The event-interest categories have since been split by consumer (see
+[event-interest-filter.md](event-interest-filter.md)), the file categories three
+ways, and
 `ecPathProbes` is exactly the probes category the table above prices. That
 changes nothing here: the two axes **compose** (a record is written iff its
 category is wanted AND its result is in scope) and neither substitutes for the
@@ -166,7 +168,7 @@ and wrong:
 
 2. **There is no spare field that is also free.** "Carrying errno moves the
    measurement" is true of one carrier and false of the other, and `full` is the
-   baseline DA-1i exists to measure the per-record cost against, so which
+   baseline the reduced-evidence mode exists to measure the per-record cost against, so which
    carrier is meant decides the argument. Measured on the real encoder over a
    real failed-open record: a `detail` suffix of `errno=2` costs **+7 bytes on a
    126-byte record, +5.2%** on the fixture's `full` arm — real, and it does move
@@ -231,7 +233,7 @@ ones. If a scope token is ever renamed or retired, this channel needs the same
 treatment the interest channel got (`interestToShimTokens`): the new value must
 also name whatever an older shim needs in order not to record less than asked.
 
-## 5. The depfile SAYS which scope it was captured under (DA-1i)
+## 5. The depfile SAYS which scope it was captured under
 
 The merge stamps `evidence=reads-only` onto the backend-profile record. It rides
 on a RECORD, not on the envelope, because the `.iomon` envelope carries only
@@ -251,14 +253,15 @@ Three fields, not one, and the middle row is why:
 
 | file                                                        | `observedEvidenceScopeStated` | `effectiveObservedEvidenceScope` | full-evidence consumer                                                                                                                                                                                                                 |
 | ----------------------------------------------------------- | ----------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| no stamp (written before DA-1i, or a full capture)          | `false`                       | `esFull`                         | ACCEPT — unchanged from before the field existed                                                                                                                                                                                       |
+| no stamp (from before the stamp, or a full capture)         | `false`                       | `esFull`                         | ACCEPT — unchanged from before the field existed                                                                                                                                                                                       |
 | `evidence=reads-only`                                       | `true`                        | `esReadsOnly`                    | **REJECT**                                                                                                                                                                                                                             |
 | `evidence=writes-only` — a scope a NEWER io-mon narrowed to | `true`                        | `esUnrecognized`                 | **REJECT** — the file states a scope this build cannot evaluate                                                                                                                                                                        |
 | `evidence=` (empty VALUE)                                   | `true`                        | `esUnrecognized`                 | **REJECT** — same reason, and it needs its own answer: `parseEvidenceScopeToken` widens `""` to `esFull`, which is right for the env channel (an unset `REPRO_MONITOR_EVIDENCE` means "write everything down") and a false ACCEPT here |
 
 The last two rows are what matter for a wire format: each is a NARROWED capture,
 and reading it as full scope would publish narrowed evidence as complete
-evidence. DA-1j found exactly that defect live on the interest axis;
+evidence. The interest stamp shipped with exactly that defect live on the
+interest axis;
 `observedEvidenceScopeToken` keeps the raw stamp so the unevaluable scope can be
 **named** in a diagnostic rather than merely detected.
 
@@ -271,20 +274,19 @@ is byte-reproducible on purpose.
 
 A narrowing is the **operator asking a narrower question**, not the monitor
 failing to observe something, and only the latter is what `mcIncomplete` means.
-DA-1i's first draft forced `mcIncomplete` under the flag and was withdrawn for
+The first draft of this mode forced `mcIncomplete` under the flag and was withdrawn for
 exactly this reason: it would make a deliberate, honest narrowing
 indistinguishable from a monitor failure and corrupt the one signal the whole
-campaign exists to make trustworthy.
+completeness grade exists to make trustworthy.
 
 Nor could it move the grade even if it were recomputed: no completeness-bearing
 record is an existence lookup, and META/loss kinds are undroppable by
 construction (§3). So the grade is **invariant** under the narrowing.
 
-That used to be a contrast with the interest axis, where gating `ecIpc` removed
-the records a synthetic loss is derived from. DA-5 removed the contrast rather
-than leaving it as a caveat: `mrIpcConnect` and `mrExternalContent` are now
-ungate-able, `categoryOf` answers `none` for them alongside the META kinds, and
-**both** axes are now grade-invariant for the same structural reason.
+The interest axis is grade-invariant for the same structural reason: no kind the
+grade is derived from is ever gated at the producer
+([event-interest-filter.md §1.2](event-interest-filter.md#12-four-classes-of-kind-are-never-gated-at-the-producer)),
+so **both** axes leave the grade unchanged.
 
 ## 7. Not a cache-key component
 

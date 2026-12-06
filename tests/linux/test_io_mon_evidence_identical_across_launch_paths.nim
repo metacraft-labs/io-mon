@@ -1,12 +1,12 @@
-## test_io_mon_evidence_identical_across_launch_paths — IoMon-Decomposed-Host-API
-## DH-4, the acceptance milestone.
+## test_io_mon_evidence_identical_across_launch_paths — the acceptance test of
+## the decomposed host API: both launch paths produce the same evidence.
 ##
 ## THE CLAIM: an external host driving `startMonitor` → `pollMonitor` →
 ## `finishMonitor` and `runMonitored` produce **byte-identical evidence** for the
 ## same action — the same path set, the same completeness, the same loss records,
-## the same diagnostics. This is what retires In-Process-Monitor-Hosting HM-4's
-## blocker: a build engine may take ownership of the wait without its evidence
-## drifting from the CLI's.
+## the same diagnostics. This is what lets a build engine that hosts monitors in
+## its own scheduler take ownership of the wait without its evidence drifting
+## from the CLI's.
 ##
 ## NO MOCKS. The tree is real, the detached descendant is a real double-forked
 ## `setsid`'d daemon compiled here by the host toolchain, the `/proc` scan is
@@ -36,10 +36,11 @@
 ##   3. **The `run=` detail token.** The launcher stamps the invocation's run id
 ##      into a record's `detail` as a whitespace-separated `key=value` token
 ##      (writer.nim's own convention, `detailToken`). The run id is per-call
-##      unique BY CONSTRUCTION since DH-1 — that is what stops two concurrent
+##      unique BY CONSTRUCTION — that is what stops two concurrent
 ##      monitors fabricating each other's losses — so two runs can never agree on
 ##      it. The VALUE becomes `<RUN>`; the token, and everything around it, stay.
-##   4. **The `pids=` detail token**, which is how the §4.1 marker names the
+##   4. **The `pids=` detail token**, which is how the descendant guard's
+##      marker (event-transport-and-loss-freedom.md §4.1) names the
 ##      descendants it found. Each entry goes through the SAME bijection as (1),
 ##      so the COUNT and the identity-sharing survive.
 ##   5. **The kernel object id in a `localfd:<dev>:<ino>` pseudo-path** — the
@@ -91,14 +92,15 @@
 ##
 ## ── THE THREE WAYS THE PATHS CAN DIVERGE, AND HOW EACH IS HANDLED ──────────
 ##
-## DH-3's verification enumerated them; this file addresses all three.
+## The descendant guard's verification enumerated them; this file addresses all three.
 ##
 ##   1. **The one code-level seam** is `waitForMonitorRoot`'s `if h.exited:
 ##      return`. The paths differ ONLY in `h.exited` at `finishMonitor` entry, so
 ##      any state a change puts after that early return runs on the batch path
 ##      and is skipped on the polled one. The headline case is what catches such
-##      a change, exactly as DH-3's M5 was caught.
-##   2. **A TIMING seam that needs no bug at all.** The §4.1 grace window opens
+##      a change, exactly as a mutation of the descendant guard was caught.
+##   2. **A TIMING seam that needs no bug at all.** The descendant guard's
+##      grace window (event-transport-and-loss-freedom.md §4.1) opens
 ##      when `collectMonitorEvidence` runs: immediately after `waitForExit` on
 ##      the batch path, but at a HOST-CHOSEN later moment on the polled one. A
 ##      descendant that dies inside that extra interval is graded `mcComplete` by
@@ -113,7 +115,7 @@
 ##      is gated from the other side: its descendant has provably EXITED (the
 ##      root drains an inherited pipe to EOF) before the root exits, so it is
 ##      dead before either window opens.
-##   3. **`h.exitCode`'s two writers.** DH-4 closes this one in the source rather
+##   3. **`h.exitCode`'s two writers.** It is closed in the source rather
 ##      than testing around it: `recordRootExit` is now the single writer of
 ##      `h.exitCode` and `h.exited`, and
 ##      `t_the_root_exit_status_has_a_single_writer` pins that structurally AND
@@ -131,13 +133,15 @@ const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
   fsSnoopPath = repoRoot / "src" / "io_mon" / "fs_snoop.nim"
 
-  ## The §4.1 grace window, set in THIS process because the guard is a
+  ## The descendant guard's grace window (event-transport-and-loss-freedom.md
+  ## §4.1), set in THIS process because the guard is a
   ## LAUNCHER-side step and for a decomposed host the launcher IS this process.
   GraceMs = 300
   PollMs = 10
 
   ## How long the polled host deliberately dawdles between the root's exit and
-  ## `finishMonitor`, which is when its §4.1 grace window opens. Three grace
+  ## `finishMonitor`, which is when its descendant-guard grace window opens
+  ## (event-transport-and-loss-freedom.md §4.1). Three grace
   ## windows: long enough that a descendant merely SLEEPING would have died in
   ## the gap and the two paths would legitimately disagree. The sentinel is what
   ## makes them agree anyway.
@@ -354,7 +358,8 @@ proc firstDifference(a, b: string): string =
   "<no difference>"
 
 proc lossDetails(dep: MonitorDepFile): seq[string] =
-  ## Every §4.1 launcher-side loss marker in an edge's evidence. Both spellings
+  ## Every launcher-side loss marker of the descendant guard
+  ## (event-transport-and-loss-freedom.md §4.1) in an edge's evidence. Both spellings
   ## the guard can produce count: the grace-window timeout, and the `/proc` scan
   ## having failed outright (which is also an honest "I could not tell").
   result = @[]
@@ -372,21 +377,21 @@ proc hasFileRead(dep: MonitorDepFile; path: string): bool =
 # Fixtures.
 # --------------------------------------------------------------------------
 
-## The detached-descendant fixture, adapted from DH-3's
+## The detached-descendant fixture, adapted from the descendant guard's
 ## `tests/linux/test_io_mon_external_host_descendant_guard.nim`. TWO changes,
-## both forced by DH-4 comparing two runs' evidence rather than grading one run.
+## both forced by this file comparing two runs' evidence rather than grading one run.
 ##
 ## 1. **In gated mode the descendant writes `<release>.ack`** after it sees its
-##    release sentinel and immediately before it `_exit`s. DH-4 runs the two
+##    release sentinel and immediately before it `_exit`s. This file runs the two
 ##    launch paths in the SAME directory so their path strings are identical,
 ##    which means the directory must be torn down between them — and tearing it
 ##    down under a descendant still polling `stat(release)` would leave that
 ##    descendant spinning forever. The ack is what lets the harness know the
 ##    descendant is past its last file operation.
 ##
-## 2. **ONE fork, not two.** DH-3's fixture double-forks (`fork`, `setsid`,
+## 2. **ONE fork, not two.** The guard's fixture double-forks (`fork`, `setsid`,
 ##    `fork`, intermediate `_exit`s), which is the textbook daemonisation. It is
-##    also NONDETERMINISTIC in a way DH-3 never had to care about: the shim emits
+##    also NONDETERMINISTIC in a way the guard never had to care about: the shim emits
 ##    the grandchild's `mrProcessStart` at fork time, and whether the
 ##    intermediate parent has exited by that instant is a race, so the record's
 ##    `parentOsPid` is the intermediate on some runs and `1` (init) on others.
@@ -536,7 +541,7 @@ int main(int argc, char **argv) {
 # Deliberately the dumbest parser that can answer the question asked of it, and
 # every lookup RAISES when it cannot find what it was told to find — answering
 # SHORT is how a count assertion passes with three producers present while it
-# asserts two (DH-3, M9b).
+# asserts two (a mutation of the descendant guard measured exactly that).
 # --------------------------------------------------------------------------
 
 type
@@ -597,7 +602,7 @@ proc assignmentsTo(lines: seq[string]; field: string): seq[int] =
   ## a second writer spelled `handle.exitCode=code` — the same statement with two
   ## spaces removed — slipped straight past it while `exitCodeWrites.len == 1`
   ## went on passing, so the single-writer claim held only for writers spelled the
-  ## way the author happened to spell them. That is DH-3's lesson one milestone
+  ## way the author happened to spell them. That is the descendant guard's lesson one change
   ## later ("a parser that answers SHORT is worse than one that raises"), and the
   ## remedy is the same: recognise the SHAPE, not one spelling of it. The
   ## positive control is a mutation that adds the spaced spelling; the negative
@@ -693,7 +698,8 @@ proc runOneAction(path: LaunchPath; command: proc (runDir: string): seq[string];
   ## alone entirely.
   ##
   ## The polled arm deliberately dawdles `HostDelayMs` between the root's exit
-  ## and `finishMonitor` — the moment its §4.1 grace window opens. That is DH-3's
+  ## and `finishMonitor` — the moment its descendant-guard grace window opens
+  ## (event-transport-and-loss-freedom.md §4.1). That is the guard's
   ## timing seam, driven on purpose rather than avoided.
   let runDir = workRoot / "run"
   removeDir(runDir)
@@ -724,12 +730,12 @@ proc runOneAction(path: LaunchPath; command: proc (runDir: string): seq[string];
     awaitFile(release & ".ack", 20_000)
     sleep(100)
 
-suite "io-mon evidence is identical across launch paths (DH-4)":
+suite "io-mon evidence is identical across launch paths":
 
   test "t_evidence_is_identical_across_launch_paths_for_a_detached_descendant":
     ## THE ACCEPTANCE CASE. The same action, run by both launch paths, with a
     ## descendant that outlives every grace window either path can open. Not the
-    ## happy path: agreeing on `mcComplete` is easy and proves little, and DH-3
+    ## happy path: agreeing on `mcComplete` is easy and proves little, and the descendant guard
     ## MEASURED that these two paths can diverge.
     check shmGSetSupported
     check ensureShim().len > 0
@@ -827,12 +833,12 @@ suite "io-mon evidence is identical across launch paths (DH-4)":
           renderEvidence(host.depFile, norm = false)
 
   test "t_the_root_exit_status_has_a_single_writer":
-    ## DH-3's THIRD divergence seam, closed in the SOURCE rather than tested
+    ## The THIRD divergence seam the descendant guard found, closed in the SOURCE rather than tested
     ## around. `h.exitCode` used to have two writers — `pollMonitor` on the
     ## polled path and `waitForMonitorRoot` on the batch path. They agreed, and
     ## nothing pinned that they must. Since the two paths differ ONLY in which of
     ## those runs, a change to either is a change to one path's evidence and not
-    ## the other's — the same shape as the `h.settled` divergence DH-3 measured,
+    ## the other's — the same shape as the `h.settled` divergence the guard measured,
     ## one field over.
     let lines = fsSnoopLines()
 
@@ -962,7 +968,7 @@ suite "io-mon evidence is identical across launch paths (DH-4)":
           "linux injected descendants still live" in rec.detail:
         if lossIdx >= 0:
           raise newException(ValueError,
-            "expected exactly one §4.1 loss record, found at least two")
+            "expected exactly one descendant-guard loss record, found at least two")
         lossIdx = i
       if rec.kind == mrProcessSpawn and rec.childOsPid != 0 and spawnIdx < 0:
         spawnIdx = i
@@ -974,7 +980,7 @@ suite "io-mon evidence is identical across launch paths (DH-4)":
         negResultIdx = i
     if lossIdx < 0:
       raise newException(ValueError,
-        "expected a §4.1 loss record in the gated run's evidence, found none")
+        "expected a descendant-guard loss record in the gated run's evidence, found none")
     if spawnIdx < 0:
       raise newException(ValueError,
         "expected an mrProcessSpawn carrying a childOsPid, found none")
@@ -1016,7 +1022,7 @@ suite "io-mon evidence is identical across launch paths (DH-4)":
     block:
       var m = real
       m.records.delete(lossIdx)
-      checkDiffers("delete the §4.1 loss record", m)
+      checkDiffers("delete the descendant-guard loss record", m)
 
     # ---- (5) a REAL path changes by ONE character -------------------------
     block:
@@ -1177,7 +1183,7 @@ suite "io-mon evidence is identical across launch paths (DH-4)":
       let at = d.find(" run=")
       if at < 0:
         raise newException(ValueError,
-          "the §4.1 loss detail carries no ` run=` stamp — the exclusion this " &
+          "the descendant-guard loss detail carries no ` run=` stamp — the exclusion this " &
             "case is about does not exist as described")
       m.records[lossIdx].detail = d[0 ..< at] & " run=some-other-run-id"
       checkSame("replace the run id", m)

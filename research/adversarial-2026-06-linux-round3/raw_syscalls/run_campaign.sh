@@ -2,7 +2,7 @@
 set -euo pipefail
 
 scratch="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-target="${IO_MON_TARGET:-/home/zahary/m/dev/io-mon-hardening-work}"
+target="${IO_MON_TARGET:-${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}}"
 io_mon="${IO_MON_BIN:-$target/build/bin/io-mon}"
 shim="${IO_MON_SHIM:-$target/build/lib/librepro_monitor_shim.so}"
 

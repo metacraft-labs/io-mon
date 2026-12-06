@@ -79,8 +79,8 @@ import io_mon
 
 let dep = readMonitorDepFile("build.iomon")
 
-if dep.completeness == mcComplete:
-  echo "Provably complete capture:"
+if dep.completeness == mcComplete and observedEvidenceScopeCovers(dep, esFull):
+  echo "Provably complete capture with full evidence:"
   for record in dep.records:
     case record.kind
     of mrFileRead, mrLibraryLoad:
@@ -90,7 +90,7 @@ if dep.completeness == mcComplete:
     else:
       discard
 else:
-  warn "Incomplete capture! Invalidation required."
+  warn "Incomplete or narrowed capture! Invalidation required."
 ```
 
 ---
@@ -98,5 +98,5 @@ else:
 ## Next Steps
 
 - Learn how to wrap complex multi-process build pipelines in [Monitoring Builds](/guides/monitoring-builds).
-- Explore live event streaming and category filtering in [Capturing Events](/guides/capturing-events).
+- Explore event rendering and category filtering in [Capturing Events](/guides/capturing-events).
 - Understand the tradeoffs between full and reads-only evidence in [Evidence Scope & Hazards](/guides/evidence-scope).

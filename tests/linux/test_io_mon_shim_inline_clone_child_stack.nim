@@ -7,8 +7,6 @@
 ## the instruction after the system call, which was then inside the handler,
 ## on the stack the program passed. The handler's frames are not on that
 ## stack, so the child crashed (SIGSEGV) as soon as the handler returned.
-## (io-mon issue 2026-11-08-linux-inline-clone-with-a-child-stack-crashes-
-## the-child.)
 ##
 ## WHAT THIS TEST GRADES. A host issues `clone` or `clone3` through ONE inline
 ## `syscall` instruction, with a child stack, with `SIGCHLD`, with

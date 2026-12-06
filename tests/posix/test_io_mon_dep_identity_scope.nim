@@ -39,7 +39,7 @@
 ##
 ##       THE SECOND ARM ALREADY DID ITS JOB, AND THAT IS WHY IT IS NOW
 ##       UNREACHABLE FOR EVERY NAMED FAMILY. It was written to redden "the day
-##       someone brings the fold to a file-transport backend"; DA-10 is that
+##       someone brings the fold to a file-transport backend"; the merge-time fold is that
 ##       day. The fold used to be a property of the TRANSPORT alone — only the
 ##       Linux backend published into a `nim-shm-gset` whose element key IS the
 ##       observation identity, while macOS and Windows wrote `.iomon-frag`
@@ -69,7 +69,7 @@
 ##       milestone report.
 ##
 ##   t_the_file_merge_transport_folds_the_same_fact_to_one_record
-##       DA-10's own case, and the reason the macOS answer is gradeable here:
+##       The merge-time fold's own case, and the reason the macOS answer is gradeable here:
 ##       `REPRO_MONITOR_DEP_SHM_DISABLE` puts a LINUX capture on the very
 ##       `.iomon-frag` merge path macOS uses. Measured at io-mon `9c1d52b`,
 ##       before the merge-time fold existed, the identical fixture yielded 1 + 1
@@ -94,9 +94,9 @@
 ##       fan-out action is captured through `runMonitored` AND through
 ##       `startMonitor` → `pollMonitor` → `finishMonitor`, and the two must
 ##       agree on the deduped fact set, on the per-kind record counts, and on
-##       completeness. io-mon's full DH-4 comparison
+##       completeness. io-mon's full launch-path comparison
 ##       (`test_io_mon_evidence_identical_across_launch_paths`) still owns the
-##       byte-for-byte version; this case is the DA-1b-specific echo of it, so
+##       byte-for-byte version; this case is the dependency-identity echo of it, so
 ##       a regression in the dedup shows up here as well as there.
 ##
 ## Assertion helpers are `template`s, never `proc`s: a `check` inside a plain
@@ -143,9 +143,9 @@ template buildC(work, name, source: string; extra: seq[string]): string =
 
 # The extension the HOST's linker will actually find behind a `-l` flag.
 #
-# DA-1j's round-2 verification recorded this as an open question and DA-10
-# closes it: the fixture used to build `lib<name>.so` and link it with
-# `-l<name>` on every POSIX host, and Apple's `ld64` searches `.tbd`, `.dylib`
+# The capture-scope stamp's second verification round recorded this as an
+# open question and the merge-time fold closes it: the fixture used to build
+# `lib<name>.so` and link it with `-l<name>` on every POSIX host, and Apple's `ld64` searches `.tbd`, `.dylib`
 # and `.a` for `-l` — never `.so`. So on macOS the child images could not link
 # at all, and this whole file's headline case had very likely never EXECUTED
 # there. Since macOS is the platform the fold declaration is about, a fixture
@@ -343,10 +343,10 @@ proc factSet(dep: MonitorDepFile): HashSet[string] =
       r.path & "|" & detail.join(" ")
 
 proc reportCensus(label: string; dep: MonitorDepFile) =
-  ## DA-10's "cheap first measurement", made obtainable from a GREEN run.
+  ## The merge-time fold's "cheap first measurement", made obtainable from a GREEN run.
   ##
   ## `checkpoint` prints NOTHING unless a case fails, so a passing capture
-  ## yields no numbers — and the measurement DA-10 still owes is a COMPARISON of
+  ## yields no numbers — and the measurement the fold still owes is a COMPARISON of
   ## record counts between a macOS host and a Linux one, both of which are
   ## expected to pass. Opt in with `IO_MON_RECORD_CENSUS=1` and every run prints
   ## its own census on stdout; leave it unset and test output is unchanged.
@@ -395,7 +395,7 @@ proc awaitFile(path: string; timeoutMs = 20000) =
 
 # ---------------------------------------------------------------------------
 
-suite "io-mon DA-1b dependency-identity scope":
+suite "io-mon dependency-identity scope":
 
   let work = getTempDir() / ("io-mon-da1b-" & $getCurrentProcessId())
   removeDir(work)
@@ -489,7 +489,7 @@ suite "io-mon DA-1b dependency-identity scope":
       # folding would otherwise keep passing while its advertised capability set
       # told consumers the opposite.
       #
-      # DA-10 NOTE: no backend this build can NAME reaches this arm any more —
+      # MERGE-TIME FOLD NOTE: no backend this build can NAME reaches this arm any more —
       # the merge-time fold made every named family answer `true`. It is kept
       # for `mbfUnknown` and for the next backend that arrives before its fold
       # does, and the bound below is kept as written for that backend.
@@ -668,7 +668,7 @@ suite "io-mon DA-1b dependency-identity scope":
       check batchLoads.len > 1
 
   test "t_the_file_merge_transport_folds_the_same_fact_to_one_record":
-    # DA-10 — THE macOS ARM, EXECUTED FROM LINUX.
+    # THE macOS ARM, EXECUTED FROM LINUX.
     #
     # macOS and Windows have no set producer: `attachDepQueueForShim` is called
     # from exactly one place (`shim/linux_preload.nim`),

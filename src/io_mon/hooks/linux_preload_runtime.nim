@@ -13,6 +13,17 @@ import ../inline_site_table
 
 export linux_mapping_policy
 
+# The trap signal's virtualisation (the trap signal stays the shim's for the
+# life of the image): see linux_trap_signal.c's header. The
+# object is named after a hash of the C source, so a C-only edit always
+# rebuilds it (a plain `{.compile.}` trusts the object's newer mtime; see
+# io_mon/macos_tree_guard for the failure).
+import std/hashes as trapSignalHashes
+const TrapSignalCHash =
+  $cast[uint](trapSignalHashes.hash(staticRead("linux_trap_signal.c")))
+{.compile: ("linux_trap_signal.c",
+            "linux_trap_signal_" & TrapSignalCHash & ".o").}
+
 const linuxPreloadBackend* = "stackable_hooks/platform/linux_preload"
 const
   linuxProtWrite = 0x2
@@ -146,14 +157,14 @@ type
     nextIndex: int
 
   PipeContext* = object
-    ## IM-3 — `pipe(2)`. `fds` points at the caller's `int[2]`, filled by the
+    ## `pipe(2)`. `fds` points at the caller's `int[2]`, filled by the
     ## real call; a hook reads it only AFTER `callNext`/`callReal` returns 0.
     fds*: ptr cint
     result*: cint
     nextIndex: int
 
   Pipe2Context* = object
-    ## IM-3 — `pipe2(2)`. Separate from `PipeContext` because the extra `flags`
+    ## `pipe2(2)`. Separate from `PipeContext` because the extra `flags`
     ## argument is part of the ABI; the observation logic is identical.
     fds*: ptr cint
     flags*: cint
@@ -161,7 +172,7 @@ type
     nextIndex: int
 
   SocketpairContext* = object
-    ## IM-3 — `socketpair(2)`. `sv` points at the caller's `int[2]`.
+    ## `socketpair(2)`. `sv` points at the caller's `int[2]`.
     domain*: cint
     typ*: cint
     protocol*: cint
@@ -1219,13 +1230,80 @@ extern int stackable_linux_chain_sigtrap(int signum, void *siginfo_ptr,
                                          void *ucontext_ptr);
 #endif /* __x86_64__ || __arm__ */
 
+/* linux_trap_signal.c: the program's virtual view of the trap signal (see
+ * that file's header: the trap signal stays the shim's for the life of the
+ * image). */
+#define CT_TRAPSIG_HANDLED 0
+#define CT_TRAPSIG_DIE 1
+#define CT_TRAPSIG_INACTIVE 2
+struct ct_trapsig_exec_state { int blocked; int ignored; };
+extern void ct_trapsig_prime(void) __attribute__((visibility("hidden")));
+extern int ct_trapsig_deliver(int signum, siginfo_t *info, void *ucontext)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_die(int signum) __attribute__((visibility("hidden")));
+extern int ct_trapsig_filter_syscall(long nr, const long *args, long *result,
+                                     void *ucontext)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_prepare(struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
+extern const posix_spawnattr_t *ct_trapsig_spawn_attr(
+    const posix_spawnattr_t *attr, posix_spawnattr_t *storage)
+    __attribute__((visibility("hidden")));
+extern int ct_trapsig_shell_prepare(void) __attribute__((visibility("hidden")));
+extern void ct_trapsig_shell_done(int blocked) __attribute__((visibility("hidden")));
+/* A clone that gives a child sharing this memory a TLS of its own: the
+ * creator's virtual trap bit is carried to the child (linux_trap_signal.c,
+ * "A raw clone with a TLS of its own"). `before` runs in the creator before
+ * the call; `after` runs only where the creator returns (it ignores a 0). */
+extern void ct_trapsig_clone_before(long nr, const long *args)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_clone_after(long nr, const long *args, long result)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_libc_clone_before(int flags, void *tls)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_libc_clone_after(int flags, void *tls, long result)
+    __attribute__((visibility("hidden")));
+
+/* system and wordexp wait for their shell, and the wait is a cancellation
+ * point (POSIX allows popen to be one too): a thread cancelled there unwinds
+ * past the wrapper's ct_trapsig_shell_done, so the same undo is registered
+ * as a cleanup handler (pthread_cleanup_push). Without it the thread would
+ * run the program's own cleanup handlers and destructors with the trap
+ * signal blocked for real, and the first patched site among them would
+ * kill the process. */
+static void ct_trapsig_shell_cleanup(void *blocked) {
+  ct_trapsig_shell_done(*(int *)blocked);
+}
+#if defined(__x86_64__)
+extern int ct_trapsig_active(void) __attribute__((visibility("hidden")));
+extern int ct_trapsig_set_would_block_trap(long how, long set)
+    __attribute__((visibility("hidden")));
+extern int ct_trapsig_stub_mask_begin(const long *args, int *old_v,
+                                      int *new_v, long *set_override)
+    __attribute__((visibility("hidden")));
+extern long ct_trapsig_stub_slot_release(long value)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_stub_mask_end(const long *args, long result,
+                                     int old_v, int new_v)
+    __attribute__((visibility("hidden")));
+extern int ct_trapsig_stub_wait_begin(long nr, const long *args, int *saved,
+                                      long *override, int *override_arg)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_stub_wait_end(int saved)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_before_sigreturn(unsigned long sp)
+    __attribute__((visibility("hidden")));
+#endif
+
 /* Provided by shim/linux_preload.nim. Async-signal-safe: writes the
  * batched read frames + the pre-encoded committed marker via raw
  * SYS_write, then fsync/close via raw syscalls, and marks the slot
  * closed. Safe to call from a SIGTRAP handler that is about to replay
  * an inline-asm SYS_exit_group / SYS_exit — retires the pending
  * read-tail sentinel so mergeFragments does not inject a synthetic
- * kill-before-flush event-loss (M9.R.63.3 wiring). No-op when the slot
+ * kill-before-flush event-loss (the SIGTRAP-flush wiring). No-op when the slot
  * is not open (e.g. shim not initialised) so the handler stays safe on
  * every code path. */
 extern void repro_linux_sig_safe_flush(void);
@@ -1253,7 +1331,7 @@ extern int repro_linux_sig_safe_slot_identity_matches(void)
  * async-signal-safe. 1 when the capture will now read incomplete. */
 extern int repro_dep_set_signal_loss(void) __attribute__((weak));
 /* Provided by shim/linux_preload.nim beside the flush: records the signal a
- * dying image is about to be terminated by (M9.R.64.1). Weak: it is a Nim
+ * dying image is about to be terminated by (deep kill diagnostics). Weak: it is a Nim
  * exportc proc, hidden in the shim's dynamic table, so a program that links
  * this runtime against the built shim
  * (tests/helpers/owned_capture_environment_body.nim) cannot resolve it and
@@ -1437,8 +1515,50 @@ static void ct_raw_owner_after_raw_fork(long nr, long a1, long result) {
 #endif
 }
 
+/* Resolution never re-enters itself on a thread.
+ *
+ * dlsym is not reentrant through the host: glibc's _dlerror_run frees the
+ * thread's previous dlerror string with the process's free before it looks a
+ * symbol up. When that free belongs to a runtime linked into the executable
+ * (a static AddressSanitizer runtime, -static-libasan), it comes first in
+ * symbol lookup and can call a hooked function before it returns: ASan's
+ * quarantine refill reads clock_gettime. If that hook resolved its own real
+ * function here, the nested dlsym would free the same dlerror string again,
+ * and ASan aborts with "attempting double-free" before the host's main runs
+ * (tests/linux/test_io_mon_shim_static_asan_host).
+ *
+ * So a resolution requested while another one is running on the same thread
+ * returns NULL without calling dlsym. The slot stays empty and is resolved on
+ * a later call; meanwhile the caller fails the call as for a missing symbol,
+ * except the clock reads, which fall back to the raw system call
+ * (ct_raw_clock_gettime) because allocators make them. Priming the clock
+ * slots first does not avoid the nested call (measured: with the priming
+ * reordered and no guard the test above still aborts), so the guard is what
+ * stops it. The guard is a plain __thread int: the
+ * shim's static TLS is set up before any hook runs, so reading it allocates
+ * nothing. */
+static __thread int ct_resolve_active = 0;
+
 static void *ct_resolve(const char *name) {
-  return stackable_linux_preload_resolve_next(name);
+  if (ct_resolve_active) return NULL;
+  ct_resolve_active = 1;
+  void *found = stackable_linux_preload_resolve_next(name);
+  ct_resolve_active = 0;
+  return found;
+}
+
+/* clock_gettime through the system call itself, for a clock read made while
+ * the real function cannot be resolved (see ct_resolve). Returns -1 with
+ * errno set on failure, as libc does. */
+static int ct_raw_clock_gettime(clockid_t clock_id, struct timespec *tp) {
+  long nr = SYS_clock_gettime;
+#if defined(SYS_clock_gettime64) && __SIZEOF_LONG__ == 4
+  /* A 32-bit build with a 64-bit time_t passes the 64-bit layout. */
+  if (sizeof(tp->tv_sec) == 8) nr = SYS_clock_gettime64;
+#endif
+  long rc = ct_raw_syscall6(nr, (long)clock_id, (long)tp, 0, 0, 0, 0);
+  if (rc < 0 && rc > -4096) { errno = (int)-rc; return -1; }
+  return (int)rc;
 }
 
 /* Reserve `max` bytes of the capture arena; -1 when they do not fit. */
@@ -3105,23 +3225,45 @@ static int ct_raw_process_is_single_threaded(void) {
 }
 
 #if defined(__x86_64__)
-/* A TRAPPED CLONE THAT NAMES A CHILD STACK RUNS OUTSIDE THE HANDLER.
+/* A TRAPPED CLONE THAT NAMES A CHILD STACK, OR SHARES THE CALLER'S, RUNS
+ * OUTSIDE THE HANDLER.
  *
- * Every other trapped call is replayed inside the SIGTRAP handler. A
- * `clone` / `clone3` that names a child stack cannot be: the kernel starts
- * the child at the instruction after the system call, which would be inside
- * the handler, on the stack the program passed, where none of the handler's
- * frames are; the child crashed as soon as the handler returned. (A clone
- * without a child stack is not affected: its child continues on a copy of
- * the handler's stack, as a fork child does.)
+ * Every other trapped call is replayed inside the SIGTRAP handler. Two kinds
+ * of child cannot be created there:
+ *
+ *   - A `clone` / `clone3` that names a child stack: the kernel starts the
+ *     child at the instruction after the system call, which would be inside
+ *     the handler, on the stack the program passed, where none of the
+ *     handler's frames are; the child crashed as soon as the handler
+ *     returned.
+ *   - A child that shares the caller's memory AND its stack: `vfork`, or a
+ *     `clone` / `clone3` with CLONE_VM and no child stack (Go's
+ *     syscall.forkExec issues clone(CLONE_VM | CLONE_VFORK) with stack 0
+ *     from a raw `syscall` in its own text). Created inside the handler, the
+ *     child runs on the very memory that holds the suspended parent's signal
+ *     frame and handler frames. Whatever it does next writes over them: its
+ *     own function calls when that frame is on the program stack, and its
+ *     next trapped call's signal frame, which the kernel puts at the top of
+ *     the same alternate stack, when the handler runs there (SA_ONSTACK; a
+ *     CLONE_VFORK child keeps its parent's sigaltstack). When the child
+ *     execs, the parent resumes through the overwritten frames and returns
+ *     from the signal into the CHILD's saved context: a cgo Go program that
+ *     started a subprocess carried on along the child's path and exited 0
+ *     without finishing its work. (Without CLONE_VM the child has a private
+ *     copy of the handler's stack, as a fork child does, and is replayed in
+ *     place.)
  *
  * So the handler does not replay such a call. It does the bookkeeping that
  * precedes the call, then returns from the signal to a RESUME STUB that
  * belongs to the trapped site: `syscall; int3`. The kernel restores the
  * program's complete state on the way (every register, the FPU/SIMD state,
  * the signal mask), the stub's `syscall` issues the call with it, and both
- * the parent and the child (the child on its new stack, with the program's
- * registers, as unmonitored) stop at the stub's `int3`. That second trap
+ * the parent and the child (the child on its new stack, or on the caller's
+ * stack with the parent suspended, with the program's registers, as
+ * unmonitored) stop at the stub's `int3`. No handler frame is live while
+ * the child runs: a suspended vfork parent waits in the kernel, not in the
+ * handler, so the child's traps may use the stack and the alternate stack
+ * the parent will use again. That second trap
  * (ct_inline_clone_stub_trap) finishes the call: the parent records it and,
  * for a CLONE_VM process, writes the child's tree-ledger entry; a fork-like
  * child reclaims the shim state it inherited; a child that shares the
@@ -3135,27 +3277,139 @@ static int ct_raw_process_is_single_threaded(void) {
  * shares memory the parent reuses at once), and a clone3's flags live in
  * program memory that a child sharing it may already have changed. Only the
  * address the stub trapped at survives. So there is one stub per site, call
- * (clone, clone3) and class of child (below), at index
+ * (clone, clone3, vfork) and class of child (below), at index
  * CT_INLINE_CLONE_STUBS_PER_SITE * site + CT_INLINE_CLONE_CLASSES * kind +
- * class, CT_INLINE_CLONE_STUB_SIZE bytes each. The table is part of the
- * shim's own text, which the inline scanner never patches (the image that
- * contains this file's trap handler: OwnImage / isOwnImageMapping).
+ * class, CT_INLINE_CLONE_STUB_SIZE bytes each, and after them the site's
+ * sigaltstack stub, at slot CT_INLINE_SIGALTSTACK_STUB_SLOT. The table is
+ * part of the shim's own text, which the inline scanner never patches (the
+ * image that contains this file's trap handler: OwnImage /
+ * isOwnImageMapping).
  *
  * The child's stop at the stub's `int3` runs this file's SIGTRAP handler in
  * the child. A clone3 with CLONE_CLEAR_SIGHAND resets the child's handlers to
  * the default first, so that child is killed by SIGTRAP instead (issue
  * 2026-11-14-linux-inline-clone3-clear-sighand-child-dies-at-the-resume-stub).
  * It did not survive the in-handler replay either. */
+/* The classes of call that a trapped site issues from a resume stub besides
+ * the clones and sigaltstack (see "A TRAPPED CALL WHOSE EFFECT LIVES IN THE
+ * INTERRUPTED CONTEXT RUNS OUTSIDE THE HANDLER" below). Each is a system
+ * call number, a kind, and a parameter the stub's trap needs and cannot
+ * read back from the registers:
+ *   CT_CTX_PLAIN  the call, with nothing to finish but its record;
+ *   CT_CTX_MASK   rt_sigprocmask under the trap-signal virtualisation; the
+ *                 parameter is 2 * the virtual trap bit before the call +
+ *                 the bit after it;
+ *   CT_CTX_WAIT   a mask-taking wait under the virtualisation; the
+ *                 parameter is the virtual trap bit to restore after it.
+ * Numbers newer than some C libraries' headers are spelt out (x86-64,
+ * arch/x86/entry/syscalls/syscall_64.tbl). */
+#ifndef SYS_io_pgetevents
+#define SYS_io_pgetevents 333
+#endif
+#ifndef SYS_io_uring_enter
+#define SYS_io_uring_enter 426
+#endif
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
+#ifndef SYS_epoll_pwait2
+#define SYS_epoll_pwait2 441
+#endif
+#ifndef SYS_futex_waitv
+#define SYS_futex_waitv 449
+#endif
+#define CT_CTX_PLAIN 0
+#define CT_CTX_MASK 1
+#define CT_CTX_WAIT 2
+#define CT_INLINE_CTX_CALLS(X)                                                \
+  /* The signal mask, and an inline signal return's frame. */                 \
+  X(SYS_rt_sigprocmask, CT_CTX_PLAIN, 0)                                      \
+  X(SYS_rt_sigprocmask, CT_CTX_MASK, 0) X(SYS_rt_sigprocmask, CT_CTX_MASK, 1) \
+  X(SYS_rt_sigprocmask, CT_CTX_MASK, 2) X(SYS_rt_sigprocmask, CT_CTX_MASK, 3) \
+  /* Waits that take a temporary mask. */                                     \
+  X(SYS_rt_sigsuspend, CT_CTX_PLAIN, 0)                                       \
+  X(SYS_rt_sigsuspend, CT_CTX_WAIT, 0) X(SYS_rt_sigsuspend, CT_CTX_WAIT, 1)   \
+  X(SYS_ppoll, CT_CTX_PLAIN, 0)                                               \
+  X(SYS_ppoll, CT_CTX_WAIT, 0) X(SYS_ppoll, CT_CTX_WAIT, 1)                   \
+  X(SYS_pselect6, CT_CTX_PLAIN, 0)                                            \
+  X(SYS_pselect6, CT_CTX_WAIT, 0) X(SYS_pselect6, CT_CTX_WAIT, 1)             \
+  X(SYS_epoll_pwait, CT_CTX_PLAIN, 0)                                         \
+  X(SYS_epoll_pwait, CT_CTX_WAIT, 0) X(SYS_epoll_pwait, CT_CTX_WAIT, 1)       \
+  X(SYS_epoll_pwait2, CT_CTX_PLAIN, 0)                                        \
+  X(SYS_epoll_pwait2, CT_CTX_WAIT, 0) X(SYS_epoll_pwait2, CT_CTX_WAIT, 1)     \
+  /* A signal the caller sends to itself, and waiting for one. */             \
+  X(SYS_rt_sigtimedwait, CT_CTX_PLAIN, 0)                                     \
+  X(SYS_kill, CT_CTX_PLAIN, 0) X(SYS_tkill, CT_CTX_PLAIN, 0)                  \
+  X(SYS_tgkill, CT_CTX_PLAIN, 0) X(SYS_rt_sigqueueinfo, CT_CTX_PLAIN, 0)      \
+  X(SYS_rt_tgsigqueueinfo, CT_CTX_PLAIN, 0)                                   \
+  /* Blocking calls a signal can interrupt (EINTR or a restart). */           \
+  X(SYS_read, CT_CTX_PLAIN, 0) X(SYS_readv, CT_CTX_PLAIN, 0)                  \
+  X(SYS_pread64, CT_CTX_PLAIN, 0) X(SYS_preadv, CT_CTX_PLAIN, 0)              \
+  X(SYS_preadv2, CT_CTX_PLAIN, 0) X(SYS_write, CT_CTX_PLAIN, 0)               \
+  X(SYS_writev, CT_CTX_PLAIN, 0) X(SYS_pwrite64, CT_CTX_PLAIN, 0)            \
+  X(SYS_pwritev, CT_CTX_PLAIN, 0) X(SYS_pwritev2, CT_CTX_PLAIN, 0)            \
+  X(SYS_open, CT_CTX_PLAIN, 0) X(SYS_openat, CT_CTX_PLAIN, 0)                 \
+  X(SYS_openat2, CT_CTX_PLAIN, 0) X(SYS_creat, CT_CTX_PLAIN, 0)               \
+  X(SYS_ioctl, CT_CTX_PLAIN, 0) X(SYS_fcntl, CT_CTX_PLAIN, 0)                 \
+  X(SYS_flock, CT_CTX_PLAIN, 0) X(SYS_futex, CT_CTX_PLAIN, 0)                 \
+  X(SYS_futex_waitv, CT_CTX_PLAIN, 0) X(SYS_poll, CT_CTX_PLAIN, 0)            \
+  X(SYS_select, CT_CTX_PLAIN, 0) X(SYS_epoll_wait, CT_CTX_PLAIN, 0)           \
+  X(SYS_pause, CT_CTX_PLAIN, 0) X(SYS_nanosleep, CT_CTX_PLAIN, 0)             \
+  X(SYS_clock_nanosleep, CT_CTX_PLAIN, 0) X(SYS_wait4, CT_CTX_PLAIN, 0)       \
+  X(SYS_waitid, CT_CTX_PLAIN, 0) X(SYS_connect, CT_CTX_PLAIN, 0)              \
+  X(SYS_accept, CT_CTX_PLAIN, 0) X(SYS_accept4, CT_CTX_PLAIN, 0)              \
+  X(SYS_sendto, CT_CTX_PLAIN, 0) X(SYS_recvfrom, CT_CTX_PLAIN, 0)             \
+  X(SYS_sendmsg, CT_CTX_PLAIN, 0) X(SYS_recvmsg, CT_CTX_PLAIN, 0)             \
+  X(SYS_sendmmsg, CT_CTX_PLAIN, 0) X(SYS_recvmmsg, CT_CTX_PLAIN, 0)           \
+  X(SYS_sendfile, CT_CTX_PLAIN, 0) X(SYS_splice, CT_CTX_PLAIN, 0)             \
+  X(SYS_tee, CT_CTX_PLAIN, 0) X(SYS_vmsplice, CT_CTX_PLAIN, 0)                \
+  X(SYS_copy_file_range, CT_CTX_PLAIN, 0) X(SYS_msgsnd, CT_CTX_PLAIN, 0)      \
+  X(SYS_msgrcv, CT_CTX_PLAIN, 0) X(SYS_semop, CT_CTX_PLAIN, 0)                \
+  X(SYS_semtimedop, CT_CTX_PLAIN, 0) X(SYS_mq_timedsend, CT_CTX_PLAIN, 0)     \
+  X(SYS_mq_timedreceive, CT_CTX_PLAIN, 0) X(SYS_io_getevents, CT_CTX_PLAIN, 0)\
+  X(SYS_io_pgetevents, CT_CTX_PLAIN, 0) X(SYS_io_uring_enter, CT_CTX_PLAIN, 0)\
+  X(SYS_getrandom, CT_CTX_PLAIN, 0)
+struct ct_inline_ctx_call {
+  long nr;
+  int kind;
+  int param;
+};
+#define CT_INLINE_CTX_ENTRY(nr, kind, param) {nr, kind, param},
+static const struct ct_inline_ctx_call ct_inline_ctx_calls[] = {
+    CT_INLINE_CTX_CALLS(CT_INLINE_CTX_ENTRY)};
+#define CT_INLINE_CTX_COUNT_ONE(nr, kind, param) +1
+#define CT_INLINE_CTX_CLASS_COUNT (0 CT_INLINE_CTX_CALLS(CT_INLINE_CTX_COUNT_ONE))
+_Static_assert(sizeof(ct_inline_ctx_calls) / sizeof(ct_inline_ctx_calls[0]) ==
+                   CT_INLINE_CTX_CLASS_COUNT,
+               "one stub class per CT_INLINE_CTX_CALLS entry");
+
+/* `syscall; int3; int3`: the second int3 is never executed. It keeps the
+ * address a stub's trap reports (just past its first int3) off every stub's
+ * entry. Without it that address would be the next stub's first byte, where
+ * the handler returns a program to issue a call: an asynchronous SIGTRAP
+ * (another thread's, or a process-directed one) delivered there, before the
+ * stub's `syscall` ran, would be taken for the previous stub's trap, which
+ * would record a call that never ran and skip the one that should. */
 #define CT_INLINE_CLONE_STUB_SIZE 4
 #define CT_INLINE_CLONE_STUB_TRAP_OFFSET 3 /* after `syscall` (2) + `int3` */
 #define CT_INLINE_CLONE_KIND_CLONE 0
 #define CT_INLINE_CLONE_KIND_CLONE3 1
+#define CT_INLINE_CLONE_KIND_VFORK 2 /* always CT_INLINE_CLONE_VM_SHARED */
+#define CT_INLINE_CLONE_KINDS 3
 /* The class of child, decided from the flags before the call runs: */
 #define CT_INLINE_CLONE_FORK 0       /* no CLONE_VM: a private copy */
 #define CT_INLINE_CLONE_VM_PROCESS 1 /* ct_clone_flags_make_vm_process */
 #define CT_INLINE_CLONE_VM_SHARED 2  /* a CLONE_VM thread or vfork child */
 #define CT_INLINE_CLONE_CLASSES 3
-#define CT_INLINE_CLONE_STUBS_PER_SITE (2 * CT_INLINE_CLONE_CLASSES)
+/* After the clone stubs, each site has one stub for `sigaltstack` (see "A
+ * TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER" below), then one per class
+ * of call in CT_INLINE_CTX_CALLS (see "A TRAPPED CALL WHOSE EFFECT LIVES IN
+ * THE INTERRUPTED CONTEXT RUNS OUTSIDE THE HANDLER"). */
+#define CT_INLINE_SIGALTSTACK_STUB_SLOT \
+  (CT_INLINE_CLONE_KINDS * CT_INLINE_CLONE_CLASSES)
+#define CT_INLINE_CTX_FIRST_SLOT (CT_INLINE_SIGALTSTACK_STUB_SLOT + 1)
+#define CT_INLINE_CLONE_STUBS_PER_SITE \
+  (CT_INLINE_CTX_FIRST_SLOT + CT_INLINE_CTX_CLASS_COUNT)
 #define CT_INLINE_CLONE_STUB_COUNT \
   (CT_INLINE_CLONE_STUBS_PER_SITE * CT_INLINE_SYSCALL_SITE_CAP)
 #define CT_STR2(x) #x
@@ -3169,14 +3423,24 @@ __asm__(
   ".hidden ct_inline_clone_stubs\n"
   ".type ct_inline_clone_stubs, @function\n"
   "ct_inline_clone_stubs:\n"
-  ".rept 6 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
+  ".rept 87 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
   "  syscall\n"
   "  int3\n"
   "  int3\n"
   ".endr\n"
   ".size ct_inline_clone_stubs, .-ct_inline_clone_stubs\n"
+  /* An inline rt_sigreturn's `syscall` (see the SYS_rt_sigreturn case of
+   * ct_linux_inline_syscall_sigtrap_handler). It
+   * never returns, so it needs no per-site stub; the int3 is never reached. */
+  ".globl ct_inline_sigreturn_stub\n"
+  ".hidden ct_inline_sigreturn_stub\n"
+  "ct_inline_sigreturn_stub:\n"
+  "  syscall\n"
+  "  int3\n"
   ".popsection\n");
-_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 6,
+extern const unsigned char ct_inline_sigreturn_stub[]
+    __attribute__((visibility("hidden")));
+_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 87,
                "the .rept count above spells CT_INLINE_CLONE_STUBS_PER_SITE");
 
 /* Per site and kind, the tid of the thread that last sent a fork-like clone
@@ -3185,27 +3449,40 @@ _Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 6,
  * equals the child's getppid() only when the parent was single-threaded (its
  * only thread's tid is its pid), so any other value (a sibling's write, a
  * CLONE_PARENT child) takes the conservative multi-threaded path. */
-static volatile long ct_inline_clone_single_tid[2 * CT_INLINE_SYSCALL_SITE_CAP];
+static volatile long
+    ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * CT_INLINE_SYSCALL_SITE_CAP];
 
 /* `struct clone_args` (clone(2)): the fields this file reads. */
 #define CT_CLONE3_ARGS_SIZE_VER0 64
 #define CT_CLONE3_FLAGS_OFFSET 0
 #define CT_CLONE3_STACK_OFFSET 40
 
-/* Whether this trapped call is a clone that names a child stack, and its
- * kind and class of child, read before the call as the kernel reads them.
- * A clone3 whose argument block is smaller than the first version the
- * kernel accepts is replayed in place: the kernel refuses it (EINVAL), and
- * its stack field may not be part of it. */
-static int ct_inline_clone_names_child_stack(long nr, const long *args,
-                                             int *kind, int *child_class) {
+/* Whether this trapped call creates a child that cannot be created inside
+ * the handler (see above): a clone that names a child stack, or a child that
+ * shares the caller's memory and stack (vfork, or CLONE_VM without a child
+ * stack). Sets its kind and class of child, read before the call as the
+ * kernel reads them. A clone3 whose argument block is smaller than the first
+ * version the kernel accepts is replayed in place: the kernel refuses it
+ * (EINVAL), and its stack field may not be part of it. */
+static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
+                                                int *kind, int *child_class) {
   unsigned long long flags = 0;
   int named = 0;
+  int known = 0;
+#ifdef SYS_vfork
+  if (nr == SYS_vfork) {
+    /* vfork(2) is clone(CLONE_VM | CLONE_VFORK | SIGCHLD) with no stack. */
+    *kind = CT_INLINE_CLONE_KIND_VFORK;
+    *child_class = CT_INLINE_CLONE_VM_SHARED;
+    return 1;
+  }
+#endif
 #ifdef SYS_clone
   if (nr == SYS_clone) {
     *kind = CT_INLINE_CLONE_KIND_CLONE;
     flags = (unsigned long)args[0];
     named = args[1] != 0;
+    known = 1;
   }
 #endif
 #ifdef SYS_clone3
@@ -3218,9 +3495,12 @@ static int ct_inline_clone_names_child_stack(long nr, const long *args,
            sizeof(stack));
     *kind = CT_INLINE_CLONE_KIND_CLONE3;
     named = stack != 0;
+    known = 1;
   }
 #endif
-  if (!named) return 0;
+  /* A child with neither its own stack nor CLONE_VM gets a private copy of
+   * the handler's frames and is replayed in place. */
+  if (!known || (!named && (flags & CLONE_VM) == 0)) return 0;
   *child_class = (flags & CLONE_VM) == 0 ? CT_INLINE_CLONE_FORK
                  : ct_clone_flags_make_vm_process(flags)
                      ? CT_INLINE_CLONE_VM_PROCESS
@@ -3239,6 +3519,283 @@ static long ct_inline_clone_stub_index(unsigned long trap_rip) {
   return (long)index;
 }
 
+/* A TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER.
+ *
+ * The alternate signal stack is per-thread kernel state that a signal
+ * handler cannot change for the code it interrupted:
+ *
+ *   - rt_sigreturn restores the stack saved in the signal frame (uc_stack,
+ *     the kernel's restore_altstack()), so a sigaltstack replayed inside
+ *     this handler is undone on the way out (measured on Linux 6.18 on
+ *     every thread but the main one);
+ *   - this handler runs ON the alternate stack when the thread has one
+ *     (SA_ONSTACK), where the kernel refuses to change or disable it
+ *     (EPERM), and a query made there reports SS_ONSTACK for a program that
+ *     was not on it.
+ *
+ * Go's runtime installs each thread's signal stack (minitSignalStack) and
+ * disables it when a locked thread exits (unminitSignals), both with a raw
+ * `sigaltstack` from its own text. In-handler replay left every thread of a
+ * cgo Go program without a signal stack, and the first signal Go received
+ * there (a SIGCHLD from a subprocess, a preemption SIGURG, a SIGSEGV it
+ * turns into a panic) killed the process with "signal N received on thread
+ * with no signal stack" / "fatal error: non-Go code disabled sigaltstack";
+ * the disable failed with EPERM, on which Go's runtime crashes on purpose.
+ *
+ * So a trapped sigaltstack, a query included, is issued from the site's
+ * sigaltstack stub as a clone is (above): the kernel restores the program's
+ * own stack pointer and registers, the stub's `syscall` runs with exactly the
+ * semantics it has without the shim, and the stub's `int3` (whose signal
+ * frame now saves the new state, so its rt_sigreturn keeps it) records the
+ * call and resumes after the site's `syscall`. */
+static void ct_inline_sigaltstack_stub_trap(
+    const struct stackable_linux_syscall_regs *stub_regs, long site,
+    void *ucontext) {
+  long result = stub_regs->nr;
+  long args[6];
+  memcpy(args, stub_regs->args, sizeof(args));
+  unsigned long site_address = ct_inline_syscall_sites[site];
+  ct_record_raw_syscall_event(SYS_sigaltstack, args, result,
+                              CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
+  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  if (stackable_linux_write_syscall_result_to_ucontext(
+          ucontext, result, site_address + 2) == 0) {
+    ct_inline_syscall_trap_count_value++;
+  } else {
+    ct_inline_syscall_failure_count_value++;
+  }
+}
+
+/* A TRAPPED CALL WHOSE EFFECT LIVES IN THE INTERRUPTED CONTEXT RUNS OUTSIDE
+ * THE HANDLER.
+ *
+ * A call replayed inside this handler runs in the handler's context, not
+ * the program's, and some calls cannot be replayed there without the
+ * program seeing the difference:
+ *
+ *   - A signal the call raises, or one that arrives while it waits, is
+ *     delivered nested in this handler: the program's handler is given the
+ *     shim handler's registers and FPU/SIMD state in its ucontext, and any
+ *     change it makes to that context lands in the shim's frame. A program
+ *     that sends itself a signal and checks the frame its handler gets (the
+ *     codetracer native recorder's signal-FP probe: XMM0 seeded before an
+ *     inline rt_sigqueueinfo) saw the wrong frame.
+ *   - The signal mask in force after the call is the one this handler's
+ *     rt_sigreturn restores from the interrupted context, so a change made
+ *     here is undone (ct_ts_sigprocmask_in_context works around that for
+ *     rt_sigprocmask, at the cost of the point above).
+ *   - An inline rt_sigreturn (a program's own restorer, such as the probe's
+ *     `mov $15,%eax; syscall`) reads its frame at the stack pointer; inside
+ *     the handler that is the handler's stack.
+ *
+ * So these calls are issued from a resume stub of the site, as a clone that
+ * names a child stack is (above): the handler does the pre-call bookkeeping
+ * and returns from the signal to the stub; the kernel restores the
+ * program's whole state on the way, the stub's `syscall` runs with it, any
+ * signal it raises or that interrupts it is delivered in the program's own
+ * context (registers, FPU/SIMD state, mask and stack; only the instruction
+ * pointer is the stub's), and the stub's int3 records the result and
+ * resumes after the site's `syscall`. A handler of the program that the
+ * signal runs may make trapped calls of its own: the trap signal is never
+ * blocked (SA_NODEFER, and the virtualisation keeps it out of every mask).
+ *
+ * The calls (CT_INLINE_CTX_CALLS): rt_sigprocmask; rt_sigsuspend,
+ * rt_sigtimedwait and the mask-taking waits; a signal the caller sends to
+ * itself (kill aimed at its own process or process group, tkill / tgkill /
+ * rt_tgsigqueueinfo aimed at the calling thread, rt_sigqueueinfo aimed at
+ * its own process); and the blocking calls a signal can interrupt (fcntl
+ * only for its waiting lock commands, futex only for its waiting
+ * operations). rt_sigreturn goes to a `syscall` of its own and never comes
+ * back. Every other call is replayed in the handler as before; a signal
+ * that happens to arrive during one of those still sees the handler's
+ * context (the accepted cost of keeping them at one trap).
+ *
+ * The stub's trap must know the call, which nothing in the registers says
+ * any more (rax holds the result), and what the virtualisation must finish:
+ * the stub's address says it, one stub per site and class
+ * (CT_INLINE_CTX_CALLS). The arguments survive `syscall`.
+ *
+ * In flight: a call that may wait and hands the program nothing a death
+ * could lose (a read-only call, ct_inline_call_is_read_only, or a signal
+ * call) does not count as in flight between the two traps, so a program
+ * that leaves the stub with longjmp from a signal handler leaks no count;
+ * it counts again and re-arms at the stub's trap, before its record. Any
+ * other call stays in flight and armed until its record, as the in-handler
+ * replay keeps it, so a death in between is reported as a loss; a longjmp
+ * out of it leaves the loss armed (a spurious loss, never a missing one). */
+
+/* Calls whose record never carries a dependency: they change or wait on
+ * signal state only. */
+static int ct_inline_ctx_is_signal_call(long nr) {
+  switch (nr) {
+  case SYS_rt_sigprocmask:
+  case SYS_rt_sigsuspend:
+  case SYS_rt_sigtimedwait:
+  case SYS_kill:
+  case SYS_tkill:
+  case SYS_tgkill:
+  case SYS_rt_sigqueueinfo:
+  case SYS_rt_tgsigqueueinfo:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static int ct_inline_ctx_holds_in_flight(long nr) {
+  return !ct_inline_call_is_read_only(nr) && !ct_inline_ctx_is_signal_call(nr);
+}
+
+static int ct_inline_ctx_class(long nr, int kind, int param) {
+  for (int i = 0; i < CT_INLINE_CTX_CLASS_COUNT; ++i)
+    if (ct_inline_ctx_calls[i].nr == nr && ct_inline_ctx_calls[i].kind == kind &&
+        ct_inline_ctx_calls[i].param == param)
+      return i;
+  return -1;
+}
+
+/* Whether a signal-sending call may be delivered to the calling thread:
+ * aimed at it, or at its process (a process-directed signal may be
+ * delivered to any of its threads), or at a process group it is in. kill
+ * with -1 skips the caller (kernel/signal.c, kill_something_info). */
+static int ct_inline_signal_targets_caller(long nr, const long *a) {
+  switch (nr) {
+  case SYS_kill:
+    if (a[0] == 0) return 1;
+    if (a[0] > 0) return a[0] == ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    return a[0] < -1 &&
+           -a[0] == ct_raw_syscall6(SYS_getpgid, 0, 0, 0, 0, 0, 0);
+  case SYS_rt_sigqueueinfo:
+    return a[0] == ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  case SYS_tkill:
+    return a[0] == ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  case SYS_tgkill:
+  case SYS_rt_tgsigqueueinfo:
+    return a[1] == ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  default:
+    return 0;
+  }
+}
+
+/* Whether a call in the blocking list can block with these arguments. */
+static int ct_inline_ctx_can_block(long nr, const long *a) {
+  if (nr == SYS_fcntl) {
+    /* F_SETLKW (7) and F_OFD_SETLKW (38) wait for a lock; nothing else
+     * fcntl does waits. */
+    return a[1] == 7 || a[1] == 38;
+  }
+  if (nr == SYS_futex) {
+    /* futex(2): the operations that wait. FUTEX_PRIVATE_FLAG (128) and
+     * FUTEX_CLOCK_REALTIME (256) do not change the operation. */
+    long op = a[1] & ~(long)(128 | 256);
+    return op == 0 /* WAIT */ || op == 6 /* LOCK_PI */ ||
+           op == 9 /* WAIT_BITSET */ || op == 11 /* WAIT_REQUEUE_PI */ ||
+           op == 13 /* LOCK_PI2 */;
+  }
+  return 1;
+}
+
+/* The argument registers, in the order of a system call's arguments
+ * (x86-64: rdi, rsi, rdx, r10, r8, r9). */
+static const int ct_inline_arg_regs[6] = {REG_RDI, REG_RSI, REG_RDX,
+                                          REG_R10, REG_R8,  REG_R9};
+
+/* Which argument the virtualisation may replace with a slot's copy of a
+ * mask (see ct_trapsig_stub_slot_release): rt_sigprocmask's set; a wait's
+ * temporary mask (pselect6: its { mask, size } pair). */
+static int ct_inline_ctx_mask_arg(long nr) {
+  switch (nr) {
+  case SYS_rt_sigprocmask: return 1;
+  case SYS_rt_sigsuspend: return 0;
+  case SYS_ppoll: return 3;
+  case SYS_pselect6: return 5;
+  default: return 4;  /* epoll_pwait, epoll_pwait2 */
+  }
+}
+
+/* The stub class a trapped call goes through, or -1 to replay it in the
+ * handler. May begin the virtualisation's part of the call, and set
+ * *override to a value that replaces argument *override_arg for the stub
+ * (a slot's copy of a mask without the trap signal), else to 0. */
+static int ct_inline_ctx_route(long nr, const long *args, long *override,
+                               int *override_arg) {
+  *override = 0;
+  *override_arg = 0;
+  if (nr == SYS_rt_sigprocmask) {
+    if (!ct_trapsig_active() || args[3] != 8) {
+      /* Without the virtualisation nothing strips the trap signal from the
+       * set, and a mask that blocks it would make the stub's own int3
+       * fatal: such a call is replayed in the handler, whose rt_sigreturn
+       * restores the interrupted mask. */
+      if (ct_trapsig_set_would_block_trap(args[0], args[1])) return -1;
+      return ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0);
+    }
+    int old_v = 0, new_v = 0;
+    if (!ct_trapsig_stub_mask_begin(args, &old_v, &new_v, override))
+      return -1;
+    if (*override != 0) *override_arg = 1;
+    return ct_inline_ctx_class(nr, CT_CTX_MASK, 2 * old_v + new_v);
+  }
+  if (nr == SYS_rt_sigsuspend || nr == SYS_ppoll || nr == SYS_pselect6 ||
+      nr == SYS_epoll_pwait || nr == SYS_epoll_pwait2) {
+    int saved = 0;
+    int how = ct_trapsig_stub_wait_begin(nr, args, &saved, override,
+                                         override_arg);
+    if (how == 0) return -1;
+    return how == 2 ? ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0)
+                    : ct_inline_ctx_class(nr, CT_CTX_WAIT, saved);
+  }
+  if (nr == SYS_kill || nr == SYS_tkill || nr == SYS_tgkill ||
+      nr == SYS_rt_sigqueueinfo || nr == SYS_rt_tgsigqueueinfo)
+    return ct_inline_signal_targets_caller(nr, args)
+               ? ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0)
+               : -1;
+  if (!ct_inline_ctx_can_block(nr, args)) return -1;
+  return ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0);
+}
+
+/* The trap at a context stub: the call has run in the program's context.
+ * `stub_regs->nr` is its result; its arguments are the ones it ran with. */
+static void ct_inline_ctx_stub_trap(
+    const struct stackable_linux_syscall_regs *stub_regs, long site, int cls,
+    void *ucontext) {
+  const struct ct_inline_ctx_call *call = &ct_inline_ctx_calls[cls];
+  long result = stub_regs->nr;
+  long args[6];
+  memcpy(args, stub_regs->args, sizeof(args));
+  if (call->kind == CT_CTX_MASK || call->kind == CT_CTX_WAIT) {
+    /* The program's own value back in the register that carried a slot's
+     * copy of its mask, where its code expects it (`syscall` preserves the
+     * argument registers). */
+    int arg = ct_inline_ctx_mask_arg(call->nr);
+    long program_value = ct_trapsig_stub_slot_release(args[arg]);
+    if (program_value != args[arg]) {
+      ((ucontext_t *)ucontext)->uc_mcontext.gregs[ct_inline_arg_regs[arg]] =
+          (greg_t)program_value;
+      args[arg] = program_value;
+    }
+  }
+  if (call->kind == CT_CTX_MASK)
+    ct_trapsig_stub_mask_end(args, result, call->param >> 1, call->param & 1);
+  else if (call->kind == CT_CTX_WAIT)
+    ct_trapsig_stub_wait_end(call->param);
+  unsigned long site_address = ct_inline_syscall_sites[site];
+  int held = ct_inline_ctx_holds_in_flight(call->nr);
+  if (!held) {
+    __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    ct_inline_arm_loss();
+  }
+  ct_record_raw_syscall_event(call->nr, args, result,
+                              CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
+  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  if (stackable_linux_write_syscall_result_to_ucontext(
+          ucontext, result, site_address + 2) == 0) {
+    ct_inline_syscall_trap_count_value++;
+  } else {
+    ct_inline_syscall_failure_count_value++;
+  }
+}
+
 /* The second trap of a clone sent through its site's stub (see above).
  * `stub_regs` was captured at the stub: its `nr` is the call's result (rax),
  * and its arguments are the call's own, which `syscall` preserves. */
@@ -3246,10 +3803,14 @@ static void ct_inline_clone_stub_trap(
     const struct stackable_linux_syscall_regs *stub_regs, long index,
     void *ucontext) {
   long site = index / CT_INLINE_CLONE_STUBS_PER_SITE;
-  int kind = (int)(index % CT_INLINE_CLONE_STUBS_PER_SITE) /
-             CT_INLINE_CLONE_CLASSES;
-  int child_class = (int)(index % CT_INLINE_CLONE_CLASSES);
-  long nr = kind == CT_INLINE_CLONE_KIND_CLONE3 ? SYS_clone3 : SYS_clone;
+  int slot = (int)(index % CT_INLINE_CLONE_STUBS_PER_SITE);
+  int kind = slot / CT_INLINE_CLONE_CLASSES;
+  int child_class = slot % CT_INLINE_CLONE_CLASSES;
+  long nr = kind == CT_INLINE_CLONE_KIND_CLONE3 ? SYS_clone3
+#ifdef SYS_vfork
+            : kind == CT_INLINE_CLONE_KIND_VFORK ? SYS_vfork
+#endif
+                                                 : SYS_clone;
   long result = stub_regs->nr;
   unsigned long site_address = ct_inline_syscall_sites[site];
   unsigned long resume = site_address + 2; /* past the `0f 05` it replaced */
@@ -3269,7 +3830,8 @@ static void ct_inline_clone_stub_trap(
      * ct_raw_owner_after_raw_fork reads are the ones the call used. */
     long ppid = ct_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
     int parent_single =
-        ppid > 0 && ct_inline_clone_single_tid[2 * site + kind] == ppid;
+        ppid > 0 &&
+        ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + kind] == ppid;
     ct_raw_owner_after_raw_fork(nr, stub_regs->args[0], 0);
     if (ct_raw_fork_child != NULL) ct_raw_fork_child(parent_single);
     /* This thread, still in flight, is the only one: drop the counts the
@@ -3283,6 +3845,9 @@ static void ct_inline_clone_stub_trap(
   }
   long args[6];
   memcpy(args, stub_regs->args, sizeof(args));
+  /* The creator (a failed call, or the parent of a child sharing this
+   * memory): settle the trap bit it recorded for a child's own TLS. */
+  if (child_class != CT_INLINE_CLONE_FORK) ct_trapsig_clone_after(nr, args, result);
   ct_record_raw_syscall_event(nr, args, result, CT_RAW_SYSCALL_SOURCE_INLINE,
                               site_address);
   __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
@@ -3304,13 +3869,30 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     long stub = ct_inline_clone_stub_index(regs.trap_rip);
     if (stub >= 0 && stub / CT_INLINE_CLONE_STUBS_PER_SITE <
                          (long)ct_inline_syscall_site_count_value) {
-      ct_inline_clone_stub_trap(&regs, stub, ucontext);
+      long slot = stub % CT_INLINE_CLONE_STUBS_PER_SITE;
+      if (slot >= CT_INLINE_CTX_FIRST_SLOT)
+        ct_inline_ctx_stub_trap(&regs, stub / CT_INLINE_CLONE_STUBS_PER_SITE,
+                                (int)(slot - CT_INLINE_CTX_FIRST_SLOT),
+                                ucontext);
+      else if (slot == CT_INLINE_SIGALTSTACK_STUB_SLOT)
+        ct_inline_sigaltstack_stub_trap(
+            &regs, stub / CT_INLINE_CLONE_STUBS_PER_SITE, ucontext);
+      else
+        ct_inline_clone_stub_trap(&regs, stub, ucontext);
       return;
     }
   }
 #endif
   if (rc != 0 || ct_inline_syscall_site_index(regs.syscall_address) < 0) {
-    rc = stackable_linux_chain_sigtrap(signum, info, ucontext);
+    /* Not one of our sites: it goes to the program's virtual disposition,
+     * as the kernel would have delivered it without the shim. Before the
+     * virtualisation is active (the handler is being installed), the
+     * disposition saved at installation is chained to as before. */
+    int delivery = ct_trapsig_deliver(signum, info, ucontext);
+    if (delivery == CT_TRAPSIG_HANDLED) return;
+    rc = delivery == CT_TRAPSIG_DIE
+             ? 1
+             : stackable_linux_chain_sigtrap(signum, info, ucontext);
     if (rc != 0) {
       /* A genuine trap-signal crash (not one of our sites) with no previous
        * handler to chain to: the process is about to die by this signal, so
@@ -3329,8 +3911,9 @@ static void ct_linux_inline_syscall_sigtrap_handler(
         (void)ct_linux_report_inline_events_at_signal_death();
         repro_linux_sig_safe_flush();
       }
-      signal(signum, SIG_DFL);
-      raise(signum);
+      /* The real default and a re-raise, never through the interposed
+       * signal(3), which would only change the virtual disposition. */
+      ct_trapsig_die(signum);
     }
     return;
   }
@@ -3338,13 +3921,13 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   ct_inline_syscall_last_nr_value = (sig_atomic_t)regs.nr;
   ct_inline_syscall_last_address_value = regs.syscall_address;
 
-  /* M9.R.63.3 — exit-family syscalls REPLAYED HERE never return; the
+  /* Exit-family syscalls REPLAYED HERE never return; the
    * kernel tears the thread/process down inside
    * stackable_linux_replay_syscall_regs. If we did not flush the
    * fragment slot FIRST, the buffered read frames + the pre-encoded
    * committed marker would die with the process and mergeFragments
    * would inject a synthetic kill-before-flush event-loss. Mirrors the
-   * M9.R.62.2b libc syscall(3) interposer contract: catch SYS_exit_group
+   * libc syscall(3) interposer's contract: catch SYS_exit_group
    * / SYS_exit, run the async-signal-safe flush, then delegate. Every
    * other syscall replays normally so its result can be written back to
    * the trapped ucontext.
@@ -3417,26 +4000,86 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     exec_starttime = ct_inline_exec_arm(trap_pid);
   }
 #if defined(__x86_64__)
-  /* A clone that names a child stack is issued from the site's resume stub,
-   * outside this handler (see "A TRAPPED CLONE THAT NAMES A CHILD STACK RUNS
-   * OUTSIDE THE HANDLER"). It stays in flight and armed until the stub's
-   * trap finishes it. rax still holds the call's number. */
+  /* A clone that names a child stack, or whose child shares this stack, is
+   * issued from the site's resume stub, outside this handler (see "A TRAPPED
+   * CLONE THAT NAMES A CHILD STACK, OR SHARES THE CALLER'S, RUNS OUTSIDE THE
+   * HANDLER"). It stays in flight and armed until the stub's trap finishes
+   * it. rax still holds the call's number. */
   int clone_kind = 0, clone_class = 0;
-  if (!read_only && ct_inline_clone_names_child_stack(
+  if (!read_only && ct_inline_clone_runs_outside_handler(
                         regs.nr, regs.args, &clone_kind, &clone_class)) {
     long site = ct_inline_syscall_site_index(regs.syscall_address);
     long stub = CT_INLINE_CLONE_STUBS_PER_SITE * site +
                 CT_INLINE_CLONE_CLASSES * clone_kind + clone_class;
-    ct_inline_clone_single_tid[2 * site + clone_kind] =
+    ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + clone_kind] =
         forks && parent_single
             ? ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0)
             : 0;
+    if (clone_class != CT_INLINE_CLONE_FORK)
+      ct_trapsig_clone_before(regs.nr, regs.args);
     rc = stackable_linux_write_syscall_result_to_ucontext(
         ucontext, regs.nr,
         (unsigned long)ct_inline_clone_stubs +
             (unsigned long)stub * CT_INLINE_CLONE_STUB_SIZE);
     if (rc != 0) ct_inline_syscall_failure_count_value++;
     return;
+  }
+  /* So is every sigaltstack (see "A TRAPPED sigaltstack RUNS OUTSIDE THE
+   * HANDLER"): in flight and armed until the stub's trap records it. */
+  if (regs.nr == SYS_sigaltstack) {
+    long site = ct_inline_syscall_site_index(regs.syscall_address);
+    rc = stackable_linux_write_syscall_result_to_ucontext(
+        ucontext, regs.nr,
+        (unsigned long)ct_inline_clone_stubs +
+            (unsigned long)(CT_INLINE_CLONE_STUBS_PER_SITE * site +
+                            CT_INLINE_SIGALTSTACK_STUB_SLOT) *
+                CT_INLINE_CLONE_STUB_SIZE);
+    if (rc != 0) ct_inline_syscall_failure_count_value++;
+    return;
+  }
+  /* An inline rt_sigreturn restores the frame at the program's stack
+   * pointer and never returns: it is recorded now and issued from a
+   * `syscall` in the shim's text, with the program's registers (see "A
+   * TRAPPED CALL WHOSE EFFECT LIVES IN THE INTERRUPTED CONTEXT RUNS OUTSIDE
+   * THE HANDLER"). */
+  if (regs.nr == SYS_rt_sigreturn) {
+    ct_trapsig_before_sigreturn(
+        (unsigned long)((ucontext_t *)ucontext)->uc_mcontext.gregs[REG_RSP]);
+    ct_record_raw_syscall_event(regs.nr, regs.args, 0,
+                                CT_RAW_SYSCALL_SOURCE_INLINE,
+                                regs.syscall_address);
+    __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+    rc = stackable_linux_write_syscall_result_to_ucontext(
+        ucontext, regs.nr, (unsigned long)ct_inline_sigreturn_stub);
+    if (rc == 0) ct_inline_syscall_trap_count_value++;
+    else ct_inline_syscall_failure_count_value++;
+    return;
+  }
+  /* So is every other call whose effect lives in the interrupted context:
+   * in flight and armed until the stub's trap records it, unless it may
+   * wait and hands over nothing a death could lose. */
+  {
+    long override = 0;
+    int override_arg = 0;
+    int cls = ct_inline_ctx_route(regs.nr, regs.args, &override,
+                                  &override_arg);
+    if (cls >= 0) {
+      long site = ct_inline_syscall_site_index(regs.syscall_address);
+      if (!ct_inline_ctx_holds_in_flight(regs.nr))
+        __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+      if (override != 0)
+        ((ucontext_t *)ucontext)
+            ->uc_mcontext.gregs[ct_inline_arg_regs[override_arg]] =
+            (greg_t)override;
+      rc = stackable_linux_write_syscall_result_to_ucontext(
+          ucontext, regs.nr,
+          (unsigned long)ct_inline_clone_stubs +
+              (unsigned long)(CT_INLINE_CLONE_STUBS_PER_SITE * site +
+                              CT_INLINE_CTX_FIRST_SLOT + cls) *
+                  CT_INLINE_CLONE_STUB_SIZE);
+      if (rc != 0) ct_inline_syscall_failure_count_value++;
+      return;
+    }
   }
 #endif
 #ifdef CT_INLINE_WINDOW_TEST
@@ -3447,7 +4090,19 @@ static void ct_linux_inline_syscall_sigtrap_handler(
 #endif
   if (read_only)
     __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
-  long result = stackable_linux_replay_syscall_regs(&regs);
+  /* A disposition or mask call is rewritten as its libc and syscall(2)
+   * forms are (the program's view is virtual), and an exec carries the
+   * program's view of the trap signal across. The interrupted context goes
+   * with it: a mask change made here would be undone by this handler's
+   * rt_sigreturn, so it is made to the context's uc_sigmask instead. */
+  long result;
+  struct ct_trapsig_exec_state trap_exec;
+  if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  ct_trapsig_clone_before(regs.nr, regs.args);
+  if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
+    result = stackable_linux_replay_syscall_regs(&regs);
+  ct_trapsig_clone_after(regs.nr, regs.args, result);
+  if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
     __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
   ct_raw_owner_after_raw_fork(regs.nr, regs.args[0], result);
@@ -3523,8 +4178,10 @@ int ct_linux_inline_syscall_overflowed(void) {
 }
 
 /* vfork shares TLS with its suspended parent. A successful exec never returns
- * through CT_CALL_HOOK, leaving that parent's guard raised. Remember the
- * guard depth before an exec dispatch and restore it when the parent resumes.
+ * through CT_CALL_HOOK, leaving that parent's guard raised, and neither does
+ * the `_exit` that ends a vfork child whose exec failed. Remember the
+ * guard depth before an exec or `_exit` dispatch and restore it when the
+ * parent resumes.
  * Keep the guard during libc PATH lookup to suppress duplicate exec records.
  * Only an outstanding exec bracket needs the live PID check. */
 static __thread pid_t ct_exec_guard_pid = 0;
@@ -3800,7 +4457,7 @@ seed_failure:
   return (char **)envp;
 }
 
-/* io-mon Lossless-Event-Capture M3 (exec-generation identity) — build the
+/* Exec-generation identity — build the
  * child environment for an exec: inject LD_PRELOAD=shim (exactly like
  * ct_linux_preload_env_with_preload) AND set REPRO_MONITOR_EXEC_GEN=<nextGen>,
  * REPLACING any value inherited from the current incarnation.
@@ -4353,7 +5010,20 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   int forks = ct_raw_call_forks_process(nr, a1) && !CT_BYPASS() &&
               ct_raw_fork_sample != NULL && ct_raw_fork_child != NULL;
   int parent_single = forks ? CT_CALL_HOOK(ct_raw_fork_sample()) : 1;
-  long result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+  int execs = nr == SYS_execve
+#ifdef SYS_execveat
+              || nr == SYS_execveat
+#endif
+      ;
+  long trap_args[6] = {a1, a2, a3, a4, a5, a6};
+  struct ct_trapsig_exec_state trap_exec;
+  long result;
+  if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  ct_trapsig_clone_before(nr, trap_args);
+  if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
+    result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
+  ct_trapsig_clone_after(nr, trap_args, result);
+  if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_raw_owner_after_raw_fork(nr, a1, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
@@ -4417,7 +5087,11 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
   if (real_clone_ptr == NULL) real_clone_ptr = (ct_clone_fn)ct_resolve("clone");
   if (real_clone_ptr == NULL) { errno = ENOSYS; return -1; }
   if ((flags & CLONE_VM) != 0 || fn == NULL) {
+    /* A CLONE_SETTLS child gets its creator's virtual trap bit through the
+     * clone table; only the creator returns here. */
+    ct_trapsig_libc_clone_before(flags, tls);
     int pid = real_clone_ptr(fn, stack, flags, arg, parent_tid, tls, child_tid);
+    ct_trapsig_libc_clone_after(flags, tls, pid);
     if (pid > 0 && ct_clone_flags_make_vm_process((unsigned long)flags))
       ct_note_vm_process_parent(pid);
     return pid;
@@ -4682,7 +5356,7 @@ int ct_linux_preload_real_connect(int fd, void *addr, unsigned int addrlen) {
   return real_connect_ptr(fd, (const struct sockaddr *)addr, (socklen_t)addrlen);
 }
 
-/* IM-3 — genuine entries for the local-IPC-fd CREATE hooks. `pipe`/`pipe2`/
+/* Genuine entries for the local-IPC-fd CREATE hooks. `pipe`/`pipe2`/
    `socketpair` are thin libc wrappers, but they are resolved through the same
    `ct_resolve` next-object walk as every other real forwarder so the shim never
    re-enters its own interposed symbol. */
@@ -5092,10 +5766,10 @@ static ct_ll_snapshot ct_ll_snap;
    That is not a style preference. A scan can run on ANY thread (the interposed
    dlopen fires on whichever thread called it), so a Nim heap object that
    survives between scans would be allocated on one thread and freed or grown on
-   another. That is precisely the FUP-C/FUP-H mechanism documented at the top of
-   linux_preload.nim: an ORC chunk allocated on one thread and released on
-   another corrupts the process allocator, and it crashed live-Vulkan replay in
-   rawDealloc off updateFdPath. Keeping this state POD and C-owned removes the
+   another. That is precisely the cross-thread allocator-corruption mechanism
+   documented at the top of linux_preload.nim: an ORC chunk allocated on one
+   thread and released on another corrupts the process allocator, and it
+   crashed live-Vulkan replay in rawDealloc off updateFdPath. Keeping this state POD and C-owned removes the
    class rather than hoping the lock is enough -- the lock orders the accesses,
    it does not make the allocator cross-thread safe.
    Nim still allocates per RECORD, but those temporaries are created and
@@ -5363,20 +6037,44 @@ long ct_linux_preload_real_sysconf(int name) {
   return real_sysconf_ptr(name);
 }
 
+/* The clock reads fall back to the system call when their real function
+ * cannot be resolved, which happens for a read made inside a resolution
+ * (see ct_resolve): an allocator reads the clock from the free that dlsym
+ * makes. The fallback reads the same clock; only the vDSO shortcut is lost. */
 int ct_linux_preload_real_clock_gettime(int clock_id, void *tp) {
-  CT_REAL("clock_gettime", real_clock_gettime_ptr, ct_clock_gettime_real_fn);
+  if (real_clock_gettime_ptr == NULL)
+    real_clock_gettime_ptr = (ct_clock_gettime_real_fn)ct_resolve("clock_gettime");
+  if (real_clock_gettime_ptr == NULL)
+    return ct_raw_clock_gettime((clockid_t)clock_id, (struct timespec *)tp);
   return real_clock_gettime_ptr((clockid_t)clock_id, (struct timespec *)tp);
 }
 
 int ct_linux_preload_real_gettimeofday(void *tv, void *tz) {
-  CT_REAL("gettimeofday", real_gettimeofday_ptr, ct_gettimeofday_real_fn);
+  if (real_gettimeofday_ptr == NULL)
+    real_gettimeofday_ptr = (ct_gettimeofday_real_fn)ct_resolve("gettimeofday");
+  if (real_gettimeofday_ptr == NULL) {
+    /* tz is obsolete; glibc (2.31 and later, time/gettimeofday.c) zeroes a
+     * non-NULL one, and so does this fallback. */
+    if (tz != NULL) memset(tz, 0, sizeof(struct timezone));
+    if (tv == NULL) return 0;
+    struct timespec ts;
+    if (ct_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    ((struct timeval *)tv)->tv_sec = ts.tv_sec;
+    ((struct timeval *)tv)->tv_usec = ts.tv_nsec / 1000;
+    return 0;
+  }
   return real_gettimeofday_ptr((struct timeval *)tv, tz);
 }
 
 long ct_linux_preload_real_time(void *tloc) {
   if (real_time_ptr == NULL)
     real_time_ptr = (ct_time_real_fn)ct_resolve("time");
-  if (real_time_ptr == NULL) { errno = ENOSYS; return -1; }
+  if (real_time_ptr == NULL) {
+    struct timespec ts;
+    if (ct_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    if (tloc != NULL) *(time_t *)tloc = ts.tv_sec;
+    return (long)ts.tv_sec;
+  }
   return (long)real_time_ptr((time_t *)tloc);
 }
 
@@ -5499,6 +6197,20 @@ int ct_linux_preload_real_fexecve(int fd, char **argv, char **envp);
 int ct_linux_preload_real_execveat(int dirfd, const char *path, char **argv,
                                    char **envp, int flags);
 
+/* Every real exec: the program's view of the trap signal (a virtual mask
+ * that blocks it, a virtual SIG_IGN) is applied to the real state just
+ * before it, so the kernel carries it into the new image, and undone when
+ * the exec returns (it failed). */
+#define CT_TRAPSIG_EXEC(call) do { \
+    struct ct_trapsig_exec_state _ct_trap_exec; \
+    ct_trapsig_exec_prepare(&_ct_trap_exec); \
+    int _ct_exec_rc = (call); \
+    int _ct_exec_errno = errno; \
+    ct_trapsig_exec_failed(&_ct_trap_exec); \
+    errno = _ct_exec_errno; \
+    return _ct_exec_rc; \
+  } while (0)
+
 int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
   if (ct_exec_announce_only) {
     errno = ENOENT;
@@ -5514,22 +6226,22 @@ int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
                                           envp, redirect.flags);
   }
   CT_REAL("execve", real_execve_ptr, ct_execve_real_fn);
-  return real_execve_ptr(path, argv, envp);
+  CT_TRAPSIG_EXEC(real_execve_ptr(path, argv, envp));
 }
 
 int ct_linux_preload_real_execvp(char *file, char **argv) {
   CT_REAL("execvp", real_execvp_ptr, ct_execvp_real_fn);
-  return real_execvp_ptr(file, argv);
+  CT_TRAPSIG_EXEC(real_execvp_ptr(file, argv));
 }
 
 int ct_linux_preload_real_execvpe(char *file, char **argv, char **envp) {
   CT_REAL("execvpe", real_execvpe_ptr, ct_execvpe_real_fn);
-  return real_execvpe_ptr(file, argv, envp);
+  CT_TRAPSIG_EXEC(real_execvpe_ptr(file, argv, envp));
 }
 
 int ct_linux_preload_real_fexecve(int fd, char **argv, char **envp) {
   CT_REAL("fexecve", real_fexecve_ptr, ct_fexecve_real_fn);
-  return real_fexecve_ptr(fd, argv, envp);
+  CT_TRAPSIG_EXEC(real_fexecve_ptr(fd, argv, envp));
 }
 
 /* glibc has an execveat wrapper only since 2.34; before that, and in a libc
@@ -5539,10 +6251,13 @@ int ct_linux_preload_real_execveat(int dirfd, const char *path, char **argv,
   if (real_execveat_ptr == NULL)
     real_execveat_ptr = (ct_execveat_real_fn)ct_resolve("execveat");
   if (real_execveat_ptr != NULL)
-    return real_execveat_ptr(dirfd, path, argv, envp, flags);
+    CT_TRAPSIG_EXEC(real_execveat_ptr(dirfd, path, argv, envp, flags));
 #ifdef SYS_execveat
+  struct ct_trapsig_exec_state trap_exec;
+  ct_trapsig_exec_prepare(&trap_exec);
   long rc = ct_raw_syscall6(SYS_execveat, dirfd, (long)path, (long)argv,
                             (long)envp, flags, 0);
+  ct_trapsig_exec_failed(&trap_exec);
   if (rc < 0 && rc > -4096) {
     errno = (int)-rc;
     return -1;
@@ -5756,14 +6471,18 @@ int ct_linux_preload_real_posix_spawn(pid_t *pid, char *path,
                                       void *file_actions, void *attrp,
                                       char **argv, char **envp) {
   CT_REAL("posix_spawn", real_posix_spawn_ptr, ct_posix_spawn_real_fn);
-  return real_posix_spawn_ptr(pid, path, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_posix_spawn_ptr(pid, path, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 int ct_linux_preload_real_posix_spawnp(pid_t *pid, char *file,
                                        void *file_actions, void *attrp,
                                        char **argv, char **envp) {
   CT_REAL("posix_spawnp", real_posix_spawnp_ptr, ct_posix_spawn_real_fn);
-  return real_posix_spawnp_ptr(pid, file, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_posix_spawnp_ptr(pid, file, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 /* The pid a pidfd names, read from the "Pid:" line of /proc/self/fdinfo/<fd>
@@ -5820,19 +6539,33 @@ int ct_linux_preload_real_pidfd_spawn(int *pidfd, char *path,
                                       void *file_actions, void *attrp,
                                       char **argv, char **envp) {
   CT_REAL("pidfd_spawn", real_pidfd_spawn_ptr, ct_posix_spawn_real_fn);
-  return real_pidfd_spawn_ptr(pidfd, path, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_pidfd_spawn_ptr(pidfd, path, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 int ct_linux_preload_real_pidfd_spawnp(int *pidfd, char *file,
                                        void *file_actions, void *attrp,
                                        char **argv, char **envp) {
   CT_REAL("pidfd_spawnp", real_pidfd_spawnp_ptr, ct_posix_spawn_real_fn);
-  return real_pidfd_spawnp_ptr(pidfd, file, file_actions, attrp, argv, envp);
+  posix_spawnattr_t trap_attr;
+  return real_pidfd_spawnp_ptr(pidfd, file, file_actions,
+                (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
 int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
   CT_REAL("wordexp", real_wordexp_ptr, ct_wordexp_real_fn);
-  return real_wordexp_ptr(words, pwordexp, flags);
+  /* Its command substitutions start a shell through libc's internal
+   * posix_spawn: see ct_trapsig_shell_prepare. */
+  int trap_blocked = ct_trapsig_shell_prepare();
+  int result;
+  pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
+  result = real_wordexp_ptr(words, pwordexp, flags);
+  pthread_cleanup_pop(0);
+  int saved_errno = errno;
+  ct_trapsig_shell_done(trap_blocked);
+  errno = saved_errno;
+  return result;
 }
 
 /* Resolve EVERY real_*_ptr slot now, from the shim's constructor, instead of
@@ -5855,6 +6588,7 @@ int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
 #define CT_PRIME(slot, type, name) \
   do { if ((slot) == NULL) (slot) = (type)ct_resolve(name); } while (0)
 void ct_linux_preload_prime_real_functions(void) {
+  ct_trapsig_prime();
   CT_PRIME(real_open_ptr, ct_open_real_fn, "open");
   CT_PRIME(real_open64_ptr, ct_open_real_fn, "open64");
   CT_PRIME(real_open64_ptr, ct_open_real_fn, "open");
@@ -7649,7 +8383,7 @@ long long ct_ilp32_time64(void *tloc) {
 /* In-tree creation of the anonymous local channels Chromium's message pump
  * uses (eventfd, timerfd). A child that later reads such an fd it inherited
  * is pairing with an object its own tree created, which is exactly what the
- * IM-3 `localfd role=create` record is for (see recordLocalFdCreate in
+ * `localfd role=create` record is for (see recordLocalFdCreate in
  * linux_preload.nim); without it every such read was an "out-of-tree content
  * channel" downgrade.
  *
@@ -7867,11 +8601,11 @@ int execle(const char *path, const char *arg, ...) {
   return ct_linux_preload_dispatch_execve(path, argv, envp);
 }
 
-/* M9.R.65.2 — the path-searching exec family (execvp / execvpe / execlp);
+/* The path-searching exec family (execvp / execvpe / execlp);
  * fexecve and execveat are below (ct_linux_preload_dispatch_execveat).  glibc's execvp/execvpe/execlp perform PATH lookup then
  * internally call execve via a hidden reference that BYPASSES the
  * LD_PRELOAD PLT.  Callers on this route therefore missed the shim's
- * execve hook entirely — the M9.R.65 kill-before-flush residual on
+ * execve hook entirely — a measured kill-before-flush residual on
  * NixOS-WSL's wrapped-sh Rust binary was 100 % this gap.  Fire the
  * shim's execve hook logic (emit mrProcessExec + flush the pending
  * read-tail marker) BEFORE handing off to glibc's real execvp so the
@@ -7895,7 +8629,7 @@ void ct_linux_preload_register_exec_env(ct_exec_env_for_fn prepare,
 
 /* glibc's PATH-searching execvpe with the prepared environment. Bracketed so
  * the internal execve() calls glibc makes per PATH candidate see CT_BYPASS()
- * (M9.R.66.2) and so the preparation's own libc calls (getenv) are not
+ * (no double-counted exec) and so the preparation's own libc calls (getenv) are not
  * recorded. The prepared array is the shim's and is freed by the shim if the
  * exec fails; the host's `environ` is never replaced. */
 static int ct_linux_preload_exec_with_prepared_env(const char *file,
@@ -7941,14 +8675,14 @@ static int ct_linux_preload_dispatch_execvp(const char *file,
    * The bracket bookkeeping (enter_hook / exit_hook) is done by
    * CT_CALL_HOOK.
    *
-   * M9.R.66.2: glibc's real_execvp does PATH lookup by calling
+   * Glibc's real_execvp does PATH lookup by calling
    * execve() internally, once per candidate directory, until a
    * matching image is found.  Each of those internal execve() calls
    * lands on OUR execve interposer above, which — outside a bracket
    * — would re-fire the execve hook and emit ANOTHER mrProcessExec
    * per candidate.  On a NixOS-WSL host with per-tool $PATH entries
-   * that yields 4× exec records for the same pid (see
-   * m9r66_phaseB_subtree.txt) which trips the T0 `execCount(pid) >=
+   * that yields 4× exec records for the same pid (measured on the
+   * pixman meson setup of a ReproOS image build), which trips the T0 `execCount(pid) >=
    * startCount(pid)` unmonitored-subtree loss.  Bracket the
    * real_execvp call so those internal execve interposers see
    * CT_BYPASS() and delegate straight to real_execve without
@@ -7969,7 +8703,7 @@ static int ct_linux_preload_dispatch_execvpe(const char *file,
                                           (char **)envp);
   }
   ct_announce_exec((char *)file, (char **)argv, (char **)envp);
-  /* M9.R.66.2: same PATH-lookup double-count guard as dispatch_execvp. */
+  /* Same PATH-lookup double-count guard as dispatch_execvp. */
   return ct_linux_preload_exec_with_prepared_env(file, argv, envp);
 }
 
@@ -8033,7 +8767,7 @@ static int ct_linux_preload_dispatch_execveat(int dirfd, const char *path,
   redirect.fexecve = is_fexecve;
   ct_exec_redirect_state = redirect;
   /* The bracket also keeps glibc's fallback for an old kernel, an execve of
-   * /proc/self/fd/<fd>, from running the hook a second time (M9.R.66.2). */
+   * /proc/self/fd/<fd>, from running the hook a second time. */
   int rc = CT_CALL_EXEC_HOOK(ct_execve_hook(image, (char **)argv,
                                             (char **)envp));
   ct_exec_redirect_state.active = 0;
@@ -8181,7 +8915,17 @@ int system(const char *command) {
   /* system(NULL) asks whether a shell is available by running one. */
   if (ct_shell_entry_reportable()) ct_report_shell_entry("system");
   CT_REAL("system", real_system_ptr, ct_system_real_fn);
-  return real_system_ptr(command);
+  /* The shell gets the program's virtual block of the trap signal: see
+   * ct_trapsig_shell_prepare. */
+  int trap_blocked = ct_trapsig_shell_prepare();
+  int status;
+  pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
+  status = real_system_ptr(command);
+  pthread_cleanup_pop(0);
+  int saved_errno = errno;
+  ct_trapsig_shell_done(trap_blocked);
+  errno = saved_errno;
+  return status;
 }
 
 FILE *popen(const char *command, const char *mode)
@@ -8191,15 +8935,30 @@ FILE *popen(const char *command, const char *mode) {
     real_popen_ptr = (ct_popen_real_fn)ct_resolve("popen");
   if (real_popen_ptr == NULL) { errno = ENOSYS; return NULL; }
   int reportable = ct_shell_entry_reportable();
-  FILE *stream = real_popen_ptr(command, mode);
+  int trap_blocked = ct_trapsig_shell_prepare();
+  FILE *stream;
+  pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
+  stream = real_popen_ptr(command, mode);
+  pthread_cleanup_pop(0);
+  {
+    int saved_errno = errno;
+    ct_trapsig_shell_done(trap_blocked);
+    errno = saved_errno;
+  }
   if (stream != NULL && reportable) ct_report_shell_entry("popen");
   return stream;
 }
 
 void _exit(int status) __attribute__((visibility("default"), noreturn));
 void _exit(int status) {
+  /* Bracketed like an exec: a vfork child that leaves here (the usual end of
+   * one whose exec failed) dies with the hook depth raised in the TLS it
+   * shares with its parent, and under plain CT_CALL_HOOK the parent resumed
+   * inside a hook and recorded nothing more (measured: a host's open after
+   * its child's failed exec was missing from the capture, on the set and on
+   * the file transport alike). The exec bracket lets the parent unwind it. */
   if (!CT_BYPASS() && ct_exit_hook != NULL) {
-    CT_CALL_HOOK((ct_exit_hook(status), 0));
+    CT_CALL_EXEC_HOOK((ct_exit_hook(status), 0));
   }
   ct_linux_preload_real_exit(status);
 }
@@ -8388,7 +9147,8 @@ proc linuxLibraryScan*(sink: pointer; reason: cstring;
   ##
   ## The seen-set and previous loader counters live on the C side ON PURPOSE:
   ## scans run on whichever thread called `dlopen`, and long-lived Nim heap
-  ## state shared between threads is the FUP-C allocator-corruption class.
+  ## state shared between threads is the cross-thread ORC allocator-corruption
+  ## class (see the ``anonymousExecutableRanges`` note).
 
 proc realDlopen*(path: cstring; flags: cint): pointer
   {.importc: "ct_linux_preload_real_dlopen", raises: [].}
@@ -8561,6 +9321,12 @@ proc cInlineSyscallRecordSite(address, limit: culong): cint
   {.importc: "ct_linux_inline_syscall_record_site", raises: [].}
 proc cInlineSyscallHandlerAddress(): pointer
   {.importc: "ct_linux_inline_syscall_handler_address", raises: [].}
+proc cTrapSignalActivate(handler: pointer)
+  {.importc: "ct_trapsig_activate", raises: [].}
+proc cTrapSignalInstalled()
+  {.importc: "ct_trapsig_installed", raises: [].}
+proc cTrapSignalHandlerFlags(): cint
+  {.importc: "ct_trapsig_handler_flags", raises: [].}
 proc cInlineSyscallSiteCount(): clong
   {.importc: "ct_linux_inline_syscall_site_count", raises: [].}
 proc cInlineSyscallSiteTailMatches(index: clong; limit: culong): cint
@@ -8769,7 +9535,7 @@ proc installRawSyscallDispatcher(dispatch: RawSyscallDispatch)
 
 const
   anonymousRangeCap = 4096
-    ## FUP-C — fixed capacity of the anonymous-mmap ownership table. See the
+    ## Fixed capacity of the anonymous-mmap ownership table. See the
     ## table declaration below for why it is a POD array rather than a ``seq``.
 
 var
@@ -8842,7 +9608,7 @@ var
     firstPatchDiagnostic: lrsOk,
     firstPatchStage: lpsNone)
   anonymousRangeLock: Lock
-  # FUP-C — the anonymous-mmap ownership table is a FIXED-CAPACITY POD array,
+  # The anonymous-mmap ownership table is a FIXED-CAPACITY POD array,
   # NOT a growable ``seq``. Under ``--mm:orc`` a process-global ``seq`` is
   # backed by the thread-local ``MemRegion`` of whichever thread first grew
   # it, but ``recordAnonymousPrivateMmap`` / ``removeAnonymousPrivateRange``
@@ -9511,7 +10277,7 @@ proc recordAnonymousPrivateMmap*(result: pointer; length: csize_t) {.raises: [].
         AnonymousExecutableRange(start: start, stop: stop)
       inc anonymousExecutableRangeCount
     else:
-      # FUP-C — table full: drop the OLDEST tracked range (shift down by one)
+      # Table full: drop the OLDEST tracked range (shift down by one)
       # and append the new one at the tail. Never allocates; at worst the
       # inline-syscall scanner loses visibility of a long-lived JIT range that
       # has since been superseded by ``anonymousRangeCap`` newer mappings.
@@ -9531,7 +10297,7 @@ proc removeAnonymousPrivateRange*(address: pointer; length: csize_t) {.raises: [
     return
   acquire(anonymousRangeLock)
   try:
-    # FUP-C — compact into a fixed array (no heap allocation) and copy back. A
+    # Compact into a fixed array (no heap allocation) and copy back. A
     # range that straddles the removed interval can split into two halves, so
     # an over-cap output is truncated (safe: only under-reports). The array is
     # the lock-guarded `anonymousRangeScratch`, not a 64 KiB stack local.
@@ -9563,7 +10329,7 @@ proc removeAnonymousPrivateRange*(address: pointer; length: csize_t) {.raises: [
 proc rangeFullyTrackedLocked(start, stop: uint): bool {.raises: [].} =
   if stop <= start:
     return false
-  # FUP-C — collect intersections into a fixed array (no heap allocation) and
+  # Collect intersections into a fixed array (no heap allocation) and
   # insertion-sort by start. Over-cap intersections are ignored; the coverage
   # check then conservatively returns "not fully tracked" for that range,
   # which is the safe direction. The caller holds `anonymousRangeLock`, which
@@ -9656,7 +10422,7 @@ proc mappingLooksOwnedAnonymousExecutable(mapping: LinuxExecutableMapping): bool
 
 proc trackedAnonymousRangeIntersects(start, stop: uint): bool
     {.raises: [].} =
-  ## FUP-C — allocation-free replacement for the old
+  ## Allocation-free replacement for the old
   ## ``trackedAnonymousIntersections(...).len > 0`` probe: the only caller
   ## needs to know whether ANY tracked range overlaps ``[start, stop)``.
   if stop <= start:
@@ -9915,9 +10681,8 @@ proc visitAroundOwnPatches(start, stop: uint;
   ## A site the shim patched reads `cc 05` where the scan read `0f 05`; the
   ## length decoder takes the `cc` as a one-byte `int3` and the `05` as a
   ## five-byte `add eax, imm32`, so it would resume four bytes past the
-  ## original `syscall`, possibly inside the next instruction, and could
-  ## patch a `0f 05` there (reprobuild-pm issue 2026-11-16, "a late
-  ## inline-syscall scan decodes code it already patched").
+  ## original `syscall`, possibly inside the next instruction, lose
+  ## instruction sync, and could patch a `0f 05` there.
   ##
   ## So a patched site cuts the range, but only where the sweep lands on it:
   ## the registry outlives the code it describes (an unmapped image, a JIT
@@ -10085,7 +10850,7 @@ proc scanInlineSyscallPatchesForTrackedMprotectRange*(start: pointer;
     return status
   let requestedStart = cast[uint](start)
   let requestedStop = requestedStart + uint(length)
-  # FUP-C — snapshot the intersecting tracked ranges under the lock, then
+  # Snapshot the intersecting tracked ranges under the lock, then
   # release the lock before the (potentially slow, procfs-reading) mapping
   # enumeration + patch loop.
   #
@@ -10179,8 +10944,8 @@ proc scanInlineSyscallPatchesForTrackedMprotectRange*(start: pointer;
   inlineSyscallPatchStatus = status
   status
 
-# M9.R.64.2 — `patchLibcExitFamilySyscalls` was removed as a real
-# regression. See the M9.R.64.2 note at the (former) call site in
+# `patchLibcExitFamilySyscalls` was removed as a real
+# regression. See the note at the (former) call site in
 # `installInlineSyscallPatches` below.
 
 proc runtimeOwnImage(mappings: openArray[LinuxExecutableMapping]): OwnImage
@@ -10210,8 +10975,18 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     status.installDiagnostic = lrsInvalidArgument
     inlineSyscallPatchStatus = status
     return status
-  status.installDiagnostic = installLinuxSigtrapHandler(handler)
+  # The trap signal stays the shim's for the life of the image: the
+  # disposition and mask in place now become the program's virtual ones, the
+  # handler is installed SA_ONSTACK | SA_NODEFER (Go runs foreign handlers on
+  # its 32 KiB signal stack; a site reached from a program handler the shim
+  # calls must not find the signal blocked), and from then on every change
+  # the program makes to either is kept virtual (linux_trap_signal.c).
+  cTrapSignalActivate(handler)
+  status.installDiagnostic = installLinuxSigtrapHandler(handler,
+    cTrapSignalHandlerFlags())
   status.handlerInstalled = status.installDiagnostic == lrsOk
+  if status.handlerInstalled:
+    cTrapSignalInstalled()
   if not status.handlerInstalled:
     inlineSyscallPatchStatus = status
     return status
@@ -10232,27 +11007,25 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
       continue
     patchInlineSyscallMapping(mapping, status)
-  # M9.R.64.2 revert of M9.R.63.5 — the targeted INT3 patch on libc's
+  # REVERTED: the targeted INT3 patch on libc's
   # `_exit` / `_Exit` inline syscalls caused clang to die with SIGTRAP
   # (WIFSIGNALED, exit code 128+5) on its LLVM crash-handler path, which
   # calls `_exit(N)` from within an already-active SIGSEGV handler
   # (nested signal delivery). The nested SIGTRAP was NOT dispatched by
   # our handler on all pixman `cc` invocations — clang exited with the
   # raw signal, breaking every Nim provider compile. Reproduced 24
-  # crashes per pixman build with the M9.R.63.5 pin against the pixman
-  # workload on WSL; falsified as regression by testing the M9.R.63.3
-  # baseline in the same environment (zero clang crashes).
+  # crashes per pixman build with that patch against the pixman
+  # workload on WSL; confirmed as the regression by testing the build
+  # without it in the same environment (zero clang crashes).
   #
-  # The M9.R.63.5 patch was defensive — it targeted an escape class that
-  # M9.R.63.7's close-out already documented as NOT closing the 182
-  # kill-before-flush residual. The M9.R.64 attribution phase (with
-  # `IO_MON_KILL_DIAG_DEEP=1`) attributes the residual to a DIFFERENT
-  # class (parent-driven SIGKILL of bash+cc children from nim's
-  # parallel-compile driver — see recipes/reproos-image/run-evidence/
-  # m9r64/m9r64_complete.txt). So the M9.R.63.5 patch is retired: it
+  # The patch was defensive — it targeted an escape class already known
+  # NOT to account for the 182-event kill-before-flush residual. Attribution
+  # with `IO_MON_KILL_DIAG_DEEP=1` put the residual in a DIFFERENT class
+  # (parent-driven SIGKILL of bash+cc children from nim's parallel-compile
+  # driver). So the patch is retired: it
   # never closed any real escape and it broke every clang invocation.
   #
-  # The M9.R.63.3 SIGTRAP-flush wiring in
+  # The SIGTRAP-flush wiring in
   # `ct_linux_inline_syscall_sigtrap_handler` stays — it correctly
   # handles inline-asm `syscall #exit_group` from USER-CODE mappings
   # (tests/linux/test_io_mon_linux_inline_asm_exit_group.nim regression

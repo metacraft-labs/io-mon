@@ -1,6 +1,6 @@
 # io-mon Linux IPC/exec-boundary adversarial probe report
 
-Target: `/home/zahary/m/dev/io-mon-hardening-work` at `d2c451d5e009cc6ccd74b5eb5388e2b525825651`
+Target: an io-mon checkout at `d2c451d5e009cc6ccd74b5eb5388e2b525825651`
 
 Artifacts:
 

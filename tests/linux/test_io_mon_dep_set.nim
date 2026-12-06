@@ -1,17 +1,18 @@
-## test_io_mon_dep_set — io-mon-Lossless-Event-Capture M3 (part 2a) integration
+## test_io_mon_dep_set — the grow-only-set dependency channel, integration
 ## tests (Linux).
 ##
-## Part 1 wired nim-shm-gset (the M1-winning SET transport, Candidate C) in as
+## The first step wired nim-shm-gset (the SET transport, Candidate C in
+## docs/contributors/event-transport-and-loss-freedom.md, chosen by benchmark) in as
 ## io-mon's PRIMARY Linux dependency channel, but carried a raw `encodeDepRecord`
 ## element (INCLUDING `seq`) plus an 8-byte per-incarnation nonce — a lossless
 ## CARRIER that never deduped (every event a distinct element).
 ##
-## Part 2a replaces that with the REAL dedup element-key
+## The second step replaced that with the REAL dedup element-key
 ## (`encodeDepRecordIdentity`: the identity tuple with `seq` DROPPED) plus the
 ## process's real `/proc/self/exe` image as the per-exec incarnation identity, and
 ## enforces LF-7 (unbuffered publish-before-return) + LF-2 (unattached ⇒ hard
 ## `mcIncomplete`, NO file spill). The `.iomon-frag` file path stays COMPILED but
-## dormant (deletion is part 2b). These tests drive the LIVE Linux LD_PRELOAD shim
+## dormant (it was deleted in a later step). These tests drive the LIVE Linux LD_PRELOAD shim
 ## (rebuilt from source) and assert:
 ##
 ##   t_dep_set_publishes            — the shim attaches the set and INSERTS each
@@ -43,6 +44,7 @@ import foreign_preload_isolation
 import std/[algorithm, os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import io_mon/shm/dep_set_policy
 import io_mon/shm/dep_queue          # decode/encode element bytes ↔ MonitorRecord
 import shm_gset                        # attachSet reader / shmGSetSupported
 import shm_gset/transport              # startHost / attachProducer / emit / snapshot
@@ -119,7 +121,7 @@ proc sortElems(elems: var seq[seq[byte]]) =
       if a[i] != b[i]: return cmp(a[i], b[i])
     cmp(a.len, b.len))
 
-proc decodeSet(host: var SetHost): seq[MonitorRecord] =
+proc decodeSet(host: var SetHostT[IoMonKey]): seq[MonitorRecord] =
   ## Deterministic decode of the host's distinct set (mirrors fs_snoop's merge).
   var elems = host.snapshot()
   sortElems(elems)
@@ -189,7 +191,7 @@ int main(int argc, char **argv) {
 }
 """
 
-suite "io-mon dep-set (nim-shm-gset real dedup element-key, M3 part 2a)":
+suite "io-mon dep-set (nim-shm-gset real dedup element-key)":
   let work = getTempDir() / ("io-mon-dep-set-" & $getCurrentProcessId())
   createDir(work)
 
@@ -211,7 +213,7 @@ suite "io-mon dep-set (nim-shm-gset real dedup element-key, M3 part 2a)":
 
     let fragDir = work / "setpub-frags"
     createDir(fragDir)
-    var host = startHost(fragDir, "setpub-run")
+    var host = startHostT(fragDir, "setpub-run", IoMonKey)
     check host.available
     check host.path0.endsWith(".shard0")
 
@@ -259,7 +261,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "storm-frags"
     createDir(fragDir)
-    var host = startHost(fragDir, "storm-run")
+    var host = startHostT(fragDir, "storm-run", IoMonKey)
     check host.available
 
     let env = childEnvWith(shimLib, {
@@ -328,7 +330,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "cross-process-open-frags"
     createDir(fragDir)
-    var host = startHost(fragDir, "cross-process-open-run")
+    var host = startHostT(fragDir, "cross-process-open-run", IoMonKey)
     check host.available
 
     let env = childEnvWith(shimLib, {
@@ -644,7 +646,7 @@ int main(int argc, char **argv) {
     # (2) live set → mcComplete AND still no file (file path dormant on success).
     let okFragDir = work / "lf2-ok-frags"
     createDir(okFragDir)
-    var host = startHost(okFragDir, "lf2-ok-run")
+    var host = startHostT(okFragDir, "lf2-ok-run", IoMonKey)
     check host.available
     let okEnv = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
@@ -679,11 +681,11 @@ int main(int argc, char **argv) {
     let dir = work / "orphan"
     createDir(dir)
 
-    var host = startHost(dir, "orphan-run")
+    var host = startHostT(dir, "orphan-run", IoMonKey)
     check host.available
     let p0 = host.path0
 
-    var prod = attachProducer(p0)
+    var prod = attachProducerT(p0, IoMonKey)
     check prod.available
 
     for i in 0 ..< 100:
@@ -705,13 +707,13 @@ int main(int argc, char **argv) {
     check goneCount == 10_000
     check grewCount == 0
 
-    var reader = attachSet(p0)
+    var reader = attachSetT(p0, IoMonKey)
     check reader.available
     check reader.snapshot().len == before
     reader.detach()
 
   test "t_launcher_loss_recorded_in_set_no_file":
-    # io-mon-Lossless-Event-Capture M7 (Linux slice) — the CONSUMER's launcher-side
+    # The CONSUMER's launcher-side
     # event-loss (a monitored descendant still alive past the grace window) is now
     # recorded into the consumer-owned nim-shm-gset, NOT a `.iomon-frag` file. Prove
     # Linux is file-free end-to-end: (1) `appendLauncherEventLoss` writes NO
@@ -725,7 +727,7 @@ int main(int argc, char **argv) {
     createDir(dir)
     let runId = "launcher-loss-run"
 
-    var host = startHost(dir, runId)
+    var host = startHostT(dir, runId, IoMonKey)
     check host.available
 
     # The exact detail the live `waitForLinuxInjectedDescendants` grace-timeout
@@ -776,7 +778,7 @@ int main(int argc, char **argv) {
     check dep.completeness == mcIncomplete
 
   test "pipeline_processes_share_one_gset":
-    # IoMon-Pipeline-Capture IM-1 (required test) — segment identity reaches every
+    # Segment identity reaches every
     # member of a shell PIPELINE, so `sh -c 'a | b'` contributes to exactly ONE
     # grow-only set rather than to per-process side channels.
     #
@@ -805,7 +807,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "pipeline-frags"
     createDir(fragDir)
-    var host = startHost(fragDir, "pipeline-run")
+    var host = startHostT(fragDir, "pipeline-run", IoMonKey)
     check host.available
     check host.path0.endsWith(".shard0")
 
@@ -847,7 +849,7 @@ int main(int argc, char **argv) {
       it.path.endsWith(".iomon-frag")).len == 0
 
   test "killed_child_records_survive":
-    # IoMon-Pipeline-Capture IM-1 (required test) — a child SIGKILLed with what the
+    # A child SIGKILLed with what the
     # file transport would still be holding as an un-flushed read batch loses NONE
     # of its already-observed reads.
     #
@@ -894,7 +896,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "killed-frags"
     createDir(fragDir)
-    var host = startHost(fragDir, "killed-run")
+    var host = startHostT(fragDir, "killed-run", IoMonKey)
     check host.available
 
     let env = childEnvWith(shimLib, {

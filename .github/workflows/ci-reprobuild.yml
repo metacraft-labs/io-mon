@@ -47,8 +47,8 @@ jobs:
 
   choose-windows-arm:
     # Existing x64-emulation suite on a native ARM64 host; no backend port.
-    # Temporary migration owner: zah. Follow-up (internal tracker):
-    # 2026-09-29-windows-arm64-release-runner-migration
+    # Temporary migration owner: zah. Follow-up (tracked internally): return
+    # this lane to the self-hosted Windows ARM64 class once it has capacity.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: windows-11-arm
@@ -56,8 +56,8 @@ jobs:
 
   choose-macos:
     # Native macOS jobs retain their full gates while the fleet repair lands.
-    # Owner: zah. Follow-up (internal tracker):
-    # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
+    # Owner: zah. Follow-up (tracked internally): the shared macOS host runs
+    # near full CPU use, so load-sensitive gates need an isolated host first.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: macos-26
@@ -84,10 +84,11 @@ jobs:
           '[{"os":"linux","arch":"x64","runner":["self-hosted","linux","x64"]},{"os":"macos","arch":"arm64","runner":["self-hosted","macos","arm64","nix-darwin"]},{"os":"windows","arch":"x64","runner":["self-hosted","windows","x64"]},{"os":"windows","arch":"arm64","runner":["self-hosted","windows","arm64"]},{"os":"linux","arch":"arm64","runner":["self-hosted","linux","arm64"]}]' ||
           '[{"os":"linux","arch":"x64","runner":["self-hosted","linux","x64"]},{"os":"macos","arch":"arm64","runner":["self-hosted","macos","arm64","nix-darwin"]},{"os":"windows","arch":"x64","runner":["self-hosted","windows","x64"]},{"os":"windows","arch":"arm64","runner":["self-hosted","windows","arm64"]}]') }}
     # Source bootstrap exceeds the current Tart guest's writable storage.
-    # The native nix-darwin class retains every test; owner zah, follow-up (internal tracker):
-    # 2026-09-29-macos-tart-source-bootstrap-exhausts-guest-disk
+    # The native nix-darwin class retains every test; owner zah, follow-up
+    # (tracked internally): size the Tart guest's writable storage, then move back.
     # Temporary native Linux ARM64 migration for this build/test job; owner: zah.
-    # Follow-up (internal tracker): 2026-09-28-release-linux-arm64-runner-migration
+    # Follow-up (tracked internally): return Linux ARM64 to the self-hosted fleet
+    # once its pool serves jobs.
     runs-on: ${{ contains(matrix.runner, 'windows') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-windows.outputs.runs_on) || contains(matrix.runner, 'windows') && contains(matrix.runner, 'arm64') && fromJSON(needs.choose-windows-arm.outputs.runs_on) || contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-linux.outputs.runs_on) || (contains(matrix.runner, 'linux') && contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || matrix.runner) }}
     env:
       # Reprobuild and its monitor currently target x64 on Windows, including
@@ -105,7 +106,7 @@ jobs:
       # from the app secrets stored at repo level
       # (CI_TOKEN_PROVIDER_APP_ID + CI_TOKEN_PROVIDER_PRIVATE_KEY).
       # Minted before the sibling clones so the workspace-lock manifest
-      # checkout (private metacraft-manifests) can authenticate.
+      # checkout (a private repository) can authenticate.
       - name: Mint installation token for cross-repo sibling clones
         id: ci_token
         uses: actions/create-github-app-token@v2
@@ -116,26 +117,41 @@ jobs:
 
       - name: Setup dev env (reprobuild flavor)
         # setup-dev-env clones the siblings listed in .github/sibling-repos
-        # (nim-stackable-hooks, nim-shm-queue, and nim-shm-gset at the explicit
-        # pin that file gives) at the revisions this commit's committed
-        # repro.lock pins before materialising the env. The first two are io-mon's
-        # `uses:` library producers in repro.nim; reprobuild builds each
-        # from source and threads their `src/` roots onto io-mon's compile.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        # (nim-stackable-hooks, and nim-shm-gset and nim-cli-spec at the
+        # explicit pins that file gives) at the revisions this commit's
+        # committed repro.lock pins before materialising the env.
+        # nim-stackable-hooks and nim-cli-spec are io-mon's `uses:` library
+        # producers in repro.nim; reprobuild builds each from source and
+        # threads their `src/` roots onto io-mon's compile.
+        id: dev-env
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: reprobuild
-          # Reprobuild v0.2.36 (37a109c4; its catalog is the one repro.lock
-          # pins, 56ffd673). The engine reads the committed v3 lock on
-          # every host and builds on Windows. Keep the
-          # bootstrap libraries at that engine's own flake-lock revisions;
-          # POSIX retains its monitor input without an older override.
-          # Windows ARM64 keeps the existing emulated x64 Reprobuild tools.
-          repro-from-source: true
-          repro-build-pin: 37a109c4e1cf650e6eb79b11d9fadf6e49e64614
-          repro-runquota-pin: 83d89e581d01c96eadb157bee48cecab6aba1866
-          repro-io-mon-pin: 1365943692eedfb0699ce90e59c4602d90317561
-          repro-stackable-hooks-pin: c34e3252d413361a0f250d8921e00c119d30e114
+          # The Reprobuild engine is the fleet pin, the action's default:
+          # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
+          # built against the bootstrap libraries that pinned revision locks.
+          # tests/test_ci_engine_reads_committed_lock.py refuses an override.
           gh-token: ${{ steps.ci_token.outputs.token }}
+
+      - name: Assert the pinned engine
+        # setup-dev-env reports the engine it installed. It is the pin, not an
+        # override, and a source build is a clean checkout of that commit. A
+        # Linux binary-cache hit installs the pinned commit's Nix package and
+        # Windows may install its pin prerelease; neither has a checkout.
+        shell: bash
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_ORIGIN: ${{ steps.dev-env.outputs.repro-origin }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+        run: |
+          set -euo pipefail
+          echo "repro ${REPRO_COMMIT} (origin ${REPRO_ORIGIN}, ${REPRO_INSTALL_SOURCE})"
+          [[ "${REPRO_COMMIT}" =~ ^[0-9a-f]{40}$ ]]
+          test "${REPRO_ORIGIN}" = pin
+          if [ "${REPRO_INSTALL_SOURCE}" = source ] && [ "${RUNNER_OS}" != Windows ]; then
+            test "$(git -C .reprobuild-src rev-parse HEAD)" = "${REPRO_COMMIT}"
+            test -z "$(git -C .reprobuild-src status --porcelain)"
+          fi
 
       - name: Point sibling source overrides at the locked checkouts
         # The engine seeds STACKABLE_HOOKS_SRC, SHM_QUEUE_SRC and SHM_GSET_SRC
@@ -146,11 +162,12 @@ jobs:
         # nim-stackable-hooks pin, not its own: at 327e7ab that pin lacks
         # stackable_hooks/platform/linux_image_code_ranges. Name the checkouts
         # setup-dev-env cloned at this commit's lock, as the dev shell does.
+        # io-mon reads no SHM_QUEUE_SRC: it does not use nim-shm-queue.
         if: matrix.os != 'windows'
         shell: bash
         run: |
           parent="$(cd .. && pwd)"
-          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-queue:SHM_QUEUE_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
+          for pair in nim-stackable-hooks:STACKABLE_HOOKS_SRC nim-shm-gset:SHM_GSET_SRC nim-cli-spec:CLI_SPEC_SRC; do
             dir="$parent/${pair%%:*}/src"
             test -d "$dir"
             echo "${pair##*:}=$dir" >> "$GITHUB_ENV"
@@ -163,8 +180,7 @@ jobs:
         # `unshare --user --map-root-user` cannot write /proc/self/uid_map, so
         # the pid-namespace cases of tests/linux/test_io_mon_linux_tree_ledger.nim
         # (7, 13, 14, 16) skipped on every Linux run and the guarantee they cover
-        # was checked on no lane (reprobuild-pm issue
-        # 2026-11-26-io-mon-pid-namespace-tree-ledger-tests-skip-on-the-hosted-ubuntu-runner-ci-yml-selects).
+        # was checked on no lane.
         # Hosted runners grant passwordless sudo; self-hosted classes are
         # configured by their image instead, so the step is limited to hosted
         # Linux, and to kernels that have the setting at all.
@@ -178,13 +194,41 @@ jobs:
             echo "$knob is absent; unprivileged user namespaces are not restricted by AppArmor here"
           fi
 
+      - name: Require unprivileged user namespaces in the Linux tests
+        # The Linux tests that need an unprivileged user namespace
+        # (tests/helpers/userns_requirement.nim) skip where the host refuses
+        # one. A Linux CI lane must provide them, so a refusal here is a runner
+        # defect: IO_MON_TEST_REQUIRE_USERNS=1 makes those cases fail with the
+        # cause instead of skipping. Without it the four tree-ledger
+        # pid-namespace cases skipped unnoticed on every hosted run, and a later
+        # runner change would bring the skips back the same way. This applies
+        # to self-hosted Linux classes too: their images must allow
+        # unprivileged user namespaces.
+        if: runner.os == 'Linux'
+        shell: bash
+        run: echo "IO_MON_TEST_REQUIRE_USERNS=1" >> "$GITHUB_ENV"
+
       - name: Verify CI engine reads the committed lock
+        # The reader is compiled from the engine's own source revision. A
+        # source build left it in .reprobuild-src; a binary-cache install did
+        # not, so fetch that one commit.
         if: matrix.os == 'linux'
         shell: bash
-        run: dev-exec python3 tests/test_ci_engine_reads_committed_lock.py --reprobuild .reprobuild-src
+        env:
+          REPRO_COMMIT: ${{ steps.dev-env.outputs.repro-commit }}
+          REPRO_INSTALL_SOURCE: ${{ steps.dev-env.outputs.repro-install-source }}
+        run: |
+          set -euo pipefail
+          source_root=.reprobuild-src
+          if [ "${REPRO_INSTALL_SOURCE}" != source ]; then
+            source_root="${RUNNER_TEMP}/reprobuild-engine-source"
+            git init -q "$source_root"
+            git -C "$source_root" fetch -q --depth 1 https://github.com/metacraft-labs/reprobuild.git "${REPRO_COMMIT}"
+          fi
+          dev-exec python3 tests/test_ci_engine_reads_committed_lock.py --reprobuild "$source_root" --revision "${REPRO_COMMIT}"
 
       - name: Refresh authentication before repro build
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -198,7 +242,7 @@ jobs:
         run: dev-exec repro build --tool-provisioning=${{ matrix.os == 'windows' && 'tarball' || 'nix' }}
 
       - name: Refresh authentication before repro test
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -208,7 +252,7 @@ jobs:
         if: matrix.os == 'linux'
         run: repro build --daemon=off --tool-provisioning=nix .#test-monitor-runtime --write-report=build/monitor-test-runtime-producer.json
 
-      - name: Verify Linux dev-shell compiler agrees with shim actions
+      - name: Verify Linux dev-shell compiler agrees with the Nim compile actions
         if: matrix.os == 'linux'
         run: dev-exec just test-repro-shim-compiler
 
@@ -238,9 +282,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $report = Get-Content build/monitor-isolation-repeat.json -Raw | ConvertFrom-Json
           # Cleanup ordering adds ordinary test prerequisites to this closure.
-          # Still require each of the eleven isolated programs to launch again.
+          # Still require each of the twelve isolated programs to launch again.
           $expected = @(
             'test_io_mon_cli_exit_status',
+            'test_io_mon_windows_dll_initialiser_reads_are_covered',
             'test_io_mon_windows_exit_status',
             'test_io_mon_windows_host_session_scope',
             'test_io_mon_windows_ipc_connect',
@@ -253,9 +298,9 @@ jobs:
             'test_io_mon_windows_spawn_resume_invariant'
           ) | ForEach-Object { "io-mon.test_execute.$_.exe" }
           $runs = @($report.actions | Where-Object { $_.id -in $expected })
-          if ($runs.Count -ne 11 -or
+          if ($runs.Count -ne 12 -or
               (Compare-Object ($expected | Sort-Object) ($runs.id | Sort-Object))) {
-            throw "Expected each of the eleven isolated test programs exactly once"
+            throw "Expected each of the twelve isolated test programs exactly once"
           }
           foreach ($run in $runs) {
             if (-not $run.launched -or $run.status -ne 'asSucceeded' -or $run.exitCode -ne 0) {
@@ -269,11 +314,13 @@ jobs:
         shell: bash
         env:
           # The explicit inventory of `isolatesMonitor` in repro.nim. macOS:
-          # every tests/macos program (45) plus the 8 named portable/POSIX
-          # programs. Linux: the 28 named programs. Kept independent of the
+          # every tests/macos program (48) plus the 8 named portable/POSIX
+          # programs. Linux: the 30 named programs. Kept independent of the
           # graph on purpose, so a program that silently leaves the
-          # collection fails here instead of shrinking the expectation.
-          EXPECTED_ISOLATED_TESTS: ${{ matrix.os == 'macos' && '53' || '28' }}
+          # collection fails here instead of shrinking the expectation; a
+          # program added to the inventory, or to tests/macos, must raise
+          # the matching number here in the same change.
+          EXPECTED_ISOLATED_TESTS: ${{ matrix.os == 'macos' && '56' || '30' }}
         run: |
           dev-exec repro build --tool-provisioning=${{ matrix.os == 'windows' && 'tarball' || 'nix' }} .#test-monitor-isolation --write-report=build/monitor-isolation-repeat.json
           "$REPROBUILD_BOOTSTRAP_PYTHON" - <<'PYCODE'
@@ -289,7 +336,7 @@ jobs:
           PYCODE
 
       - name: Refresh authentication before just build (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
@@ -302,7 +349,7 @@ jobs:
         run: dev-exec just build
 
       - name: Refresh authentication before just test (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@648b34cb917967a71048b7486f5f1ed0a2726dd6
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}

@@ -4,7 +4,7 @@
 # This is the RELOCATED counterpart of reprobuild's
 # scripts/build_apps.sh shim section. It produces a shared library named
 # `librepro_monitor_shim.{dylib,so,dll}` — the name is kept BYTE-IDENTICAL
-# to reprobuild's historical shim so the M7 swap is drop-in: every consumer
+# to reprobuild's historical shim so swapping to it is drop-in: every consumer
 # that locates the shim by that filename (including io-mon's own
 # `fs_snoop.findShimLibrary`) keeps working unchanged.
 #
@@ -37,20 +37,7 @@ if [ ! -d "$stackable_hooks_src" ]; then
   exit 2
 fi
 
-# The shim's dep queue (io_mon/shm/dep_queue) imports the extracted
-# `shm_queue/ring` MPSC ring (metacraft-labs/nim-shm-queue). Layer 1 is pure
-# std/posix — NO serialization dependency — so the shim stays serialization-free.
-# Sibling at ../nim-shm-queue/src in the workspace; override with $SHM_QUEUE_SRC
-# when building from a read-only store path (Nix flake input), same discipline
-# as STACKABLE_HOOKS_SRC.
-shm_queue_src="${SHM_QUEUE_SRC:-../nim-shm-queue/src}"
-if [ ! -d "$shm_queue_src" ]; then
-  echo "missing nim-shm-queue at $shm_queue_src; set SHM_QUEUE_SRC" >&2
-  exit 2
-fi
-
-# io-mon-Lossless-Event-Capture M3 (part 1) — the shim's dependency producer now
-# publishes into the nim-shm-gset SET transport (io_mon/writer attaches it when
+# The shim's dependency producer publishes into the nim-shm-gset SET transport (io_mon/writer attaches it when
 # REPRO_MONITOR_DEP_SHM names a `.shard0` path). Pure std/posix on the insert hot
 # path — serialization-free, fork/orc-safe. Sibling at ../nim-shm-gset/src;
 # override with $SHM_GSET_SRC when building from a read-only store path.
@@ -231,7 +218,6 @@ case "${io_mon_host_platform_name}" in
       --threads:on \
       --path:src \
       --path:"${stackable_hooks_src}" \
-      --path:"${shm_queue_src}" \
       --path:"${shm_gset_src}" \
       --nimcache:"${nimcache_dir}/io-mon-shim-dylib" \
       --out:"${out_dir}/librepro_monitor_shim.dylib" \
@@ -244,13 +230,24 @@ case "${io_mon_host_platform_name}" in
     # in src/io_mon/shim/linux_preload.nim.cfg, which every compile of the
     # shim reads, so a consumer that compiles linux_preload.nim without this
     # script links the same way (that file says why each is needed).
-    linux_shim_link_flags=()
-    if getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
-      linux_shim_link_flags+=(
-        "-d:ioMonGlibcPrivateHeap"
-        "--passL:-Wl,--version-script=${here}/src/io_mon/hooks/linux_preload_versions.map"
-      )
-    fi
+    #
+    # The Linux shim is glibc-only (docs/contributors/architecture.md, "glibc
+    # only"), so its private heap and its symbol-version script are passed on
+    # every Linux build, with no probe of the build host. The shim's C code
+    # decides glibc at compile time, from the libc headers the compiler uses:
+    # the hook runtime and the private heap stop with an `#error` naming the
+    # reason under any other libc, and the runtime always emits
+    # `.symver ...,dlsym@@GLIBC_2.34`, which needs the version node the map
+    # defines. A host test such as `getconf GNU_LIBC_VERSION` asks a different
+    # question; when it failed against a glibc compiler (no `getconf` on a
+    # hermetic action PATH), the map was dropped and `ld` stopped on
+    # "version node not found for symbol dlsym@@GLIBC_2.34", and the private
+    # heap was dropped without a word.
+    # Test: tests/linux/test_io_mon_build_shim_needs_no_getconf.nim.
+    linux_shim_link_flags=(
+      "-d:ioMonGlibcPrivateHeap"
+      "--passL:-Wl,--version-script=${here}/src/io_mon/hooks/linux_preload_versions.map"
+    )
     # Each concurrent constructor owns its compiler cache and publishes only
     # a complete canonical image. Readers of the prior inode remain valid.
     linux_cache_parent="${nimcache_dir}/io-mon-shim-so"
@@ -334,7 +331,6 @@ case "${io_mon_host_platform_name}" in
       --threads:on \
       --path:src \
       --path:"${stackable_hooks_src}" \
-      --path:"${shm_queue_src}" \
       --path:"${shm_gset_src}" \
       --nimcache:"${linux_private_cache}" \
       --out:"${linux_publish_dir}/librepro_monitor_shim.so" \
@@ -355,7 +351,13 @@ case "${io_mon_host_platform_name}" in
       exit 1
     fi
     mv --no-copy -f -- "${linux_publish_dir}/librepro_monitor_shim.so" "${out_dir}/librepro_monitor_shim.so"
-    rmdir -- "$linux_publish_dir"
+    # The image is the only thing published. Whatever else the compiler wrote
+    # beside `--out` stays private to this run and goes with the staging
+    # directory: some Nim compilers write by-products there (the CodeTracer
+    # fork before its 94c35f7753 wrote `macro_sourcemap_<name>.json`), and a
+    # consumer that builds with one must still get its shim. An `rmdir` here
+    # failed such builds after the shim was already in place.
+    rm -rf -- "$linux_publish_dir"
     ;;
   windows)
     # -static-libgcc: the shim is LoadLibraryW'd into arbitrary children by the
@@ -378,7 +380,6 @@ case "${io_mon_host_platform_name}" in
       --passL:"-static-libgcc" \
       --path:src \
       --path:"${stackable_hooks_src}" \
-      --path:"${shm_queue_src}" \
       --path:"${shm_gset_src}" \
       --nimcache:"${nimcache_dir}/io-mon-shim-dll" \
       --out:"${out_dir}/librepro_monitor_shim.dll" \
@@ -456,7 +457,6 @@ case "${io_mon_host_platform_name}" in
         --passL:"-Wl,--kill-at" \
         --path:src \
         --path:"${stackable_hooks_src}" \
-        --path:"${shm_queue_src}" \
         --path:"${shm_gset_src}" \
         --nimcache:"${nimcache_dir}/io-mon-shim-dll32" \
         --out:"${out_dir}/librepro_monitor_shim32.dll" \

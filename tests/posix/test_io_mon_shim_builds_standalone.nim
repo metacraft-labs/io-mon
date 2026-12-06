@@ -2,9 +2,9 @@
 ## drop-in shared library on nim-stackable-hooks, with NO dependency on
 ## reprobuild, and exports the byte-identical interpose ABI.
 ##
-## M6b relocated reprobuild's `repro_monitor_shim` + `repro_monitor_hooks`
-## interpose closure into io-mon (`io_mon/shim/*`, `io_mon/hooks/*`), completing
-## the io-mon library (M5 had relocated only the depfile half). The shim is an
+## Reprobuild's `repro_monitor_shim` + `repro_monitor_hooks`
+## interpose closure was relocated into io-mon (`io_mon/shim/*`, `io_mon/hooks/*`), completing
+## the io-mon library (the depfile half had moved first). The shim is an
 ## `--app:lib` entry point with a `{.emit.}` constructor and (on macOS) a
 ## `__DATA,__interpose` section, so it cannot be `import`ed into a unittest
 ## runner; instead this test drives `nim c --app:lib` on the platform shim
@@ -16,7 +16,7 @@
 ##      (the standalone contract: stackable_hooks yes, reprobuild no);
 ##   2. the produced shared library exports the historical interpose-control
 ##      ABI (`repro_monitor_shim_init` / `_version`), kept byte-identical so the
-##      M7 swap into reprobuild is drop-in;
+##      swap from reprobuild's own shim to this one is drop-in;
 ##   3. the shared-library FILE NAME is `librepro_monitor_shim.<ext>` — the
 ##      drop-in name every consumer (incl. io-mon's own `fs_snoop`) locates.
 ##
@@ -110,7 +110,7 @@ suite "io-mon shim standalone relocation":
 
     when defined(macosx) or defined(linux):
       # The interpose-control ABI must be exported under its historical names so
-      # the M7 swap into reprobuild is drop-in.
+      # the swap from reprobuild's own shim to this one is drop-in.
       when defined(macosx):
         let (syms, symRc) = execCmdEx("nm -gU " & quoteShell(outPath))
       else:

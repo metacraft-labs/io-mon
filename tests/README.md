@@ -94,3 +94,34 @@ Nimble bundled with Nim 2.2.10 can return zero after a task exception.
 - **Cross-POSIX live** behaviour: add it to `posix/` and gate any macOS-vs-Linux
   divergence with `when defined(macosx)` / `else`.
 - **OS-only live** behaviour: add it to the matching per-OS dir.
+
+## A test for a known defect that is not fixed yet
+
+A test that demonstrates a defect stays in the suite as a **strict expected
+failure**, never as a skipped test and never with its assertion inverted. Use
+`tests/helpers/expected_failure.nim`:
+
+```nim
+import expected_failure
+
+suite "...":
+  expectedFailure "the property the defect breaks":
+    check fixtureDidWhatTheScenarioNeeds    # fixture: red if it fails
+    checkFixed theFixedBehaviourHolds       # the assertion the fix must meet
+
+reportExpectedFailures()                    # once, at the end of the file
+```
+
+- While the defect is present, `checkFixed` prints
+  `[DEFECT STILL PRESENT] <file>(<line>): <cond>` and the case reports
+  `[OK] EXPECTED FAILURE: <name>`.
+- A failing `check` or `require` fails the case as usual, so a broken fixture
+  is red and is not counted as the defect.
+- When every `checkFixed` holds, the case fails with `UNEXPECTED PASS`, and so
+  do the test program, `just test` and CI. The fix then renames
+  `expectedFailure` to `test` and each `checkFixed` to `check`, weakening
+  nothing.
+
+`portable/test_expected_failure_marker.nim` checks all three outcomes on every
+OS. The marker reads `std/unittest` internals, so a Nim upgrade that breaks it
+turns that test red.

@@ -1,4 +1,4 @@
-## test_io_mon_snoop_cli_smoke — PORTABLE half of the standalone `io-mon` CLI (M8)
+## test_io_mon_snoop_cli_smoke — PORTABLE half of the standalone `io-mon` CLI
 ## coverage: the CLI BUILDS from source with ONLY io-mon's modules +
 ## nim-stackable-hooks (the standalone, no-reprobuild contract), and its
 ## `inspect` subcommand round-trips a depfile. Neither arm needs the live shim,
@@ -37,7 +37,7 @@ proc run(cmd: string; args: seq[string]):
   p.close()
   (output, code)
 
-suite "io-mon CLI (M8) — portable build + inspect":
+suite "io-mon CLI — portable build + inspect":
   let work = createTempDir("io-mon-cli-smoke", "")
   let snoopBin = work /
     (when defined(windows): "io-mon.exe" else: "io-mon")
@@ -45,8 +45,8 @@ suite "io-mon CLI (M8) — portable build + inspect":
   test "the snoop CLI builds standalone (io-mon + nim-stackable-hooks only)":
     # The compile is the primary proof: a lingering reprobuild import would fail
     # to resolve with only io-mon's src + nim-stackable-hooks on the path (plus
-    # the leaf libraries config.nims adds: nim-shm-queue, nim-shm-gset and
-    # nim-cli-spec, whose clispec the command line is declared in).
+    # the leaf libraries config.nims adds: nim-shm-gset and nim-cli-spec,
+    # whose clispec the command line is declared in).
     check fileExists(snoopSrc)
     check dirExists(hooksSrc)
     let (output, code) = run("nim", @[

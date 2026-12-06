@@ -1,10 +1,10 @@
-## test_io_mon_public_host_api — io-mon-Lossless-Event-Capture M6 (part A).
+## test_io_mon_public_host_api — the public parent-host API, end to end.
 ##
 ## Proves the BLESSED PUBLIC parent-host API (`runMonitored`, exported from
-## `io_mon` — the §5 consumer-side batch entry point) actually works end-to-end,
+## `io_mon` — the consumer-side batch entry point) actually works end-to-end,
 ## driving the LIVE Linux LD_PRELOAD shim. Unlike `test_io_mon_dep_set`, which
 ## hand-rolls the `startHost` → `attachProducer` → `snapshot` lifecycle, this
-## test uses ONLY the public surface — the whole point of M6 is that a parent no
+## test uses ONLY the public surface — the whole point of that API is that a parent no
 ## longer has to hand-roll the shm/consumer setup, so a well-formed host cannot
 ## end up with a producer and no consumer (LF-2) and consumer liveness holds by
 ## construction (LF-4).
@@ -85,7 +85,7 @@ proc fragmentDirsUnder(dir: string): seq[string] =
         "repro-fs-snoop-fragments-"):
       result.add path
 
-suite "io-mon public parent-host API (runMonitored, M6 part A)":
+suite "io-mon public parent-host API (runMonitored)":
   test "t_run_monitored_end_to_end":
     check shmGSetSupported
     let shimLib = ensureShim()

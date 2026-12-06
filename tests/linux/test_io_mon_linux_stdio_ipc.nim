@@ -2356,7 +2356,7 @@ int main(void) {
       "libc raw syscall unsupported" in it.detail)
 
   test "raw libc SYS_gettid is treated as supported (no event-loss)":
-    # Regression pin for M9.R.66.1: meson's Python runtime calls
+    # Regression pin: meson's Python runtime calls
     # `syscall(SYS_gettid)` (nr=186) per-thread; before this fix the shim's
     # classifier fell through to `unsupported nr=186` event-loss, tripping
     # mesonbin-setup with 2× event-loss per meson invocation. SYS_gettid
@@ -2399,7 +2399,7 @@ int main(void) {
       ("unsupported nr=186" in it.detail or
        "libc raw syscall unsupported" in it.detail))
 
-  test "raw libc SYS_getrandom is observed, not lost (IoMon-Pipeline-Capture IM-5)":
+  test "raw libc SYS_getrandom is observed, not lost":
     # Nim's `std/sysrand` reaches getrandom(2) as `syscall(SYS_getrandom, …)`
     # rather than through the libc symbol, so EVERY Nim binary that touches
     # `std/tempfiles` produced `libc raw syscall unsupported nr=318`. The
@@ -2555,10 +2555,10 @@ int main(void) {
        "libc raw syscall unsupported" in it.detail))
 
   test "raw libc io_uring_setup probe (failing) is supported (no event-loss)":
-    # Regression pin for M9.R.67.2: Python 3.13's stdlib probes for io_uring
+    # Regression pin: Python 3.13's stdlib probes for io_uring
     # availability at startup by invoking `syscall(SYS_io_uring_setup)` (nr=425).
     # On kernels without io_uring the probe returns -ENOSYS and Python falls
-    # back to poll/epoll. Before M9.R.67.2 the shim's classifier fell through
+    # back to poll/epoll. Before the fix the shim's classifier fell through
     # to `unsupported nr=425` event-loss, tripping mesonbin-setup with 47×
     # event-loss on the pixman meson setup (both nr=425 io_uring_setup and
     # nr=426 io_uring_enter — the latter can never actually reach the shim
@@ -2641,8 +2641,8 @@ int main(void) {
     check not dep.records.anyIt(it.kind == mrEventLoss and
       "unsupported nr=426" in it.detail)
 
-  test "PATH-searching execvp emits exactly one process-exec (M9.R.66.2)":
-    # M9.R.66.2 regression pin: M9.R.65.2 added dispatch_execvp / _execvpe /
+  test "PATH-searching execvp emits exactly one process-exec":
+    # Regression pin: an earlier change added dispatch_execvp / _execvpe /
     # _fexecve interposers that fire the shim's execve hook then hand off to
     # glibc's real_execvp. glibc's real_execvp implements PATH lookup by
     # issuing execve() per candidate directory, and each of those internal
@@ -2653,7 +2653,7 @@ int main(void) {
     # `execCount(pid) >= startCount(pid)` — one synthetic
     # `unmonitored subtree/peer` event-loss + mcIncomplete.
     #
-    # Fix (M9.R.66.2): dispatch_execvp/pe/fexecve bracket the real_exec
+    # Fix: dispatch_execvp/pe/fexecve bracket the real_exec
     # call with stackable_linux_preload_enter_hook / _exit_hook so the
     # PATH-loop internal execve interposers see CT_BYPASS()==true and
     # delegate straight to real_execve without re-emitting.
@@ -2672,11 +2672,11 @@ int main(void) {
     # + 1 successful one. Build the target from source (rather than
     # copying /bin/true) because NixOS-WSL has no /bin/true and the test
     # must work on both classical distros AND NixOS.
-    let targetName = "probe-target-m9r66-2"
+    let targetName = "probe-target-exec-2"
     let pathDirs = @[work / "p1", work / "p2", work / "p3", work / "p4"]
     for d in pathDirs:
       createDir(d)
-    let targetSrc = work / "probe_target_m9r66_2.c"
+    let targetSrc = work / "probe_target_exec_2.c"
     writeFile(targetSrc, "int main(void) { return 0; }\n")
     let targetPath = pathDirs[^1] / targetName
     let cc = getEnv("CC", "cc")

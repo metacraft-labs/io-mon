@@ -37,7 +37,7 @@ proc writeBytes(outp: var File; bytes: seq[byte]) =
     raiseEnvelopeError(eeMalformed, "short write to iomon depfile")
 
 # --------------------------------------------------------------------------
-# DA-1c — the FIXED frame header, stored/loaded at compile-time offsets.
+# The FIXED frame header, stored/loaded at compile-time offsets.
 #
 # A frame is
 #
@@ -45,8 +45,8 @@ proc writeBytes(outp: var File; bytes: seq[byte]) =
 #                    | 60-byte fixed record header | u32 | path | u32 | detail
 #
 # so 4 + 60 + 4 + 4 = 72 bytes of every frame are a FIXED header whose field
-# offsets are known at compile time — 39.1% of the 12.6 MB capture measured for
-# DA-1c, and six of its `u64`s are overwhelmingly zero. It was serialised field
+# offsets are known at compile time — 39.1% of a 12.6 MB capture measured while
+# shrinking the wire encoding, and six of its `u64`s are overwhelmingly zero. It was serialised field
 # by field through the cursor codec, i.e. 72 `seq.add` calls (each a length
 # bump, a capacity test and a store) per record. These offsets let the whole
 # header be stored into one already-sized buffer and loaded back with one
@@ -134,7 +134,7 @@ proc decodeRecordPayload*(payload: openArray[byte]): MonitorRecord =
     raiseEnvelopeError(eeMalformed, "iomon record has trailing bytes")
 
 proc encodeFrame*(record: MonitorRecord): seq[byte] =
-  ## DA-1c — one sized allocation, one bulk header store. The frame's `u32`
+  ## One sized allocation, one bulk header store. The frame's `u32`
   ## length prefix and the 60-byte record header are written at fixed offsets
   ## instead of appended field by field, and the payload is built in place
   ## rather than encoded into a second `seq` and copied.
@@ -163,7 +163,7 @@ proc decodeFrames*(bytes: openArray[byte]): seq[MonitorRecord] =
 
 proc decodeFramesTolerant*(bytes: openArray[byte]; cleanEof: var bool):
     seq[MonitorRecord] =
-  ## DSL-port M9.R.15c.1 — like ``decodeFrames`` but stops at the first
+  ## Like ``decodeFrames`` but stops at the first
   ## truncated trailing frame instead of raising. This is the crash-
   ## recovery path: a SIGKILL between ``writeBuffer`` and ``flushFile``
   ## may leave the fragment with a partial length-prefix or partial
@@ -227,13 +227,13 @@ proc canonicalOrder(a, b: MonitorRecord): int =
 
 proc summarizeRecords*(records: openArray[MonitorRecord]): MonitorSummary =
   result.recordCount = uint64(records.len)
-  # M9.R.68.4 — drive-by fix: use a HashSet instead of `seq.find`. The
+  # Drive-by fix: use a HashSet instead of `seq.find`. The
   # previous O(N^2) scan (`processPids.find(...) < 0`) is O(N * P) where
   # N is total records and P is unique-pid count. For a monitored
   # reproos-image build (7.7 GB depfile ≈ ~10⁸ records over ~10⁴
   # unique pids) this is ~10¹² comparisons and effectively hangs the
   # merge (measured 22 GB RSS + 30+ min CPU-bound with zero I/O
-  # progress on the m9r68 phase D rebuild). HashSet incl+contains is
+  # progress on a full ReproOS image rebuild). HashSet incl+contains is
   # O(1) amortised so the whole summarise pass drops to O(N).
   var processPids = initHashSet[uint64]()
   for record in records:
@@ -247,7 +247,7 @@ proc summarizeRecords*(records: openArray[MonitorRecord]): MonitorSummary =
 
 proc observedInterestFromRecords(records: openArray[MonitorRecord]):
     tuple[stated: bool, tokens: string, categories: set[EventCategory]] =
-  ## DA-1j — read the capture-scope stamp off the backend-profile record.
+  ## Read the capture-scope stamp off the backend-profile record.
   ##
   ## The depfile envelope carries ONLY records: `depFileFromOwnedRecords`
   ## reconstructs `profile`, `capabilityGaps`, `requiredFeatures`,
@@ -285,9 +285,9 @@ proc observedInterestFromRecords(records: openArray[MonitorRecord]):
 
 proc observedEvidenceScopeFromRecords(records: openArray[MonitorRecord]):
     tuple[stated: bool, token: string, scope: EvidenceScope] =
-  ## DA-1i — read the evidence-scope stamp off the backend-profile record.
+  ## Read the evidence-scope stamp off the backend-profile record.
   ##
-  ## Rides on a RECORD for the same reason DA-1j's does, and this is the reason
+  ## Rides on a RECORD for the same reason the capture-scope stamp does, and this is the reason
   ## neither needed an envelope version bump: THE `.iomon` ENVELOPE CARRIES ONLY
   ## RECORDS. `depFileFromOwnedRecords` reconstructs `profile`,
   ## `capabilityGaps`, `requiredFeatures`, `completeness` and `summary` from
@@ -296,7 +296,7 @@ proc observedEvidenceScopeFromRecords(records: openArray[MonitorRecord]):
   ## (`else: discard`), so an older reader skips this stamp entirely.
   ##
   ## RETURNS `stated` SEPARATELY FROM THE PARSED VALUE, which is the whole point
-  ## and the finding DA-1j paid for. "No stamp at all" and "a stamp naming a
+  ## and the finding the capture-scope stamp paid for. "No stamp at all" and "a stamp naming a
   ## scope this build has never heard of" are opposite facts: the first is an
   ## old file, or a full capture, that must read as `esFull`; the second is a
   ## NARROWED capture from a newer io-mon that must not. A single field cannot
@@ -310,7 +310,7 @@ proc observedEvidenceScopeFromRecords(records: openArray[MonitorRecord]):
   ## channel (an absent `REPRO_MONITOR_EVIDENCE` means "write everything down"),
   ## but here the key's PRESENCE already proves the producer meant to say
   ## something, so an empty value is a statement this build cannot evaluate
-  ## rather than a claim of full scope. DA-1j shipped this branch's twin
+  ## rather than a claim of full scope. The capture-scope stamp shipped this branch's twin
   ## undefended and a deletion of it left the whole suite green while
   ## `interest=` read as full scope; `test_io_mon_evidence_scope.nim` grades
   ## this one.
@@ -355,7 +355,7 @@ proc depFileFromOwnedRecords*(records: sink seq[MonitorRecord]): MonitorDepFile 
     observedInterest: scope.categories,
     observedInterestStated: scope.stated,
     observedInterestTokens: scope.tokens,
-    # DA-1i — the evidence scope is read here and NOWHERE feeds `completeness`
+    # The evidence scope is read here and NOWHERE feeds `completeness`
     # above. A narrowed capture is an honest answer to a narrower question, not
     # a monitor failure, and `mcIncomplete` means the latter.
     observedEvidenceScope: evidence.scope,

@@ -33,7 +33,7 @@
 ##    the merge accounts the unretired read-tail marker as a
 ##    `kill-before-flush` loss, which is honest but empty -- the reads it
 ##    describes are gone. Linux has flushed every registered slot at shutdown
-##    since DEP-FLUSH-1 and flushes a dying thread's slot from a
+##    since the shim-flush work and flushes a dying thread's slot from a
 ##    `pthread_key_create` destructor; Windows had neither.
 ##
 ## WHY THESE TWO ARE ONE FILE. They are the same failure mode at two

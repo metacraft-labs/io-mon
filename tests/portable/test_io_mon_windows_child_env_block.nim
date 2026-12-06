@@ -13,7 +13,7 @@
 ##
 ## WHAT IT PINS
 ## ------------
-## IoMon-Decomposed-Host-API DH-1's Windows residual. `runMonitored`'s Windows
+## The Windows half of the per-call injection environment. `runMonitored`'s Windows
 ## arm no longer `putEnv`s its four injection variables into the HOSTING
 ## process: it composes the child's COMPLETE environment with `childEnv` — the
 ## same proc, and therefore the same layering rule, the two POSIX arms use — and
@@ -67,7 +67,7 @@ proc decodeEnvBlock(blk: seq[uint16]): seq[string] =
     else:
       cur.add chr(int(unit) and 0xFF)
 
-suite "io-mon Windows child environment block (DH-1 Windows residual)":
+suite "io-mon Windows child environment block (per-call env, Windows residual)":
   test "envPairs' empty-named entries rejoin to their real `=`-prefixed names":
     # The three hidden shapes a real Windows process carries. In each case the
     # value below is what `envPairs` hands `childEnv` after its index-0 split.

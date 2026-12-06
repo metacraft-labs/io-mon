@@ -29,6 +29,7 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import io_mon/shm/dep_set_policy
 import build_test_shim
 
 const
@@ -48,11 +49,12 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
 const producerSource = """
 import std/[os, strutils]
 import shm_gset/transport
+import io_mon/shm/dep_set_policy
 
 # argv[1]: "fill" publishes until shard0 is full (the counter is bumped),
 # "one" publishes a single element.
 let path = getEnv("REPRO_MONITOR_DEP_SHM")
-var p = attachProducer(path)
+var p = attachProducerT(path, IoMonKey)
 if not p.available: quit(3)
 let fill = paramCount() >= 1 and paramStr(1) == "fill"
 var saturated = false
@@ -90,7 +92,8 @@ suite "io-mon Linux: dependency-set growth failure":
       let producer = work / "producer"
       writeFile(producer & ".nim", producerSource)
       let built = run("nim", @["c", "--hints:off", "--warnings:off",
-        "--threads:on", "--path:" & gsetSrc, "--nimcache:" & (work / "nc"),
+        "--threads:on", "--path:" & gsetSrc, "--path:" & (repoRoot / "src"),
+        "--nimcache:" & (work / "nc"),
         "--out:" & producer, producer & ".nim"])
       checkpoint(built.output)
       check built.code == 0

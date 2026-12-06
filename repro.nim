@@ -16,8 +16,8 @@
 ##                                     ``repro build`` (no positional target).
 ##   * ``repro build io-mon:shim``   — build the interpose shim shared library
 ##                                     ``build/lib/librepro_monitor_shim.{dylib,
-##                                     so,dll}`` (the drop-in reprobuild's M7 swap
-##                                     and io-mon's own ``fs_snoop`` locate).
+##                                     so,dll}`` (the drop-in for reprobuild's own
+##                                     shim, which io-mon's ``fs_snoop`` locates too).
 ##   * ``repro build io-mon:test``   — compile + run the full io-mon test suite
 ##                                     (wraps the existing ``nimble test`` task).
 ##
@@ -87,13 +87,14 @@ when defined(macosx):
 when defined(windows):
   import repro_dsl_stdlib/packages/coreutils_install
 when defined(linux):
-  import ./repro_support/getconf
   when defined(amd64):
     import ./repro_support/i686_shell
+    import ./repro_support/armhf_test_tools
   when defined(amd64) or defined(arm64):
     import ./repro_support/musl_cc
   import ./repro_support/shim_publication_tools
   import ./repro_support/strace
+  import ./repro_support/unshare
 
 package io_mon:
   # Keep this declaration directly in the package body: the DSL recognizes
@@ -132,7 +133,6 @@ package io_mon:
       # ``just test``; this entry is what puts it on the action's PATH under
       # ``repro test``, where an undeclared tool is simply not found.
       "node"
-      "getconf"
       "grep"
       # scripts/build_shim.sh reads the Linux shim's dynamic section with
       # `readelf` and extracts any DT_RUNPATH with `sed`, and refuses to
@@ -142,8 +142,22 @@ package io_mon:
       "nm"
       "strace"
       "patchelf"
+      # tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim builds
+      # a cgo Go program, the host whose SIGTRAP handler the trap-signal
+      # rules were written for, and
+      # tests/linux/test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim
+      # builds cgo Go programs that start subprocesses.
+      "go"
+      # The Linux tests that need an unprivileged user namespace run
+      # `unshare` and, inside the namespace, `mount`
+      # (`usesUserNamespaces` below).
+      "unshare"
+      "mount"
       when defined(amd64):
         "io-mon-test-i686-sh"
+        # tests/linux/test_io_mon_linux_arm_time64_waits_strip_the_trap_signal.nim
+        "io-mon-test-armhf-cc"
+        "io-mon-test-qemu-arm"
       when defined(amd64) or defined(arm64):
         # tests/linux/test_io_mon_linux_shim_refuses_non_glibc.nim
         "io-mon-test-musl-cc"
@@ -156,20 +170,17 @@ package io_mon:
     else:
       "gcc >=12"
 
-    # Sibling Nim-library producers (SC-11 develop-mode from-source
+    # Sibling Nim-library producers (develop-mode from-source
     # consumption — the same shape ``nim-agents`` uses for its
     # ``nim-acp`` / ``nim-agent-harbor`` siblings). ``src`` imports
-    # ``stackable_hooks/*`` (the interpose framework) and
-    # ``src/io_mon/shm/dep_queue`` imports ``shm_queue/ring`` (the MPSC ring).
-    # Naming the two workspace repos here makes reprobuild build each from
-    # source (their ``library stackable_hooks`` / ``library shm_queue``) and
-    # thread their ``src/`` roots onto this repo's ``nim c --path:`` via the
-    # ``nimPathDirs`` aux channel. The engine restores these selected roots
-    # ahead of fallback paths configured by ``config.nims``, which Nim also
+    # ``stackable_hooks/*`` (the interpose framework). Naming the workspace
+    # repo here makes reprobuild build it from source (its
+    # ``library stackable_hooks``) and thread its ``src/`` root onto this
+    # repo's ``nim c --path:`` via the ``nimPathDirs`` aux channel. The engine
+    # restores the selected roots ahead of fallback paths configured by ``config.nims``, which Nim also
     # reads for engine-driven compiles. The scripted
     # shim edge still resolves ``$STACKABLE_HOOKS_SRC`` itself.
     "nim-stackable-hooks"
-    "nim-shm-queue"
     # The clispec library (its ``library clispec``): ``src/io_mon/cli.nim``
     # generates the ``io-mon`` binary's parser and help from the description
     # in ``src/io_mon/cli_description.nim``. A leaf library that depends on
@@ -206,6 +217,20 @@ package io_mon:
     const shimBuildCommand = "scripts/build_shim.sh --cc:" & backendCompiler &
       " --" & backendCompiler & ".exe:" & backendCompiler &
       " --" & backendCompiler & ".linkerexe:" & backendCompiler
+    # The two Nim edges recorded through Reprobuild's wrappers (the CLI's
+    # ``nim.c`` and each test binary's ``buildNimUnittest.build``) get the same
+    # binding through their environment: the wrapper reads ``CC`` for the
+    # backend (``config.nims``) and for ``gcc.exe`` / ``gcc.linkerexe`` and the
+    # ``clang.*`` pair (``nim.cfg``), so declaring ``CC`` as the edge's own
+    # compiler binds all three. An edge's declared value wins over the
+    # inherited one, and it is part of the action's key. Without it a
+    # ``CC=clang`` shell made these GCC edges run ``clang`` off a hermetic
+    # ``PATH`` that has none (``clang: command not found``).
+    # ``buildNimUnittest.build`` takes no ``cc``, so the environment is the
+    # one binding both wrappers accept.
+    # tests/test_dev_shell_repro_shim_compiler.sh holds all four collections
+    # to this under ``CC=clang``.
+    const backendCompilerEnv = @[("CC", backendCompiler)]
     const binSuffix = (when defined(windows): ".exe" else: "")
     const shimExt =
       when defined(windows): "dll"
@@ -243,7 +268,7 @@ package io_mon:
       appendRegisteredActionToolIdentityRefs(shimBuild.id, ["cctools"])
     when defined(linux):
       appendRegisteredActionToolIdentityRefs(shimBuild.id,
-        ["getconf", "mv", "rmdir", "sed", "readelf"])
+        ["mv", "rmdir", "sed", "readelf"])
     discard collect("shim", @[shimBuild])
     when defined(linux):
       # Keep the monitor used for this project's tests separate from the
@@ -257,7 +282,7 @@ package io_mon:
           ("IO_MON_SHIM_OUT_DIR", "build/monitor-test-runtime"),
           ("IO_MON_SHIM_NIMCACHE_DIR", "build/nimcache/monitor-test-runtime")])
       appendRegisteredActionToolIdentityRefs(testMonitor.id,
-        ["bash", "nim", backendCompiler, "mkdir", "dirname", "uname", "getconf", "mv", "rmdir",
+        ["bash", "nim", backendCompiler, "mkdir", "dirname", "uname", "mv", "rmdir",
          "sed", "readelf"])
       discard collect("test-monitor-runtime", @[testMonitor])
 
@@ -270,11 +295,11 @@ package io_mon:
       binary = cliOutput,
       threadsOn = true,
       # Keep the consumer's own source path explicit. The sibling
-      # ``stackable_hooks`` / ``shm_queue`` roots take precedence over
-      # configured fallbacks and ride in automatically
-      # via the ``uses:`` ``nimPathDirs`` channel.
+      # ``stackable_hooks`` root takes precedence over configured fallbacks
+      # and rides in automatically via the ``uses:`` ``nimPathDirs`` channel.
       paths = @["src"],
       extraInputs = @["src", "io_mon.nimble"],
+      extraEnv = backendCompilerEnv,
       actionId = "io-mon.cli.build_snoop")
     # Enrol the CLI into the conventional ``default`` collection so a bare
     # ``repro build`` / ``repro build io-mon`` materialises it (see
@@ -313,11 +338,11 @@ package io_mon:
         source = source,
         binary = binary,
         # ``src`` + ``tests/helpers`` reproduce ``config.nims``'s path
-        # switches for the engine compile; the sibling ``stackable_hooks`` /
-        # ``shm_queue`` ``src`` roots ride in via the ``uses:`` ``nimPathDirs``
-        # channel.
+        # switches for the engine compile; the sibling ``stackable_hooks``
+        # ``src`` root rides in via the ``uses:`` ``nimPathDirs`` channel.
         paths = @["src", "tests/helpers"],
         extraInputs = @["src", "tests/helpers", "io_mon.nimble"],
+        extraEnv = backendCompilerEnv,
         actionId = "io-mon.test_build." & stem)
       appendRegisteredActionToolIdentityRefs(edge.action.id, [backendCompiler])
       testBuildActions.add(edge.action)
@@ -426,7 +451,16 @@ package io_mon:
           # Compares the alternate-stack depth of an unmonitored control with
           # a monitored run; the outer monitor re-injects itself into the
           # control, so both measured 8104 bytes at 7a9b2f3.
-          "test_io_mon_shim_inline_trap_small_sigaltstack.nim"]) or
+          "test_io_mon_shim_inline_trap_small_sigaltstack.nim",
+          # Compares each trap-signal host (and a cgo Go program) unmonitored
+          # with a run under its private shim, and measures the alternate
+          # stack the shim's trap paths add; an outer shim would be loaded
+          # into the unmonitored controls too.
+          "test_io_mon_linux_trap_signal_stays_the_shims.nim",
+          # Compares C hosts and cgo Go programs unmonitored with runs under
+          # its private shim, and preloads that shim directly; an outer shim
+          # would be loaded into the unmonitored controls too.
+          "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim"]) or
         (defined(windows) and source.extractFilename in [
         "test_io_mon_cli_exit_status.nim",
         "test_io_mon_windows_exit_status.nim",
@@ -459,7 +493,14 @@ package io_mon:
         # no `msys-2.0.dll` beside it, so both cases skipped. Reprobuild
         # 53ddb5bc names the MSYS `usr/bin/sh.exe` instead (io-mon run
         # 43289512869, Windows x64).
-        "test_io_mon_windows_msys_fallback.nim"])
+        "test_io_mon_windows_msys_fallback.nim",
+        # The same borrowed init: it spawns monitored children with THIS
+        # checkout's shim (`build/lib`), and under `repro test` the engine's
+        # shim reaches each suspended child first, so the case fails with
+        # "the shim loaded into the child but repro_runtime_init could not
+        # be called on its parked main thread" (io-mon job 145878768283,
+        # Windows x64).
+        "test_io_mon_windows_dll_initialiser_reads_are_covered.nim"])
       var executeAfter = after
       var executePolicy = automaticMonitorPolicy()
       if isolatesMonitor:
@@ -473,6 +514,25 @@ package io_mon:
         testBuildActions.add(depfileEdge)
         executeAfter.add(depfileEdge)
         executePolicy = makeDepfilePolicy(depfile, suppressMonitorShimSeed = true)
+      # These Linux tests run part of their experiment in an unprivileged
+      # user namespace (tests/helpers/userns_requirement.nim). Where the
+      # host refuses one they skip, unless IO_MON_TEST_REQUIRE_USERNS=1 makes
+      # the refusal a failure. This graph is the declared test run that CI
+      # executes, so it declares the variable: a refused namespace under
+      # `repro test` is a host defect to fix, not a pass with skips: a lane
+      # whose every run skipped these cases once checked them nowhere.
+      # As a declared value it is also in the cache key, so a result recorded
+      # by a run that skipped is never replayed here. `just test` keeps the
+      # skip for a developer's host that refuses namespaces.
+      let usesUserNamespaces = defined(linux) and
+        source.extractFilename in [
+          "test_io_mon_linux_tree_ledger.nim",
+          "test_io_mon_uninjectable_image_entry.nim",
+          "test_io_mon_inline_site_table.nim",
+          "test_io_mon_userns_requirement.nim"]
+      let executeEnv =
+        if usesUserNamespaces: @[("IO_MON_TEST_REQUIRE_USERNS", "1")]
+        else: newSeq[(string, string)]()
       let executeEdge = testBinary.run(
         actionId = "io-mon.test_execute." & stem,
         requiredBinaries = @[cliOutput],
@@ -480,6 +540,7 @@ package io_mon:
         after = executeAfter,
         cacheable = not isolatesMonitor,
         dependencyPolicy = executePolicy,
+        extraEnv = executeEnv,
         registerImplicitName = false)
       if isolatesMonitor:
         isolatedTestActions.add(executeEdge)
@@ -497,7 +558,10 @@ package io_mon:
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["python3"])
       when defined(linux):
         appendRegisteredActionToolIdentityRefs(executeEdge.id,
-          ["strace", "nm", "getconf", "grep", "mv", "rmdir", "sed", "readelf"])
+          ["strace", "nm", "grep", "mv", "rmdir", "sed", "readelf"])
+        if usesUserNamespaces:
+          appendRegisteredActionToolIdentityRefs(executeEdge.id,
+            ["unshare", "mount"])
         if stem == "test_io_mon_linux_nested_distinct_shims":
           # Gives its second shim its own SONAME (`patchelf --set-soname`).
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["patchelf"])
@@ -508,6 +572,13 @@ package io_mon:
               ["io-mon-test-i686-sh"])
         if stem == "test_io_mon_shim_static_tls_small_stack_threads":
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["node"])
+        if stem in ["test_io_mon_linux_trap_signal_stays_the_shims",
+                    "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack"]:
+          appendRegisteredActionToolIdentityRefs(executeEdge.id, ["go"])
+        when defined(amd64):
+          if stem == "test_io_mon_linux_arm_time64_waits_strip_the_trap_signal":
+            appendRegisteredActionToolIdentityRefs(executeEdge.id,
+              ["io-mon-test-armhf-cc", "io-mon-test-qemu-arm"])
         when defined(amd64) or defined(arm64):
           if stem == "test_io_mon_linux_shim_refuses_non_glibc":
             appendRegisteredActionToolIdentityRefs(executeEdge.id,

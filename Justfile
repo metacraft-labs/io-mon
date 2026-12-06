@@ -18,8 +18,10 @@ build-snoop:
 test:
     nim e scripts/run_tests.nims
 
-# Real-build completeness oracle (§4.5(h)) — fast fixtures + class-(a) gate.
-# The heavier B/C/D differentials run with: tests/realbuild/run_oracle.sh --full
+# Real-build completeness oracle — fast fixtures + class-(a) gate by
+# default. `just test-realbuild-oracle --full` adds the B/C/D differentials
+# (toolchain dep data, `strace -f`, the SIGKILL battery); CI runs `--full` on
+# the Linux Nix leg of ci.yml's Test job.
 #
 # Needs io-mon's OWN devShell: the real builds it drives use cc, cmake, ninja,
 # cargo, rustc (+ strace for --full), and those are pinned in this repo's
@@ -27,8 +29,8 @@ test:
 #   nix develop <io-mon> -c just test-realbuild-oracle
 # From a shell without them the script aborts naming the missing tool, so an
 # environment gap can never be misread as an io-mon capture gap.
-test-realbuild-oracle:
-    tests/realbuild/run_oracle.sh --fast
+test-realbuild-oracle tier="--fast":
+    tests/realbuild/run_oracle.sh {{tier}}
 
 # Run portable tests only
 test-portable:
@@ -39,7 +41,7 @@ test-platform:
     nim e -d:ioMonPlatformTests scripts/run_tests.nims
 
 # Lint all files
-lint: lint-nix
+lint: lint-nix lint-private-references
 
 # Format all files
 format: format-nix
@@ -47,6 +49,11 @@ format: format-nix
 # Internal lint recipes
 lint-nix:
     nixfmt --check flake.nix
+
+# io-mon is public: no file may cite a private planning repository, its
+# specifications, plans or issues. State the reason in place instead.
+lint-private-references:
+    bash scripts/check_private_references.sh
 
 # Internal format recipes
 format-nix:
@@ -65,6 +72,14 @@ test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
     bash tests/test_dev_shell_nimble_runs_tasks.sh
     bash tests/test_dev_shell_asan_program_reaches_main.sh
+    bash tests/test_downstream_lane_substitutes_io_mon.sh
+
+# The downstream lane: build and test one of io-mon's consumers
+# (.github/downstream-consumers: reprobuild, codetracer) against this commit.
+# Needs the consumer checked out beside this one (../<consumer>), committed
+# work in both, and nix. See docs/contributors/building-and-testing.md.
+test-downstream consumer:
+    bash scripts/downstream_lane.sh {{consumer}}
 
 # Linux recipe/compiler integration, using the Reprobuild on PATH (or the
 # source-built CLI selected by IO_MON_TEST_REPRO). CI supplies its pinned CLI.
@@ -84,7 +99,13 @@ serve-docs:
 open-docs *args:
     just -f docs/site/Justfile --working-directory docs/site open-docs {{args}}
 
-# Compile each workflow-selected engine's real reader against the shipping lock.
-# Needs an adjacent Reprobuild Git checkout containing the selected revisions.
+# The docs site builds only from its committed flake lock, as the Pages
+# workflow builds it. Runs `nix develop` itself, so run it outside the dev shell.
+test-docs-site:
+    python3 tests/test_docs_site_flake_is_locked.py --build
+
+# Compile the CI engine's real reader (the fleet Reprobuild pin) against the
+# shipping lock. Needs adjacent metacraft-github-actions (pins/reprobuild.json)
+# and Reprobuild Git checkouts, the latter containing the pinned revision.
 test-ci-engine-lock:
     python3 tests/test_ci_engine_reads_committed_lock.py

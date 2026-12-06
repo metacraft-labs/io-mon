@@ -1,9 +1,9 @@
 ## Shared-memory dependency-record codec (`MonitorRecord` ↔ opaque element bytes).
 ##
-## io-mon-Lossless-Event-Capture M3 part 2b — the superseded DEP-SHM MPSC ring
+## The superseded shared-memory MPSC dependency ring
 ## transport (`DepQueue`, `createDepQueueAtPath`/`attachDepQueueAtPath`,
 ## `tryPushRecord`/`tryDrainOne`, the drop-on-full segment) has been REMOVED: the
-## M1-winning `nim-shm-gset` SET transport is the sole Linux dependency channel and
+## `nim-shm-gset` SET transport is the sole Linux dependency channel and
 ## nothing on the retained set path used the ring any longer. What remains here —
 ## and is RETAINED — is ONLY the dep-specific `MonitorRecord` **codec** the SET
 ## transport depends on: it turns a `MonitorRecord` into the opaque element bytes
@@ -15,7 +15,7 @@
 ## carry. The real-sequence codec preserves every field. The SET identity codec
 ## preserves every field for process/completeness records, while path-scoped and
 ## fact-scoped observations discard process-local coordinates that do not change
-## the observed dependency (DA-1b — see `depIdentityScope`, which states the
+## the observed dependency (see `depIdentityScope`, which states the
 ## per-kind decision and the argument behind each one). No serialization
 ## dependency (pure `io_mon/types`), so the LD_PRELOAD shim that imports this
 ## module stays serialization-free.
@@ -103,7 +103,7 @@ type
                        ## its executable incarnation is
 
 func depIdentityScope*(kind: MonitorRecordKind): DepIdentityScope =
-  ## DA-1b — WHICH KINDS IS THE PID LOAD-BEARING EVIDENCE FOR, AND WHICH IS IT
+  ## WHICH KINDS IS THE PID LOAD-BEARING EVIDENCE FOR, AND WHICH IS IT
   ## INCIDENTAL TO?
   ##
   ## THE CLAIM. For four kinds — `mrLibraryLoad`, `mrEnvRead`, `mrSysctlRead`,
@@ -153,13 +153,14 @@ func depIdentityScope*(kind: MonitorRecordKind): DepIdentityScope =
   ##   report is authenticated against. Both ends are the evidence.
   ## `mrExternalContent` — `externalContentLossCount` reads `childOsPid` as the
   ##   PRODUCER pid and tests it against the same process-start set. That is
-  ##   the IM-4 process-tree-membership guard; it is a pid comparison and
+  ##   the process-tree-membership guard; it is a pid comparison and
   ##   nothing else.
   ## `mrFileWrite` — a write is an EFFECT, not an observation. "Two processes
   ##   wrote this path" is a real fact about a build and it is exactly what
   ##   collapsing the observer would erase. Measured cost of keeping it: zero —
   ##   all 2,413 writes in that `nim c` are to distinct paths, so there is no
-  ##   repetition here to recover. DA-1d CLEARED THE TRAP THAT USED TO SIT HERE:
+  ##   repetition here to recover. GIVING THE ELEMENT KEY ONE COMPOSER CLEARED
+  ##   THE TRAP THAT USED TO SIT HERE:
   ##   a stdio write record carried the raw `FILE*` in `result` (`recordFopen`)
   ##   and the normalization below had no `mrFileWrite` arm, so moving this kind
   ##   across the line would have folded the pid out and left a per-process heap
@@ -235,8 +236,8 @@ func depIdentityScope*(kind: MonitorRecordKind): DepIdentityScope =
   ## `osPid` and every monitored process emits its own `mrProcessStart`, so the
   ## process census is unchanged.
   ##
-  ## THIS USED TO SAY "a Linux set-transport change only", AND DA-10 MADE THAT
-  ## FALSE. The macOS and Windows arms do still travel the `.iomon-frag` FILE
+  ## THIS USED TO SAY "a Linux set-transport change only", AND THE MERGE-TIME
+  ## IDENTITY FOLD MADE THAT FALSE. The macOS and Windows arms do still travel the `.iomon-frag` FILE
   ## writer, which encodes every field verbatim — but `writer.mergeFragments`
   ## now calls `writer.foldObservationIdentity`, which consults THIS function
   ## (through `depIdentityKeepsIncarnation`) on every merge, on every platform.
@@ -247,7 +248,7 @@ func depIdentityScope*(kind: MonitorRecordKind): DepIdentityScope =
   ##
   ## It is also NOT an attribution claim. Nothing here asserts that a path is
   ## immutable, that a root is content-addressed, or that an observation may be
-  ## skipped — those are DA-3's arguments and none of them is needed for this
+  ## skipped — those are attribution arguments and none of them is needed for this
   ## one. This is purely about how many times one fact is written down.
   case kind
   of mrFileOpen, mrFileRead, mrPathProbe, mrDirectoryEnumerate:
@@ -256,19 +257,20 @@ func depIdentityScope*(kind: MonitorRecordKind): DepIdentityScope =
     disFactScoped
   of mrProcessStart, mrProcessExec, mrProcessSpawn, mrFileWrite, mrEventLoss,
      mrBackendProfile, mrCapabilityGap, mrIpcConnect, mrNonDeterministic,
-     mrExternalContent, mrPathMutation, mrConnectAttempt:
+     mrExternalContent, mrPathMutation, mrConnectAttempt, mrParticipantElision:
     # `mrConnectAttempt`: the pid is evidence, because a consumer judging
     # network use names the process that tried the connection.
+    # `mrParticipantElision`: a count, per process; see the next function.
     disProcessScoped
 
 func depIdentityKeepsIncarnation*(kind: MonitorRecordKind): bool =
-  ## DA-1b — should a publisher append its per-exec incarnation identity
+  ## Should a publisher append its per-exec incarnation identity
   ## (`setElemImage`: `/proc/self/exe` plus the exec generation) to this kind's
   ## element key?
   ##
-  ## DA-1d — there is exactly ONE consumer of this answer:
+  ## There is exactly ONE consumer of this answer:
   ## `writer.encodeDepSetElement`, which composes every element key every
-  ## publisher publishes. Before DA-1d two further sites answered the question
+  ## publisher publishes. Before that composer existed two further sites answered the question
   ## themselves, in opposite directions, and both happened to be right; this is
   ## now the single decision it was already documented to be.
   ##
@@ -297,7 +299,7 @@ func depIdentityKeepsIncarnation*(kind: MonitorRecordKind): bool =
 func identityNormalizedOutcome*(kind: MonitorRecordKind; rawResult: int64;
                                 rawFlags: uint32):
                                 tuple[outcome: int64; flags: uint32] =
-  ## DA-1d — WHAT DOES AN OBSERVER-LESS ELEMENT KEY CARRY IN `result`/`flags`?
+  ## WHAT DOES AN OBSERVER-LESS ELEMENT KEY CARRY IN `result`/`flags`?
   ##
   ## Consulted by `encodeDepRecordWithSeq` for — and ONLY for — a kind whose
   ## `depIdentityScope` dropped the observing process (`disPathScoped` /
@@ -325,7 +327,7 @@ func identityNormalizedOutcome*(kind: MonitorRecordKind; rawResult: int64;
   ##   way no other kind's is. Three producers fill it: the raw/libc write hooks
   ##   store the byte count with the fd in `flags`, `recordPathWrite` stores 0,
   ##   and `recordFopen` stored the raw `FILE*` — a per-process heap address —
-  ##   until DA-1d made it store 0. Path-scope this kind without this arm and the
+  ##   until the single-composer change made it store 0. Path-scope this kind without this arm and the
   ##   element key becomes (path, fd, byte-count): it would dedup NOTHING while
   ##   looking as if it had. With the arm the move is safe by construction.
   ##
@@ -337,7 +339,7 @@ func identityNormalizedOutcome*(kind: MonitorRecordKind; rawResult: int64;
   ##   dependency. Note this arm is also what launders `recordFopen`'s `FILE*`
   ##   today, which is why the same laundering had to be stated for the write
   ##   side above rather than left to luck.
-  ## `mrPathProbe` — A GUARD. Reported INERT by DA-1b's mutation pass and it is:
+  ## `mrPathProbe` — A GUARD. Reported INERT by the per-fact dedup's mutation pass and it is:
   ##   on Linux a probe's `result` is already only 0 or −1 (`probeFromResult`),
   ##   so the mapping is the identity and deleting the arm changes no byte any
   ##   Linux capture produces. It is kept, and kept HERE rather than in a
@@ -360,7 +362,7 @@ func identityNormalizedOutcome*(kind: MonitorRecordKind; rawResult: int64;
   ##   for it and the verbatim answer is the one that keeps the key unchanged if
   ##   it ever is.
   ##
-  ## BYTE-STABILITY OF DA-1d ITSELF: the only kind whose answer here differs from
+  ## BYTE-STABILITY OF THE SINGLE-COMPOSER CHANGE ITSELF: the only kind whose answer here differs from
   ## the partial `case` this replaces is `mrFileWrite`, and
   ## `depIdentityScope(mrFileWrite) == disProcessScoped`, so no call site can
   ## reach the changed arm. That is asserted, not asserted-in-a-comment — see
@@ -374,6 +376,11 @@ func identityNormalizedOutcome*(kind: MonitorRecordKind; rawResult: int64;
      mrProcessStart, mrProcessExec, mrProcessSpawn, mrEventLoss,
      mrBackendProfile, mrCapabilityGap, mrIpcConnect, mrNonDeterministic,
      mrExternalContent, mrPathMutation, mrConnectAttempt:
+    (rawResult, rawFlags)
+  of mrParticipantElision:
+    # Verbatim, and that is what keeps the COUNT exact: `result` is the
+    # elision's ordinal in its process and `flags` the elided kind, so two
+    # elisions of one kind stay two set elements instead of folding into one.
     (rawResult, rawFlags)
 
 proc encodeDepRecordWithSeq(record: MonitorRecord; buf: var openArray[byte];
@@ -390,14 +397,14 @@ proc encodeDepRecordWithSeq(record: MonitorRecord; buf: var openArray[byte];
     return -1
   let scope =
     if applyIdentityScope: depIdentityScope(record.kind) else: disProcessScoped
-  # DA-1b — PATH- and FACT-scoped kinds both drop the observing process; they
+  # PATH- and FACT-scoped kinds both drop the observing process; they
   # differ only in whether the CALLER also drops its incarnation suffix (see
   # `depIdentityKeepsIncarnation`).
   let dropObserver = scope in {disPathScoped, disFactScoped}
   var encodedResult = record.result
   var encodedFlags = record.flags
   if dropObserver:
-    # DA-1d — the per-kind answer lives in ONE exhaustive table, not in a partial
+    # The per-kind answer lives in ONE exhaustive table, not in a partial
     # `case` with an `else` that quietly answers for kinds nobody classified.
     let normalized =
       identityNormalizedOutcome(record.kind, record.result, record.flags)
@@ -439,8 +446,8 @@ proc encodeDepRecord*(record: MonitorRecord; buf: var openArray[byte]): int =
   encodeDepRecordWithSeq(record, buf, record.seq)
 
 proc encodeDepRecordIdentity*(record: MonitorRecord; buf: var openArray[byte]): int =
-  ## io-mon-Lossless-Event-Capture M3 (part 2a) — the DEDUP element-key encoder for
-  ## the nim-shm-gset SET transport (the M1-winning Candidate-C channel). Identical
+  ## The DEDUP element-key encoder for
+  ## the nim-shm-gset SET transport. Identical
   ## to `encodeDepRecord` except that the per-record monotonic `seq` is forced to
   ## 0 and path-scoped observations discard process-local coordinates, so the
   ## encoded bytes describe the dependency identity rather than an event ordinal.
@@ -456,8 +463,8 @@ proc encodeDepRecordIdentity*(record: MonitorRecord; buf: var openArray[byte]): 
   ##
   ##   PATH-SCOPED IDENTITY (`disPathScoped`: `mrFileOpen`, `mrFileRead`,
   ##   `mrPathProbe`, `mrDirectoryEnumerate`): process and thread ids are zeroed,
-  ##   and `result`/`flags` are reduced per `identityNormalizedOutcome` (DA-1d,
-  ##   exhaustive over the enum): file-read byte count/fd zeroed, open/probe
+  ##   and `result`/`flags` are reduced per `identityNormalizedOutcome`
+  ##   (exhaustive over the enum): file-read byte count/fd zeroed, open/probe
   ##   result reduced to success/failure, while open flags, observation kind,
   ##   `probeResult`, path and detail remain in the key. The exec-image/generation
   ##   suffix that `writer.encodeDepSetElement` appends also remains, so
@@ -466,10 +473,10 @@ proc encodeDepRecordIdentity*(record: MonitorRecord; buf: var openArray[byte]): 
   ##   same-image workers without losing a distinct path, access mode, existence
   ##   outcome, probe outcome, or run scope.
   ##
-  ##   FACT-SCOPED IDENTITY (DA-1b — `disFactScoped`: `mrLibraryLoad`, `mrEnvRead`,
+  ##   FACT-SCOPED IDENTITY (`disFactScoped`: `mrLibraryLoad`, `mrEnvRead`,
   ##   `mrSysctlRead`, `mrTimeRead`): process and thread ids are zeroed AND
   ##   `writer.encodeDepSetElement` drops the incarnation suffix
-  ##   (`depIdentityKeepsIncarnation` — DA-1d made that the ONE site), because
+  ##   (`depIdentityKeepsIncarnation` is the ONE site that decides it), because
   ##   for these kinds the observation is the whole fact and neither coordinate is
   ##   evidence any consumer reads. Everything the fact IS — observation kind, path,
   ##   detail (including the run scope), result, flags — stays in the key. See
@@ -481,7 +488,7 @@ proc encodeDepRecordIdentity*(record: MonitorRecord; buf: var openArray[byte]): 
   ##   densely in the canonical depfile so its value never reaches the output, so
   ##   dropping it is what ENABLES source-dedup). The part-1 8-byte incarnation
   ##   nonce is also gone (replaced by the real exec-incarnation identity that
-  ##   `writer.encodeDepSetElement` appends — DA-1d's single element-key site).
+  ##   `writer.encodeDepSetElement` appends — the single element-key site).
   ##
   ## `decodeDepRecord` reconstructs a `MonitorRecord` with `seq = 0` from this key
   ## (plus ignores any trailing incarnation-identity bytes the caller appends), so

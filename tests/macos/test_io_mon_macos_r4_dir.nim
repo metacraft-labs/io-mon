@@ -1,4 +1,4 @@
-## test_io_mon_macos_r4_dir — ROUND 4 phase RW2: directory structure / metadata
+## test_io_mon_macos_r4_dir — ROUND-4 RW2: directory structure / metadata
 ## granularity dependency gaps.
 ##
 ## # The breaks (round-4 r4_dir corpus)

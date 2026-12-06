@@ -1,6 +1,6 @@
-## test_io_mon_linux_inline_asm_exit_group — M9.R.63.2 minimal repro.
+## test_io_mon_linux_inline_asm_exit_group — inline-asm exit_group minimal repro.
 ##
-## Reproduces the M9.R.62.4 residual escapee class: a Linux LD_PRELOAD-
+## Reproduces a residual escapee class: a Linux LD_PRELOAD-
 ## monitored process that
 ##   (1) has the shim loaded (constructor ran, recordProcessStart fired),
 ##   (2) issues a real captured-dependency event (a `read(2)`),
@@ -9,11 +9,11 @@
 ##       libc's `syscall(3)` wrapper, every default-terminating signal,
 ##       and the process-exit destructor.
 ##
-## Before the M9.R.63.3 fix (test EXPECTED to fail with kill-before-flush):
+## Before the inline-syscall trap fix (test EXPECTED to fail with kill-before-flush):
 ##   dep.completeness == mcIncomplete
 ##   dep.records has at least one mrEventLoss with "kill-before-flush"
 ##
-## After the M9.R.63.3 fix (test EXPECTED to pass):
+## After the inline-syscall trap fix (test EXPECTED to pass):
 ##   dep.completeness == mcComplete
 ##   dep.records has the mrFileRead for `marker` AND no kill-before-flush
 ##   event-loss entry.
@@ -22,7 +22,7 @@
 ## report a skip; their normal LD_PRELOAD capture tests remain enabled.
 ## No mocks: the x86_64 branch builds and runs the real CLI, shim and probe.
 ##
-## The `IO_MON_M9R63_XFAIL` env var flips the assertion polarity so the
+## The `IO_MON_INLINE_ASM_EXIT_XFAIL` env var flips the assertion polarity so the
 ## test can be pinned as "expected regression" during Phase B, then
 ## flipped to "expected pass" after Phase C lands the policy refinement /
 ## SIGTRAP-handler flush wiring.
@@ -65,7 +65,7 @@ proc hasKillBeforeFlushEventLoss(dep: MonitorDepFile): bool =
   dep.records.anyIt(it.kind == mrEventLoss and
     "kill-before-flush" in it.detail)
 
-suite "io-mon Linux inline-asm exit_group escapee (M9.R.63.2 pin)":
+suite "io-mon Linux inline-asm exit_group escapee (regression pin)":
   test "process that reads then exits via inline-asm syscall #exit_group":
     when defined(linux) and defined(amd64):
       let work = getTempDir() / ("io-mon-inline-asm-exit-" & $getCurrentProcessId())
@@ -142,9 +142,9 @@ suite "io-mon Linux inline-asm exit_group escapee (M9.R.63.2 pin)":
 
       # Polarity switch: while the fix is pending, the assertion is that
       # the CURRENT baseline REGRESSES with the kill-before-flush signature.
-      # After M9.R.63.3 lands, unset IO_MON_M9R63_XFAIL and the same test
+      # After the fix lands, unset IO_MON_INLINE_ASM_EXIT_XFAIL and the same test
       # asserts the fixed behavior.
-      let xfail = getEnv("IO_MON_M9R63_XFAIL", "").len > 0
+      let xfail = getEnv("IO_MON_INLINE_ASM_EXIT_XFAIL", "").len > 0
       if xfail:
         # Expected FAILURE mode — this is what the residual looks like
         # today. Documenting the class in a pinned test so the fix path is

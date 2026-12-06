@@ -7,7 +7,7 @@ and the `mcComplete` / `mcIncomplete` correctness contract) by defining the
 _transport_ underneath that contract.
 
 Read this before touching `src/io_mon/writer.nim`, `src/io_mon/shm/dep_queue.nim`,
-`src/io_mon/fs_snoop.nim`, or the `nim-shm-queue` ring.
+`src/io_mon/fs_snoop.nim`, or the `nim-shm-gset` set transport.
 
 ---
 
@@ -36,8 +36,8 @@ For io-mon's dependency channel, **dropping a record is data loss, and data loss
 is the cardinal sin.** There is no reprobuild use case in which silently dropping
 a discovered input is acceptable: the whole point of the channel is completeness.
 
-The historical design (milestone `io-mon-DEP-SHM`, which moved dependency
-records from per-process files onto a shared-memory ring) nonetheless shipped a
+The historical design (the change that moved dependency records from
+per-process files onto a shared-memory ring) nonetheless shipped a
 **bounded, drop-on-full** ring. That was only self-consistent because it was
 paired with a **file fallback**: `dep_queue.tryPushRecord` returns `dpsDropped`
 on a full ring, and the caller was _required_ to re-emit the dropped record to a
@@ -94,16 +94,24 @@ gets its own structure, the action cache keeps its ring).
 **No shim buffering (retires read-tail netting).** Because a store is instantly
 consumer-visible, the shim does **not batch**. It publishes each input observation
 **before returning the observed data to the monitored process** (record the
-read/stat/mmap dependency, then hand back the syscall result). So the process can
-never act on data whose dependency is not already in consumer-owned memory — the
-"acted-on-unrecorded-read" cardinal-sin window is closed _structurally_, and the
-whole file-era batch apparatus (64 KiB/100 ms buffer, `read-tail-pending`/
-`read-tail-committed` markers, `.io-mon-reading` sentinel, sig-safe committed
-frame, `mergeFragments` netting — the `io-mon-Dependency-Flush-Robustness` protocol)
-is deleted, not ported. It existed _only_ to compensate for the buffer. A producer
-killed mid-insert (before the publishing release-store) loses only a slot the
-consumer skips (torn-writer skip) — and that is not a loss, because the process had
-not yet received the data. Idempotency, not batching, is the throughput mechanism.
+read/stat/mmap dependency, then hand back the syscall result). So the calling
+thread can never act on data whose dependency is not already in consumer-owned
+memory, and the whole file-era batch apparatus (64 KiB/100 ms buffer,
+`read-tail-pending`/`read-tail-committed` markers, `.io-mon-reading` sentinel,
+sig-safe committed frame, `mergeFragments` netting — the
+file-era flush-robustness protocol) has no place in the design. Idempotency,
+not batching, is the throughput mechanism.
+
+Publishing before the hook returns is not publishing before every effect of the
+call. Some effects exist before the hook regains control: a mutating call (write,
+rename, unlink, mkdir), a kernel-side transfer (`sendfile`, `copy_file_range`,
+`splice`) whose bytes another process can already read, and a read whose buffer
+another thread, or another process through shared memory, consumes. A producer
+killed after the real call returns and before the publishing release-store leaves
+no element, or a torn slot the consumer skips. It loses nothing only when the
+data had reached no one but the killed thread, or the element was already in the
+set. Otherwise it is an event loss, and LF-1 applies: the route detects the open
+window and the edge is `mcIncomplete`.
 
 **The data is a set, not a stream.** The high-volume traffic is file
 reads/writes/probes; the deliverable is the _distinct_ input set (reduction — a
@@ -116,18 +124,16 @@ transport decision in §3.
 
 ---
 
-## 3. Transport (open design decision)
+## 3. Transport
 
-> **Status: decided by benchmark.** Three candidate transports are on the table.
-> They all satisfy the loss-freedom requirements (§1); they differ in how, and
-> in how much mechanism the "capture everything without dropping" property
-> costs. The decision is that **both principal models are implemented and
-> benchmarked head-to-head under a real probe storm** before one is chosen —
-> Candidate A (the `nim-shm-queue` ring + backpressure) and Candidate C (a **new
-> `nim-shm-gset` library**), with the small ordered side channel (§2) built on
-> Candidate B. The head-to-head benchmark is the M1 spike of the
-> lossless-event-capture work. This section records the candidates and their
-> trade-offs so the decision is made in the open.
+> **Decided: Candidate C.** Dependency records travel in the consumer-owned
+> `nim-shm-gset` set. Three candidate transports satisfy the loss-freedom
+> requirements (§1); they differ in how, and in how much mechanism the "capture
+> everything without dropping" property costs. A head-to-head benchmark of A and
+> C under a real probe storm chose C. The candidates and their trade-offs are
+> kept below because they are the reasons for the choice. Which platforms
+> already produce into the set, and which still write the per-process file, is
+> §5.
 
 ### Candidate A — SHM ring + compile-time backpressure policy
 
@@ -240,8 +246,8 @@ the kernel does the waiting.
   producers get `EPIPE`/`ECONNRESET` (a clean `prConsumerGone` equivalent),
   killing the orphan class (LF-2) without a heartbeat protocol.
 - **Con:** **a syscall per event.** Under a fork/probe storm that is millions of
-  `mq_send`s — precisely the per-record syscall churn `io-mon-DEP-SHM` introduced
-  the shm ring to _avoid_ (the file path's syscall-per-record cost was a named
+  `mq_send`s — precisely the per-record syscall churn the shared-memory ring was
+  introduced to _avoid_ (the file path's syscall-per-record cost was a named
   motivation). Also: `mq` depth/size caps are sysctl-bounded; datagram sockets
   need framing; `SCM_RIGHTS` is not needed but message-boundary handling is.
 - This con is only fatal **at event volume.** If the set-accumulation channel
@@ -262,8 +268,11 @@ to `nim-shm-queue`).
 
 **Pure membership (chosen).** The element is the full observation tuple
 (`path`, `obsKind`, `flags`, `result`); the only shared-memory operation is an
-**idempotent slot-claim** (CAS an empty slot to the element hash; identical element
-already there ⇒ done). There is **no per-element mutable value and no atomic value
+**idempotent slot-claim**: write the element's arena record in full, then publish
+it with one release CAS of an empty slot to the record's offset; a live slot whose
+record matches the element byte for byte ⇒ done. A slot is either empty or points at
+a fully written record, so no producer can find a claimed slot whose element is not
+yet visible. There is **no per-element mutable value and no atomic value
 read-modify-write**, so the lost-update race class simply does not exist. Any
 reduction (deriving that a path was read _and_ written from two membership
 elements) is done in the single-threaded final merge, where there is no
@@ -281,8 +290,8 @@ proves a problem.)
   snapshots at edge end (or reads live for progress). No poll, no busy-wait on
   either side — the cleanest answer to the two-sided busy-wait critique.
 - **Append-only ⇒ tractable lock-free design.** No deletion ⇒ no tombstones: CAS
-  an empty slot empty→key (linear probe on collision), or join the value on a key
-  match. That is the only concurrent operation.
+  an empty slot to a fully written record (linear probe on collision); a matching
+  record is a duplicate. That is the only concurrent operation.
 
 **Growth by sharding, not migration.** "Full" must never mean drop (LF-1). Instead
 of the concurrent-resize hazard (lost value-joins during the copy, per-slot
@@ -293,6 +302,14 @@ not noticed keep writing older shards — harmless, because there is no migratio
 race and the reader unions all shards. This _defers_ the merge work to a single
 place instead of doing it eagerly under contention, and keeps pure append-only
 lock-freedom.
+
+- **Saturation is signalled outside the set.** When an element cannot be
+  published (growth fails, the newest shard will not map, or a no-grow insert finds
+  shard0 full), the producer bumps the growth-failure counter in shard0's header.
+  The bump allocates nothing and is async-signal-safe, so it works in exactly the
+  condition that stopped the insert. The consumer reads the counter after the
+  union, independently of enumerating the set, and a non-zero count makes the edge
+  `mcIncomplete`.
 
 - **Loose shards, tight tally.** Shards run at low load factor (short probes; and
   the sum of shard capacities exceeds the true distinct-key count, so the final
@@ -336,7 +353,7 @@ application cannot reap another's segments when they share a directory and
 cross-app pid reuse can no longer misfire. This is the existing boot-guarded
 staleness lifted to directory scope, then narrowed to per-app scope.
 
-**Open questions for M1:** (1) **variable-length keys** — a shared append-only
+**Open questions for the transport choice:** (1) **variable-length keys** — a shared append-only
 **intern arena** (buckets store an offset) vs fixed `PATH_MAX` buckets;
 (2) **membership sufficiency** — confirm every record class is derivable from set
 membership at the single-threaded final merge, needing no arrival order.
@@ -378,18 +395,12 @@ processes) + ASan/UBSan + DRD. **Mandatory on x86 AND ARM64.**
 | Liveness / orphan | heartbeat + `prConsumerGone`      | native (`EPIPE`)           | consumer-owned; reaper for cross-restart    |
 | Complexity        | ring + grafted blocking           | lowest                     | set + shards + intern arena                 |
 
-**Decision:** implement **both** principal models — Candidate **A** (the
-`nim-shm-queue` ring with the `opBlockProducer` policy) and Candidate **C** (the
-new sharded `nim-shm-gset`, plus a **size-once baseline**) — behind a common
-producer/consumer interface, and **benchmark them head-to-head** under a real
-fork/probe storm including a many-producer `cargo` build (M1). The prior is that
-C wins the file-dependency **set** because dedup-at-source dissolves the
-backpressure and volume problems; the Candidate-B ordered side channel is built
-**only if** M1 finds a folded field that is not a semilattice join. A is the
-reference the benchmark must beat and the fallback if a single uniform transport
-is required. Whichever wins, the loss-freedom requirements (§1) and the no-file /
-no-orphan-spill rules (§4) are invariant, and the interface (§6) makes the choice
-swappable.
+**Decision:** Candidate **C**, the sharded `nim-shm-gset`, carries the
+file-dependency **set**: dedup at the source dissolves the backpressure and
+volume problems that A must solve with blocking. A Candidate-B ordered side
+channel is needed only for a folded field that is not a semilattice join. The
+loss-freedom requirements (§1) and the no-file / no-orphan-spill rules (§4) do
+not depend on the transport, and the interface (§6) keeps it swappable.
 
 ---
 
@@ -435,18 +446,17 @@ deleted together with the file producer.
 ## 5. Per-OS producer arms
 
 Loss-freedom is delivered per platform; the file path is only retired on a
-platform once that platform's ring producer exists.
+platform once that platform's set producer exists.
 
-| Platform    | Producer mechanism                                        | Ring producer status                                          | File fallback                                  |
-| ----------- | --------------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------------------- |
-| **Linux**   | `LD_PRELOAD` shim + raw-syscall substrate                 | present (`dep_queue` attaches via `REPRO_MONITOR_DEP_SHM`)    | **removed** once `opBlockProducer` lands       |
-| **macOS**   | interpose + `mach_vm_remap` body-patch / EndpointSecurity | `depQueueSupported` compiles, **producer arm is future work** | retained until the macOS ring producer lands   |
-| **Windows** | injected hooks (`CreateRemoteThread` + `LoadLibraryW`)    | not yet                                                       | retained until the Windows ring producer lands |
+| Platform    | Producer mechanism                                        | Set producer                                   | File fallback                                 |
+| ----------- | --------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------- |
+| **Linux**   | `LD_PRELOAD` shim + raw-syscall substrate                 | present (attaches via `REPRO_MONITOR_DEP_SHM`) | **removed**                                   |
+| **macOS**   | interpose + `mach_vm_remap` body-patch / EndpointSecurity | not yet                                        | retained until the macOS set producer lands   |
+| **Windows** | injected hooks (`CreateRemoteThread` + `LoadLibraryW`)    | not yet                                        | retained until the Windows set producer lands |
 
-`depQueueSupported = defined(linux) or defined(macosx)`; on any other platform the
-ring is a no-op and the producer must degrade to an explicit `mcIncomplete`
-(never a silent capture). The lossless-event-capture work lands one platform
-at a time, and the table above is updated as each producer arm lands.
+The Linux producer publishes into the set and writes no `.iomon-frag`, and the
+launcher's own loss markers go into the same set. The table is updated as each
+producer arm lands.
 
 ---
 
@@ -460,9 +470,10 @@ library API**, not only a CLI:
 
 - **Producer side** is already a drop-in: the shim is built `--app:lib` and the
   parent reimplements nothing; it sets env and launches.
-- **Protocol/ring** is already one shared library (`nim-shm-queue`, reused by the
-  action cache) — the wire format is not duplicated per repo.
-- **Consumer/host side** is now exported (**M6 part A landed**, Linux x86-64).
+- **Protocol** is one shared library (`nim-shm-gset`), with io-mon's record
+  codec in `src/io_mon/shm/dep_queue.nim` — the wire format is not duplicated
+  per repo.
+- **Consumer/host side** is now exported (Linux x86-64).
   The batch host API is public in `fs_snoop.nim` and re-exported from `io_mon`:
 
   ```nim
@@ -489,7 +500,7 @@ library API**, not only a CLI:
   proof (public-surface-only: `mcComplete`, inputs captured, no `.iomon-frag`
   spill).
 
-  `FsSnoopRequest` also carries a per-call `env` and `cwd` (DH-1). On **all
+  `FsSnoopRequest` also carries a per-call `env` and `cwd`. On **all
   three** arms the injection variables travel through the spawn and
   `runMonitored` mutates nothing process-global, so N monitors can run
   concurrently in one host process without clobbering each other's `LD_PRELOAD`
@@ -502,7 +513,7 @@ library API**, not only a CLI:
   `request.env`, then io-mon's injection, injection winning) rather than three
   that can drift.
 
-  The **decomposed** form has landed (DH-2): `startMonitor` → `pollMonitor` →
+  The **decomposed** form has landed: `startMonitor` → `pollMonitor` →
   `finishMonitor`, so a caller can own the wait and interleave N monitors in one
   poll loop — the shape the build engine's scheduler needs. `runMonitored` is
   now literally `finishMonitor(startMonitor(req))`, so there is still exactly
@@ -528,7 +539,7 @@ library API**, not only a CLI:
   level) and `tests/portable/test_io_mon_monitor_handle_exclusivity.nim` (the
   real compiler refusing every copy of a handle, with positive controls).
 
-  **The §4.1 descendant guard is unskippable from outside (DH-3).** The
+  **The §4.1 descendant guard is unskippable from outside.** The
   detector (`liveInjectedDescendants`) and its grace wait
   (`waitForLinuxInjectedDescendants`) are private, and stay private: exporting
   them would hand a host a proc it can forget to call, which reproduces the
@@ -555,7 +566,7 @@ property with a kernel primitive instead of a scan. The launcher assigns the
 root, still suspended, to a fresh job that refuses breakaway, and the guard
 waits for the job's `ActiveProcesses` to reach zero. The job is created at the
 module's only Windows spawn site and waited on inside
-`settleMonitorDescendants`, so the DH-3 argument above holds unchanged: no
+`settleMonitorDescendants`, so the unskippable-guard argument above holds unchanged: no
 exported proc creates, assigns, polls or skips it. Its contract (knobs, the
 named-survivor loss, the failure diagnostics, what it does not cover) is
 normative in `docs/usage.md`, "The Windows tree-lifetime guard (normative)".
@@ -581,8 +592,7 @@ time), written synchronously before the creating call or shim init returns to
 the program, and not gated by the event interest. A live ledger process is a
 live descendant whatever its memory says. The `mrProcessStart` /
 `mrProcessSpawn` records carry the same identities but cannot serve: they are
-batched until the producer flushes, which a quiet live process never does, and
-they are gated by `ecProcessTree`. Which mechanism catches which descendant,
+batched until the producer flushes, which a quiet live process never does. Which mechanism catches which descendant,
 and the one residual case (a raw-syscall fork whose child also overwrites its
 area), is argued in the header of `src/io_mon/macos_tree_guard.nim`. Linux's
 `/proc/<pid>/environ` scan reads live memory too, so the Linux guard checks the
@@ -590,7 +600,7 @@ same ledger (`waitForLinuxInjectedDescendants`; the Linux writers are listed in
 the header of `src/io_mon/tree_ledger.nim`).
 
 The census and the ledger check run inside `settleMonitorDescendants`, so the
-DH-3 argument above holds unchanged. While SIP is on, platform (SIP) binaries
+unskippable-guard argument above holds unchanged. While SIP is on, platform (SIP) binaries
 hide their environment from it. They are covered by the unmonitored-subtree
 accounting instead, whose creating record survives a creator SIGKILLed right
 after the spawn (a pinned case). Its
@@ -604,9 +614,9 @@ A DROPPED handle deliberately does NOT run the guard: it is an evidence step
 and a dropped handle publishes no edge for a loss marker to downgrade. That
 asymmetry is asserted, not just documented (the census's `settled` counter).
 
-**And the two launch paths are now measured against each other (DH-4).** That
+**And the two launch paths are now measured against each other.** That
 the guard is unskippable says the decomposed host CANNOT miss it; it does not
-by itself say the two paths agree about everything else. DH-4 renders every
+by itself say the two paths agree about everything else. The comparison renders every
 field of both edges — records, completeness, loss markers, backend
 diagnostics — and compares them byte for byte for the same action, including
 the detached-descendant case
@@ -630,16 +640,42 @@ is inherent to owning the wait and is documented for callers in
 
 ## 7. Invariants checklist (for reviewers)
 
-- **LF-1** every event reaches the consumer or becomes an `mcIncomplete` marker;
-  no silent drop, no write-only spill.
-- **LF-2** unattached ring ⇒ hard fail, never a spill file.
-- **Transport** chosen per §3 (open decision); whichever wins, §1/§4 hold.
-- **Policy split (Candidate A only)** `opDropSignalled` (action cache) vs
-  `opBlockProducer` (io-mon deps) chosen at compile time via
-  `static OverflowPolicy` + `when`.
-- **Liveness** a blocked/waiting producer waits only while the consumer is alive;
-  dead consumer ⇒ `prConsumerGone` (or native `EPIPE`), never a hang.
-- **Oversize** handled by worst-case slot sizing or jumbo framing, else
-  `mcIncomplete` — never a silent drop.
-- **No file producer on a platform whose ring producer exists** (Linux first;
-  macOS/Windows tracked per-OS).
+These are the loss-freedom invariants that code, tests and the other documents
+in this repository cite as `LF-<n>`. This list is where each number is defined;
+a new citation of a number not listed here is a defect.
+
+- **LF-1 (loss-freedom)** every event reaches the consumer or becomes an
+  `mcIncomplete` marker; no silent drop, no write-only spill (§1).
+- **LF-2 (no orphan spill)** unattached ring ⇒ hard fail, never a spill file
+  (§4).
+- **Transport** is the `nim-shm-gset` set (§3); §1/§4 hold on it.
+- **LF-3 (consumer-owned durability)** the set lives in memory the consumer
+  owns and maps for the whole run, and a producer's store lands directly in
+  those shared pages. A record is durable the moment its insert returns
+  `emInserted` / `emExists`: a producer killed after that loses nothing, with
+  no flush, `fsync` or page-cache window in between. This is what lets LF-7
+  drop shim-side buffering.
+- **LF-4 (consumer liveness)** a blocked/waiting producer waits only while the
+  consumer is alive; dead consumer ⇒ `prConsumerGone` / `emConsumerGone` (or
+  native `EPIPE`), never a hang. A descendant that outlives its monitor
+  therefore fails fast on its next insert instead of growing the set.
+- **LF-5 (oversize is not loss)** handled by worst-case slot sizing or jumbo
+  framing, else `mcIncomplete` — never a silent drop (§3.2).
+- **LF-6 (consumer-invariant depfile)** the canonical depfile written from the
+  set is equivalent, as its consumer reads it, to the one the file transport
+  writes for the same run: the same records once exact duplicates (records that
+  differ only in their per-thread `seq`) are folded, so the same cache key and
+  the same invalidation decision. It is not byte-identical to the append-only
+  stream, and need not be. The pure-file baseline
+  (`REPRO_MONITOR_DEP_SHM_DISABLE`) exists to measure this.
+- **LF-7 (unbuffered publish-before-return)** on the set route the shim does
+  not batch: each observation is published into the set BEFORE the hooked call
+  hands its result back to the monitored process. The thread that made the
+  call can therefore never act on data whose dependency is not already durable
+  (LF-3), and the file-era machinery that compensated for a buffer — the
+  read-tail pending/committed markers and their netting in `mergeFragments`, and
+  the exit-time flush — has nothing to do on that route. Idempotent inserts,
+  not batching, are what keep it fast: a re-observed path is one
+  compare-and-swap that finds the element present.
+- **No file producer on a platform whose set producer exists** (Linux today;
+  macOS/Windows tracked per-OS in §5).

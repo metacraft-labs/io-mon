@@ -12,10 +12,9 @@
 ## so it resumes four bytes past the end of the original two-byte `syscall`,
 ## possibly inside the next instruction. A `0f 05` it meets before it falls
 ## back into step is presented as a site and `int3`-patched: a silent
-## corruption of the monitored program (reprobuild-pm issue
-## 2026-11-16-a-late-inline-syscall-scan-decodes-code-it-already-patched-and-
-## can-lose-instruction-sync; Monitor-Hook-Shim.md §"Inline Raw-Syscall Site
-## Scan (Linux)").
+## corruption of the monitored program. The scan must therefore decode a
+## mapping it already patched on the boundaries the startup scan found, never
+## by re-decoding the patched bytes.
 ##
 ## The startup patch changes the code a second way: it `mprotect`s each
 ## patched page writable and back, and the kernel then keeps that page as a

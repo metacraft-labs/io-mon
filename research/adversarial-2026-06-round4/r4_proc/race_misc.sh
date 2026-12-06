@@ -1,6 +1,6 @@
 #!/bin/bash
 LABEL="$1"; KIND="$2"; N="${3:-80}"
-IOMON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 cap=0; BREAK=0; held=0
 for i in $(seq 1 "$N"); do
   MARK="/tmp/r4_proc/xm_${LABEL}_${i}.txt"; echo "X_${LABEL}_${i}_$RANDOM" > "$MARK"

@@ -59,7 +59,7 @@ suite "Windows backend profile":
     for capability in WindowsInterposeKnownUnsupportedCapabilities:
       check capability in reported
 
-  test "M5's three capabilities are advertised":
+  test "the three channel capabilities are advertised":
     ## They were moved out of the gap list only once records flowed; the live
     ## tests in test_io_mon_windows_ipc_connect / _external_content /
     ## _non_determinism are what justify the move. This pins the declaration
@@ -71,12 +71,13 @@ suite "Windows backend profile":
 
   test "the capabilities still unattempted are declared as gaps":
     ## Closing some and quietly advertising the rest would be the exact
-    ## over-claim M4 exists to prevent. These have no Windows record kind
+    ## over-claim the backend profile exists to prevent. These have no Windows record kind
     ## behind them and must keep saying so.
     ##
-    ## The list was five after M5 and is FOUR after M10, which moved
-    ## `mcapObservedEnv` out by giving it records. Nothing else moved: the
-    ## four below are output-side or identity fidelity, exactly as they were.
+    ## The list was five once the channel gaps closed, and is FOUR since the
+    ## observed-env work moved `mcapObservedEnv` out by giving it records.
+    ## Nothing else moved: the four below are output-side or identity
+    ## fidelity, exactly as they were.
     for capability in [mcapFileCreate, mcapFileTruncate, mcapFileAppend,
                        mcapRename, mcapSymlink, mcapPathMutation]:
       check capability in WindowsInterposeKnownUnsupportedCapabilities
@@ -84,7 +85,7 @@ suite "Windows backend profile":
     check mcapObservedEnv notin WindowsInterposeKnownUnsupportedCapabilities
     check mcapObservedEnv in WindowsInterposeSupportedCapabilities
 
-  test "adding M5's capabilities did not make every Windows capture incomplete":
+  test "adding the channel capabilities did not make every Windows capture incomplete":
     ## None of the three is in `InputEvidenceCapabilities`, so advertising them
     ## must not move the completeness floor. The live tests cover the other
     ## direction -- that a real out-of-tree channel DOES downgrade.
@@ -96,7 +97,7 @@ suite "Windows backend profile":
 
   test "no Windows gap is an INPUT channel any more, and the record says so":
     ## This case used to read "the ONE remaining input-channel gap says so in
-    ## the record", and the one was `mcapObservedEnv`. M10 gave it records, so
+    ## the record", and the one was `mcapObservedEnv`. It now has records, so
     ## the count is now ZERO and the assertion is the stronger one: every gap
     ## Windows declares is output-side, identity fidelity, an alternative
     ## backend or a threat model, and each says `input=false` in the record a
@@ -133,14 +134,14 @@ suite "Windows backend profile":
     ## being an input channel is a property of the CAPABILITY, not of whether
     ## this backend happens to implement it -- so a profile that does not
     ## support it must still emit `input=true`, which is what an older depfile
-    ## from a pre-M10 shim contains and what a consumer reading one must get.
+    ## from an older shim contains and what a consumer reading one must get.
     check mcapObservedEnv in InputChannelCapabilities
     let gap = MonitorCapabilityGap(
       backendFamily: mbfWindowsInterposeHooks,
       capability: mcapObservedEnv,
       required: false,
       inputChannel: mcapObservedEnv in InputChannelCapabilities,
-      reason: "pre-M10 Windows shim")
+      reason: "older Windows shim")
     let detail = gapDetail(gap)
     check detail.contains(";input=true;")
     check parseGapDetail(detail).inputChannel
@@ -148,7 +149,7 @@ suite "Windows backend profile":
     # `input=` key existed at all -- still answers true rather than defaulting
     # to false, which would be the same over-claim in a new place.
     let legacyDetail = "backend=windows-interpose-hooks;capability=" &
-      "observed-env;required=false;reason=pre-M10 Windows shim"
+      "observed-env;required=false;reason=older Windows shim"
     check parseGapDetail(legacyDetail).inputChannel
 
   test "a gap outside the required set does not clear evidenceComplete":

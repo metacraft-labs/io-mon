@@ -1,6 +1,6 @@
 /* evidence_scope_tool — a monitored program with a KNOWN mix of lookups.
  *
- * DA-1i's `--evidence=reads-only` is a predicate on the RESULT of a lookup, so
+ * The evidence-scope filter's `--evidence=reads-only` is a predicate on the RESULT of a lookup, so
  * grading it needs a command whose lookups have known results in both
  * directions and in numbers large enough that the difference cannot be noise
  * from the dynamic loader. This fixture performs, in order:

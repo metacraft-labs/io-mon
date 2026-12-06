@@ -1,8 +1,8 @@
 #!/bin/bash
 set -e
 cd /tmp/r3_residual/res4_forge
-IO_MON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
-cp /Users/zahary/m/dev/io-mon/research/adversarial-2026-06-round2/r2_machinery/malicious_client.c .
+IO_MON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
+cp "${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}"/research/adversarial-2026-06-round2/r2_machinery/malicious_client.c .
 /usr/bin/clang -o malicious_client malicious_client.c 2>/dev/null
 export IO_MON_BREAKAWAY_REPORT_DIR=/tmp/r3_residual/res4_forge/reports2
 mkdir -p "$IO_MON_BREAKAWAY_REPORT_DIR"; rm -f "$IO_MON_BREAKAWAY_REPORT_DIR"/*

@@ -27,9 +27,12 @@ import io_mon
 try:
   let dep = readMonitorDepFile("build.iomon")
 
-  # 1. Always verify completeness before trusting dependencies!
+  # 1. Always verify completeness and evidence scope before trusting dependencies!
   if dep.completeness != mcComplete:
     echo "Warning: capture is incomplete (reason: ", dep.capabilityGaps, ")"
+    quit(1)
+  if not observedEvidenceScopeCovers(dep, esFull):
+    echo "Warning: capture omits failed lookups (evidence scope ", dep.observedEvidenceScopeToken, ")"
     quit(1)
 
   # 2. Iterate through recorded observations
@@ -77,15 +80,16 @@ req.streamMode = fsoNone
 
 let result = runMonitored(req)
 
-if result.exitCode == 0 and result.completeness == mcComplete:
+if result.exitCode == 0 and result.completeness == mcComplete and
+    observedEvidenceScopeCovers(result.depFile, esFull):
   echo "Successfully built and captured ", result.records.len, " records."
 else:
-  echo "Command failed (exit code ", result.exitCode, ") or capture was incomplete."
+  echo "Command failed (exit code ", result.exitCode, ") or capture was incomplete or narrowed."
 ```
 
 #### Safety Properties
 
-- **Zero Orphan Guarantee**: Allocates and binds shared-memory transports so that monitored child processes never outlive their monitoring session.
+- **Detached Descendants**: Handled as in the decomposed API's Detached Descendant Guard below.
 - **Thread Safety**: Does not modify process-global environment variables during spawn; multiple threads in a host process can execute concurrent `runMonitored` calls safely.
 
 ---
@@ -124,4 +128,4 @@ while pending > 0:
 
 1. **Strict Linearity (`MonitorHandle`)**: `MonitorHandle` cannot be copied (`=copy` is disabled). The only way to obtain the resulting `MonitorResult` is to move and consume the handle with `finishMonitor`.
 2. **Deterministic Cleanup**: If a `MonitorHandle` is dropped early (e.g. due to an exception, `break`, or early `return`), its destructor reaps the monitored child and tears down shared-memory segments before releasing resources, avoiding leaked child processes.
-3. **Detached Descendant Guard**: If a child forks a background daemon that stays alive after the main process exits, `finishMonitor` detects surviving descendant processes, flags event loss, and safely downgrades the capture to `mcIncomplete`.
+3. **Detached Descendant Guard**: If a child forks a background daemon that stays alive after the main process exits, `finishMonitor` detects surviving descendant processes, flags event loss, and downgrades the capture to `mcIncomplete`. `io-mon` kills nothing: a surviving descendant is left running.

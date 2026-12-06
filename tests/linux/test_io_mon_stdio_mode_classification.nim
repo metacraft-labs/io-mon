@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
     check mrFileWrite notin got.kinds
 
   # -------------------------------------------------------------------------
-  # DA-1d — a `FILE*` is not an observation.
+  # A `FILE*` is not an observation.
   #
   # `recordFopen` used to store `cast[int64](stream)` in `record.result`: the raw
   # stdio handle, a per-process HEAP ADDRESS, in a field that is part of the
@@ -178,11 +178,11 @@ int main(int argc, char **argv) {
           # success code is 0. Anything else here is a pointer that escaped.
           check r.result == 0
       check stdioRecords > 0
-    echo "DA-1d: stdio records across 3 modes carry result=0 (no FILE*)"
+    echo "stdio records across 3 modes carry result=0 (no FILE*)"
 
   test "two fopens of one path publish ONE stdio write, not one per handle":
     # Two handles held open SIMULTANEOUSLY, so glibc cannot hand back the same
-    # `FILE*` twice. Before DA-1d the two records differed only in that address
+    # `FILE*` twice. Before `recordFopen` stopped storing it, the two records differed only in that address
     # and reached the depfile as two elements — deduping nothing while looking as
     # if it had. They are the same fact and must arrive once.
     const twiceSource = """
@@ -210,7 +210,7 @@ int main(int argc, char **argv) {
     let stdioWrites = got.records.filterIt(
       it.kind == mrFileWrite and stdioMode(it.detail) == "stdio:w")
     checkpoint($stdioWrites)
-    echo "DA-1d: two simultaneous fopen(\"w\") handles -> ",
+    echo "two simultaneous fopen(\"w\") handles -> ",
       stdioWrites.len, " stdio write record(s)"
     # POSITIVE CONTROL for the filter: the write side is recorded at all, so a
     # `0` here is a broken filter and not a passing dedup.

@@ -11,7 +11,7 @@
 ## of `path`/`detail` never reach 256. A codec defect that reads or writes such
 ## a field at the WRONG WIDTH (a `u64` load narrowed to 8/16/32 bits) or in the
 ## WRONG BYTE ORDER therefore produces EXACTLY THE SAME BYTES on a real capture
-## and stays green. DA-1c's first mutation round measured this directly: four
+## and stays green. The first mutation round run against the compact wire codec measured this directly: four
 ## mutations survived the entire committed suite for no other reason.
 ##
 ## This fixture removes that blindness for every field whose value the wire
@@ -28,8 +28,8 @@
 ## are pinned to small values by the format itself, so NO legal capture —
 ## informative or not — can make their high bytes non-zero:
 ##
-##   * `kind`    — a `u16` whose legal range is 1 .. 20 (`MonitorRecordKind`).
-##   * `obs`     — a `u16` whose legal range is 1 .. 18 (`MonitorObservationKind`).
+##   * `kind`    — a `u16` whose legal range is 1 .. 21 (`MonitorRecordKind`).
+##   * `obs`     — a `u16` whose legal range is 1 .. 19 (`MonitorObservationKind`).
 ##   * `probe`   — a `u32` whose legal range is 0 .. 4 (`ProbeResult`).
 ##   * `seq`     — a `u64` the reader requires to be exactly 1 .. N in file order
 ##                 (`validateSequenceOrder`), so reaching byte 2 of it would take

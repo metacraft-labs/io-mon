@@ -58,7 +58,7 @@ const
   testRunId = "io-mon-macos-fork-child-locks"
   skippedEvidenceDetail = "macos fork child skipped evidence before exec"
   # Forks per contention run, and contention runs. Measured without the fix
-  # on an M1 (macOS 26.5.2), over three runs of this file: 4 of 9 fdops runs
+  # on an Apple M1 (macOS 26.5.2), over three runs of this file: 4 of 9 fdops runs
   # and 9 of 9 read runs hung, each within its first 400 forks, so every run
   # of the file failed. With the fix, none of 18 runs of either kind hung
   # (six runs of the file).

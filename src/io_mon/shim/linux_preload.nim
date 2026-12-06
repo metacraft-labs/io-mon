@@ -26,11 +26,13 @@ when appType == "lib" and not defined(useMalloc):
     "scripts/build_shim.sh sets it, and says why".}
 
 when defined(ioMonGlibcPrivateHeap):
-  # Object named after a hash of the C source, so a C-only edit always
-  # rebuilds it (a plain `{.compile.}` trusts the object's newer mtime; see
-  # io_mon/macos_tree_guard for the failure).
+  # Object named after a hash of the C sources (the file and the allocator
+  # core it includes), so a C-only edit always rebuilds it (a plain
+  # `{.compile.}` trusts the object's newer mtime; see io_mon/macos_tree_guard
+  # for the failure).
   import std/hashes
-  const PrivateHeapCHash = $cast[uint](hash(staticRead("linux_private_heap.c")))
+  const PrivateHeapCHash = $cast[uint](hash(staticRead("linux_private_heap.c") &
+    staticRead("private_heap_core.h")))
   {.compile: ("linux_private_heap.c",
               "linux_private_heap_" & PrivateHeapCHash & ".o").}
   {.passL: "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".}
@@ -44,6 +46,10 @@ import io_mon/linker_flag_probe
 import io_mon/tree_ledger
 import io_mon/posix_connect
 import io_mon/writer
+import io_mon/blessed_daemon
+import io_mon/shm/blessed_pin_words
+from std/options import isSome, get
+from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath
 import io_mon/hooks/linux_preload_runtime
 import io_mon/inline_site_table
 import io_mon/shim/linux_pod_tables
@@ -609,35 +615,62 @@ var
   locksReady = false
   initLockVar: Lock
   recordLock: Lock
-  # FUP-H — the fd/dir/stream path maps, the observed-input dedup set, and
+  # The fd/dir/stream path maps, the observed-input dedup set, and
   # the empty-fd / inherited-fd sets moved to `linux_pod_tables`: they are
   # mutated from EVERY host thread's open/close/opendir/fopen/getenv hook,
   # and Nim `Table`/`HashSet`/`string` (ORC heap) corrupts the process
   # allocator when a chunk allocated on one thread is freed on another (the
-  # FUP-C mechanism — it crashed live-Vulkan replay in `rawDealloc` off
+  # mechanism behind the anonymous-mmap table fix — it crashed live-Vulkan replay in `rawDealloc` off
   # `updateFdPath`). Those tables now use libc-malloc'd payloads in
   # fixed-capacity POD storage, each guarded by its own lock inside the
   # module; the accessor procs below just forward to it.
   fragmentDir: string
   runId: string
+  gBlessedEndpoint: string
+    ## The blessed daemon's socket path (io_mon/blessed_daemon), "" when
+    ## nothing is blessed. Written once at init and only read afterwards.
+    ## No initializer, as in the macOS shim: an initializer is a module
+    ## statement, and one that ran after init would erase the parsed value.
+  gBlessedRefused: bool
+    ## `BlessedDaemonEnvVar` was set but did not parse: nothing is blessed,
+    ## and every AF_UNIX connect says so (`blessed=refused`).
+  gBlessedNotPinned: bool
+    ## This process's `BlessedDaemonEnvVar` is not the one the action's root
+    ## pinned (`blessedPinVerdictAt`): its blessing is ignored, and a connect to
+    ## the endpoint it named says so (`blessed=refused`).
+  gBlessedPinToken: string
+  gBlessedPinStampBare: string
+    ## `gBlessedPinStamp` without its leading space: an elision's detail.
+    ## Set with it, once, so an elision allocates nothing to carry it.
+  gBlessedPinStamp: string
+    ## " pin=<32 hex>": the pin as this process read it (the set's words, or
+    ## the digest of the pin file read through the fragment directory's
+    ## handle), on its process start and on every record its blessing
+    ## changes (a `blessed=1` connect, a participant elision), so the host
+    ## can check each against the pin it wrote (`blessingPinStampLossCount`).
+    ## That catches words changed and restored before the run ends, a pin
+    ## file rewritten during the run, and records written under a pin of a
+    ## step's own and then linked or moved into the host's directory.
+    ## " blessed=diverged" or " blessed=unverified" for the process-start
+    ## record when the pin did not match; "" when it did.
   # The consumer's event-interest set (REPRO_MONITOR_INTEREST). Set ONCE at init
   # and only read thereafter, so the concurrent reads in `emitRecord` need no
   # lock. `FullInterest` until init runs and if the var is absent, so a shim that
   # is never told an interest captures everything (back-compat). See
   # docs/contributors/event-interest-filter.md.
   gInterest: set[EventCategory] = FullInterest
-  # DA-1i — the consumer's evidence scope (REPRO_MONITOR_EVIDENCE). Same
+  # The consumer's evidence scope (REPRO_MONITOR_EVIDENCE). Same
   # discipline as `gInterest`: set ONCE at init and only read thereafter, so the
   # concurrent reads in `emitRecord` need no lock. `esFull` until init runs and
   # if the var is absent, so a shim that is never told a scope writes everything
   # down (back-compat).
   gEvidenceScope: EvidenceScope = esFull
-  # DEP-SHM-2 — the shared-memory dependency-queue segment path (the value of
+  # The shared-memory dependency-queue segment path (the value of
   # REPRO_MONITOR_DEP_SHM). Empty when the engine did not create a ring, in
   # which case every record takes the file path unchanged. Remembered so the
   # fork-child atfork handler can RE-ATTACH the child fresh.
   depShmPath: string
-  # io-mon-Lossless-Event-Capture M3 — this incarnation's EXEC GENERATION, read
+  # This incarnation's EXEC GENERATION, read
   # from REPRO_MONITOR_EXEC_GEN at init (0 when unset — the root launch) and
   # incremented across each exec through the child env. Folded into the SET
   # element identity so two same-pid process-starts whose /proc/self/exe is
@@ -664,6 +697,11 @@ var
 
 var
   disabled {.threadvar.}: int
+  inDeferredDrain {.threadvar.}: bool
+    ## This thread is classifying deferred inline raw-syscall events
+    ## (`drainInlineRawSyscallEvents`). Those events were made by whatever
+    ## thread trapped them, often not this one, so this thread's
+    ## participant-busy depth says nothing about them: none is elided.
   inForkChild {.threadvar.}: bool
   # Set by the pthread_atfork child handler: no parent thread held any shim
   # lock at the fork, so every shim table is in a state some complete update
@@ -671,11 +709,11 @@ var
   # parent (`repro_hook_fork`). The forking thread is the child's only
   # thread, so a threadvar carries it from the handler to the hook.
   forkChildLocksFree {.threadvar.}: bool
-  # DEP-FLUSH-3 — set once per thread after it first arms the pthread-key
+  # Set once per thread after it first arms the pthread-key
   # thread-exit flush, so the arming call stays off the steady-state hot
   # path (one branch on a threadvar bool per emit).
   threadExitArmed {.threadvar.}: bool
-  # FUP-K — per-thread caches for the process/thread identity that
+  # Per-thread caches for the process/thread identity that
   # `baseRecord` stamps on EVERY record. `getpid(2)` / `getppid(2)` /
   # `gettid(2)` are un-cached raw syscalls in glibc (since 2.25) / musl, so
   # a recorder-heavy workload (the BEAM VM emitting a record per port write)
@@ -992,7 +1030,7 @@ int repro_linux_fd_proc_path(int fd, void *raw_buf, size_t len) {
   return 1;
 }
 
-/* io-mon-Lossless-Event-Capture M3 part 2a — read THIS incarnation's real
+/* Read THIS incarnation's real
  * on-disk image via a raw readlink("/proc/self/exe"). Used as the per-exec
  * identity appended to every SET dep element so the pre/post-exec process-start
  * of one pid stays distinct without a synthetic tag. Raw syscall (no libc, no
@@ -1021,10 +1059,10 @@ int repro_linux_self_exe_path(void *raw_buf, size_t len) {
 extern int repro_monitor_shim_init(char *configPath);
 extern int repro_monitor_shim_shutdown(void);
 
-/* M9.R.62.2 — async-signal-safe kill-before-flush recovery.
+/* Async-signal-safe kill-before-flush recovery.
  *
- * Phase A characterisation (see recipes/reproos-image/run-evidence/m9r62/
- * m9r62_phaseA_attribution.txt) proved every remaining pixman escape
+ * Attributing every remaining escape in a ReproOS image build's pixman
+ * workload showed that each one
  * carries diag-ctx=[phase=init bypassed=0 inForkChild=0 disabled=0]. The
  * escape class is a process that (a) loaded the shim, (b) buffered reads,
  * (c) died WITHOUT entering fork / execve / exit hooks AND without the
@@ -1151,7 +1189,7 @@ static void repro_linux_sig_safe_flush_impl(int commit) {
  * `linux_preload_runtime.nim` can invoke the same async-signal-safe flush
  * before replaying an inline-asm SYS_exit_group / SYS_exit that would
  * otherwise terminate the process with an un-flushed read batch (the
- * M9.R.62.4 pixman residual, closed by M9.R.63.3). All other callers
+ * pixman kill-before-flush residual, closed by this export). All other callers
  * remain inside this translation unit; the external symbol is only
  * consumed by the runtime's SIGTRAP handler through a matching extern
  * declaration. */
@@ -1217,7 +1255,7 @@ static void repro_linux_terminating_signal_handler(int signum) {
    * under the hood; async-signal-safe per POSIX.1-2017 Table 2-4 and
    * simpler than piecing together kill(getpid(),sig) via raw syscalls
    * (which had a SYS_kill / SYS_getpid nesting artefact that mis-fired
-   * on the first M9.R.62.2 attempt). With SA_RESETHAND, disposition
+   * on the first attempt). With SA_RESETHAND, disposition
    * has already reverted to whatever we sigaction()'d above (SIG_DFL
    * for a default-terminating signal), so the raise delivers the
    * default termination. */
@@ -1256,11 +1294,11 @@ static int repro_linux_install_one_signal_handler(int signum) {
  *     SIGALRM: default terminates, but real-world tracee code often
  *     installs its own handlers (POSIX timers, profiler probes,
  *     user-defined IPC). Hooking these would shadow legitimate user
- *     handlers via SA_RESETHAND. Deferred to a future milestone if
- *     evidence surfaces (M9.R.62 evidence carries none of these).
+ *     handlers via SA_RESETHAND. Deferred until evidence surfaces (the
+ *     kill-before-flush attribution runs recorded none of these).
  *
- * The retained set is the DEFAULT=TERMINATE class that the M9.R.62 Phase
- * A characterisation shows is empirically triggered by the pixman /
+ * The retained set is the DEFAULT=TERMINATE class that the kill-before-flush
+ * attribution runs show is empirically triggered by the pixman /
  * meson / clang workload (shell pipelines → SIGPIPE, parent-driven
  * cancellations → SIGTERM/SIGINT/SIGHUP/SIGQUIT, crashes → SIGSEGV /
  * SIGABRT / SIGBUS / SIGFPE / SIGILL). */
@@ -1387,10 +1425,11 @@ int repro_linux_monitor_shim_is_active(void) {
   return ct_linux_preload_image_active();
 }
 
-/* M9.R.62.2 addendum — interpose libc's `syscall(3)` wrapper so raw
- * `syscall(SYS_exit_group, N)` and `syscall(SYS_exit, N)` calls flush
- * the fragment slot before the kernel tears the process down. Phase A
- * characterisation on pixman proved 182/182 escapees carry
+/* Addendum to the kill-before-flush recovery — interpose libc's
+ * `syscall(3)` wrapper so raw `syscall(SYS_exit_group, N)` and
+ * `syscall(SYS_exit, N)` calls flush the fragment slot before the kernel
+ * tears the process down. The
+ * attribution run on pixman proved 182/182 escapees carry
  * `phase=emit kind=N` (a real captured mrFileOpen etc) with no
  * subsequent transition, i.e. the process died via a path outside every
  * hooked libc entry point AND outside every default-terminating signal
@@ -1414,6 +1453,24 @@ extern int ct_linux_drain_inline_events_before_image_end(void);
 extern void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5)
     __attribute__((visibility("hidden")));
 extern void ct_linux_preload_after_raw_fork_syscall(long, long, long);
+/* linux_trap_signal.c (through linux_preload_runtime.nim): the program's
+ * virtual view of the trap signal. rt_sigaction, rt_sigprocmask and the
+ * mask-taking waits are rewritten here as their libc forms are; an exec
+ * carries the virtual mask and a virtual SIG_IGN into the new image. */
+struct ct_trapsig_exec_state { int blocked; int ignored; };
+/* `ucontext` is NULL here: this is the syscall(2) route, which runs in the
+ * program's own context, so a mask change is made to the real mask. Only a
+ * trapped inline site passes its interrupted context. The prototype must
+ * match the definition's four parameters: with three, the fourth argument
+ * register is whatever the caller left there, and a non-NULL value sends
+ * rt_sigprocmask to the in-context path with a garbage context. */
+extern int ct_trapsig_filter_syscall(long nr, const long *args, long *result,
+                                     void *ucontext)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_prepare(struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *state)
+    __attribute__((visibility("hidden")));
 
 typedef long (*repro_libc_syscall_fn)(long, ...);
 static repro_libc_syscall_fn repro_real_libc_syscall = NULL;
@@ -1467,8 +1524,30 @@ long syscall(long number, ...) {
      * harmless. */
     ct_linux_check_raw_exec_entry(number, a0, a1, a4);
   }
+  {
+    /* Handled in full here (the raw call included), so libc's syscall(2),
+     * or the runtime's replacement it is redirected to, never sees it. */
+    long trap_args[6] = {a0, a1, a2, a3, a4, a5};
+    long trap_result;
+    if (active && ct_trapsig_filter_syscall(number, trap_args, &trap_result,
+                                            NULL)) {
+      if (trap_result < 0 && trap_result >= -4095) {
+        errno = (int)-trap_result;
+        return -1;
+      }
+      return trap_result;
+    }
+  }
+  int execs = active && (number == SYS_execve
+#ifdef SYS_execveat
+      || number == SYS_execveat
+#endif
+      );
+  struct ct_trapsig_exec_state trap_exec;
+  if (execs) ct_trapsig_exec_prepare(&trap_exec);
   if (repro_real_libc_syscall != NULL) {
     long result = repro_real_libc_syscall(number, a0, a1, a2, a3, a4, a5);
+    if (execs) ct_trapsig_exec_failed(&trap_exec);
     /* An earlier image can own the libc patch while this entry point merely
      * forwards. It still must recognize its own raw-fork child before the
      * application resumes and reaches this image's other interposers. */
@@ -1479,6 +1558,7 @@ long syscall(long number, ...) {
    * (extremely unusual — implies a statically-linked host or a stripped
    * libc). */
   long result = repro_raw_syscall6(number, a0, a1, a2, a3, a4, a5);
+  if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_linux_preload_after_raw_fork_syscall(number, a0, result);
   return result;
 }
@@ -1510,7 +1590,7 @@ extern void ct_linux_note_final_inline_drain(void);
 
 __attribute__((destructor))
 static void repro_linux_monitor_destructor(void) {
-  /* DEP-FLUSH-2 — flush EVERY registered thread's buffered fragment batch
+  /* Flush EVERY registered thread's buffered fragment batch
      on process exit (via the registry sweep in repro_monitor_shim_shutdown)
      so a short-lived process (or the trailing batch of any process) does
      not drop its records — which would otherwise make a fast child look
@@ -1524,7 +1604,7 @@ static void repro_linux_monitor_destructor(void) {
   ct_linux_note_final_inline_drain();
 }
 
-/* DEP-FLUSH-3 — per-thread exit flush via a pthread_key destructor.
+/* Per-thread exit flush via a pthread_key destructor.
  *
  * The FragmentSlot is POD per-thread state (heap-resident on Linux, reached
  * through a threadvar pointer; see `fragmentSlotOnHeap` in writer.nim); Nim
@@ -1607,7 +1687,7 @@ void repro_linux_disarm_thread_exit_flush_c(void) {
     pthread_setspecific(repro_thread_exit_key, NULL);
 }
 
-/* DEP-FLUSH-4 — pthread_atfork child handler.
+/* The pthread_atfork child handler.
  *
  * The libc `fork` interpose hook (repro_hook_fork) already resets the
  * child's inherited fragment slot + registry. This atfork child handler is
@@ -1661,7 +1741,7 @@ proc c_raw_syscall6(nr, a1, a2, a3, a4, a5, a6: clong): clong
   ## (``getcwd`` at minimum) — so binding it directly left an undefined symbol
   ## in an LD_PRELOADed object on aarch64.
 
-# M9.R.62.2 — bridge procs the C-side signal handler calls to reach into
+# Bridge procs the C-side signal handler calls to reach into
 # writer.nim's threadvar-resident fragment slot. Every proc is a pure POD
 # read (no allocation, no lock acquisition), so calling from a signal
 # context is async-signal-safe. Return-type mapping: `bool` → `int`
@@ -1704,7 +1784,7 @@ proc repro_linux_sig_safe_mark_slot_closed() {.exportc, cdecl, raises: [].} =
 
 proc repro_linux_sig_safe_note_signal(signum: clong)
     {.exportc, cdecl, raises: [].} =
-  ## M9.R.64.1 — bridge to record the last terminating signum in the
+  ## Bridge to record the last terminating signum in the
   ## per-thread deep-diag slot. Async-signal-safe: `setKillDiagDeepSignalCode`
   ## does a single POD integer store into a threadvar. Ignored when
   ## deep mode is off.
@@ -1713,7 +1793,7 @@ proc repro_linux_sig_safe_note_signal(signum: clong)
 proc repro_linux_install_terminating_signal_handlers(): cint
   {.importc, cdecl, raises: [].}
 
-# DEP-FLUSH-3/4 — C-side bridges (imported). The exported Nim halves that
+# C-side bridges (imported). The exported Nim halves that
 # libc calls back into (`repro_linux_thread_exit_flush`,
 # `repro_linux_atfork_child`) are defined AFTER `withShimMuted` below.
 proc repro_linux_arm_thread_exit_flush_c()
@@ -1734,27 +1814,27 @@ type
     fkOther = 5
 
 proc currentThreadId(): uint64 =
-  ## FUP-K — thread-cached `gettid`. Stable for the thread's lifetime; the
+  ## Thread-cached `gettid`. Stable for the thread's lifetime; the
   ## fork-child handler clears the cache so a child re-fetches its own tid.
   if cachedTid == 0:
     cachedTid = uint64(c_gettid())
   cachedTid
 
 proc currentPid(): uint64 {.raises: [].} =
-  ## FUP-K — thread-cached `getpid`. Process-constant; reset in the fork child.
+  ## Thread-cached `getpid`. Process-constant; reset in the fork child.
   if cachedPid == 0:
     cachedPid = uint64(c_getpid())
   cachedPid
 
 proc currentPpid(): uint64 {.raises: [].} =
-  ## FUP-K — thread-cached `getppid`. Reset in the fork child so the child
+  ## Thread-cached `getppid`. Reset in the fork child so the child
   ## re-fetches (its parent is the process that forked it).
   if cachedPpid == 0:
     cachedPpid = uint64(c_getppid())
   cachedPpid
 
 proc resetIdentityCaches() {.raises: [].} =
-  ## FUP-K — invalidate the pid/ppid/tid caches. Called from the
+  ## Invalidate the pid/ppid/tid caches. Called from the
   ## pthread_atfork CHILD handler: the child has a new tid, a new pid, and a
   ## new parent, so all three must be re-fetched on next use.
   cachedTid = 0
@@ -1795,7 +1875,7 @@ proc bypassEvidence(): bool {.inline, raises: [].} =
   false
 
 proc repro_linux_thread_exit_flush() {.exportc, cdecl, raises: [].} =
-  ## DEP-FLUSH-3 — invoked by libc from the pthread-key value-destructor on
+  ## Invoked by libc from the pthread-key value-destructor on
   ## thread exit. Flushes + closes + unregisters the calling thread's slot
   ## so a short-lived worker thread's buffered batch is durable before its
   ## TLS is torn down. Muted so the teardown emits no new records.
@@ -1813,7 +1893,7 @@ proc repro_linux_thread_exit_flush() {.exportc, cdecl, raises: [].} =
   threadExitArmed = false
 
 proc armThreadExitFlush() {.raises: [].} =
-  ## DEP-FLUSH-3 — set the pthread key to a non-NULL sentinel so libc fires
+  ## Set the pthread key to a non-NULL sentinel so libc fires
   ## the thread-exit destructor for THIS thread. Called once per thread,
   ## right after it first opens its fragment slot (see emitRecord).
   repro_linux_arm_thread_exit_flush_c()
@@ -1910,10 +1990,10 @@ proc repro_linux_atfork_parent() {.cdecl, raises: [].} =
 proc shimLocksFreeInForkChild(): bool {.raises: [].}
 
 proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
-  ## DEP-FLUSH-4 — reset the child's inherited slot + registry so it never
+  ## Reset the child's inherited slot + registry so it never
   ## replays the parent's buffered frames or writes through the COW-shared
   ## fd. Muted so no record is emitted during the reset.
-  # FUP-K — the child has a fresh pid/ppid/tid; drop the inherited (COW) caches
+  # The child has a fresh pid/ppid/tid; drop the inherited (COW) caches
   # so `baseRecord` re-fetches them for the child's records. Runs inside fork()
   # in the child before fork() returns, so every child record sees fresh values.
   # prepare acquired this lock on the forking thread. Release the child's
@@ -1938,14 +2018,14 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   withShimMuted:
     try: discardFragmentSlotAfterFork()
     except CatchableError: discard
-    # DEP-SHM-2 — the child inherited the parent's dep-queue mapping COW; detach
+    # The child inherited the parent's dep-queue mapping COW; detach
     # + re-attach FRESH so the child publishes through its OWN fd, never the
     # parent's inherited handle. Empty path ⇒ no ring, a harmless no-op.
     try: discardDepQueueAfterFork(depShmPath)
     except CatchableError: discard
 
 proc sampleKillDiag(phase: string) {.raises: [].} =
-  ## M9.R.62.1 — precise-attribution instrumentation for the parent-side
+  ## Precise-attribution instrumentation for the parent-side
   ## kill-before-flush residual. Publishes the calling thread's current
   ## shim state ("phase=<name> bypassed=<0|1> inForkChild=<0|1>
   ## disabled=<N>") to the writer's per-thread diag context slot so any
@@ -1994,7 +2074,7 @@ proc readProcFile(path: cstring): string {.raises: [].} =
   result.setLen(used)
 
 proc sampleKillDiagArgvOnce() {.raises: [].} =
-  ## M9.R.64.1 — one-shot per-thread /proc/self/cmdline snapshot. The
+  ## One-shot per-thread /proc/self/cmdline snapshot. The
   ## cmdline stays constant after the last execve, so subsequent calls
   ## are no-ops (guarded inside `setKillDiagDeepArgv`). Silently returns
   ## on read failure so the shim never depends on procfs for
@@ -2039,6 +2119,192 @@ proc stampRunId(record: var MonitorRecord) {.raises: [].} =
     record.detail.add " "
   record.detail.add "run=" & runId
 
+# The participant-busy depth of the stackable-hooks coordination ABI v1.
+# Every participant exports `__STACKABLE_BUSY`, a
+# `{pthread_once_t; pthread_key_t}` whose canonical instance is the one
+# `dlsym(RTLD_DEFAULT, ...)` returns; the depth of the current thread is
+# `(uintptr_t) pthread_getspecific(key)` after `pthread_once` has created the
+# key. A participant raises the depth around its OWN work and runs every call
+# it forwards for the program at depth zero, so a non-zero depth means "this
+# observation is the participant's, not the program's". A process with no
+# participant has no symbol and reads as depth zero. The same reading as the
+# macOS shim's (`macos_interpose`).
+#
+# `dlsym` here is the shim's own export, which forwards `RTLD_DEFAULT` to the
+# loader unchanged (a tail jump to the real `dlsym`, so the loader answers
+# relative to the calling object, not the shim's `-Bsymbolic` scope), so the
+# lookup searches the global scope exactly as a participant's own lookup does.
+{.emit: """
+#include <dlfcn.h>
+#include <limits.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct { pthread_once_t once; pthread_key_t key; } repro_stackable_busy_t;
+static repro_stackable_busy_t *repro_busy_canon = 0;
+static void repro_busy_create_key(void) {
+  (void)pthread_key_create(&repro_busy_canon->key, 0);
+}
+/* The canonical object is honoured only when it is defined in one of the
+   named client images (realpath-canonical). Returns 1 when honoured, 0 when
+   there is no such object, -1 when one exists outside every client image
+   (refused: the depth then reads as zero). `clients` is only read; it is
+   `char **` because that is what Nim's `cstringArray` passes, and a
+   `const char **` parameter makes the call an incompatible-pointer-types
+   error under GCC 14 (C does not convert `char **` to `const char **`). */
+static int repro_busy_resolve(char **clients, int nclients) {
+  repro_busy_canon = 0;
+  void *sym = dlsym(RTLD_DEFAULT, "__STACKABLE_BUSY");
+  if (sym == 0) return 0;
+  Dl_info info;
+  char real[PATH_MAX];
+  if (dladdr(sym, &info) == 0 || info.dli_fname == 0 ||
+      realpath(info.dli_fname, real) == 0) return -1;
+  for (int k = 0; k < nclients; k++) {
+    if (strcmp(real, clients[k]) == 0) {
+      repro_busy_canon = (repro_stackable_busy_t *)sym;
+      return 1;
+    }
+  }
+  return -1;
+}
+static uintptr_t repro_busy_depth(void) {
+  if (repro_busy_canon == 0) return 0;
+  (void)pthread_once(&repro_busy_canon->once, repro_busy_create_key);
+  return (uintptr_t)pthread_getspecific(repro_busy_canon->key);
+}
+""".}
+proc repro_busy_resolve(clients: cstringArray; nclients: cint): cint
+  {.importc, nodecl, raises: [].}
+proc repro_busy_depth(): uint {.importc, nodecl, raises: [].}
+
+# The client's own images: the named `client=` libraries, and every library
+# under a client's own Nix store directory (`/nix/store/<hash>-<name>/`). The
+# loader maps a client and its libraries before any of its code runs, so no
+# busy depth can mark those maps; they are attributed by image instead, and
+# only these are. A client outside `/nix/store` covers its exact image only. A
+# library from any other prefix, even one only a client needs (a `libgcc_s`
+# from the toolchain's prefix), is recorded as the program's input: the
+# program may use it later, already mapped, without any new load to record.
+# The same rule as the macOS shim's.
+var
+  gClientImagePaths: seq[string]
+    ## The clients' realpaths. Written once at init, on the initialising
+    ## thread, and only read afterwards. Zero-initialised, like
+    ## `gBlessedEndpoint`.
+  gClientStorePrefixes: seq[string]
+    ## `/nix/store/<hash>-<name>/` of each client in the store, with the
+    ## trailing slash. Written and read like `gClientImagePaths`.
+  gBusyRefused: bool
+    ## A canonical `__STACKABLE_BUSY` exists but is defined in no client
+    ## image, so the depth is not read (`repro_busy_resolve`).
+
+const NixStorePrefix = "/nix/store/"
+
+proc clientStorePrefix(real: string): string =
+  ## `/nix/store/<hash>-<name>/` for a realpath in the store, else "".
+  if not real.startsWith(NixStorePrefix):
+    return ""
+  let slash = real.find('/', NixStorePrefix.len)
+  if slash <= NixStorePrefix.len:
+    return ""
+  real[0 .. slash]
+
+proc pathIsClientImage(path: string): bool {.raises: [].} =
+  for image in gClientImagePaths:
+    if path == image:
+      return true
+  for prefix in gClientStorePrefixes:
+    if path.startsWith(prefix):
+      return true
+  false
+
+proc libraryIsClients(path: string): bool {.raises: [].} =
+  ## Whether a loaded library is a client's own image (see above), by its
+  ## REALPATH only, read muted so the resolution is not recorded as the
+  ## program's. Not by the loader's path: a symlink inside a client's store
+  ## directory that points into another package names that package's
+  ## library, which is the program's input. A library whose realpath cannot
+  ## be read is recorded.
+  if gClientImagePaths.len == 0 or path.len == 0:
+    return false
+  # The PATH_MAX buffer realpath(3) writes into is on the heap, not in this
+  # frame: the library scan runs it from inside the program's own `dlopen`
+  # call, on whatever thread stack that is, and a 4 KiB array here was the
+  # deepest frame a hooked call added (the stack budget of
+  # tests/linux/test_io_mon_shim_static_tls_small_stack_threads.nim).
+  var resolved = newString(4096)
+  withShimMuted:
+    if realpath(cstring(path), cstring(resolved)) != nil:
+      resolved.setLen(len(cstring(resolved)))
+    else:
+      resolved.setLen(0)
+  resolved.len > 0 and pathIsClientImage(resolved)
+
+var gParticipantElisions: int
+  ## How many observations this process elided at a non-zero depth; each
+  ## one's ordinal goes into its `mrParticipantElision` record, so two
+  ## elisions of one kind stay two set elements. Incremented atomically: any
+  ## host thread may be doing a participant's work. Zero-initialised, like
+  ## `gBlessedEndpoint`.
+
+const ParticipantElidableKinds = {mrFileOpen, mrFileRead, mrPathProbe,
+  mrFileWrite, mrDirectoryEnumerate, mrPathMutation,
+  mrEnvRead, mrSysctlRead, mrTimeRead, mrNonDeterministic, mrExternalContent}
+  ## What a participant's own work can produce in a program's process, and
+  ## may be elided by depth. Not the process tree (a participant forwards
+  ## every exec at depth zero, and a process's existence is never "its own
+  ## work"), and never a META or loss record. The same set as the macOS shim's.
+  ##
+  ## NOT LIBRARY LOADS: they are attributed by image only (the client's own
+  ## images, below). A Linux library-load record comes from a scan of the
+  ## loader's link map, and a scan records every object new since the
+  ## previous one, whoever loaded it, so a scan a busy participant triggered
+  ## would elide libraries the program loaded through calls no hook sees
+  ## (glibc's internal `__libc_dlopen`, for NSS modules); and a participant's
+  ## `dlopen` of a library the program `dlopen`s later would leave the
+  ## program's load nothing new to record.
+  ##
+  ## NOT CONNECTS: a connect is exempt only through the identity-checked
+  ## blessed endpoint (`blessedConnectToken`). Elided by depth, a connect to
+  ## any peer, blessed or not, would be excused unchecked.
+
+proc participantBusy(kind: MonitorRecordKind): bool {.inline, raises: [].} =
+  ## Whether an observation of `kind` made now is a coordination participant's
+  ## own work. Always false unless a blessed daemon was named and parsed: the
+  ## depth is resolved only then (`repro_monitor_shim_init`). Always false
+  ## while a deferred event is classified (`inDeferredDrain`): the depth of
+  ## the draining thread is not the depth of the thread that made the call,
+  ## and an event drained at a participant's depth would otherwise be elided
+  ## although the program made it. A participant's own raw inline syscalls
+  ## are recorded instead, which over-records and is sound.
+  kind in ParticipantElidableKinds and not inDeferredDrain and
+    repro_busy_depth() > 0
+
+proc participantElision(record: MonitorRecord): MonitorRecord {.raises: [].} =
+  ## The record written in place of `record` when a participant was busy: its
+  ## process and thread, the elided kind in `flags`, and its ordinal in this
+  ## process in `result`. No path, and no detail but the pin this process's
+  ## blessing was honoured under (`gBlessedPinStamp`): the observation is not
+  ## an input of the program, and what it named is the participant's business.
+  let ordinal = atomicInc(gParticipantElisions)
+  MonitorRecord(kind: mrParticipantElision,
+    observationKind: moParticipantElision,
+    seq: record.seq,
+    osPid: record.osPid, parentOsPid: record.parentOsPid,
+    threadId: record.threadId, result: int64(ordinal),
+    flags: uint32(ord(record.kind)),
+    detail: gBlessedPinStampBare,
+    probeResult: prUnknown)
+
+proc readMarkIsNew(fd: cint): bool {.inline, raises: [].} =
+  ## `podFileReadMarkIsNew`, except while a participant is busy: its read is
+  ## elided (`publishRecord`) and must NOT mark the descriptor as read, or the
+  ## program's own later read of it would be the repeat that records nothing.
+  if participantBusy(mrFileRead): true
+  else: podFileReadMarkIsNew(fd)
+
 proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   ## `emitRecord`, answering whether the record was handed to the transport
   ## (true), or a gate below dropped it (false). A transport failure past the
@@ -2046,7 +2312,7 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   ## handed off. The resolution dedup remembers only a handed-off record.
   if not initialized or fragmentDir.len == 0 or shouldBypass():
     return false
-  # Event-interest gate (docs/contributors/event-interest-filter.md §4.1). Skip
+  # Event-interest gate (docs/contributors/event-interest-filter.md §4). Skip
   # the whole record — construction already happened at the call site, but the
   # expensive publish (gset insert + dedup, or fragment write) is avoided — for a
   # category the consumer did not ask for. `recordWanted` returns true for
@@ -2054,7 +2320,17 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # (LF-1: that would risk a false `mcComplete`).
   if not recordWanted(gInterest, record.kind):
     return false
-  # DA-1i — evidence-scope gate, RIGHT HERE and not at the host, because the
+  # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
+  # not the program's input: it is written as a counted `mrParticipantElision`
+  # instead. The depth is resolved only when a blessed daemon is named, so
+  # without one this is a zero test and nothing changes.
+  if participantBusy(record.kind):
+    return publishRecord(participantElision(record))
+  if record.kind == mrLibraryLoad and libraryIsClients(record.path):
+    # A map of a blessed client's own image: the client's, though no depth
+    # could mark it.
+    return publishRecord(participantElision(record))
+  # Evidence-scope gate, RIGHT HERE and not at the host, because the
   # whole point of `--evidence=reads-only` is to MEASURE what the records cost:
   # a mode that publishes the record and filters it later saves nothing and
   # measures nothing. So the expensive part — the gset insert + dedup, or the
@@ -2074,20 +2350,20 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # `tests/portable/test_io_mon_evidence_scope.nim`, not left to this comment.
   if not recordInEvidenceScope(gEvidenceScope, record):
     return false
-  # M9.R.62.2 — refresh the diagnostic context on every emit so an
+  # Refresh the diagnostic context on every emit so an
   # unmatched pending marker carries the LAST-observed record kind
   # instead of the stale "phase=init" from the constructor. A process
   # that reads then dies via raw exit_group (bypassing every hook AND
   # the destructor AND the signal handler) will have the final pending
   # marker's ctx reflect the most recent record's `kind` — a class
-  # signal for the M9.R.62.5 evidence + a target for future
+  # signal for kill-before-flush attribution + a target for future
   # instrumentation. Cheap no-op when IO_MON_KILL_DIAG is off.
   when defined(io_mon_kill_diag_hot):
     sampleKillDiag("emit kind=" & $ord(record.kind))
   else:
     if killDiagIsOn():
       sampleKillDiag("emit kind=" & $ord(record.kind))
-  # M9.R.64.1 — always refresh the deep-diag last-emit slots when
+  # Always refresh the deep-diag last-emit slots when
   # deep mode is on. This runs OUTSIDE `withShimMuted` so the ctx and
   # last-path/kind slot both reflect the same emit even when the
   # process dies before the batch flushes. Non-deep mode: single
@@ -2105,7 +2381,7 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
       appendFragmentRecord(fragmentDir, stamped)
     finally:
       release(recordLock)
-    # DEP-FLUSH-3 — arm the pthread-key thread-exit flush once per thread,
+    # Arm the pthread-key thread-exit flush once per thread,
     # right after this thread's slot is open (appendFragmentRecord opened /
     # registered it above). libc then fires the value-destructor on this
     # thread's exit, flushing + closing + unregistering its slot. This lets
@@ -2182,7 +2458,7 @@ proc recordProcessStart() {.raises: [].} =
   else:
     markSelfInTreeLedger()
   var record = baseRecord(mrProcessStart, moProcessStart)
-  record.detail = "linux-preload-hooks"
+  record.detail = "linux-preload-hooks" & gBlessedPinToken & gBlessedPinStamp
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -2212,7 +2488,7 @@ proc emitEventLoss(detail: string; result: int64 = 0) {.raises: [].} =
 # deliberately NOT Nim globals here; they are C-side POD (see that same note).
 # A scan runs on whichever thread called `dlopen`, so long-lived Nim heap state
 # shared between scans would be allocated on one thread and grown or freed on
-# another — the FUP-C allocator-corruption class this file already warns about
+# another — the cross-thread allocator-corruption class this file already warns about
 # for the fd/dir/stream tables. Serialising with a lock orders the accesses; it
 # does not make the ORC allocator cross-thread safe. What remains on the Nim
 # side is per-record temporaries, created and released inside a single sink call
@@ -2559,8 +2835,7 @@ proc localFdKey(dev, ino: uint64): string {.raises: [].} =
 proc recordExternalContent(chan, role, path: string; fd: cint;
                            peerPid: uint64 = 0) {.raises: [].} =
   ## `peerPid` (0 = unknown) names the process on the OTHER end of the channel,
-  ## carried in `childOsPid` exactly as `mrIpcConnect` does. IoMon-Pipeline-Capture
-  ## IM-4: the merge uses it to answer "is the producer inside the monitored tree?"
+  ## carried in `childOsPid` exactly as `mrIpcConnect` does. The merge uses it to answer "is the producer inside the monitored tree?"
   ## directly, instead of inferring it from an in-tree create record.
   var record = baseRecord(mrExternalContent, moExternalContent)
   record.path = path
@@ -2571,7 +2846,7 @@ proc recordExternalContent(chan, role, path: string; fd: cint;
   emitRecord(record)
 
 proc channelPeerPid(fd: cint; kind: FdKind): uint64 {.raises: [].} =
-  ## IoMon-Pipeline-Capture IM-4 — the pid of the process on the other end of a
+  ## The pid of the process on the other end of a
   ## content channel, or 0 when the channel cannot name it.
   ##
   ## Only an AF_UNIX socket can: `SO_PEERCRED` returns the KERNEL's record of the
@@ -2594,12 +2869,12 @@ proc localFdChannelKey(fd: cint; dev, ino: uint64; kind: FdKind): string
     {.raises: [].}
 
 proc recordLocalFdCreate(fd: cint) {.raises: [].} =
-  ## IoMon-Pipeline-Capture IM-3 — record that a monitored (in-tree) process
+  ## Record that a monitored (in-tree) process
   ## CREATED a local IPC fd (`pipe`/`pipe2`/`socketpair`), stamping the kernel
   ## (dev,ino) identity of the underlying object so the merge can PAIR a later
   ## inherited `chan=opaque role=read` against it (writer.externalContentLossCount).
   ##
-  ## This is the cardinal-sin guard for the Linux arm of ROUND-4 IP1, mirroring
+  ## This is the Linux arm of the in-tree pipeline pairing, mirroring
   ## `macos_interpose.recordLocalFdCreate`: an entirely in-tree pipeline —
   ## `sh -c 'echo hi | cat'`, a compiler driver's driver↔cc1 pipes — is paired and
   ## stays `mcComplete`, while an fd inherited from an OUT-OF-TREE creator has no
@@ -2704,7 +2979,10 @@ proc recoverNamedFdRead(fd: cint; kind: FdKind): bool {.raises: [].} =
   record.result = 0
   record.flags = uint32(fd)
   record.detail = "inherited-fd"
-  discard podFileReadMarkIsNew(fd)
+  # Not marked when a participant made the read: its record is elided, and
+  # this is the descriptor's only record of the file (see `readMarkIsNew`).
+  if not participantBusy(mrFileRead):
+    discard podFileReadMarkIsNew(fd)
   emitRecord(record)
   true
 
@@ -2726,7 +3004,7 @@ proc classifyEmptyFdRead(fd: cint): bool {.raises: [].} =
     markEmptyFdClassified(fd)
   elif kind == fkFifo or kind == fkSocket or kind == fkOther:
     if not inheritedFd(fd):
-      # FUP-K — a NON-inherited pipe/socket/other fd (BEAM opens its ports
+      # A NON-inherited pipe/socket/other fd (BEAM opens its ports
       # AFTER shim init) never names a file, so it produces no dependency on
       # any read. Mark it classified so the enormous volume of subsequent
       # reads on the SAME hot fd skip the `fstat` in c_fd_identity_kind. The
@@ -2737,14 +3015,20 @@ proc classifyEmptyFdRead(fd: cint): bool {.raises: [].} =
       return false
     recordExternalContent("opaque", "read",
       localFdChannelKey(fd, dev, ino, kind), fd, channelPeerPid(fd, kind))
-    markEmptyFdClassified(fd)
+    # Not classified when a participant made the read: its record is elided,
+    # and the program's own later read must still be recorded.
+    if not participantBusy(mrExternalContent):
+      markEmptyFdClassified(fd)
   else:
     if not inheritedFd(fd):
-      markEmptyFdClassified(fd)  # FUP-K — see the fifo/socket branch above.
+      markEmptyFdClassified(fd)  # See the fifo/socket branch above.
       return false
     recordExternalContent("opaque", "read",
       localFdChannelKey(fd, dev, ino, kind), fd, channelPeerPid(fd, kind))
-    markEmptyFdClassified(fd)
+    # Not classified when a participant made the read: its record is elided,
+    # and the program's own later read must still be recorded.
+    if not participantBusy(mrExternalContent):
+      markEmptyFdClassified(fd)
   false
 
 proc kernelPathForFd(fd: cint): string {.raises: [].} =
@@ -2999,6 +3283,38 @@ proc armUnclassifiedInlineLossReport(): bool {.raises: [].} =
   except CatchableError:
     result = false
 
+type BlessedPin = enum
+  bpMatch, bpDiverged, bpUnverified
+
+proc blessedPinVerdictAt(dirFd: cint; mine: string): BlessedPin
+    {.raises: [].} =
+  ## THE ACTION'S BLESSING IS THE ONE THE HOST PINNED. A build step can set
+  ## `BlessedDaemonEnvVar` for its own children, naming a socket it serves
+  ## as the same uid; the identity checks would pass, and its own work would
+  ## be elided. So the monitor host writes the value it gives the action's
+  ## root into the fragment directory before the spawn (`BlessedPinFile`),
+  ## and this process's blessing counts only when its own value (`mine`,
+  ## `blessedPinContent`) matches it byte for byte. The pin is read through
+  ## `dirFd`, the fragment directory's handle (`openFragmentDirHandle`),
+  ## which every fragment of this image is written through too. The shim
+  ## never writes the pin. A process that redirected its fragment directory
+  ## finds whatever pin is there, possibly a step's: its records then land
+  ## beside it, and any that reach the host carry that pin's stamp. No
+  ## handle, or no pin to honour
+  ## (`readBlessedPinAt`), is `bpUnverified`: the blessing is ignored (fail
+  ## closed). Records the stamp of what it read (`gBlessedPinStamp`). Called
+  ## muted.
+  if dirFd < 0:
+    return bpUnverified
+  let pin = readBlessedPinAt(dirFd)
+  if pin.ok:
+    gBlessedPinStampBare = PinStampToken & "=" &
+      pinStamp(pinDigestWords(pin.content))
+    gBlessedPinStamp = " " & gBlessedPinStampBare
+  if not pin.ok: bpUnverified
+  elif pin.content == mine: bpMatch
+  else: bpDiverged
+
 proc repro_monitor_shim_init*(configPath: cstring): cint
     {.exportc, dynlib, raises: [].} =
   # A standing-down image never initialises, however it is reached: through
@@ -3019,6 +3335,106 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   withShimMuted:
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
+    # The blessed daemon connection (io_mon/blessed_daemon), read once. An
+    # unset variable blesses nothing; a set one that does not parse blesses
+    # nothing either, and every connect it would have covered says so.
+    # Attach the process to the edge's shared-memory dependency
+    # queue (the FAST PATH in front of the file fragments). The engine created
+    # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
+    # a failed attach silently leaves us on the file path (correctness never
+    # depends on the ring being present). Attached BEFORE the blessing below,
+    # which reads the action's pin through this very mapping.
+    depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
+    if depShmPath.len > 0:
+      attachDepQueueForShim(depShmPath)
+    let blessedValue = getEnv(BlessedDaemonEnvVar)
+    # The root's value is the action's (`blessedPinVerdictAt`): compared
+    # before anything below acts on this process's own.
+    # WHERE THE PIN IS READ is where this process's records go: in the
+    # host's shared-memory set when it publishes there, else in the
+    # fragment directory. A descendant that points either variable at a
+    # place of its own, holding a pin of its own, publishes its records
+    # there too, where the host never reads them: a loss, never a blessing.
+    let depShm = getEnv("REPRO_MONITOR_DEP_SHM")
+    # ON THE SHARED-MEMORY TRANSPORT THE PIN TRAVELS IN THE SET
+    # (`io_mon/shm/blessed_pin_words`): two control words of shard0 that only
+    # the host writes, before the spawn. They are read here, once, through
+    # the producer mapping this process's records go into, and the verdict is
+    # cached for the life of this image: a later change is ignored (the host
+    # checks the words again after the run). A pin found by path is not
+    # consulted on this transport: links can forge it, since a step can link
+    # the host's shard files into a directory of its own beside a pin of its
+    # own, and its records still land in the host's set.
+    #
+    # ON THE FILE TRANSPORT THE PIN IS READ THROUGH THE FRAGMENT DIRECTORY'S
+    # HANDLE (`openFragmentDirHandle`, io_mon/writer): the directory is opened
+    # once, the pin is read relative to that descriptor, and every fragment
+    # this image writes there is opened relative to it too, refusing a
+    # symlink or a hard link at a fragment's name. A step that makes a
+    # directory of its own with a pin of its own can then only bless records
+    # that land beside that pin, never in the host's directory, and the pin
+    # stamp on every record its blessing changes gives away records linked or
+    # moved there afterwards (`blessingPinStampLossCount`).
+    # A process without the variable blesses nothing whatever the pin says,
+    # so it opens no handle and reads no pin: no system call is added to an
+    # ordinary start.
+    let pin =
+      if blessedValue.len == 0: bpUnverified
+      elif depShm.endsWith(".shard0"):
+        let have = depSetPinWords()
+        if have.ok:
+          gBlessedPinStampBare = PinStampToken & "=" & pinStamp(have)
+          gBlessedPinStamp = " " & gBlessedPinStampBare
+        let want = pinDigestWords(blessedPinContent(blessedValue))
+        if not have.ok: bpUnverified
+        elif have.w0 == want.w0 and have.w1 == want.w1: bpMatch
+        else: bpDiverged
+      elif fragmentDir.len > 0:
+        blessedPinVerdictAt(openFragmentDirHandle(fragmentDir),
+          blessedPinContent(blessedValue))
+      else: bpUnverified
+    # Stamped only when this process asks for a blessing: one without the
+    # variable blesses nothing, so a missing or different pin changes
+    # nothing for it, and a stamp would only be noise (a shim used without
+    # the io-mon host has no pin at all).
+    gBlessedPinToken =
+      if blessedValue.len == 0: ""
+      else:
+        case pin
+        of bpMatch: ""
+        of bpDiverged: " " & BlessedToken & "=diverged"
+        of bpUnverified: " " & BlessedToken & "=unverified"
+    if blessedValue.len > 0:
+      let parsed = parseBlessedDaemon(blessedValue)
+      if parsed.blessed.isSome and pin != bpMatch:
+        # Not the root's blessing: nothing is blessed, the depth is never
+        # read and no image is the client's. The endpoint is kept only so
+        # that a connect to it says it was refused.
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+        gBlessedNotPinned = true
+      elif parsed.blessed.isSome:
+        gBlessedEndpoint = parsed.blessed.get.endpoint
+        # The clients' own images, by realpath and store prefix, for the
+        # maps no depth covers; before the startup library scan below, which
+        # records those maps. A client that does not resolve names nothing.
+        for c in parsed.blessed.get.clients:
+          var buf: array[4096, char]
+          if realpath(cstring(c), cast[cstring](addr buf[0])) != nil:
+            let real = $cast[cstring](addr buf[0])
+            gClientImagePaths.add(real)
+            let prefix = clientStorePrefix(real)
+            if prefix.len > 0:
+              gClientStorePrefixes.add(prefix)
+        # Only a named, parsed blessing turns the depth on, and only when the
+        # canonical busy object is a client's own: a depth any other library
+        # could raise would let it elide the program's inputs.
+        if gClientImagePaths.len > 0:
+          let arr = allocCStringArray(gClientImagePaths)
+          gBusyRefused = repro_busy_resolve(arr,
+            cint(gClientImagePaths.len)) < 0
+          deallocCStringArray(arr)
+      else:
+        gBlessedRefused = true
     # `shimInterestFromEnv`, not `parseInterestTokens`: a value naming nothing
     # this build knows is read as "capture everything" rather than "capture
     # nothing". The shim has no way to refuse, and only one of the two readings
@@ -3042,15 +3458,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     uninjectableExecReportArmed =
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
-    # DEP-SHM-2 — attach the process to the edge's shared-memory dependency
-    # queue (the FAST PATH in front of the file fragments). The engine created
-    # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
-    # a failed attach silently leaves us on the file path (correctness never
-    # depends on the ring being present).
-    depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
-    if depShmPath.len > 0:
-      attachDepQueueForShim(depShmPath)
-    # io-mon-Lossless-Event-Capture M3 — read THIS incarnation's exec generation
+    # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
     # identity below so a same-pid, same-image re-exec (the Nix wrapper case)
@@ -3062,12 +3470,12 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       if g.len > 0:
         try: currentExecGen = clong(parseInt(g))
         except ValueError: currentExecGen = 0
-    # io-mon-Lossless-Event-Capture M3 part 2a — capture THIS incarnation's real
+    # Capture THIS incarnation's real
     # image (`/proc/self/exe`) and hand it to the writer as the per-exec identity
     # appended to every SET dep element. The constructor re-runs on every exec, so
     # a post-exec incarnation gets its NEW image here BEFORE its process-start is
     # emitted — keeping the pre/post-exec process-starts distinct set elements with
-    # no synthetic tag (LF-2/LF-7 real dedup element-key). The exec generation is
+    # no synthetic tag (a real dedup element key). The exec generation is
     # appended so that even a SAME-image re-exec (identical `/proc/self/exe`) stays
     # a distinct element.
     block:
@@ -3097,12 +3505,12 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       useInlineSiteTable(siteTablePath)
   initialized = true
   mainThreadId = currentThreadId()
-  # M9.R.64.1 — publish the deep shim-state bitmap early so a
+  # Publish the deep shim-state bitmap early so a
   # pending marker written by the FIRST captured-dep emit already
   # carries "initialized=1", "sigHandlersInstalled=0",
   # "inlinePatchesInstalled=0", and any subsequent sample refines it.
   setKillDiagDeepShimState(KillDiagShimStateInitialized)
-  # M9.R.64.1 — snapshot argv[] before any of the sub-installers
+  # Snapshot argv[] before any of the sub-installers
   # can spawn a child. `sampleKillDiagArgvOnce` is a cheap no-op when
   # deep mode is off.
   sampleKillDiagArgvOnce()
@@ -3143,15 +3551,15 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     setKillDiagDeepShimState(
       KillDiagShimStateInitialized or
       KillDiagShimStateInlinePatchesInstalled)
-  # M9.R.62.2 — install async-signal-safe terminating-signal handlers so
+  # Install async-signal-safe terminating-signal handlers so
   # a process that dies via SIGPIPE / SIGTERM / SIGSEGV / SIGABRT / …
   # (default-terminating dispositions) still gets its ROUND-5 F pending
   # sentinel retired via a raw-syscall write of the pre-encoded committed
-  # marker + close of the fragment fd. Falsifies M9.R.60/61's residual
-  # "182 kill-before-flush event-loss" class (see Phase A attribution).
+  # marker + close of the fragment fd. Falsifies the earlier residual
+  # "182 kill-before-flush event-loss" class.
   # SIGKILL / SIGSTOP are uncatchable by design; losses through those
   # paths remain inherent-loss and are correctly counted.
-  # DEP-FLUSH-4 — register the pthread_atfork child handler once. Defensive
+  # Register the pthread_atfork child handler once. Defensive
   # second line behind the libc `fork` interpose hook: fires in any child,
   # including those spawned through a clone(2) path the hook does not see,
   # resetting the inherited slot + registry so the child never replays the
@@ -3161,7 +3569,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     cast[pointer](repro_linux_atfork_child_c))
   let sigInstalled = repro_linux_install_terminating_signal_handlers()
   if killDiagDeepIsOn() and sigInstalled > 0:
-    # M9.R.64.1 (correction): install returns the COUNT of successfully
+    # Correction: install returns the COUNT of successfully
     # installed handlers (>0 on any success), not a boolean. Refresh the
     # bitmap only when at least one handler landed.
     var state = KillDiagShimStateInitialized or
@@ -3179,7 +3587,7 @@ proc repro_monitor_shim_flush*(): cint {.exportc, dynlib, raises: [].} =
     except CatchableError: discard
   result = 0
 proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
-  ## DEP-FLUSH-1/2 — process shutdown: flush the in-flight batch of EVERY
+  ## Process shutdown: flush the in-flight batch of EVERY
   ## thread's registered fragment slot, then close the calling thread's own
   ## slot. Invoked by the process-exit `__attribute__((destructor))` and the
   ## `exit`/`_exit` hook on the main thread. Sweeping the process-global
@@ -3275,7 +3683,7 @@ proc recordFdRead(fd: cint; bytes: clong) {.raises: [].} =
     let path = pathForFd(fd)
     if path.len == 0:
       discard classifyEmptyFdRead(fd)
-    elif podFileReadMarkIsNew(fd):
+    elif readMarkIsNew(fd):
       var record = baseRecord(mrFileRead, moFileRead)
       record.path = path
       record.result = bytes.int64
@@ -3285,12 +3693,12 @@ proc recordFdRead(fd: cint; bytes: clong) {.raises: [].} =
 proc recordFdWrite(fd: cint; bytes: clong) {.raises: [].} =
   if bytes >= 0 and fd > 2:
     let path = pathForFd(fd)
-    # FUP-K — a write to an fd with no tracked path is a write to a
+    # A write to an fd with no tracked path is a write to a
     # socket / pipe / port (the BEAM VM's dominant write target), never a
     # file, so it carries NO output dependency: every consumer already
     # filters `moFileWrite` records with an empty path (see writer.nim's
     # `breakawayAuthContext` / merge output-path folding), so these records
-    # are pure noise that also floods the DEP-SHM ring and forces the
+    # are pure noise that also floods the shared-memory dependency ring and forces the
     # file-fragment fallback. Skipping them here makes the libc-hook write
     # path consistent with the raw-syscall write path (`recordRawWrite`,
     # which already returns without emitting on an empty path) and leaves the
@@ -3490,7 +3898,7 @@ proc recordRawRead(fd: cint; callResult: clong;
   let path = rawFdPath(fd, paths)
   if path.len == 0:
     return false
-  if not paths.overridden(fd) and not podFileReadMarkIsNew(fd):
+  if not paths.overridden(fd) and not readMarkIsNew(fd):
     return true
   var record = baseRecord(mrFileRead, moFileRead)
   record.path = path
@@ -3557,7 +3965,7 @@ proc recordRawSplice(fdIn, fdOut: cint; callResult: clong;
     let inPath = rawFdPath(fdIn, paths)
     if inPath.len > 0:
       recorded = true
-      if paths.overridden(fdIn) or podFileReadMarkIsNew(fdIn):
+      if paths.overridden(fdIn) or readMarkIsNew(fdIn):
         var record = baseRecord(mrFileRead, moFileRead)
         record.path = inPath
         record.result = callResult.int64
@@ -3810,7 +4218,7 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # effects, no filesystem interaction, no observation to record. Classify
     # as supported so callers like meson's Python runtime (which invokes
     # `syscall(SYS_gettid)` per-thread) do not trip `unsupported nr=186`
-    # event-loss. Documented by M9.R.65 close-out as the residual
+    # event-loss. That was measured as the residual
     # `libc raw syscall unsupported nr=186` class on mesonbin-setup.
     true
   of LinuxSysGetrandom:
@@ -3901,7 +4309,7 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # Create anonymous kernel objects — an event counter, or an anonymous
     # file that has no name in any filesystem. Neither depends on filesystem
     # state. The creation is recorded as an in-tree `localfd role=create`
-    # (IM-3), as pipe/socketpair are, so a descendant that reads the fd it
+    # as pipe/socketpair are, so a descendant that reads the fd it
     # inherited pairs with it instead of reporting an out-of-tree channel.
     # An executable mapping of a memfd is covered where mappings are.
     #
@@ -3944,16 +4352,15 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # probes. XZ uses these raw syscalls to install its optional sandbox.
     true
   of LinuxSysIoUringSetup, LinuxSysIoUringEnter:
-    # M9.R.67.2 — Python 3.13's stdlib uses io_uring under the hood for
+    # Python 3.13's stdlib uses io_uring under the hood for
     # its internal buffering / signal-fd / eventfd wake-ups when the
     # kernel supports it (WSL2 with recent kernels + native Linux since
     # ~5.19). The io_uring_setup+io_uring_enter pair fires 47× per meson
     # invocation on the pixman recipe alone, tripping
     # `libc raw syscall unsupported nr=425 / 426` with the fail-closed
-    # policy that M9.R.66.1 added for SYS_gettid.
+    # policy that SYS_gettid used to get.
     #
-    # Classify as supported without recording. The tradeoff is
-    # documented in the M9.R.67 close-out:
+    # Classify as supported without recording. The tradeoff:
     #
     #   * Python's own io_uring usage in the stdlib does NOT perform
     #     file-open / file-read / file-write against sources or outputs
@@ -3965,7 +4372,7 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     #     `io_mon/capabilities.nim`'s `linux-preload-hooks` backend
     #     profile. A future `-During:on` extension can decode SQEs.
     #
-    # Documented in the M9.R.67 close-out and pinned by
+    # Pinned by
     # `tests/linux/test_io_mon_linux_stdio_ipc.nim`'s "raw libc
     # io_uring_setup probe (failing) is supported (no event-loss)"
     # test (which now also runs on kernels that succeed — the return
@@ -4108,6 +4515,9 @@ proc drainInlineRawSyscallEvents() {.raises: [].} =
   # a claimed event no longer shows as pending, so a concurrent drain must not
   # withdraw the armed loss while this one has not emitted its record yet.
   ctInlineClassifyBegin()
+  let wasDraining = inDeferredDrain
+  inDeferredDrain = true
+  defer: inDeferredDrain = wasDraining
   if rawSyscallEventOverflowed():
     emitEventLoss("inline raw syscall event buffer overflow")
   let pid = rawCurrentPid()
@@ -4306,7 +4716,7 @@ proc recordFopen(path, mode: cstring; stream: pointer) {.raises: [].} =
   ## `"a+"` and `"r+"` genuinely ARE both, and the set transport dedups them
   ## under distinct element keys.
   ##
-  ## DA-1d — WHY `result` IS NO LONGER THE `FILE*`.
+  ## WHY `result` IS NO LONGER THE `FILE*`.
   ##
   ## These three records used to store `cast[int64](stream)`: the raw stdio
   ## handle, a per-process HEAP ADDRESS, in a field that is part of the
@@ -4330,8 +4740,8 @@ proc recordFopen(path, mode: cstring; stream: pointer) {.raises: [].} =
   ## Deliberately 0 and NOT `if stream == nil: -1 else: 0`: a failed `fopen`
   ## already encoded as 0 (`cast[int64](nil)`), and `result < 0` is what
   ## `types.nim`'s reads-only evidence gate reads as "absent". Making failure
-  ## visible here would move that gate, which is DA-1i's axis and not this
-  ## milestone's call — recorded as a finding instead of changed in passing.
+  ## visible here would move that gate, which is the evidence-scope axis and not
+  ## this change's call — recorded as a finding instead of changed in passing.
   let resolved = pathForAt(LinuxAtFdcwd, path)
   if stream != nil:
     updateStreamPath(stream, cstring(resolved))
@@ -4409,6 +4819,41 @@ proc repro_hook_fclose*(ctx: var FcloseContext) {.raises: [].} =
     removeFdPath(fd)
   c_set_errno(savedErrno)
 
+proc blessedConnectToken(path: string; peerUid: clong): string
+    {.raises: [].} =
+  ## The `blessed=` token for an AF_UNIX connect that dialled `path`, or ""
+  ## when the variable is unset or names another endpoint. `blessed=1` only
+  ## when every identity check holds, read in THIS process, so in its own
+  ## user namespace: the dialled path is the endpoint byte for byte; it is a
+  ## socket and not a symlink (`lstat`); it is owned by `getuid()`; and the
+  ## connected peer's uid (`SO_PEERCRED`, read by the caller) is `getuid()`
+  ## too. Any failed check, and a refused variable, is `blessed=refused`,
+  ## which the writer grades as the loss it always was. An abstract-namespace
+  ## address ("@name") never matches: a blessed endpoint is an absolute path.
+  if gBlessedRefused:
+    return " " & BlessedToken & "=refused"
+  if gBlessedEndpoint.len == 0 or path != gBlessedEndpoint:
+    return ""
+  if gBlessedNotPinned:
+    # This process named the endpoint, but no blessing it may honour.
+    return " " & BlessedToken & "=refused"
+  # Where a blessing outcome is reported, so is a refused busy depth: a
+  # canonical `__STACKABLE_BUSY` exists but no client image defines it, so
+  # nothing is elided by depth (`repro_busy_resolve`). No record and no
+  # grade: the elision simply does not happen.
+  let busyToken = if gBusyRefused: " busy=refused" else: ""
+  let uid = getuid()
+  var ok = false
+  # The check's own lstat must not be recorded as the program's probe.
+  withShimMuted:
+    var st: Stat
+    if lstat(cstring(path), st) == 0:
+      ok = S_ISSOCK(st.st_mode) and st.st_uid == uid
+  ok = ok and peerUid >= 0 and peerUid == clong(uid)
+  # A blessed connect carries the pin its blessing was honoured under.
+  " " & BlessedToken & "=" & (if ok: "1" & gBlessedPinStamp else: "refused") &
+    busyToken
+
 proc recordIpcConnect(fd: cint; address: pointer;
                       addrLen: uint32): bool {.raises: [].} =
   ## Records the connect and returns whether it did: false when the address
@@ -4462,6 +4907,8 @@ proc recordIpcConnect(fd: cint; address: pointer;
   record.detail = "connect " & familyName &
     (if peerPid == 0: " peer=unknown" else: " peer=" & $peerPid) &
     (if peerUid >= 0: " peeruid=" & $peerUid else: "")
+  if family == 1:
+    record.detail.add blessedConnectToken(endpoint, peerUid)
   emitRecord(record)
   true
 
@@ -4514,7 +4961,7 @@ proc repro_hook_connect*(ctx: var ConnectContext) {.raises: [].} =
   c_set_errno(savedErrno)
 
 proc repro_hook_pipe*(ctx: var PipeContext) {.raises: [].} =
-  ## IM-3 — `pipe(2)`. Both fds are recorded as in-tree local-fd creates so a
+  ## `pipe(2)`. Both fds are recorded as in-tree local-fd creates so a
   ## downstream in-tree consumer's inherited opaque read pairs and does not
   ## downgrade. Reads `ctx.fds` only after the real call reported success.
   if bypassEvidence():
@@ -4528,7 +4975,7 @@ proc repro_hook_pipe*(ctx: var PipeContext) {.raises: [].} =
   c_set_errno(savedErrno)
 
 proc repro_hook_pipe2*(ctx: var Pipe2Context) {.raises: [].} =
-  ## IM-3 — `pipe2(2)`. Same as `pipe`; `O_CLOEXEC`/`O_NONBLOCK` in `ctx.flags`
+  ## `pipe2(2)`. Same as `pipe`; `O_CLOEXEC`/`O_NONBLOCK` in `ctx.flags`
   ## do not change the channel identity, so the flags are not consulted.
   if bypassEvidence():
     callNext(ctx)
@@ -4541,7 +4988,7 @@ proc repro_hook_pipe2*(ctx: var Pipe2Context) {.raises: [].} =
   c_set_errno(savedErrno)
 
 proc repro_hook_socketpair*(ctx: var SocketpairContext) {.raises: [].} =
-  ## IM-3 — `socketpair(2)`. The two ends have DISTINCT inodes, so both must be
+  ## `socketpair(2)`. The two ends have DISTINCT inodes, so both must be
   ## recorded for either end's inherited read to pair.
   if bypassEvidence():
     callNext(ctx)
@@ -4853,6 +5300,16 @@ proc recordObservedNonFile(kind: MonitorRecordKind;
                            observationKind: MonitorObservationKind;
                            path, detail: string) {.raises: [].} =
   if path.len == 0:
+    return
+  if participantBusy(kind):
+    # A participant's own read is elided (`publishRecord`) and must NOT mark
+    # the key as seen: a later read of the same name by the program would
+    # otherwise be the repeat that returns below, and the program's input
+    # would be lost.
+    var record = baseRecord(kind, observationKind)
+    record.path = path
+    record.detail = detail
+    emitRecord(record)
     return
   let key = $ord(kind) & ":" & path
   if not podObservedInsertIsNew(cstring(key)):
@@ -5237,7 +5694,7 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
   ensureInitializedPreservingErrno()
   # Sampled in the parent, before the fork, and inherited by the child.
   let parentSingleThreaded = processIsSingleThreaded()
-  # DEP-FLUSH-4 — flush the parent's in-flight batch BEFORE the fork so no
+  # Flush the parent's in-flight batch BEFORE the fork so no
   # buffered frames straddle the boundary: after the fork the child holds a
   # COW copy of any un-flushed batch bytes + the shared fd, and (in the
   # single-threaded-parent path) discards them. Flushing here guarantees the
@@ -5277,7 +5734,7 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
       # process-start is expected and harmless; see t0-completeness).
       withShimMuted:
         discardFragmentSlotAfterFork()
-        # DEP-SHM-2 — re-attach the dep queue fresh in the child so its records
+        # Re-attach the dep queue fresh in the child so its records
         # publish through the child's own fd, not the parent's inherited mapping.
         try: discardDepQueueAfterFork(depShmPath)
         except CatchableError: discard
@@ -5422,7 +5879,7 @@ proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   # fork hook wrote it); a `vfork` child runs no fork hook and gets it here.
   markSelfInTreeLedger()
   emitExecAttempt(ctx.path, ctx.envp)
-  # io-mon-Lossless-Event-Capture M3 — inject LD_PRELOAD AND an INCREMENTED exec
+  # Inject LD_PRELOAD AND an INCREMENTED exec
   # generation into the child env. exec replaces the address space in the SAME
   # pid, so without a per-exec generation a same-image re-exec (the Nix
   # gcc/rustc bash-wrapper) would emit a byte-identical post-exec process-start
@@ -5443,7 +5900,7 @@ proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   discard repro_monitor_shim_flush()
   sampleKillDiag("execve-post-flush")
   callNext(ctx)
-  # M9.R.68.3 — control only returns here if the execve syscall FAILED
+  # Control only returns here if the execve syscall FAILED
   # (successful execve replaces the address space; the caller never
   # comes back). Capture the failure so the writer's T0 signal (b)
   # invariant does not falsely count this as a "last exec was un-
@@ -5532,7 +5989,12 @@ proc recordPosixSpawn(ctx: var PosixSpawnContext; usePath: bool;
     # Without the pid there is no ledger entry or spawn record for the child.
     emitEventLoss("pidfd spawn child pid unreadable: " &
       spawnEntryName(usePath, pidfd))
-  if ctx.result == 0 and (ctx.pid != nil or pidfd) and childPid > 0:
+  # Gated on the child's pid, not on the caller's pointer: POSIX lets a caller
+  # pass a NULL pid (fire-and-forget, or reaping with `wait`), and the slot
+  # lent above names the child all the same. On Linux this record is the only
+  # one naming the image a posix_spawn child runs (glibc's execve happens
+  # below the interposed symbol), so a caller's NULL must not drop it.
+  if ctx.result == 0 and childPid > 0:
     var record = baseRecord(mrProcessSpawn, moExecute)
     record.childOsPid = uint64(childPid)
     record.result = ctx.result.int64
@@ -5540,8 +6002,8 @@ proc recordPosixSpawn(ctx: var PosixSpawnContext; usePath: bool;
       record.path = $ctx.path
     record.detail = spawnEntryName(usePath, pidfd)
     emitRecord(record)
-  # Not inside the branch above: a caller may pass a NULL pid pointer, and
-  # the child it started is just as unobserved.
+  # Not inside the branch above: the child's pid may be unknown (a pidfd that
+  # could not be read), and the child it started is just as unobserved.
   if ctx.result == 0 and uninjectable.len > 0:
     emitEventLoss("uninjectable image: " & spawnEntryName(usePath, pidfd) &
       ": " & uninjectable & (if childPid > 0: " child=" & $childPid else: ""))
@@ -5712,9 +6174,8 @@ proc pushResolutionComponents(pending: var seq[string]; spelled: string)
 
 proc emitResolutionProbe(path: string; exists: bool; detail = "")
     {.raises: [].} =
-  ## Record one observation of the resolution replay below, once per process
-  ## (Monitor-Hook-Shim.md §"Resolution evidence", "Each observation once
-  ## per process"). Every replay records the directories and links on its
+  ## Record one observation of the resolution replay below, once per process.
+  ## Every replay records the directories and links on its
   ## way, so a process resolving many paths under the same directories (a
   ## compiler canonicalising each header) would otherwise build, encode and
   ## publish the same record for every path. Within one process the record's
@@ -5750,7 +6211,10 @@ proc emitResolutionProbe(path: string; exists: bool; detail = "")
   record.probeResult = probeFromResult(callResult)
   record.path = path
   record.detail = detail
-  if publishRecord(record):
+  # A participant's resolution is elided and not remembered, so the program's
+  # own later resolution of the same path is still recorded.
+  let elided = participantBusy(mrPathProbe)
+  if publishRecord(record) and not elided:
     podResolutionRemember(cstring(key))
 
 proc repro_linux_observe_resolution(dirfd: cint; path: cstring;
@@ -5921,7 +6385,7 @@ proc repro_linux_observe_mprotect(address: pointer; length: csize_t;
   observeMprotectResult(address, length, prot, rc)
 
 proc repro_linux_observe_localfd_create(fd: cint) {.cdecl, raises: [].} =
-  ## eventfd/timerfd_create created a local channel in-tree (IM-3 create).
+  ## eventfd/timerfd_create created a local channel in-tree (a local-fd create).
   if bypassEvidence():
     return
   ensureInitializedPreservingErrno()

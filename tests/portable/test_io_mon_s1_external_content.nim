@@ -29,7 +29,7 @@ proc start(pid: uint64; startTime = ""): MonitorRecord =
 
 proc extPeer(chan, role, path: string; peer: uint64; pid: uint64 = 100;
     peerStart = ""): MonitorRecord =
-  ## IoMon-Pipeline-Capture IM-4 — a synthetic consume that NAMES its producer,
+  ## Process-tree membership guard — a synthetic consume that NAMES its producer,
   ## exactly as the shim emits it: the peer pid in `childOsPid` (kernel-supplied,
   ## via `SO_PEERCRED` / `LOCAL_PEERPID`) and mirrored into the detail.
   result = ext(chan, role, path, pid = pid)
@@ -130,13 +130,13 @@ suite "io-mon ROUND-3 S1 external-content downgrade (externalContentLossCount)":
     check dep.completeness == mcComplete
     removeDir(work)
 
-suite "io-mon IM-4 content-channel tree membership (externalContentLossCount)":
+suite "io-mon content-channel tree membership (externalContentLossCount)":
   ## The pairing above is a PROXY for "was the producer inside the monitored
   ## tree?", and it only works for channel classes somebody has interposed. These
   ## pin the DIRECT question, asked whenever the channel can name its producer.
 
   test "unpaired consume whose producer is a monitored pid does NOT downgrade":
-    # The IM-4 class fix: NO `localfd create` exists for this key (nothing hooks
+    # The membership guard's class fix: NO `localfd create` exists for this key (nothing hooks
     # `socket`/`accept` on Linux), so the pairing cannot save it — only the fact
     # that pid 101 emitted a process-start can.
     let recs = @[
@@ -186,7 +186,7 @@ suite "io-mon IM-4 content-channel tree membership (externalContentLossCount)":
 
   test "an UNNAMED producer (pipe/FIFO/inet) is unchanged by the membership guard":
     # `childOsPid == 0` means the channel could not name a peer; the record falls
-    # through to the pairing logic exactly as before IM-4.
+    # through to the pairing logic exactly as before the membership guard.
     check externalContentLossCount(
       @[start(100), ext("opaque", "read", "localfd:0:9001")]) == 1
     check externalContentLossCount(@[

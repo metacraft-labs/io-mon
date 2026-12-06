@@ -1,8 +1,8 @@
 ## test_io_mon_macos_bodypatch_spawn — the macOS body-patch SPAWN family closes
 ## the shared-cache-INTERNAL spawn propagation blind spot that
-## ``__DATA,__interpose`` cannot reach (spec §16.7.8).
+## ``__DATA,__interpose`` cannot reach.
 ##
-## # The gap this proves (spec §16.7.8)
+## # The gap this proves
 ##
 ## A test's invalidation set must be transitive over the WHOLE process tree,
 ## including sub-processes spawned from INSIDE system libraries
@@ -50,7 +50,8 @@
 ## grandchild reached through an INTERNAL (dylib-originated) spawn. This proves
 ## the same machinery — the body-patched spawn intercepts an internal spawn the
 ## interpose section misses and PROPAGATES injection into the grandchild — which
-## is precisely the §16.7.8 contract. The SIP-rewrite call itself is exercised by
+## is precisely the contract (injection follows every spawn in the tree). The
+## SIP-rewrite call itself is exercised by
 ## the runtime helper's unit tests (``rewriteExecPathForSip``); what AMFI blocks
 ## is only the launch of a copied platform binary, not our interception/rewrite.
 ##
@@ -152,9 +153,9 @@ int main(void) {
     ## Build a probe that calls the libc `system("/usr/bin/true")`. `system(3)`
     ## marshals and issues a GENUINE libsystem-INTERNAL `posix_spawn` of the
     ## shell (`/bin/sh -c ...`) from inside `libsystem_c` — the EXACT
-    ## shared-cache-internal spawn §16.7.8 targets. The probe imports only
-    ## `system`, never `posix_spawn`, so the posix_spawn call is made purely
-    ## inside the shared cache.
+    ## shared-cache-internal spawn the body-patch spawn family targets. The
+    ## probe imports only `system`, never `posix_spawn`, so the posix_spawn call
+    ## is made purely inside the shared cache.
     let work = getTempDir() / ("io-mon-bpsys-" & $getCurrentProcessId())
     removeDir(work)
     createDir(work)
@@ -269,7 +270,7 @@ int main(void) { return system("/usr/bin/true"); }
           rec.path == helperName:
         result.spawnRecord = true
 
-suite "io-mon macOS body-patch spawn family (§16.7.8 propagation)":
+suite "io-mon macOS body-patch spawn family (shared-cache-internal spawn propagation)":
   when defined(macosx):
     let shim = buildShim()
     let fx = buildSpawnFixture()
@@ -298,7 +299,7 @@ suite "io-mon macOS body-patch spawn family (§16.7.8 propagation)":
     removeDir(fx.work)
 
     # ---------------------------------------------------------------------
-    # The REAL §16.7.8 target: a GENUINE libsystem-internal posix_spawn issued
+    # The REAL target: a GENUINE libsystem-internal posix_spawn issued
     # by `system(3)` (the shell launch from inside libsystem_c), proven via
     # RECORD PRESENCE (we cannot inject the SIP-protected /bin/sh child here —
     # AMFI SIGKILLs a relocated copy of a restricted platform binary — but we

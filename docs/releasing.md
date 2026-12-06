@@ -22,9 +22,9 @@ The archive includes the CLI and matching monitor shim. The smoke check runs a n
 Each target emits JSON evidence naming the source commit, pinned dependency
 revisions, smoke result, signing state and artifact hashes. The assembly step
 checks the exact asset set and hashes after upload and generates `SHA256SUMS`.
-The current 0.1.1 preparation carries forward the user-approved unsigned
-payload scope; `unsignedReleaseVersion` explicitly names 0.1.1. Signing evidence
-remains false. Later versions must update the policy explicitly or use OS
+Version 0.1.1 ships under the user-approved unsigned payload scope:
+`unsignedReleaseVersion` names 0.1.1, and its signing evidence is false. Later
+versions must update the policy explicitly or use OS
 signatures and a verified Sigstore checksum-manifest signature. The shared Linux
 package publisher retains its existing package and repository signatures.
 
@@ -58,7 +58,10 @@ and a passing full native suite.
    Verify x86_64 in the live apt and RPM indices and install from
    those repositories in clean environments. Also verify publication to the
    maintained Nix channels, Homebrew tap and Scoop bucket, then run the
-   publisher's live Homebrew and Scoop installation workflows. The producer
+   publisher's live Homebrew and Scoop installation workflows. Every
+   installation check passes only when the installed package is the version
+   being released and its installed files equal the released archive's bytes;
+   an older version served by a stale index or cache fails it. The producer
    carries no package repository keys or bucket credentials.
 6. Download the published archives, verify `SHA256SUMS` (and its Sigstore bundle for signed releases),
    and record the tag SHA, dry-run/tag/publisher URLs and installation evidence.
@@ -71,12 +74,3 @@ Homebrew, Scoop and the maintained Nix channels are published by the shared
 package publisher. The proposed shared installer service still requires review;
 this workflow does not deploy it. Additional package formats remain governed by
 the organization's distribution requirements.
-
-## Current preparation evidence
-
-At `b464ce17cdf2196e61ccf4ab3e61ed0ee1a70ed2`, release rehearsal
-[37144764559](https://github.com/metacraft-labs/io-mon/actions/runs/37144764559)
-passes Linux x86_64, macOS ARM64 and Windows x64 builds, package checks and
-assembly. These are CI artifacts, not a published 0.1.1 release. Full promotion
-CI still needs to qualify the Windows ARM emulation fixture cleanup and the
-final merged source revision needs its own release rehearsal.

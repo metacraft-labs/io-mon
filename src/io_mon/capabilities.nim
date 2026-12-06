@@ -22,7 +22,7 @@ const
     # symlink-target + /.vol firmlink resolution: a hooked open resolves the fd's
     # canonical path (fcntl F_GETPATH) and a hooked lstat of a symlink resolves
     # its realpath target, so the REAL file behind a link/inode path is recorded
-    # (findings doc break #7 / T2). Moved from unsupported.
+    # (round-1 break #7 / T2). Moved from unsupported.
     mcapSymlink,
     # T3a (Phase 2 / break #1): connect(2) is hooked (interpose + body-patch) and
     # recorded with the peer pid, so the merge downgrades completeness when a
@@ -65,10 +65,10 @@ const
     # never an INPUT false-complete (the cardinal sin), it only leaves the
     # output-tree view of that rare op uncaptured.
     mcapPathMutation,
-    # DA-10 — MOVED HERE FROM THE UNSUPPORTED SET. This backend writes
+    # MOVED HERE FROM THE UNSUPPORTED SET. This backend writes
     # `.iomon-frag` frames and has no set producer, and the file writer still
     # encodes every field verbatim; what changed is that the FOLD no longer lives
-    # in the transport. `writer.foldObservationIdentity` applies DA-1b's element
+    # in the transport. `writer.foldObservationIdentity` applies the per-fact element
     # key (`encodeDepRecordIdentity`) inside `mergeFragments`, which every
     # depfile this backend produces goes through, so one fact observed by N
     # processes now lands as one record here too. See
@@ -119,15 +119,15 @@ const
     mcapExternalContent,
     # ROUND-4 RW2 — output-directory mutation surface (mkdir/rmdir/unlink/unlinkat).
     mcapPathMutation,
-    # DA-10 — see the same entry in `MacosInterposeSupportedCapabilities`: the
+    # See the same entry in `MacosInterposeSupportedCapabilities`: the
     # fold is applied at merge time, so it reaches this taxonomy's backends too.
     mcapObservationIdentityFold
   }
 
   LinuxPreloadSupportedCapabilities* = {
-    # DA-1b — the Linux backend publishes into a consumer-owned nim-shm-gset
+    # The Linux backend publishes into a consumer-owned nim-shm-gset
     # whose element key IS the observation identity, so repeated observations
-    # of one fact collapse to one element. DA-10 added the merge-time fold that
+    # of one fact collapse to one element. The merge-time identity fold
     # gives the file transports the fact-scoped half of the same reduction, so
     # this entry is no longer what distinguishes Linux; what still does is that
     # the set ALSO folds the path-scoped kinds, which the file path cannot
@@ -184,7 +184,7 @@ const
     # alternative C — at the cost of a second injected copy of io-mon per
     # process, in its own link-map namespace.
     mcapLibraryLoad,
-    # M-FW-6C — Linux libc-visible getenv/uname/sysconf are recorded as
+    # Linux libc-visible getenv/uname/sysconf are recorded as
     # observed inputs; clock_gettime/gettimeofday/time are time-read evidence;
     # getrandom (libc symbol, raw syscall and vDSO entry) plus the glibc >= 2.36
     # BSD set getentropy/arc4random/arc4random_buf/arc4random_uniform are
@@ -208,10 +208,10 @@ const
     # trusted had to tell "no rename record kind" from "environment reads are
     # not recorded as observed inputs" by reading English. Those two demand
     # opposite responses and are one string-match apart. The Windows profile is
-    # the case that forced it: after M5 closed ipc-connect and external-content
+    # the case that forced it: once ipc-connect and external-content were closed
     # it HAD five declared gaps, four of them output-side or identity fidelity
     # and exactly one -- `mcapObservedEnv` -- an input channel, with nothing in
-    # the record saying which. M10 then gave that one records, so Windows now
+    # the record saying which. Environment-read recording then gave that one records, so Windows now
     # declares NO input-channel gap at all. The key is not thereby decoration:
     # older Windows depfiles still carry `input=true` for it, the other
     # profiles still have gaps of both kinds, and a capability's membership
@@ -345,10 +345,11 @@ const
     # runs. This capability is in InputEvidenceCapabilities -- the floor a
     # backend must meet before a capture may claim mcComplete.
     mcapLibraryLoad,
-    # M5 --------------------------------------------------------------------
+    # IPC-connect, non-determinism, external content -----------------------
     #
-    # The three gaps M4 declared that could hide a real INPUT, each moved here
-    # only once records genuinely flow. The standard is M4's: a capability is
+    # The three gaps the first Windows profile declared that could hide a real
+    # INPUT, each moved here only once records genuinely flow. The standard is
+    # that profile's: a capability is
     # not advertised without a record kind behind it, so what follows names
     # the record kind for each.
     #
@@ -369,8 +370,8 @@ const
     # QueryPerformanceCounter, GetSystemTimeAsFileTime and GetTickCount64.
     # Evidence only: `nonDeterminismObservationCount` counts them and nothing
     # downgrades, because io-mon DID observe the read and caller policy decides
-    # what it means. This is the reporting half of the entropy-blessing design
-    # (M6), which had no Windows implementation at all before.
+    # what it means. This is the reporting half of the entropy-blessing design,
+    # which had no Windows implementation at all before.
     mcapNonDeterminism,
     # mrExternalContent. Windows' content channels that are not file reads:
     # named file mappings (the shm analogue, via CreateFileMapping/
@@ -381,7 +382,7 @@ const
     # hook anywhere -- recorded as an ordinary `moFileRead` on the underlying
     # path so the bytes land in the cache key rather than merely in the log.
     mcapExternalContent,
-    # M10 -------------------------------------------------------------------
+    # Observed environment ------------------------------------------------
     #
     # mrEnvRead / moEnvRead, carrying the variable NAME, deduped per process,
     # never downgrading -- the SAME contract the macOS and Linux arms
@@ -425,7 +426,7 @@ const
     # either while advertising this same capability; the claim is "every
     # environment read that goes through a call", on all three platforms.
     mcapObservedEnv,
-    # DA-10 — MOVED HERE FROM THE UNSUPPORTED SET, for the same reason as the
+    # MOVED HERE FROM THE UNSUPPORTED SET, for the same reason as the
     # macOS entry: the fold moved out of the transport and into
     # `writer.foldObservationIdentity`, which runs inside `mergeFragments` —
     # the one funnel every Windows depfile is written through. See
@@ -442,9 +443,10 @@ const
   # this backend: the entry points for several are hooked, but no record
   # kind carries the observation, so nothing reaches the depfile.
   #
-  # M5 closed three of the eight gaps M4 declared -- ipc-connect,
-  # non-determinism and external-content -- and DELIBERATELY left five open
-  # rather than half-closing all eight. M10 then closed the one of those five
+  # The first coverage pass closed three of the eight gaps the first Windows
+  # profile declared -- ipc-connect, non-determinism and external-content --
+  # and DELIBERATELY left five open rather than half-closing all eight.
+  # Environment-read recording then closed the one of those five
   # that was an INPUT channel, `mcapObservedEnv`, which is why the list is now
   # four. The ordering came from the consequence, not from effort: a missing
   # input channel is the only kind of gap that can produce a false
@@ -465,7 +467,7 @@ const
   #     resolved to its link target. Identity fidelity: a read THROUGH a
   #     symlink still records a path that resolves to the same bytes.
   #
-  # `mcapObservedEnv` is NOT here any more. See the M10 block in
+  # `mcapObservedEnv` is NOT here any more. See the observed-environment block in
   # `WindowsInterposeSupportedCapabilities` for what the capability now claims
   # and for the one residual it does not (a direct walk of the CRT's `_environ`
   # array, which performs no call and is uncovered on POSIX too).
@@ -628,7 +630,7 @@ proc unsupportedReason(capability: MonitorCapability): string =
     "EndpointSecurity backend is designed + skeletoned (T3c) but not yet shipped; " &
       "production client is gated on the Apple endpoint-security.client entitlement"
   of mcapHybrid:
-    "hybrid EndpointSecurity plus interpose profile is not implemented in M14"
+    "hybrid EndpointSecurity plus interpose profile is not implemented so far"
   of mcapRename:
     # rename/renameat ARE now hooked on macOS (interpose + body-patch); this
     # branch is retained only for the Linux/other profiles that share this enum
@@ -703,7 +705,7 @@ proc windowsUnsupportedReason(capability: MonitorCapability): string =
     "SetCurrentDirectory/DeleteFile/CreateDirectory are hooked but no " &
       "path-mutation record kind is emitted"
   of mcapIpcConnect:
-    # M5: connect/WSAConnect ARE hooked and a named-pipe client open IS
+    # connect/WSAConnect ARE hooked and a named-pipe client open IS
     # classified with its server pid. This branch is retained only for
     # profiles that share this enum and have not wired it, and as a defensive
     # default.
@@ -711,11 +713,11 @@ proc windowsUnsupportedReason(capability: MonitorCapability): string =
       "Windows interpose shim; this reason applies only where IPC-connect " &
       "is not yet advertised"
   of mcapObservedEnv:
-    # M10: environment reads ARE recorded now, through both the Win32 block
+    # Environment reads ARE recorded now, through both the Win32 block
     # and both C runtimes' getenv families. This branch is retained only for
     # profiles that share this enum and have not wired it, and as a defensive
     # default -- the same status the ipc-connect / non-determinism /
-    # external-content branches took when M5 closed them.
+    # external-content branches took when they were closed.
     #
     # It is worth saying why the sentence this replaces mattered. It was the
     # one Windows gap that was an INPUT channel, and the record carried
@@ -728,7 +730,7 @@ proc windowsUnsupportedReason(capability: MonitorCapability): string =
       "getenv families of both ucrtbase and msvcrt); this reason applies " &
       "only where observed-env recording is not yet advertised"
   of mcapNonDeterminism:
-    # M5: entropy (BCryptGenRandom / ProcessPrng / RtlGenRandom /
+    # Entropy (BCryptGenRandom / ProcessPrng / RtlGenRandom /
     # CryptGenRandom) and clocks (QueryPerformanceCounter /
     # GetSystemTimeAsFileTime / GetTickCount64) ARE hooked. Defensive default
     # only, as above.
@@ -736,7 +738,7 @@ proc windowsUnsupportedReason(capability: MonitorCapability): string =
       "this reason applies only where non-determinism handling is not yet " &
       "advertised"
   of mcapExternalContent:
-    # M5: file mappings, anonymous pipes and NTFS alternate data streams ARE
+    # File mappings, anonymous pipes and NTFS alternate data streams ARE
     # covered. Defensive default only, as above.
     "file mappings, anonymous pipes and alternate data streams are recorded " &
       "by the Windows interpose shim; this reason applies only where " &
@@ -863,29 +865,30 @@ func backendFoldsObservationIdentity*(family: MonitorBackendFamily): bool =
   ## Does a capture from this backend FOLD repeated observations of one fact
   ## into one record?
   ##
-  ## IT USED TO BE A PROPERTY OF THE TRANSPORT ALONE, AND DA-10 MOVED IT. The
+  ## IT USED TO BE A PROPERTY OF THE TRANSPORT ALONE, AND THE MERGE-TIME
+  ## IDENTITY FOLD MOVED IT. The
   ## Linux backend publishes each observation into a consumer-owned
   ## `nim-shm-gset` whose element key IS the observation's identity
   ## (`depIdentityScope`), so two processes observing one fact insert one
   ## element. Every other backend writes `.iomon-frag` frames, and that writer
   ## still encodes every field verbatim with the record's real `seq` — but the
   ## fold is no longer only in the transport. `writer.foldObservationIdentity`
-  ## applies the SAME DA-1b element key inside `mergeFragments`, which every
+  ## applies the SAME per-fact element key inside `mergeFragments`, which every
   ## depfile from every backend is written through, so a fact observed by N
   ## processes is now one record on a file transport too.
   ##
   ## WHAT THE FILE TRANSPORTS STILL DO NOT GET, stated so this answer is not
   ## read as more than it is: the merge-time fold covers exactly the kinds whose
   ## `depIdentityKeepsIncarnation` is FALSE — `mrLibraryLoad`, `mrEnvRead`,
-  ## `mrSysctlRead`, `mrTimeRead`, the four the DA-1b measurement found to be
+  ## `mrSysctlRead`, `mrTimeRead`, the four the per-fact dedup measurement found to be
   ## 46.3% of a real `nim c`'s depfile. The PATH-scoped kinds
   ## (`mrFileOpen` / `mrFileRead` / `mrPathProbe` / `mrDirectoryEnumerate`) keep
   ## the observer's per-exec incarnation in their set key
   ## (`writer.encodeDepSetElement`'s `setElemImage`), and the fragment writer
   ## carries no incarnation coordinate — so that half of the Linux reduction is
   ## NOT reconstructible at merge time and is not attempted. Folding those
-  ## without the incarnation would be a dedup decision DA-1b explicitly did not
-  ## take. The residual is small and was measured: path-scoped kinds dedup at
+  ## without the incarnation would be a dedup decision the per-fact dedup explicitly
+  ## did not take. The residual is small and was measured: path-scoped kinds dedup at
   ## 1.0–1.1x, i.e. they carry almost no cross-process repetition to recover.
   ##
   ## ASSERTED AS DATA, per family, and NOT behind `when defined(...)`. On Linux
@@ -903,8 +906,8 @@ func backendFoldsObservationIdentity*(family: MonitorBackendFamily): bool =
   ##
   ## Which is exactly why the gap this used to drive was declared
   ## `required = false` — and why `mcapObservationIdentityFold` is deliberately
-  ## NOT a member of `InputEvidenceCapabilities`, which is the part DA-10 does
-  ## not change: no family declares this gap any more, but a family that
+  ## NOT a member of `InputEvidenceCapabilities`, which is the part the merge-time fold
+  ## does not change: no family declares this gap any more, but a family that
   ## answered `false` here must still not be forced incomplete by it.
   ## Promoting it into that floor set would force
   ## `mcIncomplete` on such a capture, and that grade would be FALSE:
@@ -919,7 +922,7 @@ func backendFoldsObservationIdentity*(family: MonitorBackendFamily): bool =
     true
   of mbfMacosHooks, mbfMacosEndpointSecurity, mbfMacosHybrid,
      mbfWindowsInterposeHooks:
-    # DA-10 — was `false`, and the change is deliberate rather than a loosening.
+    # Was `false`, and the change is deliberate rather than a loosening.
     # These families all reach the consumer through `mergeFragments`, and that
     # is where the fold now is. The non-folding arm of
     # `test_io_mon_dep_identity_scope`'s headline case exists precisely to
@@ -928,7 +931,7 @@ func backendFoldsObservationIdentity*(family: MonitorBackendFamily): bool =
     # assertion weakened.
     true
   of mbfUnknown:
-    # Conservative, and still false AFTER DA-10. The fold reaches a capture
+    # Conservative, and still false AFTER the merge-time fold. The fold reaches a capture
     # because `mergeFragments` wrote it; a capture whose backend this build
     # cannot even name is not one it can claim to have written. Promising a
     # reduction we have not verified is the direction that misleads a consumer
@@ -965,7 +968,7 @@ proc macosInterposeMonitorProfile*(
   result.diagnostics.add MonitorDiagnostic(
     level: mdlInfo,
     message: "selected macOS interpose/hooks backend; EndpointSecurity and " &
-      "hybrid backends are unavailable in M14")
+      "hybrid backends are unavailable so far")
 
   var gapCapabilities = MacosInterposeKnownUnsupportedCapabilities
   for capability in required:
@@ -999,7 +1002,7 @@ proc linuxPreloadMonitorProfile*(
   result.diagnostics.add MonitorDiagnostic(
     level: mdlInfo,
     message: "selected Linux LD_PRELOAD/hooks backend; future native eBPF " &
-      "backend is unavailable in M14")
+      "backend is unavailable so far")
   result.diagnostics.add MonitorDiagnostic(
     level: mdlInfo,
     message: "Linux raw syscall coverage is stackable-backed; io-mon " &
@@ -1073,7 +1076,7 @@ proc windowsInterposeMonitorProfile*(
       "an IAT-patching fallback, injected via CreateRemoteThread)")
   result.diagnostics.add MonitorDiagnostic(
     level: mdlInfo,
-    message: "M5 coverage: connect/WSAConnect plus named-pipe client opens " &
+    message: "Windows coverage: connect/WSAConnect plus named-pipe client opens " &
       "are recorded as ipc-connect (the pipe peer carries its server pid " &
       "from GetNamedPipeServerProcessId; a socket peer is reported unknown " &
       "and treated conservatively); named file mappings, anonymous pipes and " &
@@ -1094,7 +1097,7 @@ proc windowsInterposeMonitorProfile*(
       "used, not a count of uses.")
   result.diagnostics.add MonitorDiagnostic(
     level: mdlInfo,
-    message: "M10 coverage: environment reads are recorded as observed " &
+    message: "Windows coverage: environment reads are recorded as observed " &
       "declared inputs (mrEnvRead, the variable name, deduped " &
       "case-insensitively per process, never downgrading). Windows keeps two " &
       "copies of the environment and a program reads exactly one, so both " &

@@ -1,4 +1,4 @@
-## M73 Phase 4 — Install-audit module.
+## Install-audit module.
 ##
 ## Walks every hookTable entry from ``windows_interpose.nim`` after
 ## ``installAllHooks`` returns and verifies that the first five bytes of
@@ -11,7 +11,8 @@
 ## by definition either:
 ##   (a) on the IAT-fallback path (the kernel32 body was never patched,
 ##       so dynlib-resolved callers like Nim's ``{.importc, dynlib:
-##       "kernel32".}`` bypass the shim — exactly the M73 bypass class),
+##       "kernel32".}`` bypass the shim — exactly the bypass class inline
+##       hooking exists to close),
 ##       or
 ##   (b) was uninstalled by a co-resident party.
 ##
@@ -19,8 +20,9 @@
 ## ``repro_monitor_shim_audit_failures()`` returns zero on every
 ## supported Windows version exercised by CI.
 ##
-## Pattern decoding rationale, cross-referenced against
-## ``codetracer-native-recorder/ct_inline_hook/install_windows.c``:
+## Pattern decoding rationale, matching the inline-hook installer this
+## shim uses, nim-stackable-hooks'
+## ``src/stackable_hooks/inline_hook/windows/install_windows.c``:
 ##
 ##   Overwrite mode (CT_INSTALL_MODE_OVERWRITE, the common path) writes
 ##   exactly one 5-byte instruction at ``target``:
@@ -127,8 +129,7 @@ proc classifyInstallShape*(target: pointer): InstallShape =
   if target == nil:
     return isNeither
   when defined(arm64):
-    # Windows on Arm64 (reprobuild-pm spec/Monitor-Hook-Shim.md, "Windows on
-    # Arm64 install backend"): the only installed shape is one aligned `B`
+    # Windows on Arm64: the only installed shape is one aligned `B`
     # (opcode bits 31:26 = 000101) to the forwarding stub. There is no
     # hot-patch shape on ARM64.
     let word = cast[ptr uint32](target)[]

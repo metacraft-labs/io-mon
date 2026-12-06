@@ -6,10 +6,27 @@ This guide details how to build and test the `io-mon` monitor, shim libraries, a
 
 ## 1. Prerequisites & Sibling Layouts
 
-`io-mon` compiles against `nim-stackable-hooks`. In typical workspace development:
+The simplest route is the flake's dev shell: `nix develop` provides every tool
+below and sets every source variable, then `just build` builds.
 
-- `nim-stackable-hooks` must be checked out as a sibling directory at `../nim-stackable-hooks/`.
-- Paths are resolved automatically by the `Justfile` and `io_mon.nimble` targets.
+Without Nix, a build needs these tools:
+
+- Nim 2.0 or later;
+- a C compiler;
+- [`just`](https://github.com/casey/just), which runs the build recipes;
+- `bash`, which runs `scripts/build_shim.sh`.
+
+`io-mon` compiles against three Nim source trees. Each is found through its
+environment variable, or, when the variable is unset, in a sibling checkout:
+
+| Source tree           | Variable              | Default path                  |
+| --------------------- | --------------------- | ----------------------------- |
+| `nim-stackable-hooks` | `STACKABLE_HOOKS_SRC` | `../nim-stackable-hooks/src/` |
+| `nim-shm-gset`        | `SHM_GSET_SRC`        | `../nim-shm-gset/src/`        |
+| `nim-cli-spec`        | `CLI_SPEC_SRC`        | `../nim-cli-spec/src/`        |
+
+The dev shell sets each variable to the sibling checkout when there is one, and
+otherwise to the source the flake pins.
 
 ---
 
@@ -28,6 +45,23 @@ repro build io-mon:shim
 # OR (fallback)
 scripts/build_shim.sh
 ```
+
+#### What the shim builder publishes
+
+`scripts/build_shim.sh` must succeed whatever other files the Nim compiler
+writes beside `--out`, because a consumer builds the shim with its own Nim.
+Some compilers do write there: CodeTracer's Nim fork wrote
+`macro_sourcemap_<name>.json` beside `--out` until its commit `94c35f7753`.
+
+On Linux the script publishes `librepro_monitor_shim.so` and nothing else into
+its output directory (`IO_MON_SHIM_OUT_DIR`, default `build/lib`). The
+compiler writes into a staging directory private to the run, the image is
+renamed into the output directory, and the staging directory is then removed
+with everything still in it, so a by-product is neither published nor a
+reason to fail. On macOS and Windows the compiler writes straight into the
+output directory, so a by-product lands beside the images there.
+`tests/linux/test_io_mon_build_shim_tolerates_compiler_byproducts.nim` builds
+the Linux shim with a compiler that writes one.
 
 ### Build the Standalone CLI Snoop tool
 
@@ -93,7 +127,8 @@ same non-cacheable isolation policy and declares both the ELF editor and,
 on x86_64, the real i686 shell it needs. Its `system(3)` and `popen(3)`
 cases need `/bin/sh` itself to be that i686 shell, so they bind-mount it over
 `/bin/sh` inside an unprivileged user and mount namespace. On a host that
-refuses unprivileged user namespaces they report an explicit skip. They
+refuses unprivileged user namespaces they report an explicit skip (see
+[Tests that need an unprivileged user namespace](#tests-that-need-an-unprivileged-user-namespace)). They
 need no outer preload either: an enclosing shim that exports its own
 `system` or `popen` (agent-harbor's command-trace shim does) routes the shell
 through the public `posix_spawn`, where the posix_spawn hook already reports
@@ -131,6 +166,39 @@ that only runs with an MSYS2 or Cygwin `sh` can hide this for a long time:
 it skips wherever `sh` has no `msys-2.0.dll` beside it, as Git for Windows'
 `bin/sh.exe` launcher does not.
 
+### Tests that need an unprivileged user namespace
+
+Some Linux cases run part of the experiment in an unprivileged user
+namespace: the pid-namespace cases of `test_io_mon_linux_tree_ledger`
+(7, 13, 14 and 16), the `/bin/sh` swap and `wordexp` cases of
+`test_io_mon_uninjectable_image_entry`, and the overlay layout of
+`test_io_mon_inline_site_table`. A developer's host may refuse such a
+namespace: Ubuntu 23.10 and later set
+`kernel.apparmor_restrict_unprivileged_userns=1`, and a container may set
+`user.max_user_namespaces=0`. There those cases report an explicit skip with
+the reason.
+
+CI is meant to check them, so on a CI lane a refusal is a defect of the
+runner, not a platform limit. Set `IO_MON_TEST_REQUIRE_USERNS=1` and the same
+refusal fails the case, naming its cause. `0` or unset keeps the skip; any
+other value fails the case, so a misspelt setting cannot keep the skips
+quietly. Every Linux job that runs the tests in `ci.yml` and
+`ci-reprobuild.yml` sets it, and the GitHub-hosted Ubuntu legs lift the
+AppArmor restriction with `sysctl` first. A self-hosted Linux runner class
+must allow unprivileged user namespaces in its image.
+`tests/helpers/userns_requirement.nim` holds the probe and the decision, and
+`test_io_mon_userns_requirement` checks both against a real kernel refusal.
+
+`repro test` always requires them. `repro.nim` declares
+`IO_MON_TEST_REQUIRE_USERNS=1` on the execute edges of those four test
+programs (`usesUserNamespaces`), whatever the caller exported, so the value is
+part of their cache key and a result recorded by a run that skipped is never
+replayed. The same edges declare `unshare` and `mount`, because an action
+that declares tools sees only those tools on its `PATH`: without them every
+probe found no `unshare` and the cases skipped under `repro test` on any host.
+On a host that refuses unprivileged user namespaces, use `just test`, which
+keeps the skip.
+
 ### Tests run without agent-harbor's command-trace shim
 
 In an agent-harbor session every process carries agent-harbor's
@@ -164,6 +232,28 @@ against a stand-in, and against the real shim when it is loaded.
 At `40a0adc` plus the workflow inventory repair, the macOS repeat passes all
 137 actions and launches all 45 isolated programs. The previous expectation
 of 42 rejects that complete successful report; the corrected count accepts it.
+
+### Tests that listen on a network port
+
+A test never binds a fixed port number. Any fixed loopback port can already
+be held on the host: a number inside `/proc/sys/net/ipv4/ip_local_port_range`
+(`32768 60999` by default) by any ephemeral socket, and any number at all by a
+concurrent run of the same test. The bind then fails before anything io-mon
+captures is exercised. Ask the kernel instead: bind port 0, read the chosen
+port back with `getsockname`, and hand it to the peer that needs it, for
+example through the file the listener writes to say it is ready.
+`test_io_mon_inet_connect_attempt` (`closedPort`) and the bound-UDP cases of
+`test_io_mon_channel_create` show both halves.
+
+One Linux trap: a datagram socket whose port the kernel auto-assigned loses
+that port on `connect(AF_UNSPEC)`. The kernel keeps the port only when it was
+bound explicitly. A test that disconnects such a socket must find a free port
+on a separate probe socket and bind the real socket to that number, retrying
+on `EADDRINUSE`, as `test_io_mon_channel_create` does.
+
+When such setup fails, the test fails with the setup failure as its reason,
+the listener's exit status and output included, and skips the capture checks
+that would otherwise all restate it.
 
 ### Run only portable tests
 
@@ -201,16 +291,138 @@ These tests run `nix develop` themselves, so start them from a shell that has
   Linux supplies GCC's `cc` and a separate wrapped Clang. On macOS 26
   nixpkgs' compiler-rt 21.1.8 hangs every such program before main; a timeout
   fails the test and names that hang (see §4).
+- `tests/test_downstream_lane_substitutes_io_mon.sh`: the downstream lane
+  (below) hands a consumer this io-mon revision through the consumer's own
+  flake input (from a shallow clone too, as CI's checkout makes), restores the
+  consumer's `flake.lock`, counts a failing leg as
+  failed, and refuses a relock that did not take, an uncommitted io-mon or
+  consumer change and a missing consumer checkout. It uses a synthetic
+  consumer, so it runs in seconds.
 
 On Linux, `just test-repro-shim-compiler` also checks the supported combination
-of the Nix dev shell and Reprobuild shim actions. It runs both `shim` and
-`test-monitor-runtime` with ambient `CC=clang`, forcing actual compilation
-under automatic monitoring and RunQuota. Both actions must use their declared
-GCC backend, even though the development shell also supplies Clang. CI runs
+of the Nix dev shell and Reprobuild's Nim compile actions. It runs `shim`,
+`test-monitor-runtime`, `default` (the `io-mon` CLI) and `test-builds` (every
+test binary) with ambient `CC=clang`, forcing actual compilation under
+automatic monitoring and RunQuota. Every one of those actions must use its
+declared GCC backend, even though the development shell also supplies Clang.
+The shim actions pass Nim `--cc:gcc --gcc.exe:gcc --gcc.linkerexe:gcc`; the
+CLI and test compiles declare `CC=gcc` in their own environment, which the
+Nix Nim wrapper reads for all three. CI runs
 this in its Reprobuild job with the pinned engine. To use a local engine,
 set `IO_MON_TEST_REPRO=/absolute/path/to/repro`; otherwise it uses `repro`
 on PATH. Reports and compiler logs remain in
 `build/compiler-selection-regression/`.
+
+### Check capture against real builds (the completeness oracle)
+
+```sh
+nix develop . -c just test-realbuild-oracle          # fast tier
+nix develop . -c just test-realbuild-oracle --full   # what CI runs
+```
+
+The real-build completeness oracle (`tests/realbuild/run_oracle.sh`,
+`tests/realbuild/oracle.nim`) builds the shim and the CLI, runs real
+cmake+ninja and cargo builds of committed fixtures under the monitor, and
+fails if the captured inputs miss any part of the fixture's known closure
+while the edge is reported complete. That is the failure io-mon exists to
+prevent: a consumer would take a missed input as a valid cache hit. The fast
+tier runs the fixtures, the set-vs-file transport check and the control for
+the SIGKILL battery. `--full` adds two differentials, the toolchains' own
+dependency data (`ninja -t deps`, cargo dep-info) and `strace -f`, plus the
+SIGKILL-under-load battery itself. It costs about 6 s more than the fast tier.
+
+Run it inside this repository's dev shell. The builds need `cc`, `cmake`,
+`ninja`, `cargo`, `rustc` and, for `--full`, `strace`, and `flake.nix` pins
+all of them. From a shell without them the script stops and names the
+missing tool, so a missing tool is never reported as a capture gap. CI runs
+`--full` on Linux in the Nix-flavoured _Test_ job (`.github/workflows/ci.yml`,
+step _Run real-build completeness oracle_). It does not run on macOS, because
+`strace` is Linux-only.
+
+### Every test recipe runs in CI
+
+Every Justfile recipe whose name starts with `test` runs in some workflow
+under `.github/workflows/`. That covers every Justfile in the repository, not
+only the root one: `docs/site/Justfile` has test recipes too. The workflow
+either calls `just <recipe>` against that recipe's Justfile or runs the
+recipe's commands directly in that Justfile's directory. A recipe in
+`docs/site/Justfile` is reached with
+`just --justfile docs/site/Justfile --working-directory docs/site <recipe>`,
+from a step with `working-directory: docs/site`, or after `cd docs/site`; the
+root's `just test` does not run the site's `test`. A recipe that another
+scheduled recipe depends on runs with it, so it counts as scheduled. The only
+other case is a recipe that runs a strict subset of another scheduled recipe:
+`test-portable` and `test-platform` are arms of `scripts/run_tests.nims`, and
+`just test` runs all of it. `tests/portable/test_ci_runs_every_test_recipe.nim`
+enforces this on every OS as part of `just test`. Its failure names each
+unscheduled recipe and its Justfile.
+
+When you add a test recipe, add the CI step with it. A recipe may skip CI
+only if it needs hardware that CI does not have. List such a recipe here as
+manual-only, give the reason, and extend the test with an explicit table for
+it. Do not loosen the matcher. No recipe is manual-only today.
+
+### The downstream lane
+
+```sh
+just test-downstream reprobuild    # needs ../reprobuild, committed work, nix
+just test-downstream codetracer    # needs ../codetracer with its submodules
+```
+
+reprobuild and CodeTracer import io-mon and pin it through a flake input, so
+their own CI sees an io-mon change only when someone moves the pin. The
+downstream lane tests them against an io-mon commit before that happens.
+`.github/downstream-consumers` lists the consumers, the ref tested (`dev`), the
+flake input that pins io-mon in each, and the consumer inputs that pin io-mon's
+own source dependencies (nim-shm-gset, nim-stackable-hooks).
+`scripts/downstream_lane.sh`:
+
+1. refuses an io-mon or consumer checkout with uncommitted changes to tracked
+   files, because the verdict is about one committed revision of each;
+2. relocks the consumer's io-mon input to this checkout's `HEAD`
+   (`nix flake lock --override-input <input> git+file://…?rev=<HEAD>`, with
+   `&shallow=1` when the io-mon checkout is shallow), and
+   each mapped dependency input to the revision this commit's `flake.lock`
+   locks, then reads the lock back and refuses if any of them does not lock
+   exactly that revision. The dependencies move with io-mon because a consumer
+   cannot take an io-mon revision without them: io-mon 7555b00 calls a
+   nim-shm-gset routine (`emitNoGrow`) newer than the nim-shm-gset reprobuild
+   `dev` pins, so relocking io-mon alone failed inside io-mon, before
+   reprobuild's own code was compiled. Every other consumer input stays at the
+   consumer's pin;
+3. runs the consumer's leg (`scripts/downstream/<consumer>.sh`) in the
+   consumer's checkout, using only the consumer's own entry points;
+4. restores the consumer's `flake.lock` and prints
+   `TEST-COUNTS: executed=… passed=… failed=… skipped=0`. It never skips.
+
+What each leg runs:
+
+- **reprobuild**: in reprobuild's dev shell, which exports `IO_MON_SRC` from
+  the relocked input, its engine build (`scripts/build_apps.sh`, the body of
+  `just bootstrap`; bootstrap's freshness guard cannot see an io-mon change,
+  so it is not used), then one `repro build` of the `.#test#<name>` target of
+  every test in reprobuild's `repro_tests.nim` whose source imports io-mon (37
+  at reprobuild `dev` fc789981f). The set is read from reprobuild on every
+  run. Each selected test must execute once and succeed. The rest of
+  reprobuild's suite is not run.
+- **codetracer**: in CodeTracer's dev shell, `just test-nix-package-ct-test-run`.
+  It builds the `bin/` slice of CodeTracer's Nix package (`ct`, `ct-test`,
+  `ct-io-mon`) from the relocked input and runs `ct test run` on committed
+  fixtures, including an untracked read only io-mon's capture can see.
+  CodeTracer's `test-ct-test-incremental` and `test-ct-test-certificates`
+  lanes are not run: they compile io-mon from a `../io-mon` sibling together
+  with about ten other siblings at CodeTracer's pins, which is CodeTracer's
+  CI's provisioning to own.
+
+Logs and the reprobuild build report go to `build/downstream/<consumer>/`
+(`IO_MON_DOWNSTREAM_LOG_DIR` overrides it). CI runs both legs on Linux x64 on
+every pull request and on pushes to `dev` (`.github/workflows/downstream.yml`).
+A red lane means the io-mon commit, with the dependencies it pins, breaks that
+consumer's `dev`: the consumer has to move with io-mon, or the change has to be
+reworked.
+`tests/portable/test_ci_downstream_lane.nim` fails `just test` if a consumer is
+dropped from the table or from the workflow, or if the workflow stops running
+on pull requests.
 
 ---
 

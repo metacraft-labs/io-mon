@@ -1,10 +1,11 @@
-## test_io_mon_shim_thread_local_teardown — FUP-C regression test (Linux).
+## test_io_mon_shim_thread_local_teardown — regression test (Linux) for the
+## shim's allocation-free anonymous-mmap ownership table.
 ##
 ## Reproduces + guards the intermittent SIGSEGV in the Linux LD_PRELOAD shim's
 ## thread-local interception path (distinct from the fixed rmdir-rel32 SIGILL).
 ##
-## ROOT CAUSE (see io-mon/src/io_mon/hooks/linux_preload_runtime.nim FUP-C
-## comments): the shim's anonymous-mmap ownership table used to be a
+## ROOT CAUSE (see io-mon/src/io_mon/hooks/linux_preload_runtime.nim, the
+## ``anonymousExecutableRanges`` comments): the shim's anonymous-mmap ownership table used to be a
 ## process-global ``seq[AnonymousExecutableRange]``. Under ``--mm:orc`` a
 ## global ``seq``'s backing buffer lives in the thread-local ``MemRegion`` of
 ## whichever thread first grew it, but ``recordAnonymousPrivateMmap`` /
@@ -47,7 +48,7 @@ proc buildNim(work, name, source: string): string =
   ## allocator grows its heap via anonymous-private ``mmap``; running many
   ## such threads concurrently drives dense, concurrent ``repro_hook_mmap``
   ## traffic on the shim's shared anonymous-range table — the exact race the
-  ## FUP-C fix removes.
+  ## fixed-capacity table removes.
   result = work / name
   let sourcePath = work / (name & ".nim")
   writeFile(sourcePath, source)
@@ -106,7 +107,7 @@ proc main() =
 main()
 """
 
-suite "io-mon shim thread-local teardown (FUP-C)":
+suite "io-mon shim thread-local teardown":
   let work = getTempDir() / ("io-mon-tls-teardown-" & $getCurrentProcessId())
   createDir(work)
 

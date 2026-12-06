@@ -1,4 +1,4 @@
-## test_io_mon_inline_patch_predicate — M9.R.67.1 regression pin.
+## test_io_mon_inline_patch_predicate — toolchain-exclusion precedence regression pin.
 ##
 ## Locks in the CORRECTED precedence order between the
 ## `isSystemRuntimeMappingPath` / `isMonitorShimMappingPath` exclusions
@@ -17,7 +17,7 @@
 ## `sanitycheckc.c` compile with `internal compiler error: Segmentation
 ## fault` at `init_emit_regs()` (SEGV_MAPERR, si_addr=0x3a0).
 ##
-## After the M9.R.67.1 order swap: the system-runtime / monitor-shim
+## After the order swap: the system-runtime / monitor-shim
 ## exclusions take precedence over the executable short-circuit. A
 ## nix-store toolchain executable is now correctly excluded from
 ## inline-syscall INT3 patching.
@@ -58,7 +58,7 @@ proc mapping(path: string; writable = false; privateMapping = true;
 # exactly what the scan sees when `ownImageOf` finds no mapping.
 const noOwn = OwnImage()
 
-suite "M9.R.67.1 inline-syscall patch predicate precedence":
+suite "inline-syscall patch predicate precedence":
 
   test "isSystemRuntimeMappingPath classifies the documented prefixes":
     check isSystemRuntimeMappingPath("/lib/x86_64-linux-gnu/libc.so.6")
@@ -100,10 +100,10 @@ suite "M9.R.67.1 inline-syscall patch predicate precedence":
     check not isMonitorShimMappingPath(
       "/opt/repro/reprobuild/build/lib/librepro_shim.so")
 
-  test "M9.R.67.1: nix-store toolchain executable is EXCLUDED even when it " &
+  test "nix-store toolchain executable is EXCLUDED even when it " &
        "matches executablePath":
     ## The core regression pin. A toolchain binary at a `/nix/store/`
-    ## path was pre-M9.R.67.1 patched via the executable short-circuit,
+    ## path was, before the order swap, patched via the executable short-circuit,
     ## crashing cc1 at `init_emit_regs`. After the order swap, the
     ## system-runtime exclusion wins.
     let cc1 = "/nix/store/kzq78n13l8w24jn8bx4djj79k5j717f1-gcc-14.3.0" &
@@ -118,8 +118,8 @@ suite "M9.R.67.1 inline-syscall patch predicate precedence":
       executablePath = "/opt/repro/reprobuild/build/bin/repro", own = noOwn)
 
   test "user-app executable outside system-runtime prefixes IS patched":
-    ## The M9.R.63.2 inline-asm exit_group pin lives under `/tmp/`.
-    ## Its patching MUST still happen after the M9.R.67.1 swap so
+    ## The inline-asm exit_group pin lives under `/tmp/`.
+    ## Its patching MUST still happen after the order swap so
     ## the shim can still catch that class of inline syscalls.
     let userApp = "/tmp/probe_dir/inline_asm_exit_group"
     check shouldPatchInlineSyscallMapping(mapping(userApp),
@@ -154,9 +154,9 @@ suite "M9.R.67.1 inline-syscall patch predicate precedence":
       mapping(""), executablePath = userApp, own = noOwn)
 
 suite "the running image is excluded by address, not by file name":
-  ## Issue 2026-11-14-the-linux-shim-recognizes-its-own-mapping-by-file-name-
-  ## so-a-renamed-copy-traps-on-its-own-syscalls: a copy of the shim under any
-  ## other file name patched its own raw-syscall sites and died of SIGTRAP.
+  ## The shim used to recognise its own mapping by file name, so a copy of the
+  ## shim under any other file name patched its own raw-syscall sites and died
+  ## of SIGTRAP.
   ## `tests/linux/test_io_mon_shim_renamed_copy_runs.nim` drives the real
   ## shim; these cases pin the policy that decides it.
   let renamed = "/tmp/x/other-name.so"

@@ -21,8 +21,8 @@ passed), so some other loss made it incomplete, but not the spawn-child loss
 the case is about. The log does not print the losses that were recorded.
 
 The same tree passed this case on PR #61 at `9b28a81`, and the rerun of the
-failed job on the same commit passed. The failing run was on m3 while that
-host was overloaded (load 20-50, `/nix` nearly full, all runners dropped
+failed job on the same commit passed. The failing run was on a shared macOS
+CI host while that host was overloaded (load 20-50, `/nix` nearly full, all runners dropped
 offline at 18:56 UTC), so host load is the likely trigger; see
 [2026-11-08-macos-tree-guard-cannot-classify-young-processes-under-host-load.md](./2026-11-08-macos-tree-guard-cannot-classify-young-processes-under-host-load.md).
 

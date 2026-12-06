@@ -1,6 +1,9 @@
 # io-mon Event-Interest Filter
 
-**Status:** draft (for review). Categories split by consumer in **DA-5**.
+**Status:** draft (for review). The categories were re-cut so that each one
+serves one consumer; this document calls that change **the consumer split**.
+The five categories before it, and the tokens that spelled them, are
+"pre-split".
 **Motivation.** A consumer often does not care about every class of observation
 io-mon can capture. reprobuild's build engine wants file, process-tree and
 library-load dependencies; it does **not** care that a monitored tool read the
@@ -12,7 +15,7 @@ wants, so io-mon skips the work for the rest.
 ## 1. Categories
 
 A single enum over `MonitorRecordKind`. **One category per CONSUMER, not per
-syntactic family** — that is DA-5's rule and the reason the enum looks the way
+syntactic family** — that is the consumer split's rule and the reason the enum looks the way
 it does:
 
 ```nim
@@ -40,7 +43,7 @@ type EventCategory* = enum
 
 ### 1.1 What the split replaced, and why "coarse" was not the problem
 
-The five pre-DA-5 categories were `ecFileDeps` / `ecProcessTree` /
+The five pre-split categories were `ecFileDeps` / `ecProcessTree` /
 `ecLibraryLoads` / `ecNonDeterminism` / `ecIpc`. They grouped record kinds that
 _look_ alike, and the result was a switch no consumer could use.
 `ecNonDeterminism` alone carried `mrEnvRead` (cache key), `mrNonDeterministic`
@@ -53,10 +56,11 @@ engine asked for every category unconditionally, and its `captureNonDeterminism`
 The fix is not "more categories". It is that a category is now the unit a
 _single_ consumer reads, so a narrowing can be argued one consumer at a time.
 
-### 1.2 Three classes of kind have NO category and are never gated
+### 1.2 Four classes of kind are never gated at the producer
 
 `categoryOf(kind: MonitorRecordKind): Option[EventCategory]` maps a record kind
-to its category, and `none` means **no interest set may suppress this record**:
+to its category, and `none` means **no interest set may suppress this record**.
+Three classes have no category:
 
 - **META** — `mrEventLoss` (LF-1: loss markers must always flow, or a dropped
   input becomes a false `mcComplete`), `mrBackendProfile`, `mrCapabilityGap`.
@@ -68,7 +72,7 @@ to its category, and `none` means **no interest set may suppress this record**:
   hide a record the consumer declined to see — it deletes the input a loss
   marker would have been derived from, turning an `mcIncomplete` edge into an
   `mcComplete` one. No granularity makes that safe, so there is no category:
-  DA-5 retired `ecIpc` rather than renaming it. (The `ipc` token still _reads_;
+  The consumer split retired `ecIpc` rather than renaming it. (The `ipc` token still _reads_;
   see §3.2.)
 - **DETECTION-BEARING** — `mrConnectAttempt` (a FAILED AF_INET/AF_INET6
   connect). It derives no loss marker — the connection was
@@ -76,10 +80,30 @@ to its category, and `none` means **no interest set may suppress this record**:
   destination a sandbox's network refused, and a detection a narrowing could
   switch off is not one. One record per failed connect, so being always on
   costs nothing measurable.
+- **COUNTING** — `mrParticipantElision` (an observation elided as another
+  hooking library's own work). It is the only trace of what was elided, so an
+  interest set that could switch it off would make an elision silent. One
+  record per elided observation.
+
+The fourth class has a category, and the producer never gates it either:
+
+- **LIFECYCLE** — `mrProcessStart`, `mrProcessExec` and `mrProcessSpawn`
+  (`ecProcessTree`). `mergeFragments` grades the tree from them: the root
+  guard of the launcher contract downgrades a root that has no
+  `mrProcessStart`, the exec check counts execs into an un-injectable image
+  against the starts, the in-tree test of an IPC peer matches the peer
+  against the starts, and each start record states what its shim observed
+  (§5.3). They are completeness-bearing in exactly the sense of the class
+  above, so the shim's gate at `emitRecord` never declines them, whatever the
+  interest. `proc` is applied to the consumer's projection only: the host
+  filter removes them after the merge (§5), so a capture that leaves out
+  `proc` grades as the full capture does and its depfile carries no process
+  records.
 
 Gating a loss marker is forbidden by construction: `categoryOf` answers `none`,
 and the gate only ever suppresses kinds whose category is _present and
-disabled_. `recordIsFailedExistenceLookup` asks the same `categoryOf`, so the
+disabled_. The shim's gate also passes every LIFECYCLE kind, so the records the
+grade is derived from are the same under every interest. `recordIsFailedExistenceLookup` asks the same `categoryOf`, so the
 evidence axis inherits the identical protection from one definition.
 
 ## 2. Request API
@@ -104,7 +128,7 @@ composed in `childEnv` alongside the other `REPRO_MONITOR_*` variables (never vi
 `putEnv` on the host):
 
 ```
-REPRO_MONITOR_INTEREST = <category tokens>,legacy-padding,<pre-DA-5 tokens>
+REPRO_MONITOR_INTEREST = <category tokens>,legacy-padding,<pre-split tokens>
                          # e.g. "file-reads,proc,lib,legacy-padding,file,nondet,ipc"
 ```
 
@@ -123,7 +147,7 @@ emits a **narrower** set than asked for — and the host filter cannot repair th
 because it only ever REMOVES records (§5) and can never restore one the shim
 never emitted. The result is a depfile that is short and says it is complete.
 
-DA-5 made that reachable with no flag at all by renaming six of the eight tokens.
+The consumer split made that reachable with no flag at all by renaming six of the eight tokens.
 Measured on Linux, one out-of-tree `socat` peer, same command line, no
 `--interest`, only the shim differing: current shim 20 records / `mcIncomplete`;
 a shim built at `0c312f2` **14 records / `mcComplete` / no file records at all**,
@@ -191,11 +215,12 @@ with a duplicated token — one a full-evidence consumer wrongly **accepts**. Th
 asymmetry is the reason this axis was closed second, not a reason to leave it
 open. Graded by the compile-refusal cases in
 `tests/portable/test_io_mon_evidence_scope.nim`, alongside the evidence axis's.
-That change (DA-1j) was wire-neutral: the enum's declaration order was the order
+That change (stamping the requested categories into the depfile, §5.1) was
+wire-neutral: the enum's declaration order was the order
 the array had, and the encoding was measured identical over all 32 subsets in
 both directions.
 
-**DA-5's change is NOT wire-neutral, deliberately,** and §3.2 is where that is
+**The consumer split is NOT wire-neutral, deliberately,** and §3.2 is where that is
 paid for. Six of the eight tokens are new spellings, because a capture stamped
 `file` covered reads, probes and writes together and reading it as any one of
 them would widen a narrowed stamp. `proc` and `lib` keep their spellings because
@@ -204,7 +229,7 @@ than a loose one. The codec round-trip is measured over all **256** subsets, and
 both wire directions over real depfile bytes
 (`tests/portable/test_io_mon_observation_identity_fold.nim`).
 
-### 3.2 The pre-DA-5 tokens still READ, as aliases
+### 3.2 The pre-split tokens still READ, as aliases
 
 `file` `proc` `lib` `nondet` `ipc` are still accepted, on the flag and on the
 env channel, and they expand to today's categories:
@@ -273,15 +298,15 @@ Renaming a `MonitorRecordKind` out from under a legacy category fails it too,
 which is correct: that is the other way this table can quietly stop describing
 the bytes it claims to describe.
 
-### 3.3 The env channel carries the pre-DA-5 spellings TOO — `interestToShimTokens`
+### 3.3 The env channel carries the pre-split spellings TOO — `interestToShimTokens`
 
 The stamp and the env value are one vocabulary with **two encoders**, because the
 two channels have opposite safe directions:
 
-| channel                   | reader                                             | harm                                         | so the encoder                                                                |
-| ------------------------- | -------------------------------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------- |
-| depfile `interest=` stamp | a consumer comparing scope against its requirement | over-stating ⇒ **false accept**              | emits canonical spellings only (`interestToTokens`)                           |
-| `REPRO_MONITOR_INTEREST`  | a shim deciding what it may decline to observe     | under-stating ⇒ **records that never exist** | emits canonical spellings **plus** the pre-DA-5 ones (`interestToShimTokens`) |
+| channel                   | reader                                             | harm                                         | so the encoder                                                                 |
+| ------------------------- | -------------------------------------------------- | -------------------------------------------- | ------------------------------------------------------------------------------ |
+| depfile `interest=` stamp | a consumer comparing scope against its requirement | over-stating ⇒ **false accept**              | emits canonical spellings only (`interestToTokens`)                            |
+| `REPRO_MONITOR_INTEREST`  | a shim deciding what it may decline to observe     | under-stating ⇒ **records that never exist** | emits canonical spellings **plus** the pre-split ones (`interestToShimTokens`) |
 
 The rule is derived, not written down: a legacy token is emitted exactly when the
 legacy category it names contains a record kind this interest wants —
@@ -290,12 +315,15 @@ legacy category it names contains a record kind this interest wants —
 emit legacyInterestToken(L)   iff   legacyMemberKinds(L) ∩ wanted ≠ {}
 ```
 
-— where `wanted` is `recordWanted` over every kind, so the ungate-able kinds
-(`mrIpcConnect`, `mrExternalContent`) count as wanted always and `ipc` and
-`nondet` are therefore emitted for **every** interest set. That is deliberate:
-those two kinds are what `mergeFragments` derives its synthetic event-loss markers
-from, so an old shim that gates them away is precisely the false `mcComplete` this
-axis exists to refuse.
+— where `wanted` is every kind the shim must emit under this interest: the kinds
+`recordWanted` keeps, plus the LIFECYCLE kinds (§1.2). So the ungate-able kinds
+(`mrIpcConnect`, `mrExternalContent`) and the LIFECYCLE kinds count as wanted
+always, and `ipc`, `nondet` and `proc` are therefore emitted for **every**
+interest set. The canonical part of the value names `proc` for every interest
+set too, so a shim that gates the LIFECYCLE kinds by their category is asked for
+them. That is deliberate: those kinds are what `mergeFragments` derives its
+synthetic event-loss markers and its grade from, so a shim that gates them away
+produces a grade the full capture would not.
 
 **Why this direction is safe, in two lines.** Let `K` be the kinds the host wants
 and `E` the kinds an old shim emits under this value. Take any `k ∈ K`. Either the
@@ -305,8 +333,8 @@ old vocabulary classed `k` as META, in which case no vocabulary ever gated it an
 `k ∈ E`. Hence **`E ⊇ K` for every interest set** — the old shim over-captures,
 never under-captures, and the host filter (§5) narrows `E` back to exactly `K`.
 Asserted over all 256 sets, with the canonical-only encoder as the negative
-control: that encoder — what shipped before this fix — under-captures on **193**
-of the 256, `FullInterest` among them.
+control: that encoder under-captures on most of the 256, `FullInterest` among
+them.
 
 **The weaker rule is not enough.** "Emit the token when ALL of a legacy category's
 members are requested" is a strict subset of the rule above. It repairs the
@@ -314,7 +342,7 @@ default (`FullInterest` requests every member of every legacy category, so both
 rules emit everything) and leaves the flagged case broken: under it
 `--interest file-reads` sends `file-reads,ipc`, an old shim recognises only `ipc`,
 and the capture returns with no file records under a stamp saying
-`interest=file-reads`. DA-5's own safe subset (`FullInterest - {ecAmbientReads}`)
+`interest=file-reads`. The consumer split's own safe subset (`FullInterest - {ecAmbientReads}`)
 would likewise lose `mrEnvRead`, which keys the action cache.
 
 **`legacy-padding` is the fence, and it is not a version number.** A CURRENT shim
@@ -326,7 +354,7 @@ once it has seen the fence. A shim that predates the fence ignores it under the
 same forward-compat rule that makes the padding necessary — which is the point,
 because that rule is the only behaviour a binary already on disk can be relied on
 to have. No historical value carries the fence (`interestToTokens` does not emit
-it, no pre-DA-5 build knew it, and `--interest` refuses it), so every value that
+it, no pre-split build knew it, and `--interest` refuses it), so every value that
 ever existed decodes exactly as it always did.
 
 **And the shim widens a value it cannot read at all.** `shimInterestFromEnv`
@@ -343,8 +371,9 @@ vocabulary change, including one that retires `proc` or `lib`.
 **Recording, at the emit funnel.** The POSIX shims read `REPRO_MONITOR_INTEREST`
 at init into a global `set[EventCategory]` and consult it at exactly ONE site
 each — `emitRecord` in `shim/linux_preload.nim` and in `shim/macos_interpose.nim`
-— returning early when the record's category is disabled, _before_ constructing
-the record and publishing it to the gset. That removes the expensive part
+— returning early when the record's category is disabled and the record is not
+a LIFECYCLE kind (§1.2), _before_ constructing the record and publishing it to
+the gset. That removes the expensive part
 (record build + shm insert + dedup) for unwanted categories. The hook still
 fires but does almost nothing.
 
@@ -375,7 +404,9 @@ before it reaches the depfile, so:
 - the invariant "the depfile contains only categories the consumer asked for"
   holds regardless of shim version.
 
-`mrEventLoss`/meta are never dropped.
+`mrEventLoss`/meta are never dropped. This filter is the only place `proc`
+takes effect: the LIFECYCLE kinds reach the merge under every interest (§1.2),
+and the filter removes them from the depfile when `proc` was not asked for.
 
 **"THE HOST IS THE SOURCE OF TRUTH" IS TRUE OF WHAT THE DEPFILE CONTAINS AND
 FALSE OF WHAT IT IS MISSING**, and the two used to be stated as one. This filter
@@ -397,7 +428,7 @@ against under-capture.** Anything that makes a shim observe LESS than the host
 asked for has to be correct on its own; there is no second line of defence
 downstream.
 
-## 5.1 The depfile SAYS which categories were requested (DA-1j)
+## 5.1 The depfile SAYS which categories were requested
 
 The merge stamps the host's normalized interest onto the backend-profile record
 (`interest=file-reads,proc,lib`), so a capture's scope travels with it. Read it through
@@ -415,11 +446,11 @@ ways and they do not mean the same thing:
 
 | file                                                                                          | `observedInterestStated` | `effectiveObservedInterest`                 | full-scope consumer                                                                                                                                                                                                                   |
 | --------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| no stamp (written before DA-1j, or a caller that stated no scope)                             | `false`                  | `FullInterest`                              | ACCEPT — unchanged from before the field existed                                                                                                                                                                                      |
+| no stamp (written before the stamp existed, or a caller that stated no scope)                 | `false`                  | `FullInterest`                              | ACCEPT — unchanged from before the field existed                                                                                                                                                                                      |
 | stamp naming categories this build knows                                                      | `true`                   | those categories                            | ACCEPT iff they cover the requirement                                                                                                                                                                                                 |
 | stamp naming **only** categories this build cannot name (`interest=gpu`, from a newer io-mon) | `true`                   | `{}`                                        | **REJECT** — the file states a scope this build cannot evaluate                                                                                                                                                                       |
 | stamp whose VALUE is empty (`interest=`)                                                      | `true`                   | `{}`                                        | **REJECT** — same reason, and it needs its own answer: `parseInterestTokens` widens `""` to `FullInterest`, which is right for the env channel (an unset `REPRO_MONITOR_INTEREST` means "capture everything") and a false ACCEPT here |
-| **pre-DA-5 stamp** naming only OLD tokens (`interest=file,proc,lib,nondet,ipc`)               | `true`                   | the derived expansion — here `FullInterest` | ACCEPT iff it covers the requirement. §3.2; the expansion is computed from `categoryOf`, so it can never name a category the old capture did not observe                                                                              |
+| **pre-split stamp** naming only OLD tokens (`interest=file,proc,lib,nondet,ipc`)              | `true`                   | the derived expansion — here `FullInterest` | ACCEPT iff it covers the requirement. §3.2; the expansion is computed from `categoryOf`, so it can never name a category the old capture did not observe                                                                              |
 
 The last two rows are the ones that matter for a wire format: each is a NARROWED capture,
 and reading it as full scope would republish the false complete this stamp exists
@@ -430,7 +461,7 @@ The stamp is **not** a completeness input and **not** a cache-key component:
 full-scope evidence is strictly stronger than narrowed evidence, so a narrow-scope
 consumer must still be able to accept a full capture.
 
-## 5.2 A DIFFERENT axis: evidence scope (DA-1i)
+## 5.2 A DIFFERENT axis: evidence scope
 
 `--evidence=reads-only` narrows a capture too, and it is **not** expressible
 here. It drops the lookups that found NOTHING, which is a predicate on a
@@ -439,11 +470,32 @@ kind. Measured on one `nim c`: dropping every failed lookup leaves 23,049
 records, while gating a probes _category_ leaves 41,736 — discarding 2,066
 successful probes and keeping 20,753 failed opens.
 
-DA-5 introduced `ecPathProbes`, which IS the probes category that table prices,
+The consumer split introduced `ecPathProbes`, which IS the probes category that table prices,
 and that does not change the sentence above. The two axes are **composed, never
 conflated**: a record is written iff its category is wanted AND its result is in
 scope. Each is stamped separately so a consumer can evaluate one without the
 other. See [evidence-scope.md](evidence-scope.md).
+
+## 5.3 Each shim STATES what it observed
+
+The interest stamp of §5.1 says what the host **asked** for, and the backend
+profile's capability list is a table compiled into the host. Neither shows what
+the shim loaded into a process could observe: an operator may pin an older shim
+(`REPRO_MONITOR_SHIM_LIB`), and a shim that accepts every token of §3.3 may still
+predate a hook a later build added.
+
+So each shim states, in its process's `mrProcessStart` record, the build it is
+(`shim=<build id>`) and the capabilities it realises (`caps=<capability
+tokens>`). The merge grades each process against the intersection of the
+requested interest and that statement:
+
+- a requested category the shim did not state is a capability gap for that
+  process (`mrCapabilityGap`), and the capture is `mcIncomplete`;
+- a process whose start record states no capabilities is treated as one the
+  shim did not enter, as for a missing `mrProcessStart`.
+
+The host table remains the profile's description of the current build; it is
+never evidence that a given process was observed.
 
 ## 6. Completeness semantics
 
@@ -453,12 +505,11 @@ capture was lost". A consumer that disables `ecEntropy` and then a
 non-deterministic read happens is `mcComplete` (it asked not to see it); a
 consumer that keeps a category and loses an event is `mcIncomplete` as today.
 
-**This rule used to have a measured exception, and DA-5 removed the exception
-rather than the rule.** Until the split, `ecIpc` and `ecNonDeterminism` were
-completeness-BEARING and disabling either turned an `mcIncomplete` edge into an
-`mcComplete` one. Those two kinds are now ungate-able (§1.2), so **no interest
-set can move the grade**, and the rule above holds for every category without a
-caveat. §7 keeps the measurement, because it is what the rule now rests on.
+**No interest set can move the grade.** Every kind the merge derives a loss
+marker or a process's grade from is passed by the shim's gate under every
+interest (§1.2), so the merge grades the same records whatever the consumer
+asked for, and the rule above holds for every category. §7 keeps the
+measurement of what gating a completeness-bearing kind does.
 
 ## 7. Non-goals
 
@@ -466,11 +517,11 @@ caveat. §7 keeps the measurement, because it is what the rule now rests on.
 - No dynamic re-configuration mid-run (interest is fixed at spawn).
 - reprobuild wiring is a separate change in reprobuild's monitored-action
   launch; this doc specifies io-mon's surface only. Recorded here because it
-  bears on how coarse these categories can afford to be. Before DA-5,
+  bears on how coarse these categories can afford to be. Before the consumer split,
   reprobuild's engine asked for **every** category, having found that
   `ecNonDeterminism` carried `mrEnvRead` (which reaches its action-cache key)
   and `mrNonDeterministic` (which gates cache publication) behind one bit.
-  After DA-5 those are `ecEnvReads` and `ecEntropy`, separately requestable, and
+  After it those are `ecEnvReads` and `ecEntropy`, separately requestable, and
   exactly one category — `ecAmbientReads` — has no consumer on that side. io-mon
   does not make reprobuild's decision for it; it now makes one expressible.
 - **The §6 caveat that USED to live here, and what closed it.** Two gate-able
@@ -484,24 +535,24 @@ caveat. §7 keeps the measurement, because it is what the rule now rests on.
   turned an `mcIncomplete` edge into an `mcComplete` one.
 
   The caveat itself named the two possible fixes: "finer categories than these
-  five, or these two kinds made ungate-able alongside `mrEventLoss`". DA-5 took
+  five, or these two kinds made ungate-able alongside `mrEventLoss`". The consumer split took
   **both**, and deliberately did not take only the first: finer categories alone
   would have left a smaller switch with the same failure mode, since the harm
   comes from the records not existing at merge time and not from how many other
   kinds share their bucket. `categoryOf` now answers `none` for both, so the
   measurement below is a record of what was fixed rather than a live hazard.
 
-  **MEASURED for `ecIpc`, on Linux, with the built shim and CLI, BEFORE DA-5.**
+  **MEASURED for `ecIpc`, on Linux, with the built shim and CLI, BEFORE THE CONSUMER SPLIT.**
   One
   `socat UNIX-LISTEN` peer started OUTSIDE the monitored tree, and the same
   monitored command (`socat -u - UNIX-CONNECT:<sock>`) run twice:
 
-  | run                                                         | completeness     | eventLoss | records |
-  | ----------------------------------------------------------- | ---------------- | --------- | ------- |
-  | `io-mon run` (all categories)                               | `mcIncomplete`   | 1         | 32      |
-  | `io-mon run --interest file,proc,lib` (pre-DA-5 vocabulary) | **`mcComplete`** | 0         | 23      |
+  | run                                                          | completeness     | eventLoss | records |
+  | ------------------------------------------------------------ | ---------------- | --------- | ------- |
+  | `io-mon run` (all categories)                                | `mcIncomplete`   | 1         | 32      |
+  | `io-mon run --interest file,proc,lib` (pre-split vocabulary) | **`mcComplete`** | 0         | 23      |
 
-  **AND RE-MEASURED ON THE SAME SHAPE AFTER DA-5** (2026-09-25, Linux, this
+  **AND RE-MEASURED ON THE SAME SHAPE AFTER THE CONSUMER SPLIT** (2026-09-25, Linux, this
   build's shim and CLI, one `socat UNIX-LISTEN` peer started outside the
   monitored tree, three sequential arms against one live listener):
 
@@ -561,8 +612,8 @@ connect to an out-of-tree breakaway daemon`. Reducing the interest did not
 - §5.1, write side, LIVE: the real CLI runs twice on one command, once at full
   interest and once narrowed, and the two depfiles it wrote state the two scopes
   that were asked for — the only case that grades the stamp end to end. Deleting
-  the stamp write, or the `!= {}` guard on it, reddens it. Plus DA-5's live
-  alias arm: the real binary run with the PRE-SPLIT spelling
+  the stamp write, or the `!= {}` guard on it, reddens it. Plus the consumer split's
+  live alias arm: the real binary run with the PRE-SPLIT spelling
   (`--interest file`) captures the same thing and stamps the depfile in TODAY's
   vocabulary, so the alias is proved to be read-side only across the whole
   argv → env → shim → merge → bytes chain.
@@ -573,7 +624,7 @@ connect to an out-of-tree breakaway daemon`. Reducing the interest did not
   an old `interest=file,proc,lib,nondet,ipc` still reads as full scope; an old
   `interest=file,proc,lib` reads narrowed and is NOT widened onto `ecEnvReads` /
   `ecEntropy` / `ecAmbientReads`; and the new vocabulary read through the
-  pre-DA-5 token table yields `{proc, lib}` — narrower, never wider.
+  pre-split token table yields `{proc, lib}` — narrower, never wider.
   (`tests/portable/test_io_mon_observation_identity_fold.nim`.)
 - Linux (gated): a real monitored run with `ecEnvReads`, `ecEntropy` and
   `ecAmbientReads` disabled produces a depfile with zero
@@ -581,9 +632,9 @@ connect to an out-of-tree breakaway daemon`. Reducing the interest did not
   file/proc/lib deps intact, `mcComplete` — and with the `mrExternalContent` and
   `mrIpcConnect` records STILL PRESENT, because they are no longer gate-able.
 - §3.3, the ENV channel's encoder, over **all 256 interest sets**: the padding
-  rule is exactly "the legacy category holds a wanted kind"; a pre-DA-5 shim
+  rule is exactly "the legacy category holds a wanted kind"; a pre-split shim
   under-captures on **none** of the 256 (the canonical-only encoder, as a
-  negative control, under-captures on **193**, `FullInterest` among them); every
+  negative control, under-captures on most of them, `FullInterest` among them); every
   fully-requested legacy category is named, so the weaker "ALL members" rule is
   strictly contained; the value round-trips through this build's own decoder, so
   the fence keeps the padding away from a current shim; and no value that ever

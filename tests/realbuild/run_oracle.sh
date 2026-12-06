@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Real-build completeness oracle runner — io-mon-Lossless-Event-Capture M3 part 3
-# (design spec §4.5(h), the cardinal-sin gate).
+# Real-build completeness oracle runner — the cardinal-sin gate: does io-mon
+# miss an input a real build read?
 #
 # Builds the injected shim + the io-mon CLI + the oracle, then runs the oracle
 # against the committed known-closure fixtures under a scratch work dir.
@@ -9,9 +9,12 @@
 #
 #   --fast  (default in `just test-realbuild-oracle`) — fixtures A (cmake+ninja
 #           and cargo) + the class-(a) SET-vs-file transport gate + the D control.
-#           A few seconds; suitable to keep in CI.
-#   --full  — additionally the differentials B (ninja `-t deps` / cargo dep-info)
-#           and C (`strace -f`), plus the SIGKILL-under-load battery D. ~5s.
+#           A few seconds.
+#   --full  — (default when this script is run without a tier) additionally the
+#           differentials B (ninja `-t deps` / cargo dep-info) and C
+#           (`strace -f`), plus the SIGKILL-under-load battery D. ~5s more.
+#           CI runs this tier (`just test-realbuild-oracle --full`, the Linux
+#           Nix leg of ci.yml's Test job).
 #
 # TOOLCHAIN PROVENANCE. Every tool this gate needs — cc, cmake, ninja, cargo,
 # rustc, strace — now comes from io-mon's OWN `flake.nix` devShell, pinned by
@@ -20,7 +23,7 @@
 # It did not use to, and the previous note here described that as a deliberate
 # choice ("It does NOT provide cmake, ninja, cargo, rustc, strace or cc — every
 # one of those comes from the AMBIENT environment"). The consequence was that
-# the §4.5(h) cardinal-sin gate could not run from ANY shell: measured, `just
+# the cardinal-sin gate could not run from ANY shell: measured, `just
 # test-realbuild-oracle` exited 2 with "missing required tool(s) ... cmake cargo
 # rustc" in io-mon's own devShell and identically in a bare workspace shell. A
 # gate nobody can invoke is not a gate. (The note was also already stale: strace

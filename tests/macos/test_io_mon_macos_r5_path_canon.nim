@@ -1,4 +1,4 @@
-## test_io_mon_macos_r5_path_canon — ROUND 5 phase 1: path-fidelity of
+## test_io_mon_macos_r5_path_canon — ROUND-5 P1: path-fidelity of
 ## negative-existence dependencies (ENOENT probes / failed opens).
 ##
 ## # The break (round-5 pathfidelity corpus)

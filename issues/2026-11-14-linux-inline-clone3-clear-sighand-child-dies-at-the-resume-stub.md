@@ -1,16 +1,16 @@
 # On x86_64 Linux, an inline `clone3` with `CLONE_CLEAR_SIGHAND` and a child stack loses its child to SIGTRAP
 
-|             |                                                                                                                          |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------ |
-| Status      | open                                                                                                                     |
-| Recorded    | 2026-11-14                                                                                                               |
-| Observed in | io-mon @ `3f0c0e6ff` plus the fix for `2026-11-08-linux-inline-clone-with-a-child-stack-crashes-the-child`; x86_64 Linux |
-| Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (inline-syscall trap handler, clone resume stubs)                           |
+|             |                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                           |
+| Recorded    | 2026-11-14                                                                                     |
+| Observed in | io-mon @ `3f0c0e6ff` plus the child-stack inline-clone fix; x86_64 Linux                       |
+| Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (inline-syscall trap handler, clone resume stubs) |
 
 ## Observed
 
-The fix for `2026-11-08-linux-inline-clone-with-a-child-stack-crashes-the-child`
-sends a trapped `clone` / `clone3` that names a child stack through a per-site
+The fix for inline `clone` / `clone3` calls that name a child stack (they
+used to crash the child) sends a trapped `clone` / `clone3` that names a child stack through a per-site
 resume stub, `syscall; int3`, in the shim's text. Both the parent and the
 child stop at the stub's `int3`, and the shim's SIGTRAP handler finishes the
 call in each (see `docs/contributors/architecture.md`, "A trapped call runs as
@@ -56,3 +56,17 @@ matches what an unmonitored `syscall` leaves there), sets `rax` to 0 with
 `mov`, and jumps. A fork-like child with `CLONE_CLEAR_SIGHAND` still needs the
 inherited-lock reclaim that the trap gives it today, and needs a design of
 its own.
+
+## 2026-11-30: found again by a specification review
+
+A specification review of `docs/contributors/architecture.md` (§3, "Raw
+Syscall Hooking") found this defect again from the text, which said that
+the child "does not survive". An independent check upheld it. The
+architecture document now states the rule the fix is judged against (io-mon
+`agents` `d8930fc`): "Every child a trapped clone creates survives as it
+would unmonitored." A child that could not reach its stub's trap with the
+shim's handler installed is never sent through the stub; the call is issued
+on the program's own stack and registers, the parent records an event loss
+naming the call, and the capture is `mcIncomplete`. On 32-bit ARM, a clone
+that names a child stack is not replayed inside the SIGILL handler. The
+measurements above are unchanged.

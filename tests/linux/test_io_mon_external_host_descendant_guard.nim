@@ -1,6 +1,8 @@
-## test_io_mon_external_host_descendant_guard — IoMon-Decomposed-Host-API DH-3.
+## test_io_mon_external_host_descendant_guard — the descendant guard runs for
+## an external host too.
 ##
-## §4.1's incident is a monitored tree that leaves a DETACHED DESCENDANT behind:
+## The incident in docs/contributors/event-transport-and-loss-freedom.md §4.1 is
+## a monitored tree that leaves a DETACHED DESCENDANT behind:
 ## the root exits, the launcher tears the edge down, and a process that is still
 ## reading and writing files carries on outside the evidence. io-mon's answer is
 ## the descendant guard — `liveInjectedDescendants` walks `/proc/*/environ` for
@@ -9,7 +11,7 @@
 ## `mrEventLoss` that `summarizeRecords` counts into `eventLossCount` and that
 ## downgrades the edge to `mcIncomplete`.
 ##
-## Both procs are PRIVATE, and DH-3 keeps them private ON PURPOSE. The
+## Both procs are PRIVATE, and they are kept private ON PURPOSE. The
 ## alternative the milestone weighed — exporting them so a host can call them —
 ## hands the host a proc it may forget, which reproduces the false-`mcComplete`
 ## hazard one level up instead of closing it. Instead the guard is folded into
@@ -28,8 +30,8 @@
 ##       that makes the milestone worth doing. The same action is run twice, by
 ##       the two launch paths, and both must grade it the same way:
 ##       `runMonitored` (the reference) and a host driving
-##       `startMonitor` → `pollMonitor` → `finishMonitor` by hand (what HM-4's
-##       build engine will do). A CONTROL arm runs the same fixture with the
+##       `startMonitor` → `pollMonitor` → `finishMonitor` by hand (what a build
+##       engine hosting monitors in its own scheduler will do). A CONTROL arm runs the same fixture with the
 ##       descendant quiescing INSIDE the grace window and demands `mcComplete`,
 ##       so the headline's `mcIncomplete` cannot pass for some unrelated reason
 ##       about the fixture.
@@ -46,11 +48,11 @@
 ##       the five exported routes to a `MonitorDepFile`, not `mergeFragments`
 ##       alone. RUNTIME: the lifecycle census shows the guard ran
 ##       once per finished monitor on BOTH launch paths, and — the deliberate
-##       asymmetry DH-2 recorded and nothing read — did NOT run for a handle that
+##       asymmetry the handle decomposition recorded and nothing read — did NOT run for a handle that
 ##       was dropped rather than finished.
 ##
-##   t_a_late_orphan_emit_sees_the_consumer_gone — LF-4, recorded by DH-2's
-##       verification as pinned by NO test in this suite and assigned to DH-3.
+##   t_a_late_orphan_emit_sees_the_consumer_gone — LF-4, recorded by the handle decomposition's
+##       verification as pinned by NO test in this suite and assigned to this guard.
 ##       It is the other half of the same story: the guard makes a surviving
 ##       descendant VISIBLE in the evidence, and `markConsumerGone` makes that
 ##       descendant's later writes fail fast instead of growing a set nobody will
@@ -63,6 +65,7 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strutils, unittest]
 
 import io_mon                            # the PUBLIC host API
+import io_mon/shm/dep_set_policy
 import shm_gset                          # shmGSetSupported
 import shm_gset/transport as gsett       # attachProducer / emit / detach,
                                          # and the `EmitStatus` they answer with
@@ -71,7 +74,8 @@ const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
   fsSnoopPath = repoRoot / "src" / "io_mon" / "fs_snoop.nim"
 
-  ## The §4.1 grace window used by every case here, and the poll inside it.
+  ## The descendant guard's grace window (event-transport-and-loss-freedom.md
+  ## §4.1) used by every case here, and the poll inside it.
   ##
   ## Set in THIS process's environment because the guard is a LAUNCHER-side step:
   ## `waitForLinuxInjectedDescendants` reads these from the host that owns the
@@ -134,7 +138,8 @@ proc ensureShim(): string =
     raise newException(IOError, "findShimLibrary() resolved nothing after build")
 
 proc descendantLossDetails(dep: MonitorDepFile): seq[string] =
-  ## Every §4.1 launcher-side loss marker in an edge's evidence. Both spellings
+  ## Every launcher-side loss marker of the descendant guard
+  ## (event-transport-and-loss-freedom.md §4.1) in an edge's evidence. Both spellings
   ## the guard can produce count: the grace-window timeout, and the `/proc` scan
   ## having failed outright (which is also an honest "I could not tell").
   result = @[]
@@ -178,8 +183,8 @@ proc hasFileRead(dep: MonitorDepFile; path: string): bool =
 ##         not tidiness: without it the sentinel and the `removeDir` are a race
 ##         the descendant loses about half the time, and a descendant that never
 ##         observes its release polls a vanished path at 500Hz forever. Measured
-##         while verifying DH-4: three leaked spinners out of five runs of this
-##         file, and 35 accumulated across the DH-3/DH-4 campaigns.
+##         while verifying the launch-path evidence test: three leaked spinners out of five runs of this
+##         file, and 35 accumulated across the two changes' verification runs.
 ##
 ## The gated arm closes every fd but the pipe: the shim dups its own channels
 ## onto inherited descriptors, and a blocking daemon holding them can keep a
@@ -441,7 +446,7 @@ proc exportedProcsReturning(lines: seq[string]; typeName: string): seq[string] =
 putEnv("IO_MON_LINUX_DESCENDANT_GRACE_MS", $GraceMs)
 putEnv("IO_MON_LINUX_DESCENDANT_POLL_MS", $PollMs)
 
-suite "io-mon external host descendant guard (DH-3)":
+suite "io-mon external host descendant guard":
 
   test "t_an_external_host_reports_mcIncomplete_for_a_detached_descendant":
     check shmGSetSupported
@@ -486,8 +491,8 @@ suite "io-mon external host descendant guard (DH-3)":
 
     # ---- HEADLINE: the descendant outlives the grace window ---------------
     # Run the SAME action twice, once by each launch path, and demand the same
-    # grade. `runMonitored` is the reference DH-4 will diff against; the
-    # decomposed host is what HM-4's scheduler will actually be.
+    # grade. `runMonitored` is the reference the launch-path evidence test diffs against; the
+    # decomposed host is what a build engine's scheduler will actually be.
     let batchProof = work / "batch.proof"
     let batchRelease = work / "batch.release"
     removeFile(batchRelease)
@@ -538,7 +543,7 @@ suite "io-mon external host descendant guard (DH-3)":
 
     # (2) …and the reference path agrees, on the same fixture, in the same
     #     process. Disagreement here would mean the two paths grade differently,
-    #     which is precisely the false-complete hazard DH-3 exists to close.
+    #     which is precisely the false-complete hazard this guard exists to close.
     check batchRes.completeness == mcIncomplete
     check descendantLossDetails(batchRes.depFile).len > 0
     check hostRes.completeness == batchRes.completeness
@@ -661,9 +666,9 @@ suite "io-mon external host descendant guard (DH-3)":
     check flagWrites[0] >= guardSpan.first and flagWrites[0] <= guardSpan.last
 
     # (A5b) …and that ONE writer runs on EVERY ARM, not just the one this host
-    #       compiles. DH-3 deliberately hoisted the flag write (and the census
+    #       compiles. The guard deliberately hoisted the flag write (and the census
     #       counter) OUT of `settleMonitorDescendants`' `when defined(linux)`, so
-    #       that an arm which grows a real §4.1 guard later inherits the gate
+    #       that an arm which grows a real descendant guard later inherits the gate
     #       instead of having to remember to re-add it — and so that the gate is
     #       SATISFIED, not merely present, on macOS and Windows.
     #
@@ -741,7 +746,7 @@ suite "io-mon external host descendant guard (DH-3)":
     checkpoint("batch: " & $beforeBatch & " -> " & $afterBatch)
     check afterBatch.settled == beforeBatch.settled + 1
 
-    # (B3) A DROPPED handle does NOT settle — the deliberate asymmetry DH-2
+    # (B3) A DROPPED handle does NOT settle — the deliberate asymmetry the handle decomposition
     #      recorded and no test read. The guard is an EVIDENCE step and a
     #      dropped handle publishes no edge for a loss marker to downgrade, so
     #      running it there would only cost the drop the grace window. What a
@@ -765,14 +770,15 @@ suite "io-mon external host descendant guard (DH-3)":
     removeDir(work)
 
   test "t_a_late_orphan_emit_sees_the_consumer_gone":
-    ## LF-4, the other half of the §4.1 story. The guard makes a surviving
+    ## LF-4, the other half of the incident story
+    ## (event-transport-and-loss-freedom.md §4.1). The guard makes a surviving
     ## descendant VISIBLE in the evidence; `markConsumerGone` makes that
     ## descendant's later writes fail fast instead of growing a set nobody will
-    ## ever read. DH-2's verification found this pinned by NO test in this suite
-    ## and assigned it to DH-3.
+    ## ever read. The handle decomposition's verification found this pinned by NO test in this suite
+    ## and assigned it to this guard.
     ##
     ## A REAL producer is attached to the REAL consumer-owned set — the same
-    ## `attachProducer(path0)` the shim's producers use, on the path the
+    ## `attachProducerT(path0, IoMonKey)` the shim's producers use, on the path the
     ## monitored process was actually named — and it emits twice: once while the
     ## consumer is alive (the positive control, without which "the second emit
     ## failed" could mean the producer never worked) and once after the monitor
@@ -802,7 +808,7 @@ suite "io-mon external host descendant guard (DH-3)":
     check path0.len > 0
     check path0.endsWith(".shard0")
 
-    var prod = gsett.attachProducer(path0)
+    var prod = gsett.attachProducerT(path0, IoMonKey)
     check gsett.available(prod)
 
     # POSITIVE CONTROL — the consumer is still alive, so an emit lands.
@@ -812,14 +818,15 @@ suite "io-mon external host descendant guard (DH-3)":
     check whileAlive in {gsett.emInserted, gsett.emExists}
 
     # Finish the monitor: `releaseMonitor` announces the consumer gone
-    # (`SetHost.finish` → markConsumerGone) and unmaps. The producer above keeps
+    # (`SetHostT.finish` → markConsumerGone) and unmaps. The producer above keeps
     # its OWN mapping, exactly as a detached descendant would.
     discard finishMonitor(move(handle))
 
     let afterGone = gsett.emit(prod, @[byte 0x11, 0x22, 0x33, 0x44, 0x55, 0x66])
     checkpoint("emit after the monitor was finished: " & $afterGone)
     # THE ASSERTION: a late orphan learns to stop, instead of growing a set with
-    # no reader — the structural replacement for §4.1's 61 GiB fragment file.
+    # no reader — the structural replacement for the 61 GiB fragment file of
+    # event-transport-and-loss-freedom.md §4.1.
     check afterGone == gsett.emConsumerGone
 
     gsett.detach(prod)

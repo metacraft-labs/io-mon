@@ -1,4 +1,4 @@
-## test_io_mon_evidence_scope_shim_gate — DA-1i's gate WHERE IT PAYS, isolated.
+## test_io_mon_evidence_scope_shim_gate — the evidence-scope gate WHERE IT PAYS, isolated.
 ##
 ## THE HOST FILTER ALONE WOULD PASS EVERY OTHER TEST IN THIS MILESTONE. A
 ## `reads-only` capture that publishes every failed lookup and then deletes them
@@ -64,7 +64,7 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
   p.close()
   (output, code)
 
-suite "io-mon evidence-scope gate in the shim (DA-1i, Linux)":
+suite "io-mon evidence-scope gate in the shim (Linux)":
   when defined(linux):
     let work = getTempDir() / ("io-mon-evidence-shim-" & $getCurrentProcessId())
     removeDir(work)
@@ -164,7 +164,7 @@ suite "io-mon evidence-scope gate in the shim (DA-1i, Linux)":
       # The bytes, not just the record count. A gate that published and then
       # filtered would leave these two equal — and would make `--evidence`
       # useless for the measurement it exists to perform. THIS IS THE SOLE
-      # GRADER OF DA-1i'S CENTRAL CLAIM (that the cost is saved at the
+      # GRADER OF THE EVIDENCE SCOPE'S CENTRAL CLAIM (that the cost is saved at the
       # TRANSPORT), so it is graded in two independent dimensions rather than
       # with one loose inequality.
       #

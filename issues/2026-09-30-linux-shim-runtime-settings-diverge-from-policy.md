@@ -36,9 +36,8 @@ configuration so direct builds and Reprobuild edges agree, and extend the real
 runtime regression and configuration checks.
 
 Fetched dev `07cc4af` and searched open and deleted signal-handler, ORC and
-heap issues before filing. RunQuota's
-`2026-09-30-linux-monitored-process-fixture-aborts-with-heap-corruption.md`
-records the consumer failure. Local retained evidence is under
+heap issues before filing. RunQuota's record of its Linux monitored-process
+fixture aborting with heap corruption carries the consumer failure. Local retained evidence is under
 `/tmp/runquota-linux-heap-878-evidence`.
 
 ## ARM compiler crash, 2026-10-04

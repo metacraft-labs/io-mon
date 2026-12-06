@@ -7,14 +7,13 @@
 ## canonicalises every header it considers, so one compile walks the same
 ## include directories again for each header, and the shim used to build,
 ## encode and publish the same probe of each of those directories every
-## time. Measured on a 300-source C library (reprobuild-pm
-## `issues/2026-11-16-a-monitored-c-compile-costs-about-75-percent-more-cpu-mostly-recording-each-path-resolution.md`):
-## the shim's recording inside `cc1` grew from 4.8 s to 18.3 s of CPU, most
+## time. Measured on a 300-source C library, where a monitored compile cost
+## about 75% more CPU than an unmonitored one: the shim's recording inside `cc1` grew from 4.8 s to 18.3 s of CPU, most
 ## of it under `repro_linux_observe_resolution`. Every repeat was the SET
 ## element the transport already held, so the work recorded nothing.
 ##
-## WHAT THIS TEST GRADES. Monitor-Hook-Shim.md §"Resolution evidence",
-## "Each observation once per process":
+## WHAT THIS TEST GRADES. The rule is that a process records each resolution
+## observation once, and records it again only when the answer changes:
 ##
 ## * `t_a_process_records_each_resolution_observation_once`: one process
 ##   resolves 40 files under the same directories, one of them reached

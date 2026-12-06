@@ -16,7 +16,7 @@
 ## F3 and F7 have no honest trigger and live in the separately compiled
 ## `test_io_mon_windows_tree_lifetime_guard_faults.nim`.
 ##
-## Cases, numbered as in the spec's §6:
+## Cases:
 ##   1. a quiesced control (the child exits before the root) is complete, with
 ##      no loss and with every record present;
 ##   2. a detached descendant held past the window is incomplete, and the loss
@@ -310,9 +310,9 @@ proc detachedLoss(dep: MonitorDepFile): string =
   for d in dep.losses:
     if d.startsWith(DetachedPrefix): return d
 
-# --- DH-4 rendering ----------------------------------------------------------
+# --- Launch-path evidence rendering -------------------------------------------
 #
-# The Linux DH-4 test names pids by first appearance in the canonical record
+# The Linux launch-path evidence test names pids by first appearance in the canonical record
 # order. That cannot work here: the canonical order sorts by osPid, threadId
 # and then `seq`, Windows does not hand out pids (or thread ids) in increasing
 # order, so the ORDER of the same records differs between two runs, and with it
@@ -445,7 +445,7 @@ suite "Windows tree-lifetime guard (Job Object)":
     check ("pids=" & $sleeperPid) in loss
     check ("images=" & extractFilename(getAppFilename())) in loss
     check "active=1 " in loss
-    # The guard reports; it does not kill (WG-8).
+    # The guard reports; it does not kill: outliving descendants are left running.
     check processAlive(sleeperPid)
     # Exactly one guard loss. The only other loss allowed is the survivor's
     # own still-open fragment batch, which is a second, true consequence of

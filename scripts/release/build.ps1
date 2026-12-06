@@ -1,7 +1,6 @@
 param([Parameter(Mandatory = $true)][string]$Target)
 . "$env:RELEASE_TOOLS/common.ps1"
 Get-ReleaseDependency 'stackable-hooks-src' 'STACKABLE_HOOKS_SRC'
-Get-ReleaseDependency 'shm-queue-src' 'SHM_QUEUE_SRC'
 Get-ReleaseDependency 'shm-gset-src' 'SHM_GSET_SRC'
 Get-ReleaseDependency 'cli-spec-src' 'CLI_SPEC_SRC'
 $env:IO_MON_BUILD_MODE = 'release'

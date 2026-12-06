@@ -1,7 +1,7 @@
 ## test_io_mon_macos_r5_raw_syscall — ROUND-5 D: a monitored binary that reads files
 ## via raw syscalls (bypassing the named-symbol hooks) is no longer silently complete.
 ##
-## CONFIRMED ROUND-5 BREAK (research/adversarial-2026-07-round5/unhooked): the
+## CONFIRMED ROUND-5 D BREAK (research/adversarial-2026-07-round5/unhooked): the
 ## interpose + body-patch backend only sees file I/O routed through libsystem's named
 ## `open`/`read`/… entries. A program that issues the syscalls DIRECTLY —
 ##   * an INLINE `svc #0x80` in its own code (Go / musl-static; p_svc_openread), or
@@ -9,7 +9,7 @@
 ## — read a marker's content with the dependency entirely ABSENT from the depfile,
 ## while completeness stayed mcComplete: a silent false cache hit (the cardinal sin).
 ##
-## ROUND-5 FIX (make-safe by downgrade — the structural interpose blind spot cannot
+## ROUND-5 P5 FIX (make-safe by downgrade — the structural interpose blind spot cannot
 ## be CLOSED in-process; EndpointSecurity is the kernel-sourced fix):
 ##   * INLINE svc — scanned at load: the main executable's __TEXT,__text is checked
 ##     for `svc #0x80` (0xD4001001); a hit means the binary can bypass the hooks →

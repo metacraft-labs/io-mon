@@ -2,7 +2,7 @@
 # Run the concurrency stress N times; for each run verify all 32 markers present + completeness.
 N=${1:-200}
 NTHREADS=32
-IOMON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 breaks=0
 incomplete=0
 for run in $(seq 1 "$N"); do

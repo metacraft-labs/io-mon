@@ -73,9 +73,6 @@ proc unexpectedNeeds(needed: seq[string]): seq[string] =
     if soname != "libc.so.6" and not soname.startsWith("ld-linux"):
       result.add soname
 
-proc onGlibc(): bool =
-  execCmdEx("getconf GNU_LIBC_VERSION").exitCode == 0
-
 proc plainCompile(work, cc: string; extra: openArray[string] = []):
     tuple[code: int; output, shim: string] =
   ## `nim c` of the shim source with the flags its own source requires and
@@ -88,13 +85,13 @@ proc plainCompile(work, cc: string; extra: openArray[string] = []):
     "--app:lib", "--threads:on",
     "--path:src",
     "--path:" & siblingSrc("STACKABLE_HOOKS_SRC", "nim-stackable-hooks"),
-    "--path:" & siblingSrc("SHM_QUEUE_SRC", "nim-shm-queue"),
     "--path:" & siblingSrc("SHM_GSET_SRC", "nim-shm-gset"),
     "--nimcache:" & (outDir / "nimcache"),
     "--out:" & result.shim]
-  if onGlibc():
-    args.add "-d:ioMonGlibcPrivateHeap"
-    args.add "--passL:-Wl,--version-script=" & VersionScript
+  # The shim is glibc-only, so these two are on every Linux build, as in
+  # `scripts/build_shim.sh`.
+  args.add "-d:ioMonGlibcPrivateHeap"
+  args.add "--passL:-Wl,--version-script=" & VersionScript
   for flag in extra: args.add flag
   args.add ShimSource
   let p = startProcess(findExe("nim"), workingDir = repoRoot, args = args,

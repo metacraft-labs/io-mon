@@ -1,19 +1,19 @@
 ---
 title: Capturing & Streaming Events
-description: Live event streaming modes (text, jsonl, binary) and event category filtering with interest tokens.
+description: Event rendering modes (text, jsonl, binary) and event category filtering with interest tokens.
 section: guides
 order: 2
 ---
 
 # Capturing & Streaming Events
 
-While `io-mon` primarily writes canonical `.iomon` files upon completion, it can also stream observed events live as they occur.
+`io-mon` writes a canonical `.iomon` depfile when the monitored command finishes. It can also render the observed events in a readable or machine-readable form. The rendering is made from the finished depfile after the command exits, so it carries exactly the events the depfile holds; it is not a live feed while the command runs.
 
 ---
 
 ## Streaming Modes
 
-The `--events` option (aliased as `--format`) controls live event streaming:
+The `--events` option (aliased as `--format`) selects the rendering:
 
 ```bash
 io-mon run --events <MODE> [options] -- <command>
@@ -21,22 +21,24 @@ io-mon run --events <MODE> [options] -- <command>
 
 Available modes:
 
-- **`none` (Default)**: No live streaming; events are buffered internally and written to the depfile at termination.
-- **`text`**: Emits human-readable lines as events are processed.
-- **`jsonl`**: Streams newline-delimited JSON objects, ideal for piping into observability pipelines, log forwarders, or interactive GUIs.
-- **`binary`** / **`binary-stream`**: Streams raw binary event frames.
+- **`none` (Default)**: No rendering; the events are only in the depfile.
+- **`text`**: Human-readable lines, one per event.
+- **`jsonl`**: Newline-delimited JSON objects, for observability pipelines and log forwarders.
+- **`binary`** / **`binary-stream`**: Raw binary event frames.
 
 ### Redirecting the Stream (`--event-stream`)
 
 By default, `text` and `jsonl` streams are written to `stderr` so they do not interfere with the monitored command's standard output.
 
-To redirect the event stream to a separate file or named pipe (FIFO):
+To write the rendered events to a separate file or named pipe (FIFO):
 
 ```bash
 io-mon run --events jsonl --event-stream /tmp/events.jsonl --depfile build.iomon -- ninja
 ```
 
 > **Important**: When using `binary` or `binary-stream`, `--event-stream PATH` is **mandatory** to prevent raw binary corruption of terminal output.
+
+`io-mon` opens `--event-stream PATH` for writing after the command exits. A named pipe therefore needs a reader that is open by then: until one opens it, `io-mon run` waits and does not exit.
 
 ---
 
@@ -65,4 +67,4 @@ io-mon run --interest file-writes,proc -- ninja
 
 - **Omitting `--interest` means all categories**: If the flag is omitted or empty (`--interest ""`), `io-mon` captures everything. Forgetting the flag only costs slightly more capture work, never a missed dependency.
 - **Validation**: Specifying only unknown tokens is refused with an error to prevent silent filtering mistakes. Unknown tokens alongside valid ones are ignored to support forward compatibility across `io-mon` versions.
-- **Legacy spellings**: Pre-DA-5 tokens (`file`, `proc`, `lib`, `nondet`, `ipc`) remain supported and expand to their modern category equivalents.
+- **Legacy spellings**: The older tokens are still accepted. `file` expands to `file-reads,path-probes,file-writes` and `nondet` to `env,entropy,ambient`; `proc` and `lib` are unchanged. `ipc` selects nothing, because IPC connections are always recorded whatever the interest set; a value naming only `ipc` is refused.

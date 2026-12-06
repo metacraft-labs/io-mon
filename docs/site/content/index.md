@@ -32,7 +32,7 @@ Incremental build systems and test runners (such as `reprobuild` and `CodeTracer
 :::card title="Getting Started" icon="/assets/img/icon__start.svg" href="/getting_started"
 Understand io-mon's design and guarantees, install the CLI across multiple package managers, and run your first capture.
 :::card title="Guides" icon="/assets/img/icon__components.svg" href="/guides"
-Learn how to wrap real builds, stream live events, choose the right evidence scope, and integrate the library into Nim applications.
+Learn how to wrap real builds, render captured events, choose the right evidence scope, and integrate the library into Nim applications.
 :::card title="Reference" icon="/assets/img/icon__style.svg" href="/reference"
 Comprehensive reference for the `io-mon` CLI flags, binary depfile format specifications, record kinds, and environment variables.
 :::

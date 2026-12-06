@@ -1,7 +1,7 @@
 #!/bin/bash
 # runner.sh <label> <child-mode> <spawn-style> <iterations>
 LABEL="$1"; CMODE="$2"; STYLE="$3"; N="${4:-40}"
-IOMON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 break_count=0; held_read=0; ps_missing=0; notcomplete=0
 for i in $(seq 1 "$N"); do
   MARK="/tmp/r4_proc/m_${LABEL}_${i}_$RANDOM.txt"

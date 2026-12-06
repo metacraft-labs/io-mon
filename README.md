@@ -132,6 +132,7 @@ else:
   - [`docs/contributors/event-transport-and-loss-freedom.md`](docs/contributors/event-transport-and-loss-freedom.md) — shared memory transport and loss-freedom invariants.
   - [`docs/contributors/shim-build-policy.md`](docs/contributors/shim-build-policy.md) — compilation flags, thread-local storage rules, and hook safety.
   - [`docs/contributors/evidence-scope.md`](docs/contributors/evidence-scope.md) — evidence scope implementation details.
+  - [`docs/contributors/hardening-ids.md`](docs/contributors/hardening-ids.md) — what the adversarial-hardening ids (`ROUND-<n> <id>`, `T0`…`T3c`) cited in comments and tests mean.
 - **Developer Instructions**: See [`AGENTS.md`](AGENTS.md).
 
 ---

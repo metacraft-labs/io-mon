@@ -80,14 +80,15 @@ Not covered by it, and not fixable by the same means: a parent killed with
 `finally` unwinds nothing, so a tree-kill of a monitored build can still
 strand the child it was mid-way through injecting.
 
-## The M5 capability tests, and why they come in pairs
+## The channel capability tests, and why they come in pairs
 
 `test_io_mon_windows_ipc_connect.nim`,
 `test_io_mon_windows_external_content.nim` and
-`test_io_mon_windows_non_determinism.nim` cover the three capability gaps M5
-closed. They share `tests/helpers/windows_channel_fixture.nim`, and each test
-binary re-invokes _itself_ as the monitored program (the
-`--io-mon-channel-fixture <mode> [arg]` dispatch), following
+`test_io_mon_windows_non_determinism.nim` cover three capability gaps the
+Windows backend profile once declared and that are now closed. They share
+`tests/helpers/windows_channel_fixture.nim`, and each test binary re-invokes
+_itself_ as the monitored program (the `--io-mon-channel-fixture <mode> [arg]`
+dispatch), following
 `test_io_mon_windows_spawn_resume_invariant.nim`.
 
 Three conventions in there are worth copying:
@@ -160,10 +161,10 @@ mode that silently got the _other_ outcome would make a
 "no record was emitted" assertion pass for the wrong reason — the same failure
 shape as the monitoring bug being tested.
 
-## The M10 capability test, and why its "both directions" are different ones
+## The observed-environment capability test, and why its "both directions" are different ones
 
-`test_io_mon_windows_observed_env.nim` covers the gap M5 left open that was an
-INPUT channel — the only remaining kind that could produce a false
+`test_io_mon_windows_observed_env.nim` covers the gap those tests left open
+that was an INPUT channel — the only remaining kind that could produce a false
 `mcComplete` over something unseen. It uses the same fixture and the same
 self-re-invocation, and it keeps the two conventions above that transfer
 unchanged (every mode returns a distinct non-zero code; every case checks
@@ -239,7 +240,7 @@ reached zero within the grace window) with real
 processes: a quiesced control, a detached descendant named by pid and image, a
 descendant that dies inside the window, a refused `CREATE_BREAKAWAY_FROM_JOB`,
 a real nesting refusal (a helper host nests itself into jobs until the
-kernel's depth limit), DH-4 evidence identity across both launch paths, and a
+kernel's depth limit), byte-identical evidence across both launch paths, and a
 nested monitor. Its held descendant waits on a named EVENT, not on a sentinel
 file: a still-running process that polls for a file emits a timing-dependent
 number of probe records, which no two launch paths could agree on.

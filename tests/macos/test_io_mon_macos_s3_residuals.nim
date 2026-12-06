@@ -1,4 +1,4 @@
-## test_io_mon_macos_s3_residuals — ROUND 3 phase S3: close the weaponized
+## test_io_mon_macos_s3_residuals — ROUND-3 S3: close the weaponized
 ## earned-completeness RESIDUALS on the REAL shim. Round 3, phase S3 of the
 ## macOS adversarial-hardening campaign (probes that look for a dependency the
 ## monitor misses while still reporting mcComplete); corpus in

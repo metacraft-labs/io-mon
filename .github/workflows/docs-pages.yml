@@ -8,7 +8,11 @@ name: Docs — GitHub Pages
 # using the modern Pages flow (configure-pages + upload-pages-artifact +
 # deploy-pages). The site is self-contained: its flake (docs/site/flake.nix)
 # declares the isonim-docs framework + toolchain as inputs, so the build needs
-# no sibling checkouts.
+# no sibling checkouts. Its inputs are locked by docs/site/flake.lock, and the
+# build refuses to re-resolve them (--no-update-lock-file), so the published
+# site changes only when io-mon does. `agents` is not a trigger: pushes to the
+# agent landing branch run no CI. Pull requests into `dev` and `stable` that
+# touch the site run the checks and the site's tests, but publish nothing.
 
 on:
   push:
@@ -16,6 +20,13 @@ on:
     paths:
       - "docs/site/**"
       - ".github/workflows/docs-pages.yml"
+      - "tests/test_docs_site_flake_is_locked.py"
+  pull_request:
+    branches: [dev, stable]
+    paths:
+      - "docs/site/**"
+      - ".github/workflows/docs-pages.yml"
+      - "tests/test_docs_site_flake_is_locked.py"
   workflow_dispatch:
 
 permissions:
@@ -23,9 +34,11 @@ permissions:
   pages: write
   id-token: write
 
+# Deploys share one group and are never cancelled. A pull request's runs are
+# grouped per pull request, and a new push cancels the run it superseded.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -42,18 +55,42 @@ jobs:
 
       - name: Nix build cache
         uses: DeterminateSystems/magic-nix-cache-action@main
+        # The GitHub Actions cache only. With FlakeHub on, every run printed a
+        # FlakeHub authentication `##[error]` that was not the failure.
+        with:
+          use-flakehub: false
+
+      - name: Check the site builds from its committed lock
+        # The body of `just test-docs-site`, run directly because this job has
+        # Nix but no dev shell (the script runs `nix develop` itself). It fails
+        # on an untracked or stale docs/site/flake.lock, on a build step here
+        # that may re-resolve the inputs, and on a site that does not build
+        # from git-tracked files alone. Every test recipe runs in some workflow
+        # (docs/contributors/building-and-testing.md, enforced by
+        # tests/portable/test_ci_runs_every_test_recipe.nim).
+        run: python3 tests/test_docs_site_flake_is_locked.py --build
+
+      - name: Run the site's tests
+        # docs/site's `just test`: the retired-async-API gate, then the static
+        # build, in the site's flake shell. Every test recipe runs in some
+        # workflow (docs/contributors/building-and-testing.md); this step runs
+        # the site's `test` and, through it, `test-no-legacy-apis`.
+        run: |
+          nix develop ./docs/site --no-update-lock-file --command just --justfile docs/site/Justfile --working-directory docs/site test
 
       - name: Configure Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Build static site
         run: |
-          nix develop ./docs/site --command bash -c '
+          nix develop ./docs/site --no-update-lock-file --command bash -c '
             cd docs/site &&
             nim c -r --hints:off -o:build/build src/build.nim
           '
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs/site/public
@@ -61,6 +98,7 @@ jobs:
   deploy:
     name: Deploy to Pages
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

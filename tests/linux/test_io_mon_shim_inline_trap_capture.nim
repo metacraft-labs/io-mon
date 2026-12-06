@@ -100,25 +100,25 @@ int main(int argc, char **argv) {
   if (page == MAP_FAILED) return 3;
   char buf[16];
 
-  if (raw6(SYS_mkdir, NAME("M1"), 0755, 0, 0, 0, 0) != 0) return 10;
+  if (raw6(SYS_mkdir, NAME("d1"), 0755, 0, 0, 0, 0) != 0) return 10;
   SPOIL();
-  strcpy(page + 512, "M1/link");
+  strcpy(page + 512, "d1/link");
   if (raw6(SYS_symlink, NAME("target-x"), (long)(page + 512), 0, 0, 0, 0) != 0)
     return 11;
   SPOIL();
   /* A directory fd opened inline: the shim's descriptor table never sees it. */
-  long dfd = raw6(SYS_openat, AT_FDCWD, NAME("M1"), O_DIRECTORY | O_RDONLY, 0,
+  long dfd = raw6(SYS_openat, AT_FDCWD, NAME("d1"), O_DIRECTORY | O_RDONLY, 0,
                   0, 0);
   if (dfd < 0) return 12;
   if (raw6(SYS_unlinkat, dfd, NAME("link"), 0, 0, 0, 0) != 0) return 13;
   if (raw6(SYS_mkdirat, dfd, NAME("sub"), 0755, 0, 0, 0) != 0) return 14;
   SPOIL();
-  long cfd = raw6(SYS_creat, NAME("M1/created"), 0644, 0, 0, 0, 0);
+  long cfd = raw6(SYS_creat, NAME("d1/created"), 0644, 0, 0, 0, 0);
   if (cfd < 0) return 15;
   raw6(SYS_close, cfd, 0, 0, 0, 0, 0);
-  if (raw6(SYS_truncate, NAME("M1/created"), 0, 0, 0, 0, 0) != 0) return 16;
-  if (raw6(SYS_unlink, NAME("M1/created"), 0, 0, 0, 0, 0) != 0) return 17;
-  if (raw6(SYS_rmdir, NAME("M1/sub"), 0, 0, 0, 0, 0) != 0) return 18;
+  if (raw6(SYS_truncate, NAME("d1/created"), 0, 0, 0, 0, 0) != 0) return 16;
+  if (raw6(SYS_unlink, NAME("d1/created"), 0, 0, 0, 0, 0) != 0) return 17;
+  if (raw6(SYS_rmdir, NAME("d1/sub"), 0, 0, 0, 0, 0) != 0) return 18;
   SPOIL();
   long afd = raw6(SYS_openat, AT_FDCWD, NAME("input-a.txt"), O_RDONLY, 0, 0, 0);
   if (afd < 0) return 19;
@@ -225,17 +225,17 @@ suite "io-mon Linux shim: trapped inline syscalls are captured when they trap":
 
         # Recorded at all only if the scanner patched the site: an unpatched
         # `syscall` instruction reaches the kernel with no record.
-        check mutated(tree / "M1", "mkdir")
-        check mutated(tree / "M1" / "link", "symlink target=target-x")
-        check mutated(tree / "M1" / "link", "unlinkat")
-        check mutated(tree / "M1" / "sub", "mkdirat")
-        check mutated(tree / "M1" / "sub", "rmdir")
-        check mutated(tree / "M1" / "created", "unlink")
+        check mutated(tree / "d1", "mkdir")
+        check mutated(tree / "d1" / "link", "symlink target=target-x")
+        check mutated(tree / "d1" / "link", "unlinkat")
+        check mutated(tree / "d1" / "sub", "mkdirat")
+        check mutated(tree / "d1" / "sub", "rmdir")
+        check mutated(tree / "d1" / "created", "unlink")
         check dep.records.anyIt(it.kind == mrFileOpen and
-          it.path == tree / "M1" / "created" and
+          it.path == tree / "d1" / "created" and
           it.observationKind == moFileWrite)
         check dep.records.anyIt(it.kind == mrFileWrite and
-          it.path == tree / "M1" / "created" and
+          it.path == tree / "d1" / "created" and
           it.detail.startsWith("truncate"))
         check dep.records.anyIt(it.kind == mrFileRead and
           it.path == tree / "input-a.txt")
@@ -254,7 +254,7 @@ suite "io-mon Linux shim: trapped inline syscalls are captured when they trap":
           it.path == tree / "input-c.txt")
         # Nothing under a spoiled buffer or the later working directory.
         check not dep.records.anyIt("WWW" in it.path or
-          it.path in ["/M1", "/input-a.txt", "/M1/link", "/M1/created"])
+          it.path in ["/d1", "/input-a.txt", "/d1/link", "/d1/created"])
         check dep.records.filterIt(it.kind == mrPathMutation).allIt(
           it.path.startsWith(tree & "/"))
         check not dep.records.anyIt(it.kind == mrEventLoss)

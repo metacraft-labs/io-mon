@@ -1,6 +1,6 @@
 # Case: Linux reported `mcComplete` while observing none of the runtime library closure
 
-**Status:** Resolved (Linux shim).
+**Status:** Proposed (Linux shim).
 **Area:** `src/io_mon/hooks/linux_preload_runtime.nim`, `src/io_mon/shim/linux_preload.nim`,
 `src/io_mon/capabilities.nim`, `src/io_mon/writer.nim`.
 **Class:** Cardinal sin — a false complete. An input channel was entirely
@@ -76,6 +76,19 @@ The capability then moves to `LinuxPreloadSupportedCapabilities`, and
 is finalised, so that a _future_ missing input channel downgrades instead of being
 declared and ignored. See `architecture.md` §2 for why that set is narrower than "every
 declared gap".
+
+## Search evidence
+
+The link map says which objects loaded, not what their lookup depended on. Under
+`full` evidence a library lookup also depends on every candidate the loader tried
+before the one that loaded, and a lookup that loaded nothing (an absent optional
+plugin, a failed `dlopen`) depends on all of them. The shim records each such
+candidate as an `mrPathProbe` with `probeResult == prAbsent`: the candidates the
+`dlopen` wrapper checks itself ([dlopen-runpath-transparency.md](dlopen-runpath-transparency.md)),
+and those glibc's own search tries, including for `DT_NEEDED` entries. A library
+added earlier in the search path, or a plugin that appears later, therefore
+invalidates the capture. `reads-only` drops these probes like any failed lookup
+([evidence-scope.md](../contributors/evidence-scope.md) §3).
 
 ## Alternatives considered
 

@@ -5,7 +5,7 @@
 ## REAL CAPTURE (`tests/fixtures/dep_set_golden/*.iomon`), and a real capture
 ## cannot see a byte-order or field-width defect: its pids, flags, results and
 ## string lengths all fit in their LOW byte, so a `u64` load narrowed to 8 bits
-## decodes them unchanged. That is not a hypothetical — DA-1c's first mutation
+## decodes them unchanged. That is not a hypothetical — the compact wire codec's first mutation
 ## round left FOUR mutations alive in the whole suite for exactly this reason.
 ##
 ## `tests/fixtures/wire_informative/informative.iomon` is a capture built so

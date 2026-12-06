@@ -1,38 +1,40 @@
 # Linux adversarial hardening round 4
 
 Date: 2026-06-30 through 2026-07-01
-Base: io-mon `dev` after M-FW-5.
+Base: io-mon `dev` after the Linux profile began to declare its
+production-sensitive residuals as explicit capabilities, so that a consumer
+which requires one of them gets `mcIncomplete`.
 Harness: `run_round4.sh`; latest observed summary is preserved in `summary.tsv`.
 Scratch artifacts: `/tmp/io_mon_linux_round4`.
 
 ## Probes run
 
-| #   | Probe                                                                   | Outcome                                                                                                                                                                                                                           |
-| --- | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | Baseline `open`/`read`/`write`                                          | Captured: source `mrFileRead`, output `mrFileWrite`, `mcComplete`.                                                                                                                                                                |
-| 2   | `pread` positioned file read                                            | Captured by the new Linux preload wrapper.                                                                                                                                                                                        |
-| 3   | `readv` vector file read                                                | Captured by the new Linux preload wrapper.                                                                                                                                                                                        |
-| 4   | `preadv` positioned vector file read                                    | Captured by the new Linux preload wrapper.                                                                                                                                                                                        |
-| 5   | `sendfile` libc zero-copy file copy                                     | Captured: source read plus destination write.                                                                                                                                                                                     |
-| 6   | `copy_file_range` libc zero-copy file copy                              | Captured: source read plus destination write.                                                                                                                                                                                     |
-| 7   | `splice` libc file-to-pipe-to-file copy                                 | Captured: source read plus destination write.                                                                                                                                                                                     |
-| 8   | Direct raw `syscall(SYS_sendfile)`                                      | Captured by M-FW-6D: source read plus destination write.                                                                                                                                                                          |
-| 9   | Direct raw `syscall(SYS_copy_file_range)`                               | Captured by M-FW-6D: source read plus destination write.                                                                                                                                                                          |
-| 10  | Direct raw `syscall(SYS_splice)`                                        | Captured by M-FW-6D over file-to-pipe and pipe-to-file legs.                                                                                                                                                                      |
-| 11  | Hardlink alias read                                                     | Captured by M-FW-6B for libc-visible `link`/`linkat`: source identity is recorded as a file read and the alias as a write. Direct raw mutation variants remain residual.                                                          |
-| 12  | Rename staging write                                                    | Captured by M-FW-6B for libc-visible `rename`/`renameat`/`renameat2`: final destination path is recorded as a write. Direct raw mutation variants remain residual.                                                                |
-| 13  | Non-file determinism (`getenv`, `uname`, `sysconf`, clock, `getrandom`) | Captured by M-FW-6C for the libc-visible subset: observed-input records for env/uname/sysconf/time diagnostics plus `getrandom` non-determinism evidence, while completeness remains `mcComplete` when no monitoring loss occurs. |
+| #   | Probe                                                                   | Outcome                                                                                                                                                                                                                                 |
+| --- | ----------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | Baseline `open`/`read`/`write`                                          | Captured: source `mrFileRead`, output `mrFileWrite`, `mcComplete`.                                                                                                                                                                      |
+| 2   | `pread` positioned file read                                            | Captured by the new Linux preload wrapper.                                                                                                                                                                                              |
+| 3   | `readv` vector file read                                                | Captured by the new Linux preload wrapper.                                                                                                                                                                                              |
+| 4   | `preadv` positioned vector file read                                    | Captured by the new Linux preload wrapper.                                                                                                                                                                                              |
+| 5   | `sendfile` libc zero-copy file copy                                     | Captured: source read plus destination write.                                                                                                                                                                                           |
+| 6   | `copy_file_range` libc zero-copy file copy                              | Captured: source read plus destination write.                                                                                                                                                                                           |
+| 7   | `splice` libc file-to-pipe-to-file copy                                 | Captured: source read plus destination write.                                                                                                                                                                                           |
+| 8   | Direct raw `syscall(SYS_sendfile)`                                      | Captured by the fourth fix (raw zero-copy classification): source read plus destination write.                                                                                                                                          |
+| 9   | Direct raw `syscall(SYS_copy_file_range)`                               | Captured by the fourth fix (raw zero-copy classification): source read plus destination write.                                                                                                                                          |
+| 10  | Direct raw `syscall(SYS_splice)`                                        | Captured by the fourth fix over file-to-pipe and pipe-to-file legs.                                                                                                                                                                     |
+| 11  | Hardlink alias read                                                     | Captured by the second fix for libc-visible `link`/`linkat`: source identity is recorded as a file read and the alias as a write. Direct raw mutation variants remain residual.                                                         |
+| 12  | Rename staging write                                                    | Captured by the second fix for libc-visible `rename`/`renameat`/`renameat2`: final destination path is recorded as a write. Direct raw mutation variants remain residual.                                                               |
+| 13  | Non-file determinism (`getenv`, `uname`, `sysconf`, clock, `getrandom`) | Captured by the third fix for the libc-visible subset: observed-input records for env/uname/sysconf/time diagnostics plus `getrandom` non-determinism evidence, while completeness remains `mcComplete` when no monitoring loss occurs. |
 
 No new silent false-negative was confirmed in the newly targeted
 libc-visible positioned/vector/zero-copy file-content channels. The first two
 accepted fixes closed those file and path-mutation surfaces with live
-regression coverage. M-FW-6C now closes the narrow libc-visible non-file
+regression coverage. The third fix now closes the narrow libc-visible non-file
 determinism subset while leaving direct raw/vDSO and broader API coverage as
 capability-gated production residuals.
 
 ## First fix milestone
 
-M-FW-6A is ready for review: Linux libc-visible positioned/vector and
+The first fix is ready for review: Linux libc-visible positioned/vector and
 zero-copy file-content movers now record byte-moving dependencies:
 
 - `pread`, `readv`, and `preadv` emit `mrFileRead` for the source fd.
@@ -43,7 +45,7 @@ zero-copy file-content movers now record byte-moving dependencies:
 
 ## Second fix milestone
 
-M-FW-6B is ready for review: Linux libc-visible path mutation and identity
+The second fix is ready for review: Linux libc-visible path mutation and identity
 helpers now record successful path moves and hardlink creation:
 
 - `link` and `linkat` emit `mrFileRead` for the source path and `mrFileWrite`
@@ -58,7 +60,7 @@ helpers now record successful path moves and hardlink creation:
 
 ## Third fix milestone
 
-M-FW-6C is accepted after strict review: Linux libc-visible non-file
+The third fix is accepted after strict review: Linux libc-visible non-file
 determinism sources now use the existing observed-input/non-determinism record
 model:
 
@@ -73,7 +75,7 @@ model:
 
 ## Fourth fix milestone
 
-M-FW-6D is ready for review: Linux raw syscall classification now covers the
+The fourth fix is ready for review: Linux raw syscall classification now covers the
 zero-copy file movers that can be classified from known fd state:
 
 - raw `sendfile` records the source fd as `mrFileRead` and destination fd as

@@ -7,6 +7,9 @@ import io_mon/types
 import io_mon/writer
 import io_mon/shm/dep_queue
 import io_mon/shim_discovery
+import io_mon/blessed_daemon
+import io_mon/shm/dep_set_policy
+import io_mon/shm/blessed_pin_words
 when defined(macosx) or defined(linux):
   import io_mon/nested_capture
 export shim_discovery  ## `findShimLibrary`/`ShimLibOverrideEnv` moved to their
@@ -15,19 +18,20 @@ export shim_discovery  ## `findShimLibrary`/`ShimLibOverrideEnv` moved to their
                        ## by-value `=destroy`); re-exported here so existing
                        ## `import io_mon` / `import io_mon/fs_snoop` callers are
                        ## unaffected.
-# io-mon-Lossless-Event-Capture M3 (part 1) — the CONSUMER hosts a nim-shm-gset
-# (the M1-winning SET transport) as the new primary Linux dependency channel; it
-# decodes the merged set with dep_queue's `decodeDepRecord`. `shmGSetSupported`
-# gates the Linux arm; `transport` is the §5 host lifecycle.
+# The CONSUMER hosts a nim-shm-gset (the SET transport, a shared-memory
+# grow-only set) as the primary Linux dependency channel; it decodes the merged
+# set with dep_queue's `decodeDepRecord`. `shmGSetSupported` gates the Linux
+# arm; `transport` is nim-shm-gset's host lifecycle.
 import shm_gset as shmset_core
 import shm_gset/transport as shmset
 
 when defined(linux) or defined(windows) or defined(macosx):
   proc envInt(name: string; defaultValue, minValue: int): int =
-    ## A §4.1 descendant-guard knob: unset or unparsable -> `defaultValue`,
-    ## below `minValue` -> `minValue`. Shared by the Linux scan, the Windows
-    ## job guard and the macOS census so every platform reads its knobs by one
-    ## rule.
+    ## A knob of the detached-descendant guard
+    ## (docs/contributors/event-transport-and-loss-freedom.md §4.1): unset or
+    ## unparsable -> `defaultValue`, below `minValue` -> `minValue`. Shared by
+    ## the Linux scan, the Windows job guard and the macOS census so every
+    ## platform reads its knobs by one rule.
     let raw = getEnv(name)
     if raw.len == 0:
       return defaultValue
@@ -48,6 +52,10 @@ when defined(linux):
   const
     LinuxInjectedDescendantGraceMsDefault = 500
     LinuxInjectedDescendantPollMsDefault = 25
+    LinuxInjectedDescendantGraceCeilingMsDefault = 5000
+      ## The hard ceiling on the extended window (see
+      ## `waitForLinuxInjectedDescendants`, "WHY A ROUND THAT ONLY SAW THE
+      ## LEDGER GROW DOES NOT END THE WINDOW"). Never below the grace window.
     ## `/proc/<pid>/stat` is one generated line: a 16-byte comm plus ~50 numeric
     ## fields, so 4 KiB holds it with room to spare. A pid whose line somehow did
     ## NOT fit still yields its run state (field 3, immediately after the comm)
@@ -193,8 +201,9 @@ when defined(linux):
   proc liveInjectedDescendants(runId, fragmentDir: string; rootPid: uint64;
                                minStartTicks: uint64):
       tuple[pids: seq[int]; scanFailed: bool] =
-    ## The §4.1 detector: which processes on this machine still carry THIS
-    ## monitor's injection markers in their environment?
+    ## The detached-descendant detector (event-transport-and-loss-freedom.md
+    ## §4.1): which processes on this machine still carry THIS monitor's
+    ## injection markers in their environment?
     ##
     ## ── THE PREDICATE (unchanged) ──────────────────────────────────────────
     ## A pid counts iff its `/proc/<pid>/stat` is readable, its run state is not
@@ -234,7 +243,7 @@ when defined(linux):
     ## `minStartTicks` is the monitored ROOT's own start time, taken from field
     ## 22 of its `/proc/<pid>/stat` in `startMonitor`. Both needles are minted
     ## before the spawn and travel ONLY through the spawn's environment
-    ## (DH-1: nothing outside `childEnv` writes either name into any
+    ## (nothing outside `childEnv` writes either name into any
     ## environment), so a process can carry one only by having inherited it
     ## from the root — i.e. only by being a descendant of the root,
     ## and therefore only by having been created after the root was. A process
@@ -250,7 +259,7 @@ when defined(linux):
     ##
     ## The prune's soundness is a CROSS-MILESTONE dependency, not a local one:
     ## it holds only because nothing outside `childEnv` ever writes either
-    ## needle into any environment (DH-1). See the note on `childEnv`, which is
+    ## needle into any environment. See the note on `childEnv`, which is
     ## where a future editor would break it.
     ##
     ## ── AN OPTIMISATION DELIBERATELY NOT TAKEN ─────────────────────────────
@@ -378,7 +387,7 @@ when defined(linux):
         result.pids.add pid
 
   proc emitLauncherLossToSet(path0: string; rec: MonitorRecord): bool =
-    ## io-mon-Lossless-Event-Capture M7 (Linux slice) — insert a consumer-side
+    ## Insert a consumer-side
     ## launcher event-loss marker into the edge's consumer-owned `nim-shm-gset` (the
     ## same set the shim's producers publish into), so `runFsSnoop`'s finalize
     ## `snapshot` folds it into the depfile as an `mrEventLoss` → `mcIncomplete`,
@@ -389,20 +398,20 @@ when defined(linux):
     ## `rec.detail`, so `mergeFragments`' run-scoping keeps it for this run.
     if path0.len == 0:
       return false
-    var prod = shmset.attachProducer(path0)
+    var prod = shmset.attachProducerT(path0, IoMonKey)
     if not prod.available:
       prod.detach()
       return false
     #
-    # DA-1d — the element key is composed by `writer.encodeDepSetElement`, the
+    # The element key is composed by `writer.encodeDepSetElement`, the
     # ONE site that decides what a key carries, rather than by calling the
     # identity encoder directly and hard-coding "no incarnation suffix" here.
     # The bytes are unchanged: this runs in the HOST process, which loads no
     # shim, so `setDepSetIncarnationImage` was never called and the incarnation
     # is empty — the difference is that the emptiness is now a fact ABOUT THIS
     # PROCESS that the shared rule reads, instead of an answer this site
-    # asserted on its own. `mrEventLoss` keeps an incarnation, so before DA-1d
-    # this site and `rebuildDepSetLossElem` gave OPPOSITE answers to the same
+    # asserted on its own. `mrEventLoss` keeps an incarnation, so before the element
+    # key had a single composer this site and `rebuildDepSetLossElem` gave OPPOSITE answers to the same
     # question for the same kind.
     var buf {.noinit.}: array[512, byte]
     let n = encodeDepSetElement(rec, buf)
@@ -418,8 +427,8 @@ when defined(linux):
   proc appendLauncherEventLoss*(fragmentDir, runId, detail: string;
       depSetPath0 = "") =
     ## Record a launcher-side event-loss for THIS run. On Linux the loss is
-    ## published into the consumer-owned `nim-shm-gset` at `depSetPath0` (M7 Linux
-    ## slice — file-free), so `writer.hostUsesFileFallback` is `false` and no
+    ## published into the consumer-owned `nim-shm-gset` at `depSetPath0` (the
+    ## file-free Linux transport), so `writer.hostUsesFileFallback` is `false` and no
     ## `.iomon-frag` is written. The `.iomon-frag` writer is used ONLY as the fallback
     ## when the set is unavailable (the `REPRO_MONITOR_DEP_SHM_DISABLE` pure-file
     ## baseline) — matching the shared file producer that macOS/Windows still use.
@@ -462,6 +471,18 @@ when defined(linux):
         continue
       result.add e.pid
 
+  when defined(ioMonLinuxTreeGuardFaultTest):
+    var linuxTreeGuardRoundHook*: proc (fragmentDir: string; round: int)
+      {.nimcall, gcsafe, raises: [].}
+      ## TEST SEAM, compiled only under `-d:ioMonLinuxTreeGuardFaultTest`
+      ## (`tests/linux/test_io_mon_linux_tree_guard_settle.nims`), so it is
+      ## absent from every shipped artefact and every other test binary. Called
+      ## in each guard round after the first ledger read has been checked and
+      ## before the second read, which is exactly where a tree process that
+      ## writes its own entry (a fork child before it runs program code) can
+      ## land on a loaded host. The hook lets a test put an entry there on a
+      ## chosen round instead of waiting for the scheduler to do it.
+
   proc waitForLinuxInjectedDescendants(fragmentDir, runId: string;
       rootPid: uint64; minStartTicks: uint64; depSetPath0 = "";
       rootUninjectable = false) =
@@ -486,12 +507,36 @@ when defined(linux):
     ## already reported as an image the shim cannot enter
     ## (`rootUninjectable`): its missing entry is that loss, not a second
     ## one, and the guard goes on to check the descendants it can see.
+    ##
+    ## WHY A ROUND THAT ONLY SAW THE LEDGER GROW DOES NOT END THE WINDOW. An
+    ## entry the second read finds and the first did not belongs to a process
+    ## this round has not checked: a fork child writes its own entry before it
+    ## runs program code, and may clear its needles right after, so the round
+    ## can see neither its needles nor its entry. Such a round says nothing
+    ## about the new entries, and ending the window on it reported a live
+    ## descendant as "could not settle" whenever the scheduler put that write
+    ## at the end of the window (a loaded host). So once the window has
+    ## closed, a round whose ONLY obstacle is ledger growth is followed by
+    ## another, until a round reads the same ledger twice and is classified
+    ## like any other, or until the ceiling `IO_MON_LINUX_DESCENDANT_GRACE_
+    ## CEILING_MS` (never below the window). The ledger can only keep growing
+    ## while some process of the tree is alive to write entries, and that
+    ## process is checked in every round, so the ceiling is reached only by a
+    ## tree that keeps creating processes faster than a round runs while none
+    ## of them is caught live. The extension cannot complete a capture by
+    ## itself: completion still needs a round with no carrier, no live entry
+    ## and no growth, exactly as within the window. A live carrier or live
+    ## entry ends the window as before.
     let graceMs = envInt("IO_MON_LINUX_DESCENDANT_GRACE_MS",
       LinuxInjectedDescendantGraceMsDefault, 0)
     let pollMs = envInt("IO_MON_LINUX_DESCENDANT_POLL_MS",
       LinuxInjectedDescendantPollMsDefault, 1)
+    let ceilingMs = max(graceMs,
+      envInt("IO_MON_LINUX_DESCENDANT_GRACE_CEILING_MS",
+        LinuxInjectedDescendantGraceCeilingMsDefault, 0))
     let start = getMonoTime()
     let ownPidNs = linuxSelfPidNamespace()
+    var round = 0
     while true:
       var before, after: seq[TreeLedgerEntry]
       if not readTreeLedger(fragmentDir, before):
@@ -540,6 +585,10 @@ when defined(linux):
           "linux injected-descendant /proc scan failed", depSetPath0)
         return
       let recorded = liveLedgerEntries(before, rootPid, minStartTicks)
+      when defined(ioMonLinuxTreeGuardFaultTest):
+        if linuxTreeGuardRoundHook != nil:
+          linuxTreeGuardRoundHook(fragmentDir, round)
+      inc round
       if not readTreeLedger(fragmentDir, after):
         appendLauncherEventLoss(fragmentDir, runId,
           "linux descendant guard failed: the tree ledger could not be read",
@@ -548,8 +597,9 @@ when defined(linux):
       let ledgerGrew = after != before
       if live.pids.len == 0 and recorded.len == 0 and not ledgerGrew:
         return
-      let elapsedMs = inMilliseconds(getMonoTime() - start)
-      if elapsedMs >= graceMs:
+      let elapsedMs = int(inMilliseconds(getMonoTime() - start))
+      let onlyGrowth = live.pids.len == 0 and recorded.len == 0
+      if elapsedMs >= graceMs and not (onlyGrowth and elapsedMs < ceilingMs):
         let ledgerOnly = recorded.filterIt(it notin live.pids)
         if live.pids.len > 0:
           var detail = "linux injected descendants still live after root " &
@@ -566,23 +616,27 @@ when defined(linux):
         else:
           appendLauncherEventLoss(fragmentDir, runId,
             "linux descendant guard could not settle the tree ledger: " &
-              "entries kept appearing after root exit entries=" & $after.len,
+              "entries kept appearing after root exit entries=" & $after.len &
+              " grace-ms=" & $elapsedMs & " ceiling-ms=" & $ceilingMs,
             depSetPath0)
         return
-      sleep(min(pollMs, graceMs - int(elapsedMs)))
+      # Past the window, only new entries are left to check: the next round
+      # checks them, after one poll interval (never past the ceiling).
+      let windowEnd = if elapsedMs >= graceMs: ceilingMs else: graceMs
+      sleep(min(pollMs, windowEnd - elapsedMs))
 
 # Windows: pull in the CreateRemoteThread+LoadLibraryW injector that
 # substitutes for the macOS DYLD_INSERT_LIBRARIES env-var injection.
 when defined(windows):
   import stackable_hooks/windows_injector
   # The Windows tree-lifetime guard's Job Object mechanics. Its DECISIONS stay
-  # in this module, private, inside the evidence funnel (DH-3): see
+  # in this module, private, inside the evidence funnel: see
   # `settleMonitorDescendants`, and docs/usage.md "The Windows tree-lifetime
   # guard (normative)" for the user contract.
   import io_mon/windows_job_guard
 
   const
-    ## WG-6: the same defaults as the Linux §4.1 window, so a descendant gets
+    ## The same defaults as the Linux grace window, so a descendant gets
     ## the same chance to exit on both platforms.
     WindowsDescendantGraceMsDefault = 500
     WindowsDescendantPollMsDefault = 25
@@ -592,8 +646,8 @@ when defined(windows):
 # shim's spawn hook (see repro_monitor_hooks/macos_interpose_runtime.nim)
 # rewrites SIP-protected exec paths to these drop-ins (``rewriteExecPathForSip``
 # → ``rewriteSipPath``) so that DYLD_INSERT_LIBRARIES is not stripped on the way
-# into /bin/sh, /bin/cat and friends — the path-rewriting bypass documented in
-# codetracer-native-recorder/ct_interpose/src/ct_interpose/library_init.nim.
+# into /bin/sh, /bin/cat and friends — the same path-rewriting bypass
+# CodeTracer's own interposer uses.
 #
 # WHY a drop-in and not a copy (SIP/AMFI rationale): on macOS 26 / Apple
 # Silicon, System Integrity Protection strips DYLD_INSERT_LIBRARIES when a
@@ -1176,7 +1230,7 @@ when defined(macosx):
     # its interpreter's drop-in.
     rewriteScriptCommandForSip(command, sandboxDir)
 
-# DH-1 — ATOMIC, because `runMonitored` is now a concurrently-callable host API.
+# ATOMIC, because `runMonitored` is now a concurrently-callable host API.
 # Two monitors racing in one process must not be handed the same scratch name;
 # the timestamp alone does not separate them (two calls can land in the same
 # nanosecond bucket, and `getTime().nanosecond` resolution is not guaranteed).
@@ -1247,13 +1301,13 @@ proc parseOutputMode*(value: string): FsSnoopOutputMode =
 proc parseInterestFlag*(value: string): set[EventCategory] =
   ## Decode `--interest`'s value — the SAME comma-separated token vocabulary
   ## `REPRO_MONITOR_INTEREST` uses (`file-reads`, `path-probes`, `file-writes`,
-  ## `proc`, `lib`, `env`, `entropy`, `ambient`, plus the pre-DA-5 aliases
+  ## `proc`, `lib`, `env`, `entropy`, `ambient`, plus the pre-split aliases
   ## `file` / `nondet` / `ipc`), decoded by the one codec both channels share
   ## (`parseInterestTokens`; see
   ## `docs/contributors/event-interest-filter.md` §3).
   ##
   ## One VOCABULARY, two ENCODERS — the env channel additionally carries
-  ## back-compat padding for a pre-DA-5 shim (`interestToShimTokens`), which is
+  ## back-compat padding for a pre-split shim (`interestToShimTokens`), which is
   ## why `--interest`'s value and the child's `REPRO_MONITOR_INTEREST` are not
   ## expected to be the same string. The vocabulary quoted to an operator in the
   ## diagnostics below is `interestToTokens(FullInterest)`, the canonical one:
@@ -1281,11 +1335,12 @@ proc parseInterestFlag*(value: string): set[EventCategory] =
   ## is the exact class of silent discard this flag exists to end.
   ##
   ## THAT SENTENCE USED TO READ "that cannot be version skew (skew keeps the
-  ## tokens it already had and adds one)", AND DA-5 RETIRED THE ASSUMPTION. Skew
+  ## tokens it already had and adds one)", AND THE CONSUMER SPLIT OF THE
+  ## CATEGORIES RETIRED THE ASSUMPTION. Skew
   ## kept the tokens it already had until a release RENAMED six of the eight, and
   ## a value written entirely in a vocabulary this build has dropped is exactly a
   ## value naming no known token. The aliases are what keep the claim true for
-  ## THIS rename — every pre-DA-5 spelling still parses, so no pre-DA-5 command
+  ## THIS rename — every pre-split spelling still parses, so no pre-split command
   ## line reaches the refusal — but "no known token ⇒ typo" is now a property the
   ## alias table maintains, not one the shape of version skew guarantees. Retire
   ## a spelling without an alias and this refusal starts rejecting correct
@@ -1294,7 +1349,7 @@ proc parseInterestFlag*(value: string): set[EventCategory] =
   ## honouring a renamed vocabulary cost every file record. See
   ## `types.interestToShimTokens`.
   ##
-  ## DA-5 — A VALUE NAMING ONLY RETIRED CATEGORIES IS REFUSED TOO, and gets its
+  ## A VALUE NAMING ONLY RETIRED CATEGORIES IS REFUSED TOO, and gets its
   ## own sentence rather than the typo one. `--interest ipc` used to be a legal
   ## request; today `mrIpcConnect` is ungate-able (see `categoryOf`), so the
   ## value is recognised, expands to no category, and there is nothing this
@@ -1405,7 +1460,7 @@ proc ensureParentDir(path: string) =
 # `io_mon/shim_discovery` (imported and re-exported above).
 
 # ---------------------------------------------------------------------------
-# IoMon-Decomposed-Host-API DH-1 — per-call injection environment.
+# Per-call injection environment.
 #
 # The injection variables used to be published by mutating the HOSTING process's
 # environment (`putEnv`) for the duration of the run and restoring it afterwards.
@@ -1546,8 +1601,9 @@ proc childEnv(request: FsSnoopRequest;
   ## passes; it is a parameter so a test can drive the WINDOWS discipline on a
   ## POSIX host (see `ChildEnvMode`).
   ##
-  ## **The §4.1 start-time prune depends on this proc being the ONLY route by
-  ## which an injection needle reaches a process.** `liveInjectedDescendants`
+  ## **The descendant guard's start-time prune (event-transport-and-loss-freedom.md
+  ## §4.1) depends on this proc being the ONLY route by which an injection
+  ## needle reaches a process.** `liveInjectedDescendants`
   ## skips every process that PREDATES the monitored root, which is sound only
   ## because `REPRO_MONITOR_SESSION` and `REPRO_MONITOR_FRAGMENT_DIR` travel
   ## exclusively through this child-only environment — so a carrier is
@@ -1583,13 +1639,13 @@ proc childEnv(request: FsSnoopRequest;
   # MUST NOT BE MERGED. The depfile stamp is a claim a consumer can be made to
   # ACCEPT too readily, so it is spelled only in this build's own vocabulary; the
   # env value is an instruction a shim can be made to obey too NARROWLY, so it
-  # additionally carries the pre-DA-5 spellings for every legacy category holding
+  # additionally carries the pre-split spellings for every legacy category holding
   # a kind this interest wants. A shim built before the split then over-captures
   # and the filter below narrows it, instead of recognising two of eight tokens
   # and gating away every file read under a stamp claiming full scope. The two
   # channels want opposite answers; one encoder cannot give both.
   result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(request.interest)
-  # DA-1i — the evidence scope, on the same io-mon injection channel and for the
+  # The evidence scope, on the same io-mon injection channel and for the
   # same reason: it is the SHIM's to read at init, not the caller's to set in
   # this process's environment, so the injection deliberately wins over any
   # inherited value. Always written (never empty, even for `esFull`) so the shim
@@ -1612,15 +1668,17 @@ proc injectionValue(shimLib, existing: string): string =
   else:
     shimLib & $PathSep & existing
 
-# DH-1 — the run identity has to be unique per CALL, not merely per wall-clock
+# The run identity has to be unique per CALL, not merely per wall-clock
 # instant. `$epochTime()` alone is not: two concurrent `runMonitored` calls can
 # read the same value.
 #
 # What that costs is a FABRICATED event loss, not a naming clash. The run id no
-# longer names anything on disk — since nim-shm-gset HM-1 the chain is
+# longer names anything on disk — since nim-shm-gset moved the run id out of
+# the shard file names the chain is
 # `{appId}~{chainSeq}.{boot}.{pid}.shardN` and the run id lives in shard0's
 # HEADER, so two chains may legally share one (`shm_gset.createSetT`). The
-# load-bearing use is the §4.1 detached-descendant guard:
+# load-bearing use is the detached-descendant guard
+# (event-transport-and-loss-freedom.md §4.1):
 # `liveInjectedDescendants` walks ALL of `/proc` — not a process subtree — and
 # claims every process whose `environ` carries `REPRO_MONITOR_SESSION=<runId>`
 # (or `REPRO_MONITOR_FRAGMENT_DIR=<dir>`; `createLocalTempDir`'s nonce is atomic
@@ -1671,11 +1729,12 @@ proc renderStreamToPath(depfilePath: string; mode: FsSnoopOutputMode;
 
 type
   MonitorResult* = object
-    ## Result of a completed `runMonitored` host run (the §5 consumer-side
-    ## batch entry point). Carries the monitored command's exit status plus the
-    ## canonical depfile the host wrote — so a parent gets the depfile path, the
-    ## decoded records, and the honest completeness signal without re-reading the
-    ## file or reasoning about the shm/fragment lifecycle itself.
+    ## Result of a completed `runMonitored` host run (the batch entry point of
+    ## the parent-host library, event-transport-and-loss-freedom.md §6).
+    ## Carries the monitored command's exit status plus the canonical depfile
+    ## the host wrote — so a parent gets the depfile path, the decoded records,
+    ## and the honest completeness signal without re-reading the file or
+    ## reasoning about the shm/fragment lifecycle itself.
     exitCode*: int              ## the monitored command's exit status
     depFilePath*: string        ## where the canonical iomon depfile was written
     depFile*: MonitorDepFile    ## the merged depfile: `.records`, `.completeness`, …
@@ -1691,7 +1750,7 @@ proc records*(r: MonitorResult): seq[MonitorRecord] =
   r.depFile.records
 
 # ---------------------------------------------------------------------------
-# IoMon-Decomposed-Host-API DH-2 — the lifecycle behind a handle.
+# The lifecycle behind a handle.
 #
 # `runMonitored` used to BE the lifecycle: one call created the consumer, spawned
 # the tree, blocked on it, and finalised the evidence. That is unusable for a
@@ -1724,8 +1783,9 @@ proc monitorLifecycleCounts*():
   ## (past shim resolution); `finished` counts `finishMonitor` calls;
   ## `released` counts monitors whose consumer structure and scratch state have
   ## been torn down — by `finishMonitor` OR by a dropped handle's destructor.
-  ## `live` is `started - released`. `settled` counts monitors whose §4.1
-  ## detached-descendant guard has run (`settleMonitorDescendants`).
+  ## `live` is `started - released`. `settled` counts monitors whose
+  ## detached-descendant guard (event-transport-and-loss-freedom.md §4.1) has
+  ## run (`settleMonitorDescendants`).
   ##
   ## Three jobs, all real rather than test-only:
   ##
@@ -1733,7 +1793,7 @@ proc monitorLifecycleCounts*():
   ##    property stated as a number it can check;
   ##  * `finished < released` is exactly "somebody dropped a handle", which is a
   ##    host bug worth reporting even though this module survives it; and
-  ##  * `settled == finished` is the DH-3 property stated as a number: every
+  ##  * `settled == finished` is the unskippable-guard property stated as a number: every
   ##    monitor that produced evidence went through the descendant guard first.
   ##    It cannot be violated by a host — the guard is inside the funnel every
   ##    `MonitorResult` comes out of (see `collectMonitorEvidence`) — so what
@@ -1766,8 +1826,9 @@ type
     ## monitor and then loses interest — an early `return`, a raised exception,
     ## a `break` out of its poll loop — would release (or, on process exit,
     ## simply abandon) the consumer while the monitored tree is still running
-    ## and still publishing. §4.1's incident is that shape: a descendant
-    ## appending to an unlinked `.iomon-frag` until it filled the root tmpfs.
+    ## and still publishing. The incident in event-transport-and-loss-freedom.md
+    ## §4.1 is that shape: a descendant appending to an unlinked `.iomon-frag`
+    ## until it filled the root tmpfs.
     ##
     ## A documented "you must always call `finishMonitor`" would not hold that
     ## line, so the type holds it instead. Three properties, none of them a rule
@@ -1808,10 +1869,11 @@ type
     ## from `runMonitored`.
     active: bool                   ## owns something releasable
     exited: bool                   ## the monitored root has been reaped
-    settled: bool                  ## the §4.1 descendant grace has run.
+    settled: bool                  ## the descendant grace has run
+                                   ## (event-transport-and-loss-freedom.md §4.1).
                                    ## Written ONLY by `settleMonitorDescendants`
                                    ## and read by `collectMonitorEvidence`'s
-                                   ## gate — the DH-3 mechanism that makes the
+                                   ## gate — the mechanism that makes the
                                    ## guard unskippable rather than merely
                                    ## present.
     exitCode: int
@@ -1822,13 +1884,19 @@ type
     when defined(linux) or defined(macosx):
       process: Process
       nestedCapture: NestedCapture
+    pinContent: string
+      ## The pin the host wrote for the root (`hostPinContent`): the file in
+      ## the fragment directory on every platform, and on Linux the set's
+      ## control words too, checked again after the run.
     when defined(linux):
-      depSet: SetHost
+      depSet: SetHostT[IoMonKey]
       depSetLive: bool
       rootStartTicks: uint64   ## The monitored ROOT's own start time (field 22
                                ## of `/proc/<rootPid>/stat`, USER_HZ ticks since
                                ## boot), captured immediately after the spawn.
-                               ## The §4.1 sweep uses it to skip processes that
+                               ## The detached-descendant sweep
+                               ## (event-transport-and-loss-freedom.md §4.1) uses it
+                               ## to skip processes that
                                ## PREDATE the root and therefore cannot be its
                                ## descendants — see `liveInjectedDescendants`.
                                ## `0` means "unknown", which disables the skip
@@ -1864,9 +1932,11 @@ type
       spawnEnv: StringTableRef
       injection: WindowsInjectionResult
       spawned: bool
-      treeJob: TreeJob         ## The root's Job Object (spec WG-1..WG-4).
-                               ## Created at the spawn, read by the §4.1
-                               ## guard, closed by `releaseMonitor`.
+      treeJob: TreeJob         ## The root's tree-lifetime Job Object.
+                               ## Created at the spawn, read by the
+                               ## detached-descendant guard
+                               ## (event-transport-and-loss-freedom.md §4.1), closed
+                               ## by `releaseMonitor`.
       treeJobFailure: string   ## Why the tree has no usable job (F1..F6),
                                ## without `run=`; empty when it has one.
                                ## Written only at the spawn.
@@ -1894,8 +1964,7 @@ proc rootPid*(h: MonitorHandle): uint64 =
   h.rootPid
 
 proc recordRootExit(h: var MonitorHandle; code: int) =
-  ## **The ONLY writer of `h.exitCode` and `h.exited`
-  ## (IoMon-Decomposed-Host-API DH-4).**
+  ## **The ONLY writer of `h.exitCode` and `h.exited`.**
   ##
   ## The root's exit status used to have TWO writers: `pollMonitor` on the polled
   ## path and `waitForMonitorRoot` on the batch path. They agreed, and nothing
@@ -1903,8 +1972,8 @@ proc recordRootExit(h: var MonitorHandle; code: int) =
   ## because the two launch paths differ ONLY in which of them runs
   ## (`waitForMonitorRoot` returns at its `if h.exited: return` for a handle a
   ## host already polled). So a change to either one is a change to ONE launch
-  ## path's evidence and not the other's, and DH-4's whole claim is that the two
-  ## agree. That is the same shape as the `h.settled` divergence DH-3 measured,
+  ## path's evidence and not the other's, and the launch-path comparison's whole claim is that the two
+  ## agree. That is the same shape as the `h.settled` divergence measured earlier,
   ## one field over; folding both writers into one makes the agreement true by
   ## construction instead of by coincidence.
   ##
@@ -1927,12 +1996,12 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
   ## half is safe: nothing that releases the consumer runs before this returns.
   ##
   ## NOTE for anyone changing this proc — the early return below is not merely
-  ## the idempotence guard DH-2 classified it as. It is the ONE code-level seam
+  ## an idempotence guard. It is the ONE code-level seam
   ## along which the two launch paths can differ: `h.exited` is `false` here for
   ## `runMonitored` (so the whole body runs) and `true` for a host that polled
   ## (so this returns at its first statement). **Any state a change puts after
   ## it executes on the batch path and is skipped on the polled one**, which is
-  ## how DH-3's M5 produced a false `mcComplete` on one path while the other
+  ## how an earlier version produced a false `mcComplete` on one path while the other
   ## stayed honest. Put per-run state transitions in `recordRootExit`, which both
   ## paths reach, not after the guard.
   if h.exited:
@@ -1948,7 +2017,8 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
     # that costs and why it is still the honest shape.
     if not h.spawned:
       h.spawned = true
-      # THE TREE-LIFETIME JOB (spec WG-1..WG-4). One fresh job per spawn,
+      # THE TREE-LIFETIME JOB. One fresh, unnamed job per spawn, refusing
+      # breakaway, entered before the root runs its first instruction;
       # created here because this is the module's only Windows spawn site, so
       # no launch path can reach a root that was not offered one. The launcher
       # assigns the root while it is still suspended — before the loader, the
@@ -1979,7 +2049,8 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
       recordRootExit(h, h.injection.exitCode)
 
 proc settleMonitorDescendants(h: var MonitorHandle) =
-  ## The §4.1 detached-descendant guard. Idempotent.
+  ## The detached-descendant guard (event-transport-and-loss-freedom.md §4.1).
+  ## Idempotent.
   ##
   ## This is an EVIDENCE step, not a safety step, which is why the evidence
   ## funnel runs it and a dropped handle's destructor does not: what it produces
@@ -1989,7 +2060,7 @@ proc settleMonitorDescendants(h: var MonitorHandle) =
   ## reaped first, and a descendant that outlives the consumer then fast-fails
   ## with `emConsumerGone` (LF-4).
   ##
-  ## **DH-3 — this is the guard an external host must not be able to skip.**
+  ## **This is the guard an external host must not be able to skip.**
   ## `waitForLinuxInjectedDescendants` and its detector `liveInjectedDescendants`
   ## stay PRIVATE deliberately: exporting them would hand a host a proc it can
   ## forget to call, which reproduces the false-`mcComplete` hazard one level up
@@ -2091,7 +2162,7 @@ proc releaseMonitor(h: var MonitorHandle) =
   ## `finishMonitor`, both of which reap the root first.
   ##
   ## The order inside mirrors what `runMonitored`'s `defer`s executed in before
-  ## DH-2 (consumer first, then sandbox, then fragment dir), so the decomposition
+  ## the lifecycle was split into steps (consumer first, then sandbox, then fragment dir), so the decomposition
   ## did not quietly reorder teardown.
   if not h.active:
     return
@@ -2111,9 +2182,9 @@ proc releaseMonitor(h: var MonitorHandle) =
       h.sandboxDir = ""
       h.ownsSandboxDir = false
   when defined(windows):
-    # Release the tree-lifetime job (WG-11). Closing the handle does NOT
+    # Release the tree-lifetime job, which this handle owns. Closing the handle does NOT
     # terminate a surviving descendant: the job has no KILL_ON_JOB_CLOSE, so
-    # it lives on for as long as members remain and they keep running (WG-8),
+    # it lives on for as long as members remain and they keep running,
     # exactly as a Linux descendant outlives its scan.
     closeTreeJob(h.treeJob)
   if h.fragmentDir.len > 0:
@@ -2167,6 +2238,12 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The action's blessing, pinned by the host before the root exists
+    # (`io_mon/blessed_daemon`): the shims honour only this value.
+    h.pinContent = hostPinContent(
+      requestEnvValue(request, BlessedDaemonEnvVar),
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR"))
+    discard writeBlessedPinContent(h.fragmentDir, h.pinContent)
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2189,7 +2266,7 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.sandboxDir = sandboxDir
     populateReproSandboxTools(sandboxDir)
 
-    # DH-1 — the macOS injection set, threaded through the SPAWN. Six variables;
+    # The macOS injection set, threaded through the SPAWN. Six variables;
     # no `putEnv`, so the hosting process's own `DYLD_INSERT_LIBRARIES` is never
     # briefly pointed at the shim (which would have injected the monitor into
     # anything else the host spawned in that window).
@@ -2254,11 +2331,19 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The action's blessing, pinned by the host before the root exists
+    # (`io_mon/blessed_daemon`): the shims honour only this value.
+    # On Linux a nested host judges the enclosing blessing by the enclosing
+    # set's words, never by a pin found by path (links can forge one).
+    h.pinContent = hostPinContentFromWords(
+      requestEnvValue(request, BlessedDaemonEnvVar),
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR"))
+    discard writeBlessedPinContent(h.fragmentDir, h.pinContent)
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
 
-    # DH-1 — the Linux injection set, threaded through the SPAWN. Seven
+    # The Linux injection set, threaded through the SPAWN. Seven
     # variables in the fully-enabled case (`REPRO_MONITOR_DEP_SHM` and
     # `REPRO_MONITOR_APP_ID` only when the shm-gset host came up); no `putEnv`,
     # so a second monitor running concurrently in this process is unaffected.
@@ -2274,8 +2359,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       ("REPRO_MONITOR_EXEC_GEN", "0")
     ]
 
-    # io-mon-Lossless-Event-Capture M3 (part 1) — the CONSUMER hosts the edge's
-    # shared-memory SET (nim-shm-gset, the M1-winning transport) BEFORE launching
+    # The CONSUMER hosts the edge's
+    # shared-memory SET (nim-shm-gset) BEFORE launching
     # the process tree, and names it via REPRO_MONITOR_DEP_SHM = its shard0 path
     # (ends `.shard0`, which is how the shim's producer selects the set over the
     # legacy ring). Producers IDEMPOTENTLY INSERT each observed record into this
@@ -2287,7 +2372,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # element back to a `MonitorRecord`. The set lives in consumer-owned memory
     # that outlives every producer, so a producer SIGKILLed after publishing loses
     # ZERO records (LF-3). DISABLED (env left unset) when REPRO_MONITOR_DEP_SHM_DISABLE
-    # is set — the pure-file baseline used by the LF-6 byte-identical regression.
+    # is set — the pure-file baseline that LF-6 (the set route's depfile is
+    # equivalent to the file route's, not byte-identical to it) is measured against.
     let depSetEnabled = shmGSetSupported and
       requestEnvValue(request, "REPRO_MONITOR_DEP_SHM_DISABLE").len == 0
     if depSetEnabled:
@@ -2299,7 +2385,12 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       var depSetAppId = requestEnvValue(request, "REPRO_MONITOR_APP_ID")
       if depSetAppId.len == 0:
         depSetAppId = "io-mon"
-      h.depSet = startHost(h.fragmentDir, h.runId, appId = depSetAppId)
+      h.depSet = startHostT(h.fragmentDir, h.runId, IoMonKey,
+        appId = depSetAppId)
+      # The action's blessing pin in the set itself, before the root exists
+      # (`io_mon/shm/blessed_pin_words`): the only write of those words.
+      if h.depSet.available:
+        discard hostWritePinWords(h.depSet.path0, h.pinContent)
       # From here the CONSUMER structure exists, so the handle owns it: every
       # exit from this proc, and every exit from the caller's scope, goes
       # through `releaseMonitor`'s `finish()` (markConsumerGone + unmap).
@@ -2308,8 +2399,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         injected.add ("REPRO_MONITOR_DEP_SHM", h.depSet.path0)
         # Export the resolved appId too, so a producer that re-derives the
         # reaper scope (or an in-tree consumer that shares the segments dir)
-        # sees the SAME tag the host created shard0 under — part of the §5
-        # host owning the whole structure lifecycle, not just naming it.
+        # sees the SAME tag the host created shard0 under — part of the host
+        # owning the whole structure lifecycle, not just naming it
+        # (event-transport-and-loss-freedom.md §6).
         injected.add ("REPRO_MONITOR_APP_ID", depSetAppId)
     injected.add ("REPRO_MONITOR_SHIM_LIB", shimLib)
     # The inline site table, when the caller supplied a usable one: opened by
@@ -2369,8 +2461,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.rootPid = uint64(h.process.processID)
     # The root's own creation time, read the moment it exists. Every process
     # that can carry this monitor's injection markers is a descendant of this
-    # root, so none of them can be older than it — which is what lets the §4.1
-    # sweep skip the (overwhelming) majority of the machine's processes without
+    # root, so none of them can be older than it — which is what lets the
+    # detached-descendant sweep (event-transport-and-loss-freedom.md §4.1)
+    # skip the (overwhelming) majority of the machine's processes without
     # narrowing the guard by one pid. Reading it here rather than at settle time
     # is not an optimisation but a necessity: by then the root is gone.
     #
@@ -2391,11 +2484,17 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The action's blessing, pinned by the host before the root exists
+    # (`io_mon/blessed_daemon`): the shims honour only this value.
+    h.pinContent = hostPinContent(
+      requestEnvValue(request, BlessedDaemonEnvVar),
+      getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR"))
+    discard writeBlessedPinContent(h.fragmentDir, h.pinContent)
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
 
-    # DH-1 — the Windows injection set, threaded through the SPAWN. Four
+    # The Windows injection set, threaded through the SPAWN. Four
     # variables: REPRO_MONITOR_FRAGMENT_DIR, REPRO_MONITOR_OUTPUT,
     # REPRO_MONITOR_SESSION, REPRO_MONITOR_SHIM_LIB. (There is no preload
     # variable — injection is CreateRemoteThread + LoadLibraryW — and no
@@ -2454,14 +2553,14 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       "fs-snoop hooks backend currently supports macOS, Linux, and Windows only")
 
 proc startMonitor*(request: FsSnoopRequest): MonitorHandle =
-  ## **Public parent-host API (IoMon-Decomposed-Host-API DH-2).** Bring the
+  ## **Public parent-host API.** Bring the
   ## consumer up and launch the monitored process tree, returning the handle
   ## that owns both. Does NOT wait.
   ##
   ## Everything `runMonitored` does before its wait happens here: the shim is
   ## resolved, the fragment directory is created, on Linux the consumer-owned
   ## `nim-shm-gset` is created via `transport.startHost`, the injection
-  ## variables are composed into a CHILD-ONLY environment (DH-1: no `putEnv` on
+  ## variables are composed into a CHILD-ONLY environment (no `putEnv` on
   ## any arm) and the tree is spawned with `request.cwd` as its working
   ## directory.
   ##
@@ -2496,7 +2595,7 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
   ## Advance the monitor WITHOUT blocking. `true` means the monitored root has
   ## exited, i.e. `finishMonitor` will not block on it.
   ##
-  ## This is the whole point of DH-2: a scheduler holding N handles polls them
+  ## This is the whole point of the decomposed API: a scheduler holding N handles polls them
   ## in one loop and finishes each as it completes, instead of serialising the
   ## build behind N blocking `runMonitored` calls.
   ##
@@ -2515,7 +2614,7 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
   ## So the first poll on that arm performs the whole run and returns `true`,
   ## and an N-way poll loop there executes serially. Stated as a limit rather
   ## than hidden behind a `false`, which would spin forever. Lifting it needs a
-  ## non-blocking spawn in nim-stackable-hooks and is not DH-2's scope.
+  ## non-blocking spawn in nim-stackable-hooks and is out of this API's scope.
   if not handle.active:
     raise newException(ValueError,
       "pollMonitor: this MonitorHandle does not own a live monitor (it was " &
@@ -2528,7 +2627,7 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
     let code = peekExitCode(handle.process)
     if code < 0:
       return false
-    # DH-4 — through the SAME writer the batch path uses, so the two launch
+    # Through the SAME writer the batch path uses, so the two launch
     # paths cannot disagree about the status they report.
     recordRootExit(handle, code)
     return true
@@ -2539,12 +2638,13 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
     return true
 
 proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
-  ## **The single funnel every `MonitorResult`'s evidence comes out of
-  ## (IoMon-Decomposed-Host-API DH-3).** Runs the §4.1 detached-descendant guard,
-  ## then merges the edge's evidence into the canonical depfile.
+  ## **The single funnel every `MonitorResult`'s evidence comes out of.**
+  ## Runs the detached-descendant guard, then merges the edge's evidence into
+  ## the canonical depfile.
   ##
   ## WHY THIS PROC EXISTS AT ALL — it would be shorter to inline these steps back
-  ## into `finishMonitor`, and that is exactly what DH-2 had. The problem with an
+  ## into `finishMonitor`, and that is exactly what an earlier version had.
+  ## The problem with an
   ## inlined guard is that it is a STATEMENT: it holds only while the statement
   ## is where somebody put it, and the failure mode of losing it is the cardinal
   ## sin — a `mcComplete` edge over a dependency set a detached descendant was
@@ -2580,7 +2680,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     # the guard unskippable rather than merely present, and it fails CLOSED.
     raise newException(ValueError,
       "io-mon internal invariant: refusing to produce evidence for a monitor " &
-        "whose §4.1 detached-descendant guard has not run — that would risk a " &
+        "whose detached-descendant guard has not run — that would risk a " &
         "false mcComplete over a set a detached descendant is still growing")
   when defined(macosx):
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
@@ -2588,7 +2688,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope)
   elif defined(linux):
-    # io-mon-Lossless-Event-Capture M3 part 2a — SINGLE-THREADED final merge over
+    # SINGLE-THREADED final merge over
     # the SET's DISTINCT elements. The DEP-FLUSH shutdown guarantees every producer
     # published its last record, so snapshot the deduped union of all shards and
     # decode each element (identity element-key + trailing incarnation-image bytes)
@@ -2607,12 +2707,21 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     # and the depfile is byte-reproducible (the golden-regression invariant).
     var depDrained: seq[MonitorRecord] = @[]
     if h.depSetLive:
+      # The pin words are written once, by the host, before the spawn; a
+      # different value now means a process wrote the monitor's own state.
+      if not hostPinWordsIntact(h.depSet, h.pinContent):
+        depDrained.add MonitorRecord(kind: mrEventLoss,
+          observationKind: moEventLoss,
+          detail: "dep-set blessing pin words changed during the run")
       var elems = h.depSet.snapshot()
       elems.sort(proc (a, b: seq[byte]): int =
         let m = min(a.len, b.len)
         for i in 0 ..< m:
           if a[i] != b[i]: return cmp(a[i], b[i])
         cmp(a.len, b.len))
+      # Words changed and then restored before the run ended pass the check
+      # above; the stamps every blessed process put on its records catch them
+      # in the merge (`expectedPinStamp` below).
       for elem in elems:
         var ok = false
         let rec = decodeDepRecord(elem, ok)
@@ -2635,7 +2744,10 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       setRecords = depDrained,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
-      acceptedSiteTable = h.siteTableIdentity)
+      acceptedSiteTable = h.siteTableIdentity,
+      # On both Linux transports every record a blessing changed carries the
+      # pin its process read; each must be the pin this host wrote.
+      expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
   elif defined(windows):
     var launcherRecords: seq[MonitorRecord] = @[]
     if h.injection.monitoringSkipped:
@@ -2660,7 +2772,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     # to inject would report the same gap twice. `h.rootPid` is already 0 in
     # that case (`waitForMonitorRoot`).
     #
-    # ARMED SINCE DH-1's follow-up — this is new capability, not a restored
+    # ARMED SINCE per-call environments reached Windows — this is new capability, not a restored
     # regression. nim-stackable-hooks 485a30c added `rootPid` (the pid
     # `CreateProcessW` already produces, `pi.dwProcessId`), so the pid exists to
     # pass. What changes: an injected root that emits NOTHING used to be
@@ -2692,12 +2804,12 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   # be, because there is nothing to restore a record the shim never emitted.
   # "The host is the source of truth" is therefore a statement about what the
   # depfile CONTAINS and says nothing about what it is MISSING — which is how a
-  # shim honouring REPRO_MONITOR_INTEREST in a pre-DA-5 vocabulary produced a
+  # shim honouring REPRO_MONITOR_INTEREST in a pre-split vocabulary produced a
   # 14-record capture graded `mcComplete` with no file records in it at all. The
   # encoder in `childEnv` (`interestToShimTokens`) is what keeps that shim on the
   # over-capture side; nothing downstream of here could have.
   #
-  # DA-1i — THE SAME ARGUMENT ON THE OTHER AXIS, and the reason both filters are
+  # THE SAME ARGUMENT ON THE OTHER AXIS, and the reason both filters are
   # one pass. The shim also skips FAILED EXISTENCE LOOKUPS under
   # `--evidence=reads-only`, so with a current shim nothing is dropped here
   # either; but the host is equally the source of truth for what the depfile
@@ -2705,7 +2817,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   # yield a correctly narrowed result. The two predicates are COMPOSED, never
   # conflated: `recordWanted` gates on the record's KIND, `recordInEvidenceScope`
   # on its RESULT, and no category gate can express the second (success is not a
-  # kind — DA-1j measured a category split reaching 41,736 records where
+  # kind — a category split was measured reaching 41,736 records where
   # `reads-only` means 23,049).
   #
   # `completeness` IS DELIBERATELY NOT RECOMPUTED. Both predicates keep every
@@ -2732,9 +2844,9 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
         writeCanonical(h.request.depFilePath, kept)
 
 proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
-  ## **Public parent-host API (IoMon-Decomposed-Host-API DH-2).** Consume the
+  ## **Public parent-host API.** Consume the
   ## handle and produce the evidence: wait for the root if it has not exited,
-  ## run the §4.1 detached-descendant grace, snapshot the consumer-owned set,
+  ## run the detached-descendant grace, snapshot the consumer-owned set,
   ## write the canonical depfile, and release everything.
   ##
   ## Takes the handle by `sink`: the result is obtainable only by GIVING UP the
@@ -2747,7 +2859,7 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
   ## then `releaseMonitor` — so LF-2's ordering has one implementation and this
   ## path cannot drift from that one.
   ##
-  ## **DH-3 — the §4.1 descendant guard is NOT SKIPPABLE from out here.** It is
+  ## **The detached-descendant guard is NOT SKIPPABLE from out here.** It is
   ## not a step this proc politely remembers to take: the evidence is produced by
   ## `collectMonitorEvidence`, whose first act is the guard and which refuses to
   ## merge for a handle the guard has not marked. Combined with `startMonitor`
@@ -2769,8 +2881,9 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
   waitForMonitorRoot(h)
   result.exitCode = h.exitCode
 
-  # DH-3 — the evidence is produced HERE and only here, by the one funnel that
-  # runs the §4.1 descendant guard first and refuses to merge without it. There
+  # The evidence is produced HERE and only here, by the one funnel that
+  # runs the detached-descendant guard (event-transport-and-loss-freedom.md
+  # §4.1) first and refuses to merge without it. There
   # is deliberately no per-arm merge in this proc: a second route to a
   # `MonitorDepFile` is a second route around the guard.
   result.depFile = collectMonitorEvidence(h)
@@ -2780,23 +2893,23 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
   releaseMonitor(h)
 
 proc runMonitored*(request: FsSnoopRequest): MonitorResult =
-  ## **Public parent-host API (io-mon-Lossless-Event-Capture §5, M6 part A).**
+  ## **Public parent-host API.**
   ##
   ## The blessed BATCH consumer-side entry point: run one monitored command to
   ## completion and return its evidence. It is the CLI's entry point
   ## (`runFsSnoopCli`) and the reference behaviour every other launch path is
   ## diffed against.
   ##
-  ## Since DH-2 it is **exactly** `finishMonitor(startMonitor(request))` — one
+  ## It is **exactly** `finishMonitor(startMonitor(request))` — one
   ## expression, and the ONLY implementation of the lifecycle lives in those two
   ## procs. That is deliberate rather than tidy: a batch form and a decomposed
-  ## form maintained side by side would drift, and the whole premise of DH-4
+  ## form maintained side by side would drift, and the whole premise of the launch-path comparison
   ## (byte-identical evidence from an external host) is that they agree. The
   ## delegation is asserted at RUNTIME, not just here, by
   ## `tests/linux/test_io_mon_decomposed_host_api.nim` via
   ## `monitorLifecycleCounts`.
   ##
-  ## What the two halves do, unchanged from the pre-DH-2 single proc:
+  ## What the two halves do, unchanged from when this was a single proc:
   ##
   ##   1. resolve the interpose shim (`findShimLibrary`);
   ##   2. on Linux, CREATE the consumer-owned `nim-shm-gset` (via
@@ -2804,7 +2917,8 @@ proc runMonitored*(request: FsSnoopRequest): MonitorResult =
   ##      `REPRO_MONITOR_APP_ID`) and export `REPRO_MONITOR_DEP_SHM` +
   ##      `REPRO_MONITOR_APP_ID` so the shim's producers attach the RIGHT set;
   ##   3. inject the shim and SPAWN the monitored process tree;
-  ##   4. wait for the tree, run the §4.1 descendant grace, SNAPSHOT the deduped
+  ##   4. wait for the tree, run the descendant grace
+  ##      (event-transport-and-loss-freedom.md §4.1), SNAPSHOT the deduped
   ##      set, and write the canonical depfile via `mergeFragments` (passing the
   ##      spawned root pid as the R1 root-guard, so an un-monitored root
   ##      downgrades to `mcIncomplete` instead of a false `mcComplete`);
@@ -2813,7 +2927,7 @@ proc runMonitored*(request: FsSnoopRequest): MonitorResult =
   ##      consumer-owned memory is released.
   ##
   ## **LF-2 (no orphan spill) and LF-4 (consumer liveness) still hold by
-  ## construction** — but for a different reason than before DH-2, and the
+  ## construction** — but for a different reason than before the split, and the
   ## difference matters to anyone reading this as the reference. It used to be
   ## that this proc owned the whole lifecycle so no caller could hold one end of
   ## it. Now the GUARANTEE lives in `MonitorHandle`: it cannot be copied and
@@ -2824,12 +2938,13 @@ proc runMonitored*(request: FsSnoopRequest): MonitorResult =
   ## failure (no shim, unsupported platform) — the CLI wrapper `runFsSnoopCli`
   ## converts those to a diagnostic + non-zero exit.
   ##
-  ## **CONCURRENCY (IoMon-Decomposed-Host-API DH-1).** On ALL THREE arms this
+  ## **CONCURRENCY.** On ALL THREE arms this
   ## proc mutates NOTHING process-global: the injection variables and
   ## `request.env` are composed into a child-only environment handed to the
   ## spawn, and `request.cwd` is the child's working directory. Two (or N) calls
   ## may therefore run concurrently on separate threads of one host process and
-  ## each gets its own complete, uncontaminated evidence. Since DH-2 a host does
+  ## each gets its own complete, uncontaminated evidence. With the decomposed
+  ## API a host does
   ## not even need the threads: `startMonitor` + `pollMonitor` interleaves N
   ## monitors in ONE thread.
   ##

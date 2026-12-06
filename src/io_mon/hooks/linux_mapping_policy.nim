@@ -21,7 +21,7 @@ proc isSystemRuntimeMappingPath*(path: string): bool {.raises: [].} =
   ## broad runtime-library patching would turn ordinary libc/loader internals
   ## into false raw-syscall event-loss for every monitored process.
   ##
-  ## Exported for M9.R.67.1's regression test
+  ## Exported for a regression test
   ## (`tests/linux/test_io_mon_inline_patch_predicate.nim`) so the
   ## precedence order between this predicate and the
   ## `executable-mapping-short-circuit` in
@@ -48,7 +48,7 @@ proc isMonitorShimMappingPath*(path: string): bool {.raises: [].} =
   ## enumerated mapping, and a second, inactive shim image in the same
   ## process (a nested monitor's distinct copy).
   ##
-  ## Exported alongside `isSystemRuntimeMappingPath` for the same M9.R.67.1
+  ## Exported alongside `isSystemRuntimeMappingPath` for the same
   ## regression test.
   path.contains("/librepro_monitor_shim.") or
     path.endsWith("/librepro_monitor_shim.so") or
@@ -60,11 +60,11 @@ type
     ## shim, or any other hook library built over the preload runtime. Its
     ## text holds the SIGTRAP handler and the raw-syscall helpers the
     ## installer itself runs, so patching any of it with `int3` makes the
-    ## installer trap on its own next syscall before the handler can take it
-    ## (issue 2026-11-14-the-linux-shim-recognizes-its-own-mapping-by-file-
-    ## name-so-a-renamed-copy-traps-on-its-own-syscalls). The spec excludes
-    ## "the shim itself", whatever its file is called, so the image is found
-    ## by address: the mapping that contains an address inside the runtime.
+    ## installer trap on its own next syscall before the handler can take it.
+    ## Recognising the image by its file name was not enough: a renamed copy of
+    ## the shim patched itself and trapped. The shim itself must be excluded
+    ## whatever its file is called, so the image is found by address: the
+    ## mapping that contains an address inside the runtime.
     known*: bool
       ## False when no enumerated mapping contained the address; the policy
       ## then falls back to the file-name test alone.
@@ -88,9 +88,8 @@ proc coalesceSplitImageMappings*(mappings: openArray[LinuxExecutableMapping]):
   ## scan one code mapping can show in `/proc/self/maps` as three. A later scan
   ## (a `dlopen` or `dlmopen`) that decoded each piece on its own would
   ## start the instruction-length decoder at a page boundary, which can fall
-  ## inside an instruction, and could patch a `0f 05` it then meets (reprobuild-pm
-  ## issue 2026-11-16, "a late inline-syscall scan decodes code it already
-  ## patched"). Joined, the pieces give back the mapping the startup scan
+  ## inside an instruction, lose instruction sync, and patch a `0f 05` it then
+  ## meets inside code it had already patched. Joined, the pieces give back the mapping the startup scan
   ## decoded, from the start of each executable section.
   result = @[]
   for mapping in mappings:
@@ -154,16 +153,16 @@ proc shouldPatchInlineSyscallMapping*(mapping: LinuxExecutableMapping;
   if executablePath.len == 0:
     return false
   let normalized = normalizeMappingPath(mapping.path)
-  # M9.R.67.1 — the system-runtime / monitor-shim exclusions MUST take
+  # The system-runtime / monitor-shim exclusions MUST take
   # precedence over the executable short-circuit. When a monitored
   # subtree's top-of-tree exec is itself a toolchain binary (e.g. Nix's
   # `/nix/store/…-gcc-14.3.0/…/cc1`) we still want the `isSystemRuntime`
   # policy to apply: patching a `/nix/store/…/cc1` false-positive `0F 05
   # XX` byte sequence (from `looksLikeLinuxX8664Syscall`) mid-instruction
   # corrupts cc1 and crashes it at `init_emit_regs` on the FIRST
-  # sanitycheckc.c meson build. See
-  # `recipes/reproos-image/run-evidence/m9r67/m9r67_phaseA_byte_identity.txt`
-  # for the byte-identity + path-dependence characterization.
+  # sanitycheckc.c meson build. The crash was byte-identical across runs
+  # and depended only on the path the compiler was loaded from, which is
+  # what pins it on the mapping rather than on the program.
   if isMonitorShimMappingPath(normalized) or isSystemRuntimeMappingPath(normalized):
     return false
   if normalized == executablePath:

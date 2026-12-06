@@ -1,0 +1,183 @@
+name: Downstream (consumers)
+
+# io-mon's downstream lane: build and test io-mon's consumers against THIS
+# io-mon commit, before the change reaches the consumers through a pin bump.
+#
+# WHY. reprobuild's build engine and CodeTracer's `ct` import io-mon, and each
+# pins it through a flake input (reprobuild `io-mon-src`, CodeTracer `io-mon`).
+# Their own CI therefore sees an io-mon change only when somebody moves that
+# pin, after the change is already on io-mon's `dev`. This workflow makes a
+# break show up on the io-mon change instead. The lane's contract is in
+# docs/contributors/building-and-testing.md ("The downstream lane").
+#
+# WHAT IT RUNS. One job per row of `.github/downstream-consumers`. Each clones
+# the consumer at its `dev` head beside this checkout and runs
+# `just test-downstream <consumer>`: scripts/downstream_lane.sh relocks the
+# consumer's io-mon flake input to this commit, and the consumer's inputs for
+# io-mon's own source dependencies (nim-shm-gset,
+# nim-stackable-hooks) to the revisions this commit's flake.lock pins -- every
+# other consumer input stays at the consumer's pin -- verifies the lock took,
+# and runs the consumer's leg
+# (scripts/downstream/<consumer>.sh), which drives only the consumer's own
+# entry points:
+#   * reprobuild: the engine build (`scripts/build_apps.sh`) and, in one
+#     `repro build`, every reprobuild test that imports io-mon;
+#   * codetracer: `just test-nix-package-ct-test-run` -- CodeTracer's package
+#     slice (ct, ct-test and ct-io-mon built from the relocked input) and
+#     `ct test run` with real io-mon read-set capture.
+# The step prints `TEST-COUNTS:` and fails on any failed check. Nothing is
+# ever skipped: a consumer that cannot be built here is a red lane.
+#
+# WHAT IT DOES NOT RUN. The consumers' full suites, their macOS and Windows
+# legs, and CodeTracer's sibling-based lanes (see scripts/downstream/
+# codetracer.sh for why). Linux x64 only: both legs are the consumers' Linux
+# Nix paths.
+#
+# WHY NO SIBLING CLONES. The consumers' flakes pin every other source they
+# need, and each leg runs inside the consumer's own dev shell, so io-mon's own
+# siblings are irrelevant here and are not cloned. The shared actions could not
+# provision a consumer's siblings anyway: `setup-dev-env`'s nested
+# `consumer-directory` must be the triggering repository (ci-roots/resolve.sh
+# refuses "consumer event HEAD differs"), and `clone-siblings` resolves
+# revisions from the TRIGGERING commit's repro.lock, i.e. io-mon's.
+#
+# A RED LANE means this io-mon commit, with what it pins, breaks that
+# consumer's `dev` as it is:
+# either the consumer moves with io-mon (a change there, landed with or before
+# the io-mon change's pin bump), or the io-mon change is reworked. Which
+# consumer ref is tested can be changed for a manual run (`consumer-ref`);
+# pull requests and pushes always test `dev`.
+
+on:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+    inputs:
+      consumer-ref:
+        description: Consumer branch, tag or commit to test (default dev)
+        type: string
+        default: dev
+  push:
+    branches: [main, dev, stable]
+  pull_request:
+    branches: [main, dev, stable]
+
+# Cancel superseded PR runs only, as the other workflows here do.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  reprobuild:
+    name: reprobuild (engine + io-mon-importing tests)
+    runs-on: [self-hosted, linux, x64] # nix job
+    # Not measured in CI yet. Basis: reprobuild's own CI measured its dev
+    # shell plus engine build at 33-44 min on cold ephemeral runners
+    # (reprobuild downstream-tests.yml); the leg adds 37 test builds and runs.
+    # Replace with the measured duration once a run is green.
+    timeout-minutes: 180
+    steps:
+      - name: Mint installation token
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          permission-contents: read
+      - uses: actions/checkout@v4
+      - name: Clone reprobuild beside this checkout
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        with:
+          repo: metacraft-labs/reprobuild
+          ref: ${{ inputs.consumer-ref || 'dev' }}
+          path: ${{ github.workspace }}/../reprobuild
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          submodules: "false"
+      - name: Install Nix
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+        with:
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+      # The leg's fetches (flake inputs, the dev shell) start straight away, but
+      # an installation token lasts an hour; refresh it right before the lane.
+      - name: Refresh authentication before the lane
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+      - name: Downstream lane (reprobuild)
+        shell: bash
+        env:
+          IO_MON_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/reprobuild
+        run: nix shell nixpkgs#just --command just test-downstream reprobuild
+      - name: Upload lane logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: downstream-reprobuild
+          path: build/downstream/reprobuild/
+          retention-days: 7
+          if-no-files-found: warn
+
+  codetracer:
+    name: codetracer (ct package + ct test run)
+    runs-on: [self-hosted, linux, x64] # nix job
+    # Not measured in CI yet. Basis: CodeTracer's own ct-test-certificates job,
+    # which also runs this recipe, took 26 min green with 12.5 of it
+    # provisioning (codetracer.yml); a cold store builds the package slice
+    # from scratch. Replace with the measured duration once a run is green.
+    timeout-minutes: 150
+    steps:
+      - name: Mint installation token
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          permission-contents: read
+      - uses: actions/checkout@v4
+      - name: Clone codetracer beside this checkout
+        # With submodules: CodeTracer's package recipe evaluates its flake as
+        # `git+file://...?submodules=1`. clone-repo acts only on the exact
+        # value "true", which clones the submodules recursively.
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        with:
+          repo: metacraft-labs/codetracer
+          ref: ${{ inputs.consumer-ref || 'dev' }}
+          path: ${{ github.workspace }}/../codetracer
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          submodules: "true"
+      - name: Install Nix
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+        with:
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+      - name: Refresh authentication before the lane
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+      - name: Downstream lane (codetracer)
+        shell: bash
+        env:
+          IO_MON_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/codetracer
+        run: nix shell nixpkgs#just --command just test-downstream codetracer
+      - name: Upload lane logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: downstream-codetracer
+          path: build/downstream/codetracer/
+          retention-days: 7
+          if-no-files-found: warn

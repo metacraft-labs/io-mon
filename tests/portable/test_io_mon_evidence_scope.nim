@@ -1,4 +1,4 @@
-## test_io_mon_evidence_scope — DA-1i, everything that does not need a live capture.
+## test_io_mon_evidence_scope — the evidence-scope mode, everything that does not need a live capture.
 ##
 ## `--evidence=reads-only` writes down only the lookups that FOUND something.
 ## Three separable claims live here; the fourth — that the real CLI produces two
@@ -17,7 +17,7 @@
 ##
 ##   2. THE GRADE DOES NOT MOVE. A narrowing is the operator asking a narrower
 ##      question; `mcIncomplete` means the monitor could not observe everything.
-##      DA-1i's first draft forced `mcIncomplete` and was withdrawn for exactly
+##      The evidence-scope mode's first draft forced `mcIncomplete` and was withdrawn for exactly
 ##      this, so the invariant is asserted against a real merge, both with and
 ##      without an `mrEventLoss` in the capture.
 ##
@@ -25,7 +25,7 @@
 ##      its meaning); present-and-recognised ⇒ that scope; present-but-
 ##      UNRECOGNISED ⇒ reject, with the token kept so the residual is nameable.
 ##      Three fields, not one, because a future io-mon writing
-##      `evidence=writes-only` must not read as `esFull` — DA-1j found that exact
+##      `evidence=writes-only` must not read as `esFull` — the capture-scope stamp found that exact
 ##      false accept live on the interest axis and this file exists partly so the
 ##      evidence axis does not have to learn it again.
 ##
@@ -51,15 +51,17 @@ const
     ## statement of what META means rather than a tautology over the
     ## implementation it is grading.
   UngateableKinds = MetaKinds + {mrIpcConnect, mrExternalContent,
-                                 mrConnectAttempt}
-    ## Every kind `categoryOf` answers `none` for. DA-5 added the two
+                                 mrConnectAttempt, mrParticipantElision}
+    ## Every kind `categoryOf` answers `none` for. The category split added the two
     ## COMPLETENESS-BEARING kinds to that answer: `mergeFragments` derives a
     ## synthetic `mrEventLoss` from them after the shim's gate has run, so a
     ## narrowing that could suppress either would delete a loss marker one step
     ## before it existed. This axis inherits their protection from the same
     ## `categoryOf` guard that protects META. The
     ## DETECTION-BEARING `mrConnectAttempt` (a failed connect, the only
-    ## evidence of a denied attempt) is equally never gated.
+    ## evidence of a denied attempt) is equally never gated, and so is
+    ## `mrParticipantElision`: the count of work a blessed participant did
+    ## while busy, which an interest set must never be able to make silent.
 
 proc lookupRecord(kind: MonitorRecordKind; obs: MonitorObservationKind;
                   path: string; res: int64;
@@ -76,7 +78,7 @@ proc profileRecordWith(extraTokens: string): MonitorRecord =
   result = backendProfileRecord(linuxPreloadMonitorProfile())
   result.detail.add extraTokens
 
-suite "io-mon evidence scope predicate (DA-1i)":
+suite "io-mon evidence scope predicate":
 
   test "t_a_failed_existence_lookup_is_exactly_the_three_lookup_kinds":
     # The positive half. These are the records a SEARCH produces and that a
@@ -216,7 +218,7 @@ suite "io-mon evidence scope predicate (DA-1i)":
     # `categoryOf`, the one definition of which kinds no narrowing may suppress,
     # before it looks at anything else. Asserted rather than relied upon.
     #
-    # DA-5 WIDENED WHAT THAT GUARD COVERS, and the widening is graded here
+    # THE CATEGORY SPLIT WIDENED WHAT THAT GUARD COVERS, and the widening is graded here
     # rather than assumed: `mrIpcConnect` and `mrExternalContent` are now
     # ungate-able too, because `mergeFragments` DERIVES the synthetic
     # `mrEventLoss` from them and the gate runs first. Suppressing them is
@@ -271,7 +273,7 @@ suite "io-mon evidence scope predicate (DA-1i)":
     let failedOpen = lookupRecord(mrFileOpen, moFileOpen, "/nope/a.h", -1)
     check recordInEvidenceScope(esUnrecognized, failedOpen)
 
-suite "io-mon evidence scope: the grade does not move (DA-1i)":
+suite "io-mon evidence scope: the grade does not move":
 
   let work = getTempDir() / ("io-mon-evidence-grade-" & $getCurrentProcessId())
 
@@ -283,11 +285,11 @@ suite "io-mon evidence scope: the grade does not move (DA-1i)":
     removeDir(work)
 
   test "t_a_reads_only_capture_is_not_graded_incomplete_for_being_narrow":
-    # DA-1i's FIRST DRAFT FORCED `mcIncomplete` AND WAS WITHDRAWN, because
+    # THE EVIDENCE-SCOPE MODE'S FIRST DRAFT FORCED `mcIncomplete` AND WAS WITHDRAWN, because
     # `mcIncomplete` means "the monitor could not observe everything" — a claim
     # about capture fidelity — and using it to encode "the operator asked
     # something narrower" makes a deliberate narrowing indistinguishable from a
-    # monitor failure. That corrupts precisely the signal DA-2/DA-4 exist to
+    # monitor failure. That corrupts precisely the signal the IPC-trust checks exist to
     # make trustworthy. Graded through the REAL merge, not through the derive.
     let full = mergeFragments(work, work / "full.iomon")
     let narrow = mergeFragments(work, work / "narrow.iomon",
@@ -310,7 +312,7 @@ suite "io-mon evidence scope: the grade does not move (DA-1i)":
     # `setRecords` is the real Linux transport argument, so the loss travels the
     # path a shim-published loss travels.
     let loss = MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
-      osPid: 4242, detail: "synthetic loss for the DA-1i narrowing guard")
+      osPid: 4242, detail: "synthetic loss for the evidence-scope narrowing guard")
     let narrow = mergeFragments(work, work / "loss-narrow.iomon",
       setRecords = @[loss], observedEvidenceScope = esReadsOnly)
     check narrow.completeness == mcIncomplete
@@ -331,7 +333,7 @@ suite "io-mon evidence scope: the grade does not move (DA-1i)":
     check onDisk.completeness == mcIncomplete
     check onDisk.summary.eventLossCount == 1'u64
 
-suite "io-mon evidence scope stamp (DA-1i)":
+suite "io-mon evidence scope stamp":
 
   test "t_a_depfile_that_states_no_evidence_scope_reads_as_full":
     # BACK-COMPAT, and the direction it must fail in. Every depfile written
@@ -428,8 +430,8 @@ suite "io-mon evidence scope stamp (DA-1i)":
     #    scope I cannot name", and two builds that cannot name a scope have not
     #    agreed on one — they may not even be failing to name the SAME scope.
     #    Accepting here would let a capture narrowed by a future io-mon satisfy a
-    #    consumer that is equally in the dark, which is the false accept DA-1j
-    #    found live on the interest axis.
+    #    consumer that is equally in the dark, which is the false accept the capture-scope
+    #    stamp found live on the interest axis.
     check not evidenceScopeCovers(esUnrecognized, esUnrecognized)
     # 3. AND UNNAMABLE ON BOTH SIDES. A consumer cannot REQUIRE `esUnrecognized`
     #    either — there is no such requirement to state — so even full evidence
@@ -449,7 +451,7 @@ suite "io-mon evidence scope stamp (DA-1i)":
     check Expected.len == 9
 
   test "t_a_scope_this_build_cannot_name_is_rejected_not_read_as_full":
-    # THE FALSE ACCEPT DA-1j FOUND LIVE ON THE INTEREST AXIS, closed here before
+    # THE FALSE ACCEPT THE CAPTURE-SCOPE STAMP FOUND LIVE ON THE INTEREST AXIS, closed here before
     # it can happen. `evidence=writes-only` is the shape a FUTURE io-mon writes
     # for a capture narrowed in a way this build has never heard of. Collapsing
     # "absent" and "present but unrecognised" into one value would report that
@@ -582,7 +584,7 @@ suite "io-mon evidence scope stamp (DA-1i)":
       checkpoint("scope: " & $scope)
       check parseEvidenceScopeToken(evidenceScopeToken(scope)) == scope
 
-suite "io-mon evidence scope: the write side at the library boundary (DA-1i)":
+suite "io-mon evidence scope: the write side at the library boundary":
 
   let work = getTempDir() / ("io-mon-evidence-merge-" & $getCurrentProcessId())
 
@@ -594,7 +596,7 @@ suite "io-mon evidence scope: the write side at the library boundary (DA-1i)":
     removeDir(work)
 
   test "t_only_a_narrowing_is_stamped_and_it_reaches_the_bytes":
-    # THE WRITE SIDE, GRADED. DA-1j shipped with its entire stamp-write side
+    # THE WRITE SIDE, GRADED. The capture-scope stamp shipped with its entire stamp-write side
     # ungraded: deleting the block in `mergeFragments` left the portable suite
     # green while the CLI reproduced the original defect exactly. Deleting this
     # milestone's stamp block reddens here AND in the live CLI case.
@@ -724,7 +726,7 @@ const
   CategoryEnumAnchor = "    ecAmbientReads   ## mrTimeRead, mrSysctlRead."
     ## Where the interest-axis probe's new category goes. `EventCategory` has no
     ## read-side sentinel, so a new member simply goes last. Moved off `ecIpc`
-    ## by DA-5, which retired that category — `mrIpcConnect` is
+    ## by the category split, which retired that category — `mrIpcConnect` is
     ## completeness-bearing and therefore ungate-able.
 
   CategoryTokenAnchor = "  of ecAmbientReads: \"ambient\"\n"
@@ -793,7 +795,7 @@ proc mutatedCategories(tokenArm: string): string =
 proc swappedLegacyTokens(): string =
   ## The REAL `types.nim` with the `file` and `nondet` legacy SPELLINGS SWAPPED.
   ##
-  ## This is the mutation the DA-5 review found the frozen table had no defence
+  ## This is the mutation the category split's review found the frozen table had no defence
   ## against, and it is a different shape from every other probe here: it adds
   ## nothing and removes nothing, so no exhaustive `case` notices, and every
   ## assertion about the ALIAS EXPANSION is quantified over the legacy category
@@ -847,7 +849,7 @@ proc compileAgainstTypes(name, typesText: string):
   p.close()
   removeDir(dir)
 
-suite "io-mon evidence scope: a scope with no wire token cannot reach a depfile (DA-1i)":
+suite "io-mon evidence scope: a scope with no wire token cannot reach a depfile":
 
   test "t_the_unmutated_codec_compiles":
     # NEGATIVE CONTROL 1. Without it, both refusals below would also "pass"
@@ -919,7 +921,7 @@ suite "io-mon evidence scope: a scope with no wire token cannot reach a depfile 
     check "decodes back to" in output
     check "esWritesOnly" in output
 
-suite "io-mon interest: a category with no wire token cannot reach a depfile (DA-1j)":
+suite "io-mon interest: a category with no wire token cannot reach a depfile":
   # THE SAME CONSTRUCTION ON THE OTHER AXIS. `interestTokenPairs` was a plain
   # array while `evidenceScopeToken` was being made exhaustive, which left it as
   # the LAST unpoliced token table of the two — and "now the only one" is how
@@ -979,12 +981,12 @@ suite "io-mon interest: a category with no wire token cannot reach a depfile (DA
     check "ecProvenance" in output
 
   test "t_a_new_category_stealing_a_LEGACY_token_does_not_compile":
-    # DA-5's addition to this construction. A legacy alias (`file`, `nondet`,
+    # The category split's addition to this construction. A legacy alias (`file`, `nondet`,
     # `ipc`) is not the token of any CURRENT category, so at first sight a new
     # category could take one: non-empty, wire-safe, and no current category to
     # collide with.
     #
-    # It is nonetheless the alias axis's false-accept shape. Every pre-DA-5
+    # It is nonetheless the alias axis's false-accept shape. Every pre-split
     # depfile stamped `interest=file` would then read as ALSO declaring the new
     # category, and a consumer requiring that category would ACCEPT a capture
     # taken before it existed.

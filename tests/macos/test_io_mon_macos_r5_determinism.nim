@@ -1,4 +1,4 @@
-## test_io_mon_macos_r5_determinism — ROUND-5 PHASE 2 determinism-evidence gaps.
+## test_io_mon_macos_r5_determinism — ROUND-5 P2 determinism-evidence gaps.
 ##
 ## Round-5 adversarial probing found determinism INPUTS a build can depend on for
 ## which the macOS shim recorded NO evidence (the depfile stayed `mcComplete` with

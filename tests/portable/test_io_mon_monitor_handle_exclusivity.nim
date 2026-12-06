@@ -1,11 +1,11 @@
-## test_io_mon_monitor_handle_exclusivity — IoMon-Decomposed-Host-API DH-2.
+## test_io_mon_monitor_handle_exclusivity — a MonitorHandle has one owner.
 ##
 ## `MonitorHandle` exclusively owns one live monitor: the consumer-owned
 ## `nim-shm-gset`, the fragment directory and the monitored process tree. Two
 ## owners of one consumer is the state that makes an LF-2 orphan reachable —
 ## one owner finishes, releasing the consumer and deleting the fragment
 ## directory, while the other still believes it has a monitor to poll and the
-## producer is still running. DH-2 makes that state UNREPRESENTABLE rather than
+## producer is still running. The handle decomposition makes that state UNREPRESENTABLE rather than
 ## forbidden, by giving the type a `=copy` that is `{.error.}`.
 ##
 ## That is a COMPILE-TIME property, so it is pinned by driving the real
@@ -38,7 +38,7 @@
 ##       unrelated reason, and against an `io_mon` that did not build at all.
 ##   t_the_poll_loop_shape_compiles — the second positive control, and the one
 ##       that matters to the caller: exclusivity must not cost the very shape
-##       DH-2 exists to enable (`seq[MonitorHandle]`, `pollMonitor` on an
+##       the handle decomposition exists to enable (`seq[MonitorHandle]`, `pollMonitor` on an
 ##       element, `finishMonitor(move(…))` out of it).
 
 import foreign_preload_isolation
@@ -90,7 +90,6 @@ proc compileProbe(name, source: string): tuple[output: string; code: int] =
     "--nimcache:" & (dir / "cache"),
     "--path:" & (repoRoot / "src"),
     "--path:" & siblingPath("STACKABLE_HOOKS_SRC", "../nim-stackable-hooks/src"),
-    "--path:" & siblingPath("SHM_QUEUE_SRC", "../nim-shm-queue/src"),
     "--path:" & siblingPath("SHM_GSET_SRC", "../nim-shm-gset/src"),
     path
   ]
@@ -121,7 +120,7 @@ template checkCompiles(name, source: string) =
   checkpoint(name & ": exit " & $code & "\n" & output)
   check code == 0
 
-suite "io-mon MonitorHandle exclusivity (DH-2)":
+suite "io-mon MonitorHandle exclusivity":
 
   test "t_copying_a_handle_does_not_compile":
     # `a` is read AFTER `b` is bound, so the compiler cannot turn the

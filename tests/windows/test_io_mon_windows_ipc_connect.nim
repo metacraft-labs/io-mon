@@ -1,7 +1,7 @@
 ## `mcapIpcConnect` on Windows: a peer must be identifiable, or the capture
 ## must say it could not be.
 ##
-## The gap M4 declared was specific: the shim had no socket hooks, so a
+## The gap the Windows backend profile declared was specific: the shim had no socket hooks, so a
 ## named-pipe or socket peer could not be distinguished from an in-tree
 ## process. That is the shape of failure that DEFEATS the un-monitored-subtree
 ## fail-safe, because there is no spawn to anchor it on: a build tool talks to

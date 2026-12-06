@@ -1,9 +1,9 @@
 ## `mcapNonDeterminism` on Windows: a randomness or time read must leave
 ## evidence.
 ##
-## M4's gap line was "entropy and clock sources are not hooked, so a randomness
+## The Windows backend profile's gap line was "entropy and clock sources are not hooked, so a randomness
 ## or time read leaves no evidence". This is the half of the entropy-blessing
-## design (M6) that did not exist on Windows at all: reprobuild is to treat a
+## design that did not exist on Windows at all: reprobuild is to treat a
 ## program's randomness as a non-issue when the program is BLESSED in its CLI
 ## spec, and it cannot do that until io-mon can say which programs consumed
 ## randomness in the first place.
@@ -103,7 +103,7 @@ suite "Windows non-determinism: entropy":
       check subsystemEvidence(res).summary.eventLossCount == 0'u64)
 
   test "500 entropy calls produce a bounded number of records":
-    ## Per-call recording would be both useless and expensive. The evidence M6
+    ## Per-call recording would be both useless and expensive. The evidence the blessing
     ## needs is "this program consumed randomness"; the count is noise, and at
     ## these call rates it is noise that costs more than every file
     ## observation put together. Two sources, two possible caller origins, so
@@ -177,7 +177,7 @@ suite "Windows non-determinism: the stated limit":
     ## That is a real limit and it is stated in the profile rather than papered
     ## over, so this test pins the STATEMENT. A future change that quietly
     ## dropped the caveat while leaving the coverage unchanged would be an
-    ## over-claim of exactly the kind M4 exists to prevent.
+    ## over-claim of exactly the kind the backend profile exists to prevent.
     let profile = defaultHooksMonitorProfile()
     var sawLimit = false
     for diag in profile.diagnostics:

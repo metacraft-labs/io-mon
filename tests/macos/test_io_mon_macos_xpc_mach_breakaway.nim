@@ -1,4 +1,4 @@
-## test_io_mon_macos_xpc_mach_breakaway — ROUND-2 phase R-C: close the XPC /
+## test_io_mon_macos_xpc_mach_breakaway — ROUND-2 R-C: close the XPC /
 ## Mach-port breakaway false negative (round-2 break R2), the CRITICAL escape
 ## that DEFEATS the connect(2) breakaway fail-safe. Round 2, phase R-C of the
 ## macOS adversarial-hardening campaign (probes that look for a dependency the

@@ -1,7 +1,7 @@
 ## test_io_mon_macos_r4_s3b_linktime — ROUND-4 RW4 S3b: LINK-TIME dylib entropy
 ## attribution, LIVE under the macOS interpose+body-patch shim.
 ##
-## CONFIRMED ROUND-4 BREAK (research/.../r4_residual/entropy_main_link.c +
+## CONFIRMED ROUND-4 S3b' BREAK (research/.../r4_residual/entropy_main_link.c +
 ## entropy_lib.c): a build tool LINKED (not dlopen'd) against a CUSTOM dylib that
 ## draws arc4random and bakes the value into its file output was NOT flagged — no
 ## entropy record was emitted at all. The round-3 attribution BLANKET-exempted the
@@ -10,7 +10,7 @@
 ## dylib's draws produced NO evidence ⇒ a non-deterministic build looked identical to
 ## a deterministic one.
 ##
-## ROUND-4 FIX: narrow the exemption from "all link-time images" to "link-time images
+## ROUND-4 RW4 FIX: narrow the exemption from "all link-time images" to "link-time images
 ## under a recognized TOOLCHAIN prefix" (/nix/store, /opt/homebrew, /usr/local, the
 ## Xcode/Developer trees), so a link-time CUSTOM dylib in the build tree is attributed.
 ##

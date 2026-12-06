@@ -8,6 +8,13 @@
     };
     nixos-modules.url = "github:metacraft-labs/devops-modules";
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
+    # The nixpkgs revision whose `go` Reprobuild's stdlib `go` package
+    # realizes (`CanonicalNixpkgsRev` in repro_dsl_stdlib/nixpkgs_pin.nim of
+    # the Reprobuild that evaluates repro.nim, addf7cf5 since reprobuild
+    # bc474ec2). The dev shell takes `go` from it, so `just test` in this
+    # shell and `repro test` build the trap-signal gate's cgo host with the
+    # same Go derivation. Move it whenever that package changes.
+    nixpkgs-repro-go.url = "github:NixOS/nixpkgs/addf7cf5f383a3101ecfba091b98d0a1263dc9b8";
     flake-parts.follows = "nixos-modules/flake-parts";
     git-hooks.follows = "nixos-modules/git-hooks-nix";
     stackable-hooks-src = {
@@ -36,19 +43,21 @@
       # machine gate: a root no shim of the injecting process can serve,
       # including a hybrid ARM64X image run as x64, is resumed uninjected
       # and reported through `monitoringSkipped` instead of failing the
-      # command (reprobuild-pm issue 2026-11-20).
+      # command. Before it, such a root (a native ARM64 child of an x64
+      # monitor emulated on Windows on Arm, for one) failed the injection
+      # as a setup failure, so the whole monitored command failed instead
+      # of running unmonitored with the gap reported.
       # 0ada76e -> ec6b02d (2026-11-25): grandchild propagation applies the
       # same machine gate (`injectShimIntoChildReport` returns
       # `ioUnsupportedMachine`), which this shim's spawn hook now relies on
       # instead of a process-machine check of its own.
-      url = "github:metacraft-labs/nim-stackable-hooks/ec6b02d45180735d08611c5cece842d57f941966";
-      flake = false;
-    };
-    shm-queue-src = {
-      # Bumped a3564c13 -> 84fd76b (2026-10-30, `agents`): a new segment file is
-      # preallocated, so a full filesystem is ENOSPC at creation instead of
-      # SIGBUS at the first header store.
-      url = "github:metacraft-labs/nim-shm-queue/0d6049997d77421b6e4748f819657cf6042e9508";
+      # ec6b02d -> cbcc139 (2026-11-30): the SIP-replacement check
+      # canonicalises into a buffer it allocated, so the macOS shim's private
+      # heap never frees the C library's `realpath(path, NULL)` result.
+      # cbcc139 -> 88de09a (2026-12-05): documentation only; the `agents` tip
+      # the workspace's ../nim-stackable-hooks sibling sits on, which the
+      # engine refuses when it differs from this pin.
+      url = "github:metacraft-labs/nim-stackable-hooks/88de09a62b23204bac9ca3dd2660822213221863";
       flake = false;
     };
     shm-gset-src = {
@@ -65,7 +74,11 @@
       # pins. That engine judges this checkout's ../nim-shm-gset sibling against
       # its own pin and refuses one behind it ("no acceptable source for
       # SHM_GSET_SRC"); 803a4fa adds four reader/flatten/insert fixes.
-      url = "github:metacraft-labs/nim-shm-gset/803a4faa23f985ad9697437603436f2f784072be";
+      # Bumped 803a4fa -> fbb5cf9 (2026-12-02, `agents`): a producer can read
+      # a policy control word through its own mapping (`readPolicyWord` on
+      # SetProducerT), which the Linux shim uses to read the action's
+      # blessing pin from the set its records go into.
+      url = "github:metacraft-labs/nim-shm-gset/fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7";
       flake = false;
     };
     cli-spec-src = {
@@ -79,7 +92,12 @@
       # (37a109c4), which mounts the same description, pins: completion,
       # errors and program fixes on top of fcd5b30, without the API change of
       # f1abde5. That engine refuses a ../nim-cli-spec sibling behind its pin.
-      url = "github:metacraft-labs/nim-cli-spec/6e0b4e78d96c4118103f2be571e1edd6ff0c938d";
+      # 6e0b4e7 -> 4b25b3f (2026-12-05, `agents`): the revision reprobuild
+      # `agents` and the org's pinned repro 0.2.38 (3e219067) use. That
+      # engine extracts this repository's repro.nim against the sibling and
+      # needs `CliCommandLocations` (f1abde5), so at 6e0b4e7
+      # tests/test_dev_shell_repro_shim_compiler.sh could not run.
+      url = "github:metacraft-labs/nim-cli-spec/4b25b3fda304a567be036dfadbe4ef42b0c93924";
       flake = false;
     };
   };
@@ -226,6 +244,17 @@
               "${pkgs.pkgsCross.aarch64-multiplatform-musl.stdenv.cc}/bin/aarch64-unknown-linux-musl-gcc"
             else
               null;
+          # A glibc C compiler for 32-bit ARM (armv7l, hard-float) and the
+          # qemu-arm user-mode emulator, for
+          # tests/linux/test_io_mon_linux_arm_time64_waits_strip_the_trap_signal.nim,
+          # which builds the trap-signal virtualisation for armhf and runs it:
+          # its time64 entries exist only there, and the CI hosts are x86-64.
+          armhfTestCc =
+            if system == "x86_64-linux" then
+              "${pkgs.pkgsCross.armv7l-hf-multiplatform.stdenv.cc}/bin/armv7l-unknown-linux-gnueabihf-gcc"
+            else
+              null;
+          qemuArmTest = if system == "x86_64-linux" then "${pkgs.qemu-user}/bin/qemu-arm" else null;
           # The dev shell's `cc`/`clang`, and so the sanitizer arm's, is
           # darwinSanitizerCc on Darwin.
           mkDevShell =
@@ -264,7 +293,6 @@
                 else
                   "";
               STACKABLE_HOOKS_SRC = "${inputs.stackable-hooks-src}/src";
-              SHM_QUEUE_SRC = "${inputs.shm-queue-src}/src";
               SHM_GSET_SRC = "${inputs.shm-gset-src}/src";
               CLI_SPEC_SRC = "${inputs.cli-spec-src}/src";
 
@@ -300,6 +328,16 @@
               mkdir -p "$out/bin"
               ln -s ${pkgs.pkgsi686Linux.bash}/bin/bash "$out/bin/io-mon-test-i686-sh"
             '';
+            # The armhf compiler and qemu-arm (see armhfTestCc). Distinct
+            # names keep them from shadowing the host `gcc`.
+            io-mon-test-armhf-cc = pkgs.runCommand "io-mon-test-armhf-cc" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${armhfTestCc} "$out/bin/io-mon-test-armhf-cc"
+            '';
+            io-mon-test-qemu-arm = pkgs.runCommand "io-mon-test-qemu-arm" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${qemuArmTest} "$out/bin/io-mon-test-qemu-arm"
+            '';
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
             # A musl C compiler, for the test that the Linux shim refuses a
@@ -318,7 +356,6 @@
               else
                 "";
             RELEASE_STACKABLE_HOOKS_SRC = "${inputs.stackable-hooks-src}/src";
-            RELEASE_SHM_QUEUE_SRC = "${inputs.shm-queue-src}/src";
             RELEASE_SHM_GSET_SRC = "${inputs.shm-gset-src}/src";
             RELEASE_CLI_SPEC_SRC = "${inputs.cli-spec-src}/src";
             # A dynamically linked 32-bit (i686) shell. glibc's loader refuses a
@@ -333,6 +370,12 @@
             # requires it on x86_64-linux and aarch64-linux (a missing value
             # fails that test there) and skips elsewhere, where it is empty.
             IO_MON_TEST_MUSL_CC = if muslTestCc == null then "" else "${muslTestCc}";
+            # An armhf glibc compiler and qemu-arm.
+            # tests/linux/test_io_mon_linux_arm_time64_waits_strip_the_trap_signal.nim
+            # requires both on x86_64-linux (a missing value fails that test
+            # there) and skips elsewhere, where they are empty.
+            IO_MON_TEST_ARMHF_CC = if armhfTestCc == null then "" else "${armhfTestCc}";
+            IO_MON_TEST_QEMU_ARM = if qemuArmTest == null then "" else "${qemuArmTest}";
             # Paired workspace editing keeps using siblings. Release scripts
             # explicitly select the immutable inputs exported above.
             shellHook = ''
@@ -342,13 +385,6 @@
                   export STACKABLE_HOOKS_SRC="$(cd ../nim-stackable-hooks/src && pwd)"
                 else
                   export STACKABLE_HOOKS_SRC="$RELEASE_STACKABLE_HOOKS_SRC"
-                fi
-              fi
-              if [ -z "''${SHM_QUEUE_SRC:-}" ]; then
-                if [ -d ../nim-shm-queue/src ]; then
-                  export SHM_QUEUE_SRC="$(cd ../nim-shm-queue/src && pwd)"
-                else
-                  export SHM_QUEUE_SRC="$RELEASE_SHM_QUEUE_SRC"
                 fi
               fi
               if [ -z "''${SHM_GSET_SRC:-}" ]; then
@@ -378,6 +414,10 @@
               # under the production shim; absence must fail, never skip it.
               pkgs.python3
               pkgs.git
+              # `just lint` lists the organisation's private repositories and
+              # planning documents through the GitHub API, so that it can
+              # refuse any citation of them (scripts/check_private_references.sh).
+              pkgs.gh
               pkgs.nixfmt
               pkgs.nodejs
               # tests/linux/test_io_mon_library_load_closure.nim derives its
@@ -387,7 +427,7 @@
               # comparison cannot run, and CI failed with "Could not find
               # command: 'strace'" while it passed on developer machines that
               # happened to have it on PATH.
-              # The §4.5(h) REAL-BUILD COMPLETENESS ORACLE
+              # The REAL-BUILD COMPLETENESS ORACLE
               # (`just test-realbuild-oracle`, tests/realbuild/run_oracle.sh) —
               # the cardinal-sin gate: it drives real cmake+ninja and cargo
               # builds under the shim and checks io-mon's captured input set
@@ -421,6 +461,13 @@
               pkgs.stdenv.cc
               pkgs.clang
               pkgs.strace
+              # The cgo hosts of the trap-signal gate
+              # (tests/linux/test_io_mon_linux_trap_signal_stays_the_shims.nim)
+              # and of
+              # tests/linux/test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim:
+              # the Go repro.nim's `uses: "go"` realizes (see the
+              # nixpkgs-repro-go input).
+              inputs.nixpkgs-repro-go.legacyPackages.${system}.go
               pkgs.zig
               pkgs.patchelf
               pkgs.binutils

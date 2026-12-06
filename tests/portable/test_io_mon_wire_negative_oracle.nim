@@ -12,12 +12,12 @@
 ## WHY A POSITIVE FIXTURE CANNOT DO THIS JOB. Four header fields are pinned to
 ## small values by the format itself:
 ##
-##   `kind`  1 .. 20   (`MonitorRecordKind`)
-##   `obs`   1 .. 18   (`MonitorObservationKind`)
+##   `kind`  1 .. 21   (`MonitorRecordKind`)
+##   `obs`   1 .. 19   (`MonitorObservationKind`)
 ##   `probe` 0 ..  4   (`ProbeResult`)
 ##   `seq`   exactly 1 .. N in file order (`reader.validateSequenceOrder`)
 ##
-## For `kind`, `obs` and `probe` this is absolute: 20, 18 and 4 all fit in a
+## For `kind`, `obs` and `probe` this is absolute: 21, 19 and 4 all fit in a
 ## single byte, so no legal capture — however informative its other fields —
 ## can put a non-zero byte above their low byte. `seq` is bounded differently
 ## and the difference is worth stating exactly rather than rounding off: it is
@@ -46,8 +46,8 @@
 ## mapping runs through a substring test on the message:
 ## `classifyEnvelopeError` calls an `eeMalformed` whose text contains
 ## "truncated" `mrTruncated`, anything else `mrSemanticValidationFailed`, and
-## every `eeUnknownType` `mrSemanticValidationFailed` regardless of text. DA-1c
-## moved one case across that line (a sub-60-byte payload whose leading bytes
+## every `eeUnknownType` `mrSemanticValidationFailed` regardless of text. The
+## compact-codec rewrite moved one case across that line (a sub-60-byte payload whose leading bytes
 ## are not a legal kind used to be `eeUnknownType` -> `mrSemanticValidationFailed`
 ## and is now `eeMalformed`/"truncated" -> `mrTruncated`), which is precisely
 ## why asserting the message would have been asserting the wrong thing.
@@ -156,7 +156,7 @@ proc truncatedTo(payload: seq[byte]; n: int): seq[byte] =
 
 proc headerOnly(kindBytes: uint16; n: int): seq[byte] =
   ## `n` bytes of payload (n < RecordFixedHeaderLen) whose first two bytes are
-  ## `kindBytes`. Used for the two sub-header cases whose verdicts DA-1c moved.
+  ## `kindBytes`. Used for the two sub-header cases whose verdicts the compact-codec rewrite moved.
   result = newSeq[byte](n)
   if n >= 2:
     storeU16Le(result, 0, kindBytes)
@@ -207,8 +207,8 @@ proc negativeCases(): seq[NegCase] =
       "kind=0 — all-zero leading bytes; below low(MonitorRecordKind)=1.",
       p.patched(OffKind, 0x0000'u16), eeUnknownType, mrSemanticValidationFailed),
     payloadCase("kind_one_past_high",
-      "kind=21 — one past high(MonitorRecordKind)=20; an off-by-one bound.",
-      p.patched(OffKind, 21'u16), eeUnknownType, mrSemanticValidationFailed),
+      "kind=22 — one past high(MonitorRecordKind)=21; an off-by-one bound.",
+      p.patched(OffKind, 22'u16), eeUnknownType, mrSemanticValidationFailed),
     payloadCase("kind_all_bits",
       "kind=0xFFFF — every bit set; a sign/width slip reads -1 or 255.",
       p.patched(OffKind, 0xFFFF'u16), eeUnknownType, mrSemanticValidationFailed),
@@ -224,8 +224,8 @@ proc negativeCases(): seq[NegCase] =
       "obs=0 — below low(MonitorObservationKind)=1.",
       p.patched(OffObs, 0x0000'u16), eeUnknownType, mrSemanticValidationFailed),
     payloadCase("obs_one_past_high",
-      "obs=19 — one past high(MonitorObservationKind)=18.",
-      p.patched(OffObs, 19'u16), eeUnknownType, mrSemanticValidationFailed),
+      "obs=20 — one past high(MonitorObservationKind)=19.",
+      p.patched(OffObs, 20'u16), eeUnknownType, mrSemanticValidationFailed),
     payloadCase("probe_high_byte_set",
       "probe=0x01000002 — narrowed to 8/16/24 bits this is prExistingFile, " &
       "which is LEGAL; the u32 load must see the high byte.",
@@ -320,12 +320,13 @@ proc negativeCases(): seq[NegCase] =
       p.truncatedTo(RecordFixedHeaderLen - 1), eeMalformed, mrTruncated),
     payloadCase("payload_short_with_legal_leading_kind",
       "8 bytes, leading bytes = mrFileRead. Rejected as truncated both before " &
-      "and after DA-1c.",
+      "and after the compact-codec rewrite.",
       headerOnly(uint16(ord(mrFileRead)), 8), eeMalformed, mrTruncated),
     payloadCase("payload_short_with_illegal_leading_kind",
       "8 bytes whose leading bytes (0xFFFF) are NOT a legal kind. THE CASE " &
-      "DA-1c MOVED: pre-DA-1c the per-field reads got as far as the kind bound " &
-      "and gave eeUnknownType -> mrSemanticValidationFailed; post-DA-1c the " &
+      "THE COMPACT-CODEC REWRITE MOVED: before it the per-field reads got " &
+      "as far as the kind bound " &
+      "and gave eeUnknownType -> mrSemanticValidationFailed; after it the " &
       "up-front length check gives eeMalformed/'truncated' -> mrTruncated. " &
       "Pinned here so the next move of this line is a decision, not a drift.",
       headerOnly(0xFFFF'u16, 8), eeMalformed, mrTruncated),

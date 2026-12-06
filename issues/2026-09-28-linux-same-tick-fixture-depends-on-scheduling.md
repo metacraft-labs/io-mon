@@ -14,8 +14,9 @@ fails because loader and monitor initialization take longer than one tick.
 
 ## Expected and repair
 
-The filesystem monitoring spec's §4.1 descendant-completeness rule requires
-that a process with an equal start tick remains eligible for scanning. It
+The detached-descendant guard's start-time prune may skip only a process
+that started strictly before the monitored root, so a process with an equal
+start tick must remain eligible for scanning. It
 does not require the scheduler to create two particular processes in one tick.
 Extract the actual strict comparison into a pure function and test earlier,
 equal, later and unavailable timestamps directly. Retain the real detached

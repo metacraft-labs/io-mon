@@ -66,15 +66,14 @@ type
     ## `es_process_t`, reduced to the two fields that identify a process
     ## instance — the pid and its pidversion (`audit_token_to_pid`,
     ## `audit_token_to_pidversion`). A bare pid wraps and is reused; the pair is
-    ## not, so a process that inherits a member's pid is a DIFFERENT key
-    ## (MacOS-EndpointSecurity-Backend.md §4, "Identity is the audit token, not
-    ## the pid").
+    ## not, so a process that inherits a member's pid is a DIFFERENT key:
+    ## identity is the audit token, not the pid.
     pid*: uint64
     pidversion*: uint32
 
   EsMemberState* = enum
     esmLive    ## admitted and not yet seen to exit on this view's stream
-    esmExited  ## EXIT delivered; kept until the capture is fenced (§5.1)
+    esmExited  ## EXIT delivered; kept until the capture is fenced
 
   EsFilterVerdict* = enum
     efAdmit   ## the process is a member: map and deliver the event now
@@ -90,7 +89,7 @@ type
     ## (`holdUnknown = false`). A topology that cannot do that filters against
     ## another client's view with `holdUnknown = true`: an event of a process
     ## the view does not yet know is held, not rejected, until a FORK/EXEC on
-    ## the lifecycle stream admits its token or the fence (§5.1) proves it is
+    ## the lifecycle stream admits its token or the fence proves it is
     ## out of the tree.
     ##
     ## Seeded with the token of a monitor-owned spawn helper BEFORE the helper
@@ -98,7 +97,7 @@ type
     ## Members are keyed on the audit token and kept after EXIT (as exited)
     ## until the capture is fenced, so the fence can require that every member
     ## has exited, and a later process that reuses a member's pid is never
-    ## admitted by accident (MacOS-EndpointSecurity-Backend.md §4, §5.1).
+    ## admitted by accident.
     members*: Table[EsAuditToken, EsMemberState]
     preExec*: Table[EsAuditToken, EsAuditToken]
       ## post-exec token → the token the process ran under before that exec,
@@ -108,7 +107,7 @@ type
     held*: Table[EsAuditToken, seq[MonitorRecord]]
       ## Records whose process this view did not yet know when they arrived,
       ## per token in arrival order. Only a view built from ANOTHER client's
-      ## lifecycle stream holds (§4, the hold-until-resolved rule); a
+      ## lifecycle stream holds (the hold-until-resolved rule); a
       ## same-client view rejects. Keyed so an admission releases its own
       ## token's records without scanning every unknown process on the host.
     fenced*: bool
@@ -184,7 +183,7 @@ proc liveMembers*(tree: EsProcessTree): seq[EsAuditToken] =
       result.add token
 
 proc allMembersExited*(tree: EsProcessTree): bool =
-  ## The fence's precondition (§5.1 step 1): every admitted member has a
+  ## The fence's precondition: every admitted member has a
   ## delivered EXIT on this view's stream.
   tree.liveMembers.len == 0
 
@@ -270,7 +269,7 @@ proc fenceLossRecord(detail: string): MonitorRecord =
 
 proc closeAtFence*(tree: var EsProcessTree;
                    markerDelivered: bool): seq[MonitorRecord] =
-  ## Close this view at the end-of-capture fence (§5.1) and return the loss
+  ## Close this view at the end-of-capture fence and return the loss
   ## records the capture must carry; empty means the view closed complete.
   ##   - A member still live (no delivered EXIT once the grace has ended, e.g. a
   ##     daemonized compiler server) makes the capture incomplete: its later
@@ -456,7 +455,7 @@ proc esForkRecord*(pid, ppid, childPid: uint64): MonitorRecord =
 
 proc newEsBackend*(helperToken: EsAuditToken; sink: EsRecordSink): EsBackend =
   ## Construct an (un-started) ES backend whose subtree view is seeded with the
-  ## monitor-owned spawn helper's audit token (§4), delivering mapped records to
+  ## monitor-owned spawn helper's audit token, delivering mapped records to
   ## `sink`. Pure — no ES client is created until `start`.
   EsBackend(
     tree: initEsProcessTree(helperToken),
@@ -497,7 +496,7 @@ when defined(ioMonEndpointSecurity):
   #      msg->process->audit_token, record)` and sink it only on `efAdmit`.
   # Before the capture is finalized: wait (bounded) for `allMembersExited` on
   # every view, run the marker, wait per client for its marker event, then
-  # `closeAtFence` each view and sink the loss records it returns (§5.1).
+  # `closeAtFence` each view and sink the loss records it returns.
   proc startEsClient(backend: var EsBackend): EsStartResult =
     ## PLACEHOLDER for the real `es_new_client`/`es_subscribe` start path. Kept as
     ## an explicit stub so an accidental enable of the define does not masquerade

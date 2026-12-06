@@ -1,4 +1,4 @@
-## test_io_mon_macos_r5_mmap_fd — ROUND-5 Phase 3: an out-of-tree-opened file fd
+## test_io_mon_macos_r5_mmap_fd — ROUND-5 P3: an out-of-tree-opened file fd
 ## consumed via mmap is captured (Break B), without re-triggering the mmap
 ## reentrancy crash (rustc/clang) and without flooding on a normal build.
 ##
@@ -16,7 +16,7 @@
 ## additionally guards that rustc/clang do not crash (the definitive proof lives in
 ## test_io_mon_macos_mmap_reentrancy.nim; here we re-assert it for the Phase-3 gate).
 ##
-## Round-7 M1 closes the former Break G residual: a read-only MAP_SHARED file
+## A follow-up fix after round 5 closes the former Break G residual: a read-only MAP_SHARED file
 ## mapping promoted writable via mprotect(PROT_WRITE) is recorded as a file write
 ## through a C range gate, without routing ordinary malloc/dyld mprotect traffic
 ## into Nim.
@@ -174,7 +174,7 @@ suite "io-mon macOS R5 Phase-3 mmap of out-of-tree fd (Break B)":
       check mmapInherited == 0
       check dep.completeness == mcComplete
 
-    test "R7-M1: MAP_SHARED read mapping promoted writable via mprotect is a write":
+    test "MAP_SHARED read mapping promoted writable via mprotect is a write":
       let target = work / "mprotect_promote.bin"
       writeFile(target, repeat("a", 4096))
       let src = work / "mprotect_promote.c"

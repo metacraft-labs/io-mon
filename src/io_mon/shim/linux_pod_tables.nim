@@ -1,4 +1,4 @@
-## FUP-H — thread-safe, ORC-allocator-free global tables for the Linux
+## Thread-safe, ORC-allocator-free global tables for the Linux
 ## preload shim.
 ##
 ## The shim's fd/dir/stream path maps and its dedup sets are mutated from
@@ -12,9 +12,9 @@
 ## ``dirLock`` / … serialise *concurrent* access but do NOT change which
 ## thread's region owns the chunk, so the corruption survives the lock.
 ##
-## This is the exact mechanism FUP-C fixed for the anonymous-mmap
+## This is the exact mechanism already fixed for the anonymous-mmap
 ## ownership table (see ``linux_preload_runtime.nim``'s
-## ``anonymousExecutableRanges`` note); FUP-H closes the SAME class at the
+## ``anonymousExecutableRanges`` note); this module closes the SAME class at the
 ## fd/dir/stream/observed sites — the ones that crashed live-Vulkan replay
 ## (``rawDealloc`` SIGSEGV inside ``updateFdPath`` off Mesa's
 ## ``device_select`` layer opening files concurrently, plus intermittent
@@ -344,8 +344,8 @@ proc podObservedInsertIsNew*(key: cstring): bool {.raises: [].} =
 
 # ── resolution-observation dedup set (grow-only, bounded scan) ──────────
 #
-# Monitor-Hook-Shim.md §"Resolution evidence", "Each observation once per
-# process". The realpath/readlink replay records the same directories again
+# Each resolution observation is recorded once per process. The
+# realpath/readlink replay records the same directories again
 # for every path a process resolves under them (a compiler canonicalising
 # each header walks its include directories each time). A repeat whose key is
 # identical is the same SET element the transport already holds, so the shim

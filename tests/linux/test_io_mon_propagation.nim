@@ -1,6 +1,7 @@
-## test_io_mon_propagation — IoMon-Pipeline-Capture IM-2 (Linux) integration tests.
+## test_io_mon_propagation — monitoring propagates to descendants (Linux)
+## integration tests.
 ##
-## IM-2 asks whether every process below the monitored root is monitored "by
+## The question here is whether every process below the monitored root is monitored "by
 ## construction rather than by whatever the parent happened to arrange". On
 ## Linux the injection channel is `LD_PRELOAD`, which children inherit from the
 ## kernel for free — so the interesting question is NOT "does a child inherit the
@@ -136,7 +137,7 @@ int main(int argc, char **argv) {
 }
 """
 
-suite "io-mon Linux propagation to descendants (IoMon-Pipeline-Capture IM-2)":
+suite "io-mon Linux propagation to descendants":
   let work = getTempDir() / ("io-mon-propagation-" & $getCurrentProcessId())
   createDir(work)
 

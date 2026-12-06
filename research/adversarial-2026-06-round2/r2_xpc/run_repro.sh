@@ -4,7 +4,7 @@
 # The server reads a unique marker on the client's behalf; io-mon never sees it.
 set -e
 cd /tmp/r2_xpc
-IO_MON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+IO_MON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 
 /usr/bin/clang -o mach_server mach_server.c 2>/dev/null
 /usr/bin/clang -o mach_client mach_client.c 2>/dev/null

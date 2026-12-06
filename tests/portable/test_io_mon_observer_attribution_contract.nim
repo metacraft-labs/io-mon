@@ -1,9 +1,8 @@
 ## test_io_mon_observer_attribution_contract — which records name the process
 ## that made the observation, and does the published reference say so?
 ##
-## THE DEFECT THIS FILE CLOSES (io-mon issue
-## `2026-11-09-linux-file-reads-are-recorded-without-the-reading-process.md`).
-## On the Linux set transport every `mrFileOpen`, `mrFileRead`, `mrPathProbe`
+## THE DEFECT THIS FILE CLOSES: Linux file reads were recorded without the
+## reading process, and the published reference said otherwise. On the Linux set transport every `mrFileOpen`, `mrFileRead`, `mrPathProbe`
 ## and `mrDirectoryEnumerate` record arrives with `osPid = 0`: the dedup key
 ## (`dep_queue.encodeDepRecordIdentity`) zeroes the observer so that one path
 ## read by thousands of processes is one set element, and `decodeDepRecord`

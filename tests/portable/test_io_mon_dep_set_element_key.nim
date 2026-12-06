@@ -11,12 +11,14 @@
 ##
 ## Two sites gave OPPOSITE hard-coded answers to the same question about the same
 ## kind, and both were "right" only because `mrEventLoss` happens to be
-## process-scoped. DA-1b's landing comment claimed `depIdentityScope` was the one
-## place the decision lived; review found that false. DA-1d makes it true, and
-## this file is what holds it true: all three sites now compose their key with
-## `writer.encodeDepSetElement`.
+## process-scoped. The dependency-identity scope's landing comment claimed
+## `depIdentityScope` was the one place the decision lived; review found that
+## false. Consolidating the three into one composer (the element-key
+## consolidation) makes it true, and this file is what holds it true: all three
+## sites now compose their key with `writer.encodeDepSetElement`.
 ##
-## DA-1b measured two mutations as INERT — reddening nothing at all:
+## The dependency-identity scope's verification measured two mutations as
+## INERT — reddening nothing at all:
 ##   * removing the incarnation suffix from `rebuildDepSetLossElem`;
 ##   * dropping `mrPathProbe` from the `dropObserver` result normalisation.
 ## Both are graded here. The first by `t_the_loss_element_is_the_shared_site`;
@@ -26,7 +28,7 @@
 ## a test, not deletion.
 ##
 ## BYTE STABILITY IS THE POINT, not a side condition. Unifying the three sites
-## must not move one byte any capture produces, so the pre-DA-1d behaviour of
+## must not move one byte any capture produces, so the pre-consolidation behaviour of
 ## each site is REIMPLEMENTED LITERALLY below and compared against the shared
 ## composer over a corpus that covers every record kind, several incarnations,
 ## and the overflow boundaries. That is an exact equivalence over the input space
@@ -47,7 +49,7 @@ import io_mon/shm/dep_queue
 # The HOST claim, captured before anything in this file can perturb it.
 #
 # `fs_snoop.emitLauncherLossToSet` runs in the host process and used to hard-code
-# "no incarnation suffix". After DA-1d it asks the shared composer, which reads
+# "no incarnation suffix". After the consolidation it asks the shared composer, which reads
 # `setElemImage` — so the bytes are unchanged ONLY IF a host's incarnation is
 # empty. `setDepSetIncarnationImage` has exactly one production caller (the Linux
 # shim's init/exec path), so a process that never loaded the shim has none. This
@@ -64,7 +66,7 @@ const
     ## `fs_snoop.emitLauncherLossToSet`'s stack buffer.
 
 const
-  # DA-1b/DA-1d — the incarnation decision, restated as literal sets. This is
+  # The incarnation decision, restated as literal sets. This is
   # deliberately a SECOND statement rather than a call into
   # `depIdentityKeepsIncarnation`: a test that asks the implementation what it
   # decided cannot notice a kind being moved. Adding a `MonitorRecordKind`
@@ -72,10 +74,11 @@ const
   KeepsIncarnationKinds = {mrFileOpen, mrFileRead, mrPathProbe,
     mrDirectoryEnumerate, mrProcessStart, mrProcessExec, mrProcessSpawn,
     mrFileWrite, mrEventLoss, mrBackendProfile, mrCapabilityGap, mrIpcConnect,
-    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt}
+    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt,
+    mrParticipantElision}
   DropsIncarnationKinds = {mrLibraryLoad, mrEnvRead, mrSysctlRead, mrTimeRead}
 
-  # DA-1d — the result/flags normalisation decision table, likewise restated.
+  # The result/flags normalisation decision table, likewise restated.
   OutcomeFoldedKinds = {mrFileRead, mrFileWrite}
     ## byte count AND descriptor folded out entirely
   OutcomeSuccessFailureKinds = {mrFileOpen, mrPathProbe}
@@ -83,7 +86,8 @@ const
   OutcomeVerbatimKinds = {mrDirectoryEnumerate, mrLibraryLoad, mrEnvRead,
     mrSysctlRead, mrTimeRead, mrProcessStart, mrProcessExec, mrProcessSpawn,
     mrEventLoss, mrBackendProfile, mrCapabilityGap, mrIpcConnect,
-    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt}
+    mrNonDeterministic, mrExternalContent, mrPathMutation, mrConnectAttempt,
+    mrParticipantElision}
 
 proc sampleRecord(kind: MonitorRecordKind): MonitorRecord =
   ## One representative record per kind, with every identity-bearing field
@@ -109,7 +113,7 @@ proc bytesOf(buf: openArray[byte]; n: int): seq[byte] =
     result[i] = buf[i]
 
 # ---------------------------------------------------------------------------
-# The three call sites, REIMPLEMENTED EXACTLY AS THEY WERE BEFORE DA-1d.
+# The three call sites, REIMPLEMENTED EXACTLY AS THEY WERE BEFORE THE ELEMENT-KEY CONSOLIDATION.
 #
 # Each returns the element bytes it would have published, or `@[]` with
 # `framed = false` where the site treated the record as unframable. These are
@@ -120,7 +124,7 @@ proc bytesOf(buf: openArray[byte]; n: int): seq[byte] =
 
 proc legacyHotPath(record: MonitorRecord; image: string):
     tuple[framed: bool; elem: seq[byte]] =
-  ## `writer.appendFragmentRecord`, pre-DA-1d: identity encode, then append the
+  ## `writer.appendFragmentRecord`, pre-consolidation: identity encode, then append the
   ## incarnation image for the kinds `depIdentityKeepsIncarnation` selects, and
   ## treat "does not fit" as unframable (the caller then published a loss marker).
   var buf {.noinit.}: array[HotPathBufLen, byte]
@@ -136,7 +140,7 @@ proc legacyHotPath(record: MonitorRecord; image: string):
     (false, @[])
 
 proc legacyLossElement(image: string): seq[byte] =
-  ## `writer.rebuildDepSetLossElem`, pre-DA-1d: identity encode, then ALWAYS
+  ## `writer.rebuildDepSetLossElem`, pre-consolidation: identity encode, then ALWAYS
   ## append as much of the incarnation image as still fits — no predicate.
   let lossRec = MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
     detail: "dep-set-capture-loss")
@@ -151,7 +155,7 @@ proc legacyLossElement(image: string): seq[byte] =
   bytesOf(buf, total)
 
 proc legacyLauncherLoss(rec: MonitorRecord): tuple[framed: bool; elem: seq[byte]] =
-  ## `fs_snoop.emitLauncherLossToSet`, pre-DA-1d: identity encode and publish,
+  ## `fs_snoop.emitLauncherLossToSet`, pre-consolidation: identity encode and publish,
   ## NEVER appending an incarnation suffix — no predicate.
   var buf {.noinit.}: array[LauncherBufLen, byte]
   let n = encodeDepRecordIdentity(rec, buf)
@@ -159,7 +163,7 @@ proc legacyLauncherLoss(rec: MonitorRecord): tuple[framed: bool; elem: seq[byte]
 
 proc legacyNormalize(kind: MonitorRecordKind; rawResult: int64;
                      rawFlags: uint32): tuple[outcome: int64; flags: uint32] =
-  ## The pre-DA-1d `dropObserver` normalisation: a PARTIAL case with an `else`
+  ## The pre-consolidation `dropObserver` normalisation: a PARTIAL case with an `else`
   ## that answered for every kind nobody had classified.
   case kind
   of mrFileRead:
@@ -177,7 +181,7 @@ const Incarnations = [
   "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-gcc-13.2.0/bin/gcc\x1f0",
   "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-gcc-13.2.0/bin/gcc\x1f7"]
 
-suite "DA-1d: one site composes a dep-set element key":
+suite "one site composes a dep-set element key":
 
   test "t_the_incarnation_decision_table_partitions_the_enum":
     var seen: set[MonitorRecordKind]
@@ -188,7 +192,7 @@ suite "DA-1d: one site composes a dep-set element key":
       seen.incl kind
       check depIdentityKeepsIncarnation(kind) == inKeeps
     check seen == {low(MonitorRecordKind) .. high(MonitorRecordKind)}
-    echo "DA-1d: incarnation table covers ", card(seen),
+    echo "incarnation table covers ", card(seen),
       " kinds (", card(KeepsIncarnationKinds), " keep / ",
       card(DropsIncarnationKinds), " drop)"
 
@@ -231,11 +235,11 @@ suite "DA-1d: one site composes a dep-set element key":
     setDepSetIncarnationImage("")
 
   test "t_the_loss_element_is_the_shared_site":
-    # Grades DA-1b's first INERT mutation. `rebuildDepSetLossElem` used to append
+    # Grades the first INERT mutation. `rebuildDepSetLossElem` used to append
     # the incarnation unconditionally; removing that reddened NOTHING, because
     # any distinct `mrEventLoss` element downgrades the edge just as well. The
-    # site is now graded two ways at once: byte-identical to its pre-DA-1d self
-    # (so DA-1d moved nothing), AND equal to what the shared composer produces
+    # site is now graded two ways at once: byte-identical to its pre-consolidation self
+    # (so the consolidation moved nothing), AND equal to what the shared composer produces
     # (so a site that stops feeding the composer its incarnation reddens).
     for image in Incarnations:
       setDepSetIncarnationImage(image)
@@ -255,7 +259,7 @@ suite "DA-1d: one site composes a dep-set element key":
       if image.len > LossBufLen:
         check published.len == LossBufLen
     setDepSetIncarnationImage("")
-    echo "DA-1d: loss element graded over ", Incarnations.len, " incarnations"
+    echo "loss element graded over ", Incarnations.len, " incarnations"
 
   test "t_the_launcher_loss_site_is_byte_identical_in_a_host_process":
     # The `fs_snoop` site's byte-stability argument, measured rather than
@@ -295,7 +299,7 @@ suite "DA-1d: one site composes a dep-set element key":
     setDepSetIncarnationImage("")
 
   test "t_the_normalisation_decision_table":
-    # Grades DA-1b's second INERT mutation. `identityNormalizedOutcome` is
+    # Grades the second INERT mutation. `identityNormalizedOutcome` is
     # exhaustive over `MonitorRecordKind`, and the table is restated here as
     # literal sets so moving a kind in `dep_queue.nim` alone reddens instead of
     # silently agreeing with itself. Dropping `mrPathProbe` from the
@@ -338,12 +342,12 @@ suite "DA-1d: one site composes a dep-set element key":
     for kind in changed:
       # …i.e. no encoder can reach the arm that moved.
       check depIdentityScope(kind) == disProcessScoped
-    echo "DA-1d: normalisation table differs from the pre-DA-1d partial case ",
+    echo "normalisation table differs from the pre-consolidation partial case ",
       "for {mrFileWrite} only, and that kind is process-scoped (unreachable)"
 
   test "t_a_pointer_shaped_result_never_survives_into_a_path_scoped_key":
     # The `mrFileWrite` FILE* trap, stated as a property rather than a comment.
-    # `recordFopen` used to store a raw `FILE*` in `result`; DA-1d made it store
+    # `recordFopen` used to store a raw `FILE*` in `result`; the consolidation made it store
     # 0, and this asserts the second half — that path-scoping a file-touching
     # kind cannot resurrect a per-process address as the element key.
     setDepSetIncarnationImage("")
@@ -360,7 +364,7 @@ suite "DA-1d: one site composes a dep-set element key":
 # THE STRUCTURAL CLAIM: three sites are ONE site.
 #
 # Everything above grades what the composer DOES. This grades that nothing goes
-# around it — the claim DA-1b made and could not support. It is a source audit,
+# around it — the claim the dependency-identity scope made and could not support. It is a source audit,
 # so it obeys the appendix's rule for source audits: comments are stripped
 # (`codeOnly`), because this milestone's own prose names the very symbol being
 # counted in a dozen places, and an audit a comment can satisfy audits the prose.
@@ -375,7 +379,7 @@ suite "DA-1d: one site composes a dep-set element key":
 #     paren, and `encode_deprecordidentity(…)` is the same identifier under Nim's
 #     case/underscore folding. Both are now counted (`countIdent`).
 #   * the suffix audit scanned only `setElemImage` in `writer.nim`, on the
-#     reasoning that "`fs_snoop` cannot see it at all". DA-1d itself made that
+#     reasoning that "`fs_snoop` cannot see it at all". The consolidation itself made that
 #     false by EXPORTING `depSetIncarnationImage`, so any module can now finish a
 #     key the composer already composed. That accessor is audited too.
 #
@@ -467,7 +471,7 @@ iterator auditedSources(): (string, string) =
       if not path.endsWith(".nim"): continue
       yield (path.relativePath(repoRoot).replace('\\', '/'), codeOnly(readFile(path)))
 
-suite "DA-1d: nothing composes an element key except the one site":
+suite "nothing composes an element key except the one site":
 
   test "t_the_comment_stripper_is_itself_graded":
     # POSITIVE: code survives. NEGATIVE: the identical text in a comment does
@@ -521,7 +525,7 @@ suite "DA-1d: nothing composes an element key except the one site":
         perFile.add (rel, n)
       total += n
     perFile.sort()                      # walkDirRec order is not deterministic
-    echo "DA-1d: encodeDepRecordIdentity mentions in src/ + cmd/: ", perFile
+    echo "encodeDepRecordIdentity mentions in src/ + cmd/: ", perFile
     check total == 2                    # one definition + one call
     check perFile.len == 2
     check perFile[0][0] == "src/io_mon/shm/dep_queue.nim"   # the definition
@@ -556,7 +560,7 @@ suite "DA-1d: nothing composes an element key except the one site":
       if idx < composerAt or idx > nextProcAt:
         inc outside
       start = idx + 1
-    echo "DA-1d: `setElemImage` uses outside the composer: ", outside
+    echo "`setElemImage` uses outside the composer: ", outside
     # Its declaration, `setDepSetIncarnationImage`'s assignment and
     # `depSetIncarnationImage`'s read — and nothing that builds a key.
     check outside == 3
@@ -565,7 +569,7 @@ suite "DA-1d: nothing composes an element key except the one site":
     # is exported, so ANY module can now read this process's incarnation and
     # splice it onto a key the composer already finished — a site calling the
     # shared composer and then answering the incarnation question itself, which
-    # is precisely the shape DA-1d exists to remove and is byte-invisible in a
+    # is precisely the shape the consolidation exists to remove and is byte-invisible in a
     # host process. Measured GREEN against the two audits above before this
     # check existed. The accessor is for tests and introspection, so its only
     # legitimate mention in first-party code is its own definition.
@@ -574,5 +578,5 @@ suite "DA-1d: nothing composes an element key except the one site":
       for _ in 0 ..< countIdent(src, "depSetIncarnationImage"):
         readers.add rel
     readers.sort()
-    echo "DA-1d: `depSetIncarnationImage` mentions in src/ + cmd/: ", readers
+    echo "`depSetIncarnationImage` mentions in src/ + cmd/: ", readers
     check readers == @["src/io_mon/writer.nim"]

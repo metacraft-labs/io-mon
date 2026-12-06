@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # probe.sh NAME -- cmd args...   : run under io-mon, print completeness + downgrade reasons + read count
-export CT_SANDBOX_TOOLS_DIR=/Users/zahary/m/dev/reprobuild/recipes/sandbox-tools/bundle
-IOMON=/Users/zahary/m/dev/io-mon/build/bin/io-mon
+export CT_SANDBOX_TOOLS_DIR=${REPROBUILD_ROOT:?set REPROBUILD_ROOT to a reprobuild checkout}/recipes/sandbox-tools/bundle
+IOMON=${IO_MON_ROOT:?set IO_MON_ROOT to an io-mon checkout}/build/bin/io-mon
 name="$1"; shift; [ "$1" = "--" ] && shift
 rdep="/tmp/r4_real/${name}.rdep"
 $IOMON run --depfile "$rdep" -- "$@" >/tmp/r4_real/"${name}".out 2>/tmp/r4_real/"${name}".err

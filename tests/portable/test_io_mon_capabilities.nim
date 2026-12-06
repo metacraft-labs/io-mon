@@ -66,7 +66,7 @@ suite "io-mon capability profiles":
     for capability in required:
       check evidence.gaps.anyIt(it.capability == capability and it.required)
 
-  test "Linux profile still advertises captured M-FW-4 raw syscall slices honestly":
+  test "Linux profile still advertises its captured raw-syscall slices honestly":
     let profile = linuxPreloadMonitorProfile()
 
     check mcapFileRead in profile.supportedCapabilities
@@ -77,7 +77,7 @@ suite "io-mon capability profiles":
     check mcapAdversarialRawSyscall notin profile.supportedCapabilities
     check mcapExecutableMappingLifecycle notin profile.supportedCapabilities
 
-  test "Linux profile advertises M-FW-6C libc-visible non-file subset":
+  test "Linux profile advertises the libc-visible non-file subset":
     let profile = linuxPreloadMonitorProfile({mcapObservedEnv, mcapNonDeterminism})
 
     check profile.evidenceComplete
