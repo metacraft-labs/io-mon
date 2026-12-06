@@ -57,8 +57,10 @@ and a passing full native suite.
    [metacraft-desktop-packages](https://github.com/metacraft-labs/metacraft-desktop-packages/actions/workflows/publish-release.yaml).
    Verify x86_64 in the live apt and RPM indices and install from
    those repositories in clean environments. Also verify publication to the
-   maintained Nix channels, Homebrew tap and Scoop bucket, then run the
-   publisher's live Homebrew and Scoop installation workflows. Every
+   Homebrew tap and Scoop bucket, then run the publisher's live Homebrew and
+   Scoop installation workflows. On each maintained Nix channel, install the
+   package with `nix profile install` from the published branch on every
+   system the release targets, and run its capture check. Every
    installation check passes only when the installed package is the version
    being released and its installed files equal the released archive's bytes;
    an older version served by a stale index or cache fails it. The producer
