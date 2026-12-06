@@ -20,6 +20,12 @@ const
   WriterModule = "src/io_mon/shm/blessed_pin_words.nim"
   HostModule = "src/io_mon/fs_snoop.nim"
 
+proc repoRel(path: string): string =
+  ## `path` relative to the repository, with `/` separators. `relativePath`
+  ## uses the host separator, so on Windows it yields `src\io_mon\...`, which
+  ## would never equal the `/`-separated module constants above.
+  relativePath(path, repoRoot).replace('\\', '/')
+
 proc codeLines(path: string): seq[(int, string)] =
   ## Lines of `path` that are not wholly a comment, so the module comments
   ## that NAME the primitives do not count as calls. A line is kept whole
@@ -40,7 +46,7 @@ suite "the pin words have one writer":
     for path in walkDirRec(repoRoot / "src"):
       if not path.endsWith(".nim"): continue
       inc checked
-      let rel = relativePath(path, repoRoot)
+      let rel = repoRel(path)
       for (n, code) in codeLines(path):
         for prim in WritePrimitives:
           if prim in code:
@@ -56,7 +62,7 @@ suite "the pin words have one writer":
   test "only the host calls the writer":
     for path in walkDirRec(repoRoot / "src"):
       if not path.endsWith(".nim"): continue
-      let rel = relativePath(path, repoRoot)
+      let rel = repoRel(path)
       if rel == WriterModule: continue
       for (n, code) in codeLines(path):
         if "hostWritePinWords" in code and rel != HostModule:
