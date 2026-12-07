@@ -109,15 +109,19 @@ const
   FragmentDirBufLen = 4096
   FragmentBatchBufLen = 64 * 1024
   ObservationKeySlots = 2048
-    ## Size of a producer thread's table of the pure observations it has
-    ## already written to its current fragment (`seenObservationBefore`). A
-    ## power of two: the probe is `hash and (ObservationKeySlots - 1)`. 2048
-    ## entries of 16 bytes keep the table at 32 KiB, half the batch buffer
-    ## the same slot already carries.
-  ObservationKeyMaxFill = ObservationKeySlots * 3 div 4
-    ## Past this many keys the table is cleared rather than grown, so a thread
-    ## that observes more distinct things than fit pays an occasional repeat,
-    ## never a lost record.
+    ## Size of the table of pure observations a producer thread has already
+    ## written to its current fragment (`seenObservationBefore`), kept inline
+    ## in the slot: 2048 entries of 16 bytes, 32 KiB. Most processes never
+    ## need more. A power of two: the probe is `hash and (cap - 1)`.
+  ObservationHeapMaxSlots = 262144
+    ## The cap of the heap table a thread moves to when the inline one fills:
+    ## it doubles from 4x the inline size up to this (4 MiB, about 196k keys).
+    ## Measured on macOS: a monitored build engine's thread observed about
+    ## 115k distinct records in four minutes and repeated them far apart, so
+    ## a fixed window of a few thousand keys left 2.8x repeats.
+  ObservationTableMaxFillPercent = 75
+    ## Grow (or, at the cap, clear) past this fill. Clearing can only repeat a
+    ## record, never lose one.
   FragmentBatchMaxAgeNs = 100_000_000'i64  # 100 ms
   BatchStalenessProbeInterval = 64        # check time every 64 emits
   FragmentMaxBytesDefault = 2'i64 * 1024 * 1024 * 1024  # 2 GiB
@@ -490,6 +494,9 @@ type
     # fragment (a fork child, a new thread, a retired slot) starts empty.
     obsKeys: array[ObservationKeySlots, ObservationKey]
     obsKeyCount: int
+    obsHeap: ptr UncheckedArray[ObservationKey]
+      ## The grown table (`c_malloc`), nil while the inline one suffices.
+    obsHeapCap: int
 
 const
   # Fixed-size process-global registry of open fragment
@@ -1760,6 +1767,8 @@ proc flushFragmentBatch*() =
   # the fd, drops further records) once it reaches `fragmentByteCap`.
   accountFragmentBytes(bufLen)
 
+proc resetObservationTable(slot: ptr FragmentSlot) {.raises: [].}
+
 proc closeFragmentSlot*(retainIdentity = false) =
   ## Force the calling thread's cached fragment-log handle (if any) to
   ## close. Called on shim shutdown / thread exit / test teardown.
@@ -1801,6 +1810,8 @@ proc closeFragmentSlot*(retainIdentity = false) =
     if not retainIdentity:
       slot.fragmentDirLen = 0
       slot.fragmentDirBuf[0] = '\0'
+      # The grown collapse table is this fragment's; free it with the slot.
+      resetObservationTable(slot)
       slot.osPid = 0
       slot.threadId = 0
     slot.batchLen = 0
@@ -2082,8 +2093,7 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
                       osPid, threadId: uint64; path: string): bool =
   ## `slot` is the calling thread's slot from `obtainFragmentSlot` (non-nil).
   # A new fragment starts with no observations written to it.
-  zeroMem(addr slot.obsKeys[0], sizeof(slot.obsKeys))
-  slot.obsKeyCount = 0
+  resetObservationTable(slot)
   let sameIdentity = slotFragmentDirEquals(slot[], fragmentDir) and
     slot.osPid == osPid and slot.threadId == threadId
   if not open(slot.file, extendedPath(path), fmAppend):
@@ -2158,6 +2168,47 @@ proc appendFragmentRecordUnbuffered(path: string; record: MonitorRecord) =
   finally:
     close(f)
 
+proc observationTable(slot: ptr FragmentSlot):
+    (ptr UncheckedArray[ObservationKey], int) {.raises: [].} =
+  if slot.obsHeap != nil: (slot.obsHeap, slot.obsHeapCap)
+  else: (cast[ptr UncheckedArray[ObservationKey]](addr slot.obsKeys[0]),
+         ObservationKeySlots)
+
+proc resetObservationTable(slot: ptr FragmentSlot) {.raises: [].} =
+  ## Forget every key (a new fragment, a closed slot, or a full table at the
+  ## cap) and free the grown table.
+  if slot.obsHeap != nil:
+    c_free(slot.obsHeap)
+    slot.obsHeap = nil
+    slot.obsHeapCap = 0
+  zeroMem(addr slot.obsKeys[0], sizeof(slot.obsKeys))
+  slot.obsKeyCount = 0
+
+proc growObservationTable(slot: ptr FragmentSlot): bool {.raises: [].} =
+  ## Move to a heap table twice the size (4x the inline one at first) and
+  ## rehash. False at the cap, or when `c_malloc` fails.
+  let (oldTab, oldCap) = observationTable(slot)
+  let newCap = if slot.obsHeap == nil: ObservationKeySlots * 4
+               else: slot.obsHeapCap * 2
+  if newCap > ObservationHeapMaxSlots:
+    return false
+  let bytes = csize_t(newCap * sizeof(ObservationKey))
+  let fresh = cast[ptr UncheckedArray[ObservationKey]](c_malloc(bytes))
+  if fresh == nil:
+    return false
+  zeroMem(fresh, int(bytes))
+  for k in 0 ..< oldCap:
+    if oldTab[k].a != 0:
+      var j = int(oldTab[k].b and uint64(newCap - 1))
+      while fresh[j].a != 0:
+        j = (j + 1) and (newCap - 1)
+      fresh[j] = oldTab[k]
+  if slot.obsHeap != nil:
+    c_free(slot.obsHeap)
+  slot.obsHeap = fresh
+  slot.obsHeapCap = newCap
+  true
+
 proc seenObservationBefore(slot: ptr FragmentSlot;
                            record: MonitorRecord): bool {.raises: [].} =
   ## True when `record` is a pure observation (`CollapsedObservationKinds`)
@@ -2173,7 +2224,8 @@ proc seenObservationBefore(slot: ptr FragmentSlot;
   ## too, so the same workload produced a different depfile on each transport.
   ##
   ## A key that does not fit the stack buffer is not collapsed (always
-  ## written). The table is bounded (`ObservationKeyMaxFill`): when it fills
+  ## written). The table starts inline and grows on the heap only for a
+  ## thread that needs it, up to `ObservationHeapMaxSlots`; full at the cap,
   ## it is cleared, which can only repeat a record, never lose one.
   if record.kind notin CollapsedObservationKinds:
     return false
@@ -2182,17 +2234,20 @@ proc seenObservationBefore(slot: ptr FragmentSlot;
   if n <= 0:
     return false
   let key = observationKeyOf(buf.toOpenArray(0, n - 1))
-  const Mask = ObservationKeySlots - 1
-  var i = int(key.b and uint64(Mask))
-  while slot.obsKeys[i].a != 0:
-    if slot.obsKeys[i].a == key.a and slot.obsKeys[i].b == key.b:
+  var (tab, cap) = observationTable(slot)
+  var i = int(key.b and uint64(cap - 1))
+  while tab[i].a != 0:
+    if tab[i].a == key.a and tab[i].b == key.b:
       return true
-    i = (i + 1) and Mask
-  if slot.obsKeyCount >= ObservationKeyMaxFill:
-    zeroMem(addr slot.obsKeys[0], sizeof(slot.obsKeys))
-    slot.obsKeyCount = 0
-    i = int(key.b and uint64(Mask))
-  slot.obsKeys[i] = key
+    i = (i + 1) and (cap - 1)
+  if slot.obsKeyCount * 100 >= cap * ObservationTableMaxFillPercent:
+    if not growObservationTable(slot):
+      resetObservationTable(slot)
+    (tab, cap) = observationTable(slot)
+    i = int(key.b and uint64(cap - 1))
+    while tab[i].a != 0:
+      i = (i + 1) and (cap - 1)
+  tab[i] = key
   inc slot.obsKeyCount
   false
 

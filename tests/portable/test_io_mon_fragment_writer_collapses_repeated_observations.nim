@@ -150,3 +150,25 @@ suite "io-mon fragment writer — a repeated observation is written once":
     checkpoint("once:  bytes=" & $getFileSize(root / "once.iomon") & " records=" &
       $once.records.len & " summary=" & $once.summary & " completeness=" & $once.completeness)
     check readFile(root / "storm.iomon") == readFile(root / "once.iomon")
+
+  test "a hot observation survives a table that fills with cold ones":
+    # The table is bounded; a single table that clears when full forgot the
+    # hot keys with the cold ones and rewrote them after every clear. The
+    # engine's ancestor-directory probes are exactly that shape: a handful of
+    # paths probed constantly among tens of thousands of distinct ones. With
+    # two generations a key seen at least once per generation is never
+    # forgotten.
+    withDir("io_mon_dedup_hot_"):
+      let (osPid, tid) = (5858'u64, 11'u64)
+      var s = 0'u64
+      for i in 1 .. 100_000:
+        inc s
+        appendFragmentRecord(dir, probe(s, osPid, tid, "/cold/" & $i))
+        if i mod 100 == 0:
+          inc s
+          appendFragmentRecord(dir, probe(s, osPid, tid, "/Users"))
+      flushFragmentBatch()
+      closeFragmentSlot()
+      let frag = fragmentPath(dir, osPid, tid)
+      check countKind(frag, mrPathProbe, "/Users") == 1
+      check countKind(frag, mrPathProbe, "/cold/") == 100_000
