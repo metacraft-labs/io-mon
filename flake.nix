@@ -81,7 +81,10 @@
       # Bumped fbb5cf9 -> 693906d (2026-12-07, `agents`): an optional chain
       # byte budget in shard0's header, enforced wherever the chain grows,
       # which carries a run's capture budget on the Linux set transport.
-      url = "github:metacraft-labs/nim-shm-gset/693906d5080984c28438dd1ee597e857b45daa19";
+      # Bumped 693906d -> d0bef92 (2026-12-07, `agents`): a pool retires a
+      # chain that grew on release instead of keeping it idle with all its
+      # shards, so one runaway capture is not held resident afterwards.
+      url = "github:metacraft-labs/nim-shm-gset/d0bef92147533b0767246dc37f0340c358c91e0d";
       flake = false;
     };
     cli-spec-src = {

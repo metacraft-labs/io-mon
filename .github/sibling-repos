@@ -66,7 +66,7 @@ nim-stackable-hooks
 # pin this repo"), and '!=' and '=' behave identically. Once the lock pins it,
 # drop this entry as the paragraph above says, rather than keep an
 # acknowledged override.
-nim-shm-gset!=693906d5080984c28438dd1ee597e857b45daa19
+nim-shm-gset!=d0bef92147533b0767246dc37f0340c358c91e0d
 
 # nim-cli-spec (the clispec library) is required by `src/io_mon/cli.nim`, the
 # generated parser and help of the `io-mon` binary. It is pinned here
