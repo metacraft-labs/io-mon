@@ -9,6 +9,7 @@ import io_mon/shm/dep_queue
 import io_mon/shim_discovery
 import io_mon/blessed_daemon
 from io_mon/scratch_reclaim import reclaimStaleScratchDirsAtMostEvery
+import io_mon/capture_budget
 import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
 when defined(macosx) or defined(linux):
@@ -1739,6 +1740,12 @@ type
     exitCode*: int              ## the monitored command's exit status
     depFilePath*: string        ## where the canonical iomon depfile was written
     depFile*: MonitorDepFile    ## the merged depfile: `.records`, `.completeness`, …
+    captureBudget*: CaptureBudgetUsage
+      ## The run's byte budget and what the capture used of it
+      ## (`io_mon/capture_budget`). `present` is false where no budget page
+      ## applies (the shared-memory transport keeps its own bound).
+    fragmentCount*: int
+      ## How many fragment files the capture wrote, for the budget report.
 
 proc completeness*(r: MonitorResult): MonitorCompleteness =
   ## Convenience accessor: the honest completeness of the captured dependency
@@ -2239,6 +2246,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The run's byte budget, before anything is spawned (`io_mon/capture_budget`).
+    createCaptureBudget(h.fragmentDir, request.captureBudgetBytes)
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
     h.pinContent = hostPinContent(
@@ -2897,6 +2906,15 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
 
   renderStreamToPath(h.request.depFilePath, h.request.streamMode,
     h.request.eventStreamPath)
+  # Read before the release deletes the fragment directory.
+  if h.fragmentDir.len > 0:
+    result.captureBudget = captureBudgetUsage(h.fragmentDir)
+    try:
+      for kind, path in walkDir(h.fragmentDir):
+        if kind == pcFile and path.endsWith(".iomon-frag"):
+          inc result.fragmentCount
+    except OSError:
+      discard
   releaseMonitor(h)
 
 proc runMonitored*(request: FsSnoopRequest): MonitorResult =

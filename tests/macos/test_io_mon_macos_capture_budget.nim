@@ -1,0 +1,61 @@
+## A live capture past its byte budget is graded incomplete, and the CLI
+## reports it as a monitor defect; under the default budget nothing changes.
+##
+## No mocks: the real CLI (built privately), the real shim, and this executable
+## as the monitored child, which writes many distinct files so its fragment
+## grows. macOS: the fragment-file transport is the one the budget page
+## governs (io-mon-Lossless-Event-Capture §4.6.1).
+import std/[os, osproc, strtabs, strutils, tempfiles, unittest]
+import io_mon
+import fixture_cleanup
+
+if paramCount() == 3 and paramStr(1) == "--write-many":
+  let dir = paramStr(2)
+  for i in 1 .. parseInt(paramStr(3)):
+    writeFile(dir / ("f-" & $i & "-" & repeat('y', 200)), "x")
+  quit(7)
+
+suite "macOS capture budget":
+  test "past the budget: the child's status is kept, the run is incomplete, the CLI says MONITOR DEFECT":
+    let work = createTempDir("io-mon-budget-live-", "")
+    defer: removeFixtureTree(work)
+    let repo = currentSourcePath.parentDir.parentDir.parentDir
+    let cli = work / "io-mon"
+    let build = execCmdEx(quoteShellCommand(@[findExe("nim"), "c",
+      "--hints:off", "--threads:on", "--nimcache:" & work / "nimcache",
+      "--out:" & cli, repo / "cmd" / "io_mon_snoop.nim"]))
+    checkpoint(build.output)
+    require build.exitCode == 0
+    let buildShim = execCmdEx(quoteShellCommand(@["bash",
+      repo / "scripts" / "build_shim.sh"]), workingDir = repo)
+    require buildShim.exitCode == 0
+    var env = newStringTable(modeCaseSensitive)
+    for k, v in envPairs(): env[k] = v
+    env["REPRO_MONITOR_SHIM_LIB"] = findShimLibrary()
+
+    proc runOnce(tag: string; extra: seq[string]): tuple[code: int, err: string,
+        completeness: MonitorCompleteness] =
+      let outDir = work / tag
+      createDir(outDir)
+      let errPath = work / (tag & ".stderr")
+      let p = startProcess("/bin/sh", env = env, args = @["-c",
+        quoteShellCommand(@[cli, "run", "--depfile", work / (tag & ".iomon")] &
+          extra & @["--", getAppFilename(), "--write-many", outDir, "3000"]) &
+          " 2>" & quoteShell(errPath)], options = {poParentStreams})
+      result.code = p.waitForExit()
+      p.close()
+      result.err = readFile(errPath)
+      result.completeness = readMonitorDepFile(work / (tag & ".iomon")).completeness
+
+    let over = runOnce("over", @["--capture-budget", "65536"])
+    checkpoint("over: code=" & $over.code & " stderr=" & over.err)
+    check over.code == 7
+    check over.completeness == mcIncomplete
+    check "MONITOR DEFECT" in over.err
+    check "exceeded its byte budget" in over.err
+
+    let normal = runOnce("normal", @[])
+    checkpoint("normal: code=" & $normal.code & " stderr=" & normal.err)
+    check normal.code == 7
+    check normal.completeness == mcComplete
+    check "MONITOR DEFECT" notin normal.err

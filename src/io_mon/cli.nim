@@ -13,7 +13,7 @@
 ## `--interest` value naming no category) is reported as
 ## `<program>: error: <message>` with exit 1, as before the description.
 
-import std/[macros, options, os]
+import std/[macros, options, os, parseutils, strutils]
 
 import clispec
 
@@ -78,6 +78,13 @@ proc requestOf[T](c: T): ParsedFsSnoopCommand =
   # flag's own decoding, which refuses an empty or unknown scope.
   if c.evidence.isSome:
     result.request.evidenceScope = parseEvidenceScopeFlag(c.evidence.get())
+  if c.captureBudget.isSome:
+    let raw = c.captureBudget.get().strip()
+    var bytes: BiggestInt
+    if parseBiggestInt(raw, bytes) != raw.len or raw.len == 0 or bytes <= 0:
+      raise newException(ValueError,
+        "--capture-budget: expected a positive byte count, got '" & raw & "'")
+    result.request.captureBudgetBytes = int64(bytes)
   result.request.captureChildStdio = c.captureStdio
   if c.captureStdioPath.isSome:
     result.request.captureStdioPath = c.captureStdioPath.get()
@@ -153,7 +160,18 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
       # exit code (the depfile it wrote is inspected out-of-band).
       var handle = startMonitor(parsed.request)
       setHostTerminationTarget(int(handle.rootPid))
-      result = finishMonitor(move handle).exitCode
+      let outcome = finishMonitor(move handle)
+      result = outcome.exitCode
+      # A budget hit is presumed to be a defect in the monitor or its
+      # transport, not a genuine workload: say so loudly, with the figures.
+      if outcome.captureBudget.exceeded:
+        stderr.writeLine(programName & ": MONITOR DEFECT: the capture " &
+          "exceeded its byte budget (" & $outcome.captureBudget.used &
+          " of " & $outcome.captureBudget.budget & " bytes, " &
+          $outcome.fragmentCount & " fragments). The edge is incomplete and " &
+          "will not be cached. This is presumed to be a defect in io-mon " &
+          "(duplicates, a feedback loop, an unbounded retry), not your " &
+          "workload; please file an issue with this line.")
     finally:
       terminatedBy = releaseHostTermination()
       if tempRoot.len > 0:

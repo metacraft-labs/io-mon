@@ -786,6 +786,10 @@ type
 
   FsSnoopRequest* = object
     command*: seq[string]
+    captureBudgetBytes*: int64
+      ## The run's byte budget for everything its capture writes
+      ## (`io_mon/capture_budget`); 0 selects the 8 GiB default. Past it the
+      ## capture stops writing and the edge is graded incomplete.
     depFilePath*: string
     eventStreamPath*: string
     streamMode*: FsSnoopOutputMode

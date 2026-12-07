@@ -65,6 +65,19 @@ hosts, of other users, and symlinks are never touched. The temporary directory
 is scanned at most once every ten minutes; a `repro-fs-snoop-reclaim.stamp`
 file there records the last scan. POSIX only.
 
+**Capture budget.** A run has a byte budget for everything its capture writes,
+8 GiB by default; `--capture-budget <bytes>` sets another. On macOS, where the
+capture is written as per-process fragment files, the host puts a small
+`capture-budget` page in the run's fragment directory, and every monitored
+process adds the bytes it writes. Past the budget each process stops writing,
+records a `capture-budget-exceeded` loss, and the depfile is graded
+`mcIncomplete`, so it is never cached. `run` then prints a line starting
+`MONITOR DEFECT:` with the bytes used and the fragment count, and exits with the
+monitored command's status as usual. A real workload is not expected to reach
+the budget: a hit is presumed to be a defect in io-mon itself (duplicates, a
+feedback loop, an unbounded retry), so please report it. The shared-memory
+transport used on Linux does not enforce this budget yet.
+
 A depfile path holds one run's depfile or nothing. Once its arguments are
 accepted, `run` removes any file at the `--depfile` path before it starts the
 command. The merge writes the new depfile to a temporary file in the same

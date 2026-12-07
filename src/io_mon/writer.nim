@@ -6,6 +6,7 @@ import io_mon/codec
 import io_mon/capabilities
 import io_mon/types
 import io_mon/encode
+import io_mon/capture_budget
 export encode
 import io_mon/shm/dep_queue
 # The SET transport (nim-shm-gset, a shared-memory grow-only set) is the
@@ -1593,6 +1594,8 @@ proc fragmentSlotOwnsDescriptor*(fd: cint): bool {.raises: [].} =
   discard reopenFragmentHandle()
   false
 
+proc retireFragmentSlot(slot: ptr FragmentSlot; detail: string) {.raises: [].}
+
 proc accountFragmentBytes(written: int) =
   ## LEAK-GUARD — record `written` on-disk bytes against the calling thread's
   ## current fragment and, once the running total reaches `fragmentByteCap`,
@@ -1610,12 +1613,27 @@ proc accountFragmentBytes(written: int) =
   let slot = peekFragmentSlot()
   if slot == nil or slot.overCap or not slot.isOpen:
     return
+  # The run's byte budget (`io_mon/capture_budget`): every producer adds what
+  # it wrote; past the budget each retires its fragment with a named loss.
+  var budgetUsed, budget: int64
+  if chargeCaptureBudget(written, budgetUsed, budget):
+    retireFragmentSlot(slot, CaptureBudgetLossDetail & "used=" & $budgetUsed &
+      " budget=" & $budget & " ")
+    return
   slot.fragmentBytes += int64(written)
   if slot.fragmentBytes < fragmentByteCap:
     return
   # Cap reached — mark the run incomplete through the already-open fd (a dir
   # chmod / removal cannot block it), then retire the fd.
-  writeReadTailMarker(FragmentCapReachedDetail)
+  retireFragmentSlot(slot, FragmentCapReachedDetail)
+
+proc retireFragmentSlot(slot: ptr FragmentSlot; detail: string) {.raises: [].} =
+  ## Retire this producer thread's fragment: write one loss record with
+  ## `detail` through the open descriptor (none when `detail` is empty), then
+  ## close it and mark the slot `overCap`, so `appendFragmentRecord` drops this
+  ## key's later records instead of reopening the fragment.
+  if detail.len > 0:
+    writeReadTailMarker(detail)
   slot.overCap = true
   clearReadingSentinel()
   try:
@@ -2051,6 +2069,10 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
   if not sameIdentity:
     slot.fragmentBytes = 0
     slot.overCap = false
+  # The run's byte budget page, mapped once per process and directory.
+  when defined(posix):
+    mapCaptureBudget(if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32,
+                     fragmentDir)
   precomputeSigSafeCommittedFrame(slot[])
   # Join the process-global registry so a shutdown sweep on
   # ANY thread can reach this batch. No-op after the first open per thread.
@@ -2288,6 +2310,12 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
                             path):
       raiseEnvelopeError(eeMalformed,
         "cannot open iomon fragment for append: " & path)
+
+  # The run is past its byte budget: this producer writes nothing more.
+  if captureBudgetExceeded():
+    if slot.isOpen:
+      retireFragmentSlot(slot, "")
+    return
 
   # Compute exact frame size first (4-byte length prefix
   # + fixed 58-byte header + 4 + path-bytes + 4 + detail-bytes) so we
