@@ -353,6 +353,16 @@ application cannot reap another's segments when they share a directory and
 cross-app pid reuse can no longer misfire. This is the existing boot-guarded
 staleness lifted to directory scope, then narrowed to per-app scope.
 
+The per-capture scratch DIRECTORIES (the fragment directory, the macOS
+sandbox-tools directory, the CLI's depfile root) follow the same owner-pid rule,
+from `io_mon/scratch_reclaim`, called at every `startMonitor` and rate-limited by
+a stamp file. Their names (`<prefix>-<pid>-<unix>-<ns>-<nonce>`) carry no boot
+id, so the creation time stands in for it: a directory is reclaimed when its
+creator pid is not running, or is running but started after the directory was
+created (a reused pid, which also covers a reboot). Doubtful cases are kept. A
+host that is terminated rather than killed does not need the reaper: it forwards
+the signal to its tree and releases before dying (`io_mon/host_termination`).
+
 **Open questions for the transport choice:** (1) **variable-length keys** — a shared append-only
 **intern arena** (buckets store an offset) vs fixed `PATH_MAX` buckets;
 (2) **membership sufficiency** — confirm every record class is derivable from set

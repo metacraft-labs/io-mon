@@ -19,6 +19,7 @@ import clispec
 
 import ./types
 import ./fs_snoop
+import ./host_termination
 import ./render
 import ./cli_description
 
@@ -139,13 +140,22 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
     if parsed.request.depFilePath.len == 0:
       tempRoot = createLocalTempDir("repro-fs-snoop")
       parsed.request.depFilePath = tempRoot / "evidence.iomon"
+    # A terminating signal sent to this host ends the capture rather than
+    # orphaning it (`io_mon/host_termination`). Taken before the spawn, so no
+    # signal can end the host between the spawn and naming the root.
+    acquireHostTermination()
+    var terminatedBy: cint = 0
     try:
-      # The CLI is a thin wrapper over the public batch host API — no
-      # duplicated lifecycle. `runMonitored` owns the shm/consumer setup; we
-      # only surface its exit code (the depfile it wrote is inspected
-      # out-of-band).
-      result = runMonitored(parsed.request).exitCode
+      # The CLI is a thin wrapper over the public host API — no duplicated
+      # lifecycle. `startMonitor` then `finishMonitor` is exactly what
+      # `runMonitored` is; the CLI takes the two halves only to name the
+      # spawned root to the termination handler in between. We surface the
+      # exit code (the depfile it wrote is inspected out-of-band).
+      var handle = startMonitor(parsed.request)
+      setHostTerminationTarget(int(handle.rootPid))
+      result = finishMonitor(move handle).exitCode
     finally:
+      terminatedBy = releaseHostTermination()
       if tempRoot.len > 0:
         # Best-effort cleanup. On Windows the monitor shim's lingering
         # handles (file-handle reuse, deferred delete on close) can leave
@@ -159,6 +169,9 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
           removeLocalTempDir(tempRoot)
         except OSError:
           discard
+      # Last: the capture is finished and its scratch deleted, so the host
+      # now ends the way the sender of the signal asked.
+      reraiseHostTermination(terminatedBy)
   except CatchableError as err:
     stderr.writeLine(programName & ": error: " & err.msg)
     result = 1

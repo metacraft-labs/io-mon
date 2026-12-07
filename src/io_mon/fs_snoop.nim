@@ -8,6 +8,7 @@ import io_mon/writer
 import io_mon/shm/dep_queue
 import io_mon/shim_discovery
 import io_mon/blessed_daemon
+from io_mon/scratch_reclaim import reclaimStaleScratchDirsAtMostEvery
 import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
 when defined(macosx) or defined(linux):
@@ -2577,6 +2578,12 @@ proc startMonitor*(request: FsSnoopRequest): MonitorHandle =
   ## **WINDOWS.** `runWithMonitorShim` spawns and waits in one call, so this arm
   ## prepares the injection and defers the spawn to the first `pollMonitor` /
   ## `finishMonitor`. Nothing is running when this returns there.
+  ##
+  ## A start first reclaims the scratch directories of hosts that died without
+  ## releasing (`io_mon/scratch_reclaim`), at most once per interval per
+  ## temporary directory. That never fails or delays a start beyond listing
+  ## the directory.
+  discard reclaimStaleScratchDirsAtMostEvery(getTempDir())
   try:
     startMonitorInner(result, request)
   except CatchableError as err:
