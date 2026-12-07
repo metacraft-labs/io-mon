@@ -363,6 +363,16 @@ created (a reused pid, which also covers a reboot). Doubtful cases are kept. A
 host that is terminated rather than killed does not need the reaper: it forwards
 the signal to its tree and releases before dying (`io_mon/host_termination`).
 
+**The monitor's own transport is not evidence.** A record that names a path
+inside the active run's fragment directory is never written
+(`writer.recordNamesTransport`). Everything there (the per-process fragments, a
+nested host's published evidence, the blessing pin, the tree ledger) belongs to
+the monitor, not to the action. A host nested inside a monitored tree publishes
+its evidence into the enclosing run's fragment directory through stdio, one
+`write` per buffer; before this rule the enclosing shim recorded each of those
+writes as the nested process's output, a channel that grew with the nested
+capture itself (75,636 write records in one measured macOS capture).
+
 **Open questions for the transport choice:** (1) **variable-length keys** — a shared append-only
 **intern arena** (buckets store an offset) vs fixed `PATH_MAX` buckets;
 (2) **membership sufficiency** — confirm every record class is derivable from set

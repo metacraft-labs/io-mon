@@ -2092,6 +2092,30 @@ proc appendFragmentRecordUnbuffered(path: string; record: MonitorRecord) =
   finally:
     close(f)
 
+proc recordNamesTransport(record: MonitorRecord;
+                          fragmentDir: string): bool {.raises: [].} =
+  ## True when `record` names a path inside `fragmentDir`, the active run's
+  ## fragment directory: the monitor's own transport. Matched on whole path
+  ## components, so `<dir>-other/x` is not inside `<dir>`.
+  ##
+  ## WHY. A host nested inside a monitored tree publishes its evidence into the
+  ## ENCLOSING run's fragment directory (`io_mon/nested_capture`) through
+  ## stdio, one `write` per buffer, and the enclosing shim recorded each one as
+  ## the nested process's write: 75,636 write records naming
+  ## `<fragment dir>/nested-…-1.iomon-frag.partial` in one capture, a channel
+  ## that grows with the nested capture itself. Nothing in the fragment
+  ## directory is an action's dependency or output, so no record about it is
+  ## evidence.
+  var d = fragmentDir.len
+  while d > 1 and fragmentDir[d - 1] == '/':
+    dec d
+  if d == 0 or record.path.len <= d or record.path[d] != '/':
+    return false
+  for i in 0 ..< d:
+    if record.path[i] != fragmentDir[i]:
+      return false
+  true
+
 proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   ## Emit ``record`` to the (osPid, threadId)
   ## fragment under ``fragmentDir``. The file handle is cached in a
@@ -2114,6 +2138,9 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   ## descriptor's identity (it may have been replaced by the tracee) is
   ## validated at every point that touches the descriptor — flush, marker
   ## write, close, oversize direct write — not on every append.
+  # The monitor's own transport is never evidence (`recordNamesTransport`).
+  if recordNamesTransport(record, fragmentDir):
+    return
   # PRIMARY path is the SET transport
   # (nim-shm-gset). The superseded shared-memory dependency ring has been removed, so the only channels are the SET (Linux) and the
   # `.iomon-frag` file writer below (the retained macOS/Windows arm + the Linux

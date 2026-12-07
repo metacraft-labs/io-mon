@@ -30,6 +30,10 @@ import io_mon/writer
 
 proc writeRecord(seq: uint64; osPid, threadId: uint64;
                  path: string): MonitorRecord =
+  # Callers name paths outside the fragment directory: a record about the
+  # fragment directory itself is the monitor's transport and is never written
+  # (`writer.recordNamesTransport`), and these tests are about where the
+  # fragment lands, not about what it records.
   # A write, not a read: reads raise the read-tail sentinel, whose marker is a
   # descriptor touch of its own and is not what this test is about.
   MonitorRecord(kind: mrFileWrite, observationKind: moFileWrite, seq: seq,
@@ -53,7 +57,7 @@ suite "io-mon fragment writer — key change at the byte cap":
     resetFragmentLogOpenCount()
     resetFragmentLogCloseCount()
 
-    appendFragmentRecord(dir, writeRecord(1, 100, 200, dir / "first"))
+    appendFragmentRecord(dir, writeRecord(1, 100, 200, "/work/first"))
     # Precondition: the record is still buffered, so the cap has not been
     # reached yet and the key change below is what retires the fragment.
     require sigSafeSlotIsOpen()
@@ -64,7 +68,7 @@ suite "io-mon fragment writer — key change at the byte cap":
 
     # Same thread, different osPid: the key change flushes key A's batch,
     # which reaches the cap and closes A's handle, then opens key B.
-    appendFragmentRecord(dir, writeRecord(2, 101, 200, dir / "second"))
+    appendFragmentRecord(dir, writeRecord(2, 101, 200, "/work/second"))
     check fragmentLogOpenCount() == 2
     check fragmentLogCloseCount() == 1
     check sigSafeSlotIsOpen()
