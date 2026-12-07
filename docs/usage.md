@@ -75,8 +75,10 @@ records a `capture-budget-exceeded` loss, and the depfile is graded
 `MONITOR DEFECT:` with the bytes used and the fragment count, and exits with the
 monitored command's status as usual. A real workload is not expected to reach
 the budget: a hit is presumed to be a defect in io-mon itself (duplicates, a
-feedback loop, an unbounded retry), so please report it. The shared-memory
-transport used on Linux does not enforce this budget yet.
+feedback loop, an unbounded retry), so please report it. On Linux the
+shared-memory dependency set carries the same budget as its chain budget: growth
+past it is refused, the run is graded incomplete, and `run` reports it the same
+way.
 
 A depfile path holds one run's depfile or nothing. Once its arguments are
 accepted, `run` removes any file at the `--depfile` path before it starts the

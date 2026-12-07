@@ -1899,6 +1899,11 @@ type
     when defined(linux):
       depSet: SetHostT[IoMonKey]
       depSetLive: bool
+      depSetBudget: int64
+        ## The run's byte budget, as the set's chain budget (`chainBudgetBytes`).
+      depSetGrowthFailed: bool
+        ## The set refused growth (the budget, or the per-shard cap) during
+        ## the run; read by `finishMonitor` for the budget report.
       rootStartTicks: uint64   ## The monitored ROOT's own start time (field 22
                                ## of `/proc/<rootPid>/stat`, USER_HZ ticks since
                                ## boot), captured immediately after the spawn.
@@ -2395,8 +2400,14 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       var depSetAppId = requestEnvValue(request, "REPRO_MONITOR_APP_ID")
       if depSetAppId.len == 0:
         depSetAppId = "io-mon"
+      # The run's byte budget bounds the set's shard files too
+      # (io-mon-Lossless-Event-Capture §4.6.1): growth past it is the set's
+      # signalled saturation, already graded incomplete below.
+      h.depSetBudget =
+        if request.captureBudgetBytes > 0: request.captureBudgetBytes
+        else: DefaultCaptureBudgetBytes
       h.depSet = startHostT(h.fragmentDir, h.runId, IoMonKey,
-        appId = depSetAppId)
+        appId = depSetAppId, chainBudgetBytes = uint64(h.depSetBudget))
       # The action's blessing pin in the set itself, before the root exists
       # (`io_mon/shm/blessed_pin_words`): the only write of those words.
       if h.depSet.available:
@@ -2749,6 +2760,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       # channel) that shard0 could not take. Either way the capture is
       # incomplete, so it goes into the merge as event-loss, not only stderr.
       let growthFailed = h.depSet.growthFailures()
+      h.depSetGrowthFailed = growthFailed > 0'u64
       if growthFailed > 0'u64:
         stderr.writeLine("io-mon: dep-set growth failed " & $growthFailed &
           " time(s); dependency capture may be incomplete for this edge")
@@ -2909,6 +2921,20 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
   # Read before the release deletes the fragment directory.
   if h.fragmentDir.len > 0:
     result.captureBudget = captureBudgetUsage(h.fragmentDir)
+    when defined(linux):
+      # The set transport: the budget is the chain's, and a refused growth is
+      # the hit. The shard files sit in the fragment directory.
+      if h.depSetBudget > 0 and not result.captureBudget.present:
+        var used = 0'i64
+        try:
+          for kind, path in walkDir(h.fragmentDir):
+            if kind == pcFile and ".shard" in path.extractFilename and
+                ".shardtmp." notin path.extractFilename:
+              used += getFileSize(path)
+        except OSError:
+          discard
+        result.captureBudget = CaptureBudgetUsage(present: true,
+          exceeded: h.depSetGrowthFailed, used: used, budget: h.depSetBudget)
     try:
       for kind, path in walkDir(h.fragmentDir):
         if kind == pcFile and path.endsWith(".iomon-frag"):
