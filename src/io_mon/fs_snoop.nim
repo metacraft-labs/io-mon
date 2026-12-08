@@ -2404,9 +2404,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       var depSetAppId = requestEnvValue(request, "REPRO_MONITOR_APP_ID")
       if depSetAppId.len == 0:
         depSetAppId = "io-mon"
-      # The run's byte budget bounds the set's shard files too
-      # (io-mon-Lossless-Event-Capture §4.6.1): growth past it is the set's
-      # signalled saturation, already graded incomplete below.
+      # The run's byte budget (src/io_mon/capture_budget.nim) bounds the set's
+      # shard files too: growth past it is the set's signalled saturation,
+      # already graded incomplete below.
       h.depSetBudget =
         if request.captureBudgetBytes > 0: request.captureBudgetBytes
         else: DefaultCaptureBudgetBytes

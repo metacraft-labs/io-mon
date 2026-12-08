@@ -5,7 +5,7 @@
 ## as the monitored child, which writes many distinct files so the run's
 ## dependency set must grow. Linux: the shared-memory set carries the budget as
 ## its chain budget, and a refused growth is the hit
-## (io-mon-Lossless-Event-Capture §4.6.1). The budget below admits shard0 (about
+## (`h.depSetBudget` in src/io_mon/fs_snoop.nim). The budget below admits shard0 (about
 ## 256 KiB at io-mon's default sizes) and refuses the first growth.
 import foreign_preload_isolation
 

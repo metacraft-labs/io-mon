@@ -6,7 +6,7 @@
 ## run: that action had 47,752 fragments. The operator decided (2026-12-07) on
 ## a per-run byte budget covering everything a capture writes, 8 GiB by
 ## default, past which writes stop and the edge is never cached
-## (io-mon-Lossless-Event-Capture §4.6.1). A budget hit is presumed to be a
+## (src/io_mon/capture_budget.nim). A budget hit is presumed to be a
 ## monitor defect, so the loss names the bytes for the report.
 ##
 ## WHAT IS PINNED (the fragment-file transport):

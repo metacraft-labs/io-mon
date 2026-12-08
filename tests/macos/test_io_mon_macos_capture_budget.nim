@@ -4,7 +4,7 @@
 ## No mocks: the real CLI (built privately), the real shim, and this executable
 ## as the monitored child, which writes many distinct files so its fragment
 ## grows. macOS: the fragment-file transport is the one the budget page
-## governs (io-mon-Lossless-Event-Capture §4.6.1).
+## governs (src/io_mon/capture_budget.nim).
 import std/[os, osproc, strtabs, strutils, tempfiles, unittest]
 import io_mon
 import fixture_cleanup
