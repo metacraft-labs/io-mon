@@ -31,9 +31,11 @@
 ##   only the first.
 ## * `t_a_process_past_the_table_bound_still_records_every_observation`:
 ##   one process resolves more distinct directories than the dedup table
-##   holds, twice. Every directory is recorded at least once, and the second
-##   pass records again the ones the table could not hold: the bound falls
-##   back to emitting, never to skipping.
+##   holds, twice, the second time on another thread (so the fragment
+##   writer's per-thread table cannot fold what the shim publishes). Every
+##   directory is recorded at least once, and the second pass records again
+##   the ones the table could not hold: the bound falls back to emitting,
+##   never to skipping.
 ## * `t_two_observations_whose_fields_join_alike_are_both_recorded`: a
 ##   directory whose name holds the unit separator and a link whose target
 ##   does, chosen so that the two observations' fields read the same when
@@ -120,21 +122,39 @@ int main(int argc, char **argv) {
 }
 """
 
+# The second pass runs on a thread of its own. The shim's resolution table is
+# per PROCESS, so that thread still finds what the first pass remembered; the
+# fragment writer's table of records already written is per THREAD and holds
+# far more than the shim's (`ObservationHeapMaxSlots` in src/io_mon/writer.nim),
+# so on one thread it would fold the repeats the shim publishes past its bound
+# and the test would see nothing of them.
 const manyDirsHostSource = """
 #define _GNU_SOURCE
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 
+static const char *tree;
+static int count, ok;
+
+static void *pass(void *unused) {
+  char path[PATH_MAX], out[PATH_MAX];
+  for (int i = 0; i < count; i++) {
+    snprintf(path, sizeof path, "%s/d%d/f", tree, i);
+    if (realpath(path, out)) ok++;
+  }
+  return unused;
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
-  int count = atoi(argv[2]), ok = 0;
-  char path[PATH_MAX], out[PATH_MAX];
-  for (int pass = 0; pass < 2; pass++)
-    for (int i = 0; i < count; i++) {
-      snprintf(path, sizeof path, "%s/d%d/f", argv[1], i);
-      if (realpath(path, out)) ok++;
-    }
+  tree = argv[1];
+  count = atoi(argv[2]);
+  pass(NULL);
+  pthread_t second;
+  if (pthread_create(&second, NULL, pass, NULL) != 0) return 3;
+  if (pthread_join(second, NULL) != 0) return 4;
   printf("resolved %d\n", ok);
   return 0;
 }
