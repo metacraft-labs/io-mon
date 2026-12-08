@@ -1,6 +1,27 @@
+# Linker version script for the Linux preload shim (GNU ld / lld syntax:
+# https://sourceware.org/binutils/docs/ld/VERSION.html).
+#
+# The GLIBC_* nodes version the interposed `dlsym` exactly as glibc does, so a
+# caller bound to either glibc symbol version reaches the shim's.
+#
+# The `local:` patterns keep the Nim runtime this `--app:lib` image is built
+# with out of its dynamic symbol table. Nim gives a library `NimMain`,
+# `NimMainInit` and `NimDestroyGlobals` default visibility; exported from a
+# preloaded object, they come first in the global lookup scope, so a
+# monitored program that loads its own Nim library and calls that library's
+# `NimMain` (directly, or from the library through its PLT) runs the shim's
+# instead and its library is never initialised. The shim must not change
+# what the program it monitors runs, so its dynamic symbols are the hooked
+# functions and its control ABI only. A `local:` pattern applies to the
+# whole script whichever node it is written in; no hooked libc function
+# starts with `Nim` or `nim`.
+# `tests/linux/test_io_mon_shim_keeps_its_nim_runtime_private.nim` checks it.
 GLIBC_2.2.5 {
   global:
     dlsym;
+  local:
+    Nim*;
+    nim*;
 };
 
 GLIBC_2.4 {

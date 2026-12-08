@@ -415,6 +415,9 @@ package io_mon:
           # all six pass when `repro build .#test-monitor-isolation` reruns
           # them under this policy.
           "test_io_mon_linux_host_entry_points.nim",
+          # Its bare control loads a Nim library; an outer shim that
+          # exports the Nim runtime would answer that library's NimMain.
+          "test_io_mon_shim_keeps_its_nim_runtime_private.nim",
           "test_io_mon_shim_fork_child_evidence.nim",
           "test_io_mon_shim_host_allocator_isolation.nim",
           "test_io_mon_shim_path_mutations.nim",
