@@ -2379,16 +2379,20 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # the process tree, and names it via REPRO_MONITOR_DEP_SHM = its shard0 path
     # (ends `.shard0`, which is how the shim's producer selects the set over the
     # legacy ring). Producers IDEMPOTENTLY INSERT each observed record into this
-    # consumer-owned set as the PRIMARY channel; anything they cannot publish
-    # (oversize encoding for the stack buffer, or a saturated/gone set) falls back
-    # to a `.iomon-frag` file (the correctness FALLBACK retained for part 1). Unlike
+    # consumer-owned set as their ONLY channel; anything they cannot publish
+    # (oversize encoding for the stack buffer, or a saturated/gone set) is a
+    # signalled loss that grades the edge incomplete, never a `.iomon-frag` file
+    # (LF-2; the file transport is used only when no set is named at all,
+    # event-transport-and-loss-freedom.md §4.2). Unlike
     # the ring, the set needs NO drain loop — it dedups at source and grows by
     # sharding — so we simply `snapshot` it ONCE at finalize and decode each
     # element back to a `MonitorRecord`. The set lives in consumer-owned memory
     # that outlives every producer, so a producer SIGKILLed after publishing loses
-    # ZERO records (LF-3). DISABLED (env left unset) when REPRO_MONITOR_DEP_SHM_DISABLE
-    # is set — the pure-file baseline that LF-6 (the set route's depfile is
-    # equivalent to the file route's, not byte-identical to it) is measured against.
+    # ZERO records (LF-3). DISABLED (no set hosted, and an inherited
+    # REPRO_MONITOR_DEP_SHM removed from the child's environment after
+    # `childEnv` below) when REPRO_MONITOR_DEP_SHM_DISABLE is set — the
+    # pure-file baseline that LF-6 (the set route's depfile is equivalent to
+    # the file route's, not byte-identical to it) is measured against.
     let depSetEnabled = shmGSetSupported and
       requestEnvValue(request, "REPRO_MONITOR_DEP_SHM_DISABLE").len == 0
     if depSetEnabled:
@@ -2445,6 +2449,14 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           else:
             discard posix.close(fd)
     let spawnEnv = childEnv(request, injected)
+    if not h.depSetLive:
+      # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
+      # not create one): the child must write to THIS run's fragment
+      # directory. The shim picks the set whenever this variable names one,
+      # so a value inherited from an enclosing monitor, or passed in
+      # `request.env`, would send this run's records into a set this run
+      # never reads (event-transport-and-loss-freedom.md §4.2).
+      spawnEnv.del("REPRO_MONITOR_DEP_SHM")
     if h.nestedCapture.active:
       # Observe the enclosing run's full evidence before the existing inner
       # host filter narrows its own result; no parent environment is changed.
