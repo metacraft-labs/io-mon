@@ -2123,10 +2123,14 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
   if not sameIdentity:
     slot.fragmentBytes = 0
     slot.overCap = false
-  # The run's byte budget page, mapped once per process and directory.
+  # The run's byte budget page, mapped once per process and directory. Windows
+  # writes fragments too, so it is charged there as well; it has no pinned
+  # directory handle and maps the page by path.
   when defined(posix):
     mapCaptureBudget(if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32,
                      fragmentDir)
+  else:
+    mapCaptureBudget(-1'i32, fragmentDir)
   precomputeSigSafeCommittedFrame(slot[])
   # Join the process-global registry so a shutdown sweep on
   # ANY thread can reach this batch. No-op after the first open per thread.

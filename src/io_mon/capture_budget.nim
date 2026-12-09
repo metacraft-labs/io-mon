@@ -84,55 +84,116 @@ proc captureBudgetUsage*(fragmentDir: string): CaptureBudgetUsage =
   CaptureBudgetUsage(present: true, exceeded: page.exceeded != 0,
     used: page.used, budget: page.budget)
 
-when defined(posix):
-  var
-    gBudgetPage: ptr BudgetPage
-      ## This process's mapping of the run's page, or nil.
-    gBudgetDir: string
-      ## The fragment directory it belongs to.
+var
+  gBudgetPage: ptr BudgetPage
+    ## This process's mapping of the run's page, or nil.
+  gBudgetDir: string
+    ## The fragment directory it belongs to.
 
+when defined(posix):
   proc openatC(dirFd: cint; path: cstring; flags: cint): cint
     {.importc: "openat", header: "<fcntl.h>", varargs.}
   var O_NOFOLLOW_B {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
 
-  proc closeCaptureBudget*() {.raises: [].} =
-    ## Drop this process's mapping (tests, and a change of fragment directory).
-    if gBudgetPage != nil:
-      discard munmap(gBudgetPage, BudgetPageBytes)
-    gBudgetPage = nil
-    gBudgetDir.setLen(0)
+  proc unmapBudgetPage(p: pointer) {.raises: [].} =
+    discard munmap(p, BudgetPageBytes)
 
-  proc mapCaptureBudget*(dirFd: cint; fragmentDir: string) {.raises: [].} =
-    ## Producer side: map `fragmentDir`'s budget page, once per directory.
-    ## Opened relative to `dirFd` (the pinned fragment directory) when it is
-    ## valid, else by path; `O_NOFOLLOW`, and accepted only as a regular file
-    ## with a single link and a valid header. Anything else leaves the run
-    ## without a budget, as before this existed.
-    if gBudgetPage != nil and gBudgetDir == fragmentDir:
-      return
-    closeCaptureBudget()
+  proc mapBudgetPage(dirFd: cint; fragmentDir: string): pointer
+      {.raises: [].} =
+    ## The page, mapped shared and writable, or nil. Opened relative to
+    ## `dirFd` (the pinned fragment directory) when it is valid, else by path;
+    ## `O_NOFOLLOW`, and accepted only as a regular file with a single link.
     let flags = posix.O_RDWR or O_NOFOLLOW_B or posix.O_CLOEXEC
     let fd =
       if dirFd >= 0: openatC(dirFd, cstring(CaptureBudgetFileName), flags)
       else: posix.open(cstring(fragmentDir / CaptureBudgetFileName), flags)
     if fd < 0:
-      gBudgetDir = fragmentDir   # remember the miss: no retry per open
-      return
+      return nil
     var st: posix.Stat
     if posix.fstat(fd, st) != 0 or not posix.S_ISREG(st.st_mode) or
         st.st_nlink != 1 or st.st_size < BudgetPageBytes:
       discard posix.close(fd)
-      gBudgetDir = fragmentDir
-      return
+      return nil
     let p = mmap(nil, BudgetPageBytes, PROT_READ or PROT_WRITE, MAP_SHARED,
                  fd, 0)
     discard posix.close(fd)
-    if p == MAP_FAILED:
-      gBudgetDir = fragmentDir
+    if p == MAP_FAILED: nil else: p
+
+elif defined(windows):
+  # The Windows arm of the same page. Every process that maps a view of the
+  # same FILE shares one section object, so the views are coherent across
+  # processes, and coherent with `ReadFile` of the file (the host's
+  # `captureBudgetUsage`): Microsoft documents both under "Creating a File
+  # View", https://learn.microsoft.com/en-us/windows/win32/memory/creating-a-file-view
+  # and CreateFileMappingW's remarks,
+  # https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-createfilemappingw
+  # The view outlives both handles, which are closed at once, so this
+  # process holds no handle that would keep the host from removing the
+  # directory once the view is unmapped.
+  import std/winlean
+  from io_mon/paths import extendedPath
+
+  proc unmapBudgetPage(p: pointer) {.raises: [].} =
+    discard unmapViewOfFile(p)
+
+  proc mapBudgetPage(dirFd: cint; fragmentDir: string): pointer
+      {.raises: [].} =
+    ## The page, mapped shared and writable, or nil. `dirFd` is unused: there
+    ## is no pinned directory handle on Windows. Opened by path without
+    ## following a reparse point, and accepted only as a regular file (no
+    ## reparse point, not a directory) with a single link, as on POSIX.
+    var path: string
+    try:
+      path = extendedPath(fragmentDir / CaptureBudgetFileName)
+    except CatchableError:
+      return nil
+    let h = createFileW(newWideCString(path), GENERIC_READ or GENERIC_WRITE,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
+      OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, Handle(0))
+    if h == INVALID_HANDLE_VALUE:
+      return nil
+    var info: BY_HANDLE_FILE_INFORMATION
+    if getFileInformationByHandle(h, addr info) == 0 or
+        (info.dwFileAttributes and (FILE_ATTRIBUTE_REPARSE_POINT or
+          FILE_ATTRIBUTE_DIRECTORY)) != 0 or
+        info.nNumberOfLinks != 1 or
+        (info.nFileSizeHigh == 0 and
+          uint32(info.nFileSizeLow) < uint32(BudgetPageBytes)):
+      discard closeHandle(h)
+      return nil
+    let section = createFileMappingW(h, nil, PAGE_READWRITE, 0, 0, nil)
+    discard closeHandle(h)
+    if section == Handle(0):
+      return nil
+    let p = mapViewOfFileEx(section, FILE_MAP_READ or FILE_MAP_WRITE, 0, 0,
+                            BudgetPageBytes, nil)
+    discard closeHandle(section)
+    p
+
+when defined(posix) or defined(windows):
+  proc closeCaptureBudget*() {.raises: [].} =
+    ## Drop this process's mapping (tests, and a change of fragment directory).
+    if gBudgetPage != nil:
+      unmapBudgetPage(gBudgetPage)
+    gBudgetPage = nil
+    gBudgetDir.setLen(0)
+
+  proc mapCaptureBudget*(dirFd: cint; fragmentDir: string) {.raises: [].} =
+    ## Producer side: map `fragmentDir`'s budget page, once per directory.
+    ## `dirFd` is the pinned fragment directory on POSIX (`-1` when there is
+    ## none, and always on Windows). A page that is missing, not a plain
+    ## file, or has no valid header leaves the run without a budget, as
+    ## before this existed.
+    if gBudgetPage != nil and gBudgetDir == fragmentDir:
+      return
+    closeCaptureBudget()
+    let p = mapBudgetPage(dirFd, fragmentDir)
+    if p == nil:
+      gBudgetDir = fragmentDir   # remember the miss: no retry per open
       return
     let page = cast[ptr BudgetPage](p)
     if page.magic != BudgetMagic or page.budget <= 0:
-      discard munmap(p, BudgetPageBytes)
+      unmapBudgetPage(p)
       gBudgetDir = fragmentDir
       return
     gBudgetPage = page
