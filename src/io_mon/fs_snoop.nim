@@ -8,6 +8,8 @@ import io_mon/writer
 import io_mon/shm/dep_queue
 import io_mon/shim_discovery
 import io_mon/blessed_daemon
+from io_mon/scratch_reclaim import reclaimStaleScratchDirsAtMostEvery
+import io_mon/capture_budget
 import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
 when defined(macosx) or defined(linux):
@@ -1738,6 +1740,12 @@ type
     exitCode*: int              ## the monitored command's exit status
     depFilePath*: string        ## where the canonical iomon depfile was written
     depFile*: MonitorDepFile    ## the merged depfile: `.records`, `.completeness`, …
+    captureBudget*: CaptureBudgetUsage
+      ## The run's byte budget and what the capture used of it
+      ## (`io_mon/capture_budget`). `present` is false where no budget page
+      ## applies (the shared-memory transport keeps its own bound).
+    fragmentCount*: int
+      ## How many fragment files the capture wrote, for the budget report.
 
 proc completeness*(r: MonitorResult): MonitorCompleteness =
   ## Convenience accessor: the honest completeness of the captured dependency
@@ -1891,6 +1899,11 @@ type
     when defined(linux):
       depSet: SetHostT[IoMonKey]
       depSetLive: bool
+      depSetBudget: int64
+        ## The run's byte budget, as the set's chain budget (`chainBudgetBytes`).
+      depSetGrowthFailed: bool
+        ## The set refused growth (the budget, or the per-shard cap) during
+        ## the run; read by `finishMonitor` for the budget report.
       rootStartTicks: uint64   ## The monitored ROOT's own start time (field 22
                                ## of `/proc/<rootPid>/stat`, USER_HZ ticks since
                                ## boot), captured immediately after the spawn.
@@ -2238,6 +2251,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The run's byte budget, before anything is spawned (`io_mon/capture_budget`).
+    createCaptureBudget(h.fragmentDir, request.captureBudgetBytes)
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
     h.pinContent = hostPinContent(
@@ -2364,16 +2379,20 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # the process tree, and names it via REPRO_MONITOR_DEP_SHM = its shard0 path
     # (ends `.shard0`, which is how the shim's producer selects the set over the
     # legacy ring). Producers IDEMPOTENTLY INSERT each observed record into this
-    # consumer-owned set as the PRIMARY channel; anything they cannot publish
-    # (oversize encoding for the stack buffer, or a saturated/gone set) falls back
-    # to a `.iomon-frag` file (the correctness FALLBACK retained for part 1). Unlike
+    # consumer-owned set as their ONLY channel; anything they cannot publish
+    # (oversize encoding for the stack buffer, or a saturated/gone set) is a
+    # signalled loss that grades the edge incomplete, never a `.iomon-frag` file
+    # (LF-2; the file transport is used only when no set is named at all,
+    # event-transport-and-loss-freedom.md §4.2). Unlike
     # the ring, the set needs NO drain loop — it dedups at source and grows by
     # sharding — so we simply `snapshot` it ONCE at finalize and decode each
     # element back to a `MonitorRecord`. The set lives in consumer-owned memory
     # that outlives every producer, so a producer SIGKILLed after publishing loses
-    # ZERO records (LF-3). DISABLED (env left unset) when REPRO_MONITOR_DEP_SHM_DISABLE
-    # is set — the pure-file baseline that LF-6 (the set route's depfile is
-    # equivalent to the file route's, not byte-identical to it) is measured against.
+    # ZERO records (LF-3). DISABLED (no set hosted, and an inherited
+    # REPRO_MONITOR_DEP_SHM removed from the child's environment after
+    # `childEnv` below) when REPRO_MONITOR_DEP_SHM_DISABLE is set — the
+    # pure-file baseline that LF-6 (the set route's depfile is equivalent to
+    # the file route's, not byte-identical to it) is measured against.
     let depSetEnabled = shmGSetSupported and
       requestEnvValue(request, "REPRO_MONITOR_DEP_SHM_DISABLE").len == 0
     if depSetEnabled:
@@ -2385,8 +2404,14 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       var depSetAppId = requestEnvValue(request, "REPRO_MONITOR_APP_ID")
       if depSetAppId.len == 0:
         depSetAppId = "io-mon"
+      # The run's byte budget (src/io_mon/capture_budget.nim) bounds the set's
+      # shard files too: growth past it is the set's signalled saturation,
+      # already graded incomplete below.
+      h.depSetBudget =
+        if request.captureBudgetBytes > 0: request.captureBudgetBytes
+        else: DefaultCaptureBudgetBytes
       h.depSet = startHostT(h.fragmentDir, h.runId, IoMonKey,
-        appId = depSetAppId)
+        appId = depSetAppId, chainBudgetBytes = uint64(h.depSetBudget))
       # The action's blessing pin in the set itself, before the root exists
       # (`io_mon/shm/blessed_pin_words`): the only write of those words.
       if h.depSet.available:
@@ -2424,6 +2449,14 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           else:
             discard posix.close(fd)
     let spawnEnv = childEnv(request, injected)
+    if not h.depSetLive:
+      # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
+      # not create one): the child must write to THIS run's fragment
+      # directory. The shim picks the set whenever this variable names one,
+      # so a value inherited from an enclosing monitor, or passed in
+      # `request.env`, would send this run's records into a set this run
+      # never reads (event-transport-and-loss-freedom.md §4.2).
+      spawnEnv.del("REPRO_MONITOR_DEP_SHM")
     if h.nestedCapture.active:
       # Observe the enclosing run's full evidence before the existing inner
       # host filter narrows its own result; no parent environment is changed.
@@ -2484,6 +2517,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The run's byte budget, before anything is spawned (`io_mon/capture_budget`):
+    # Windows writes the same per-process fragment files as macOS.
+    createCaptureBudget(h.fragmentDir, request.captureBudgetBytes)
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
     h.pinContent = hostPinContent(
@@ -2577,6 +2613,12 @@ proc startMonitor*(request: FsSnoopRequest): MonitorHandle =
   ## **WINDOWS.** `runWithMonitorShim` spawns and waits in one call, so this arm
   ## prepares the injection and defers the spawn to the first `pollMonitor` /
   ## `finishMonitor`. Nothing is running when this returns there.
+  ##
+  ## A start first reclaims the scratch directories of hosts that died without
+  ## releasing (`io_mon/scratch_reclaim`), at most once per interval per
+  ## temporary directory. That never fails or delays a start beyond listing
+  ## the directory.
+  discard reclaimStaleScratchDirsAtMostEvery(getTempDir())
   try:
     startMonitorInner(result, request)
   except CatchableError as err:
@@ -2733,6 +2775,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       # channel) that shard0 could not take. Either way the capture is
       # incomplete, so it goes into the merge as event-loss, not only stderr.
       let growthFailed = h.depSet.growthFailures()
+      h.depSetGrowthFailed = growthFailed > 0'u64
       if growthFailed > 0'u64:
         stderr.writeLine("io-mon: dep-set growth failed " & $growthFailed &
           " time(s); dependency capture may be incomplete for this edge")
@@ -2890,6 +2933,29 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
 
   renderStreamToPath(h.request.depFilePath, h.request.streamMode,
     h.request.eventStreamPath)
+  # Read before the release deletes the fragment directory.
+  if h.fragmentDir.len > 0:
+    result.captureBudget = captureBudgetUsage(h.fragmentDir)
+    when defined(linux):
+      # The set transport: the budget is the chain's, and a refused growth is
+      # the hit. The shard files sit in the fragment directory.
+      if h.depSetBudget > 0 and not result.captureBudget.present:
+        var used = 0'i64
+        try:
+          for kind, path in walkDir(h.fragmentDir):
+            if kind == pcFile and ".shard" in path.extractFilename and
+                ".shardtmp." notin path.extractFilename:
+              used += getFileSize(path)
+        except OSError:
+          discard
+        result.captureBudget = CaptureBudgetUsage(present: true,
+          exceeded: h.depSetGrowthFailed, used: used, budget: h.depSetBudget)
+    try:
+      for kind, path in walkDir(h.fragmentDir):
+        if kind == pcFile and path.endsWith(".iomon-frag"):
+          inc result.fragmentCount
+    except OSError:
+      discard
   releaseMonitor(h)
 
 proc runMonitored*(request: FsSnoopRequest): MonitorResult =

@@ -3338,12 +3338,14 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
     # unset variable blesses nothing; a set one that does not parse blesses
     # nothing either, and every connect it would have covered says so.
-    # Attach the process to the edge's shared-memory dependency
-    # queue (the FAST PATH in front of the file fragments). The engine created
-    # the segment before launching us and named it via REPRO_MONITOR_DEP_SHM;
-    # a failed attach silently leaves us on the file path (correctness never
-    # depends on the ring being present). Attached BEFORE the blessing below,
-    # which reads the action's pin through this very mapping.
+    # Attach the process to the edge's shared-memory dependency set. The
+    # host created the set before launching us and named it via
+    # REPRO_MONITOR_DEP_SHM; it is then this process's only channel, and a
+    # set that cannot be mapped is a loss the host grades, never a reason to
+    # write fragment files (LF-2, `appendFragmentRecord`). Only a process
+    # given no set at all writes to REPRO_MONITOR_FRAGMENT_DIR
+    # (event-transport-and-loss-freedom.md §4.2). Attached BEFORE the
+    # blessing below, which reads the action's pin through this very mapping.
     depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
     if depShmPath.len > 0:
       attachDepQueueForShim(depShmPath)

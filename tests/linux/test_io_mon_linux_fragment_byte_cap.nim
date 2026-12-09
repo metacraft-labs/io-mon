@@ -55,10 +55,14 @@ proc fdPointsToDeletedFrag(fdLink: string): bool =
   ".iomon-frag" in target and target.endsWith("(deleted)")
 
 proc victimRecord(dir: string; osPid, threadId, seqNo: uint64): MonitorRecord =
+  ## A read of a path BESIDE `dir`, never inside it: the writer drops every
+  ## record naming a path inside the fragment directory as the monitor's own
+  ## transport (`recordNamesTransport` in src/io_mon/writer.nim), so a victim
+  ## path under `dir` would write nothing and the cap would never be reached.
   MonitorRecord(
     kind: mrFileRead, observationKind: moFileRead, seq: seqNo,
     osPid: osPid, threadId: threadId,
-    path: dir & "/victim-input-" & $seqNo & ".dat",
+    path: dir & "-victim/input-" & $seqNo & ".dat",
     detail: "leak-guard-victim-read")
 
 suite "io-mon Linux fragment byte cap (LEAK-GUARD)":

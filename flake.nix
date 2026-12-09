@@ -78,7 +78,13 @@
       # a policy control word through its own mapping (`readPolicyWord` on
       # SetProducerT), which the Linux shim uses to read the action's
       # blessing pin from the set its records go into.
-      url = "github:metacraft-labs/nim-shm-gset/fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7";
+      # Bumped fbb5cf9 -> 693906d (2026-12-07, `agents`): an optional chain
+      # byte budget in shard0's header, enforced wherever the chain grows,
+      # which carries a run's capture budget on the Linux set transport.
+      # Bumped 693906d -> d0bef92 (2026-12-07, `agents`): a pool retires a
+      # chain that grew on release instead of keeping it idle with all its
+      # shards, so one runaway capture is not held resident afterwards.
+      url = "github:metacraft-labs/nim-shm-gset/d0bef92147533b0767246dc37f0340c358c91e0d";
       flake = false;
     };
     cli-spec-src = {

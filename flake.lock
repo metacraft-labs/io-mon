@@ -1765,11 +1765,11 @@
         "vscode-server": "vscode-server"
       },
       "locked": {
-        "lastModified": 1796399158,
-        "narHash": "sha256-yH49pCamwHF3Gi4qb1b5Xp4AMzlPMKigO1v8Tu3z170=",
+        "lastModified": 1796606127,
+        "narHash": "sha256-Y/AlE8bs2Tj6gPEFn5WvjA/AHNCNJA/L1xz/3/TYrq4=",
         "owner": "metacraft-labs",
         "repo": "devops-modules",
-        "rev": "fc73535ba9c71f1c61b754a0473557638fe3d469",
+        "rev": "c09dde499a860769f6dcc34fed95f375122c53e2",
         "type": "github"
       },
       "original": {
@@ -2157,17 +2157,17 @@
     "shm-gset-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796194824,
-        "narHash": "sha256-WQIl7nPyDFmvf/8QZ3Q1DFr96Ih1pjWau9eBnuJ4280=",
+        "lastModified": 1796641984,
+        "narHash": "sha256-mgN8WgKblouquv9+XfFG5Ii5e/lgw2l/NZuwaIjYlUA=",
         "owner": "metacraft-labs",
         "repo": "nim-shm-gset",
-        "rev": "fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7",
+        "rev": "d0bef92147533b0767246dc37f0340c358c91e0d",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "nim-shm-gset",
-        "rev": "fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7",
+        "rev": "d0bef92147533b0767246dc37f0340c358c91e0d",
         "type": "github"
       }
     },

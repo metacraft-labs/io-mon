@@ -213,6 +213,7 @@ type
     sweeps*: int        ## sweeps taken (diagnostics and tests)
 
 proc iomon_tg_start_abs(pid: int32): uint64 {.importc, cdecl.}
+proc iomon_tg_start_usec(pid: int32): uint64 {.importc, cdecl.}
 proc iomon_tg_unique_ids(pid: int32; uniq, puniq: ptr uint64): cint
   {.importc, cdecl.}
 proc iomon_tg_sweep(self: int32; rootStartAbs, rootUniqueId: uint64;
@@ -303,6 +304,14 @@ proc processStartAbs*(pid: int): uint64 =
   ## backwards after the root started would date a real descendant before
   ## it. 0 disables the prune (slower, never blinder).
   iomon_tg_start_abs(int32(pid))
+
+proc processStartEpochUsec*(pid: int): uint64 =
+  ## The kernel's WALL-CLOCK start time of `pid` (`kp_proc.p_starttime`), in
+  ## microseconds since the epoch, or 0 when it cannot be read. For comparing
+  ## with a wall-clock timestamp recorded elsewhere, such as the creation time
+  ## in a scratch directory's name (`io_mon/scratch_reclaim`). The tree guard
+  ## itself uses the monotonic `processStartAbs`.
+  iomon_tg_start_usec(int32(pid))
 
 proc processUniqueId*(pid: int): uint64 =
   ## The kernel's 64-bit unique id of `pid` (assigned at creation, never

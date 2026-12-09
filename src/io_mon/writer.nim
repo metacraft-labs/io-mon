@@ -6,6 +6,7 @@ import io_mon/codec
 import io_mon/capabilities
 import io_mon/types
 import io_mon/encode
+import io_mon/capture_budget
 export encode
 import io_mon/shm/dep_queue
 # The SET transport (nim-shm-gset, a shared-memory grow-only set) is the
@@ -107,6 +108,20 @@ const
 const
   FragmentDirBufLen = 4096
   FragmentBatchBufLen = 64 * 1024
+  ObservationKeySlots = 2048
+    ## Size of the table of pure observations a producer thread has already
+    ## written to its current fragment (`seenObservationBefore`), kept inline
+    ## in the slot: 2048 entries of 16 bytes, 32 KiB. Most processes never
+    ## need more. A power of two: the probe is `hash and (cap - 1)`.
+  ObservationHeapMaxSlots = 262144
+    ## The cap of the heap table a thread moves to when the inline one fills:
+    ## it doubles from 4x the inline size up to this (4 MiB, about 196k keys).
+    ## Measured on macOS: a monitored build engine's thread observed about
+    ## 115k distinct records in four minutes and repeated them far apart, so
+    ## a fixed window of a few thousand keys left 2.8x repeats.
+  ObservationTableMaxFillPercent = 75
+    ## Grow (or, at the cap, clear) past this fill. Clearing can only repeat a
+    ## record, never lose one.
   FragmentBatchMaxAgeNs = 100_000_000'i64  # 100 ms
   BatchStalenessProbeInterval = 64        # check time every 64 emits
   FragmentMaxBytesDefault = 2'i64 * 1024 * 1024 * 1024  # 2 GiB
@@ -379,6 +394,9 @@ else:
     ## No pinned directory on Windows: its shim reads no blessed-daemon pin.
 
 type
+  ObservationKey = object
+    a, b: uint64
+
   FragmentSlot = object
     # The slot is per-thread state; with ``--mm:orc`` + the
     # ``--app:lib`` LD_PRELOAD shim build, a Nim ``string`` field on
@@ -469,6 +487,16 @@ type
     # opens a fresh slot via `openFragmentSlot`, which clears this.
     overCap: bool
     batchBuf: array[FragmentBatchBufLen, byte]
+    # The pure observations this producer thread has already written to its
+    # CURRENT fragment, as two independent 64-bit hashes of their identity key
+    # (see `seenObservationBefore`). All zero is empty, which is what `calloc`
+    # and a fresh threadvar give. Cleared by `openFragmentSlot`, so a new
+    # fragment (a fork child, a new thread, a retired slot) starts empty.
+    obsKeys: array[ObservationKeySlots, ObservationKey]
+    obsKeyCount: int
+    obsHeap: ptr UncheckedArray[ObservationKey]
+      ## The grown table (`c_malloc`), nil while the inline one suffices.
+    obsHeapCap: int
 
 const
   # Fixed-size process-global registry of open fragment
@@ -773,6 +801,27 @@ proc encodeDepSetElement*(record: MonitorRecord; buf: var openArray[byte];
     while i < setElemImage.len and total < buf.len:
       buf[total] = byte(setElemImage[i]); inc total; inc i
   total
+
+const CollapsedObservationKinds = {mrPathProbe, mrDirectoryEnumerate,
+                                   mrFileOpen, mrFileRead, mrEnvRead}
+  ## The record kinds the fragment writer writes once per producer thread and
+  ## fragment. Each is a pure input observation whose meaning in the depfile is
+  ## "this was observed", which is a set: the shared-memory transport already
+  ## keeps one copy per identity key. Kinds whose occurrences or order matter
+  ## (process lifecycle, writes, losses, read-tail markers) are not here.
+
+proc observationKeyOf(data: openArray[byte]): ObservationKey {.raises: [].} =
+  ## Two independent 64-bit hashes of an identity key: FNV-1a, and a
+  ## multiply-xorshift mix with a different seed. A false match would drop a
+  ## distinct observation, so 128 bits are kept rather than 64; `a` is forced
+  ## odd so no key is the all-zero empty entry.
+  var a = 0xcbf29ce484222325'u64
+  var b = 0x9e3779b97f4a7c15'u64 xor uint64(data.len)
+  for x in data:
+    a = (a xor uint64(x)) * 0x100000001b3'u64
+    b = (b xor uint64(x)) * 0xff51afd7ed558ccd'u64
+    b = b xor (b shr 29)
+  ObservationKey(a: a or 1'u64, b: b)
 
 proc emitDepSetElement(record: MonitorRecord): bool {.raises: [].} =
   ## Encode `record`'s dep-set element key and publish it. True when the
@@ -1593,6 +1642,8 @@ proc fragmentSlotOwnsDescriptor*(fd: cint): bool {.raises: [].} =
   discard reopenFragmentHandle()
   false
 
+proc retireFragmentSlot(slot: ptr FragmentSlot; detail: string) {.raises: [].}
+
 proc accountFragmentBytes(written: int) =
   ## LEAK-GUARD — record `written` on-disk bytes against the calling thread's
   ## current fragment and, once the running total reaches `fragmentByteCap`,
@@ -1610,12 +1661,27 @@ proc accountFragmentBytes(written: int) =
   let slot = peekFragmentSlot()
   if slot == nil or slot.overCap or not slot.isOpen:
     return
+  # The run's byte budget (`io_mon/capture_budget`): every producer adds what
+  # it wrote; past the budget each retires its fragment with a named loss.
+  var budgetUsed, budget: int64
+  if chargeCaptureBudget(written, budgetUsed, budget):
+    retireFragmentSlot(slot, CaptureBudgetLossDetail & "used=" & $budgetUsed &
+      " budget=" & $budget & " ")
+    return
   slot.fragmentBytes += int64(written)
   if slot.fragmentBytes < fragmentByteCap:
     return
   # Cap reached — mark the run incomplete through the already-open fd (a dir
   # chmod / removal cannot block it), then retire the fd.
-  writeReadTailMarker(FragmentCapReachedDetail)
+  retireFragmentSlot(slot, FragmentCapReachedDetail)
+
+proc retireFragmentSlot(slot: ptr FragmentSlot; detail: string) {.raises: [].} =
+  ## Retire this producer thread's fragment: write one loss record with
+  ## `detail` through the open descriptor (none when `detail` is empty), then
+  ## close it and mark the slot `overCap`, so `appendFragmentRecord` drops this
+  ## key's later records instead of reopening the fragment.
+  if detail.len > 0:
+    writeReadTailMarker(detail)
   slot.overCap = true
   clearReadingSentinel()
   try:
@@ -1701,6 +1767,8 @@ proc flushFragmentBatch*() =
   # the fd, drops further records) once it reaches `fragmentByteCap`.
   accountFragmentBytes(bufLen)
 
+proc resetObservationTable(slot: ptr FragmentSlot) {.raises: [].}
+
 proc closeFragmentSlot*(retainIdentity = false) =
   ## Force the calling thread's cached fragment-log handle (if any) to
   ## close. Called on shim shutdown / thread exit / test teardown.
@@ -1742,6 +1810,8 @@ proc closeFragmentSlot*(retainIdentity = false) =
     if not retainIdentity:
       slot.fragmentDirLen = 0
       slot.fragmentDirBuf[0] = '\0'
+      # The grown collapse table is this fragment's; free it with the slot.
+      resetObservationTable(slot)
       slot.osPid = 0
       slot.threadId = 0
     slot.batchLen = 0
@@ -2022,6 +2092,8 @@ proc precomputeSigSafeCommittedFrame(slot: var FragmentSlot) =
 proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
                       osPid, threadId: uint64; path: string): bool =
   ## `slot` is the calling thread's slot from `obtainFragmentSlot` (non-nil).
+  # A new fragment starts with no observations written to it.
+  resetObservationTable(slot)
   let sameIdentity = slotFragmentDirEquals(slot[], fragmentDir) and
     slot.osPid == osPid and slot.threadId == threadId
   if not open(slot.file, extendedPath(path), fmAppend):
@@ -2051,6 +2123,14 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
   if not sameIdentity:
     slot.fragmentBytes = 0
     slot.overCap = false
+  # The run's byte budget page, mapped once per process and directory. Windows
+  # writes fragments too, so it is charged there as well; it has no pinned
+  # directory handle and maps the page by path.
+  when defined(posix):
+    mapCaptureBudget(if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32,
+                     fragmentDir)
+  else:
+    mapCaptureBudget(-1'i32, fragmentDir)
   precomputeSigSafeCommittedFrame(slot[])
   # Join the process-global registry so a shutdown sweep on
   # ANY thread can reach this batch. No-op after the first open per thread.
@@ -2092,6 +2172,144 @@ proc appendFragmentRecordUnbuffered(path: string; record: MonitorRecord) =
   finally:
     close(f)
 
+proc observationTable(slot: ptr FragmentSlot):
+    (ptr UncheckedArray[ObservationKey], int) {.raises: [].} =
+  if slot.obsHeap != nil: (slot.obsHeap, slot.obsHeapCap)
+  else: (cast[ptr UncheckedArray[ObservationKey]](addr slot.obsKeys[0]),
+         ObservationKeySlots)
+
+proc resetObservationTable(slot: ptr FragmentSlot) {.raises: [].} =
+  ## Forget every key (a new fragment, a closed slot, or a full table at the
+  ## cap) and free the grown table.
+  if slot.obsHeap != nil:
+    c_free(slot.obsHeap)
+    slot.obsHeap = nil
+    slot.obsHeapCap = 0
+  zeroMem(addr slot.obsKeys[0], sizeof(slot.obsKeys))
+  slot.obsKeyCount = 0
+
+proc growObservationTable(slot: ptr FragmentSlot): bool {.raises: [].} =
+  ## Move to a heap table twice the size (4x the inline one at first) and
+  ## rehash. False at the cap, or when `c_malloc` fails.
+  let (oldTab, oldCap) = observationTable(slot)
+  let newCap = if slot.obsHeap == nil: ObservationKeySlots * 4
+               else: slot.obsHeapCap * 2
+  if newCap > ObservationHeapMaxSlots:
+    return false
+  let bytes = csize_t(newCap * sizeof(ObservationKey))
+  let fresh = cast[ptr UncheckedArray[ObservationKey]](c_malloc(bytes))
+  if fresh == nil:
+    return false
+  zeroMem(fresh, int(bytes))
+  for k in 0 ..< oldCap:
+    if oldTab[k].a != 0:
+      var j = int(oldTab[k].b and uint64(newCap - 1))
+      while fresh[j].a != 0:
+        j = (j + 1) and (newCap - 1)
+      fresh[j] = oldTab[k]
+  if slot.obsHeap != nil:
+    c_free(slot.obsHeap)
+  slot.obsHeap = fresh
+  slot.obsHeapCap = newCap
+  true
+
+proc seenObservationBefore(slot: ptr FragmentSlot;
+                           record: MonitorRecord): bool {.raises: [].} =
+  ## True when `record` is a pure observation (`CollapsedObservationKinds`)
+  ## this producer thread has already written to its current fragment, under
+  ## the identity the shared-memory set uses (`encodeDepSetElement`, which
+  ## drops `seq`). The first occurrence is recorded and answers false.
+  ##
+  ## WHY. The set transport (Linux) keeps one copy of each identity, so a probe
+  ## storm costs its distinct observations. The fragment file wrote every one:
+  ## a nested `repro build` monitored on macOS wrote a 1.83 GB fragment for one
+  ## process, 13,774,654 records of which 76,819 were distinct, and one test
+  ## action's fragments filled the host's disk. The depfile kept every repeat
+  ## too, so the same workload produced a different depfile on each transport.
+  ##
+  ## A key that does not fit the stack buffer is not collapsed (always
+  ## written). The table starts inline and grows on the heap only for a
+  ## thread that needs it, up to `ObservationHeapMaxSlots`; full at the cap,
+  ## it is cleared, which can only repeat a record, never lose one.
+  if record.kind notin CollapsedObservationKinds:
+    return false
+  var buf {.noinit.}: array[SetProducerStackBytes, byte]
+  let n = encodeDepSetElement(record, buf, dseRequireFit)
+  if n <= 0:
+    return false
+  let key = observationKeyOf(buf.toOpenArray(0, n - 1))
+  var (tab, cap) = observationTable(slot)
+  var i = int(key.b and uint64(cap - 1))
+  while tab[i].a != 0:
+    if tab[i].a == key.a and tab[i].b == key.b:
+      return true
+    i = (i + 1) and (cap - 1)
+  if slot.obsKeyCount * 100 >= cap * ObservationTableMaxFillPercent:
+    if not growObservationTable(slot):
+      resetObservationTable(slot)
+    (tab, cap) = observationTable(slot)
+    i = int(key.b and uint64(cap - 1))
+    while tab[i].a != 0:
+      i = (i + 1) and (cap - 1)
+  tab[i] = key
+  inc slot.obsKeyCount
+  false
+
+proc recordNamesTransport(record: MonitorRecord;
+                          fragmentDir: string): bool {.raises: [].} =
+  ## True when `record` names a path inside `fragmentDir`, the active run's
+  ## fragment directory: the monitor's own transport. Matched on whole path
+  ## components, so `<dir>-other/x` is not inside `<dir>`.
+  ##
+  ## WHY. A host nested inside a monitored tree publishes its evidence into the
+  ## ENCLOSING run's fragment directory (`io_mon/nested_capture`) through
+  ## stdio, one `write` per buffer, and the enclosing shim recorded each one as
+  ## the nested process's write: 75,636 write records naming
+  ## `<fragment dir>/nested-…-1.iomon-frag.partial` in one capture, a channel
+  ## that grows with the nested capture itself. Nothing in the fragment
+  ## directory is an action's dependency or output, so no record about it is
+  ## evidence.
+  ##
+  ## On Windows a path names the same file under more than one spelling, and
+  ## the shim records the spelling the process passed: `\` and `/` are both
+  ## separators, ASCII letters compare without case (as NTFS and the Win32
+  ## path layer do), and a `\\?\` (Win32) or `\??\` (NT) prefix only selects
+  ## the namespace. A nested host opens its fragments through
+  ## `paths.extendedPath`, so the very writes this rule exists for arrive with
+  ## the `\\?\` prefix. Comparing bytes with only `/` as the separator matched
+  ## nothing on Windows, where the directory is `C:\…\repro-fs-snoop-…`.
+  ## Allocation-free: this runs on every record.
+  when defined(windows):
+    template isSep(c: char): bool = c == '/' or c == '\\'
+    template fold(c: char): char =
+      (if c == '/': '\\'
+       elif c in {'A' .. 'Z'}: chr(ord(c) + 32)
+       else: c)
+    proc namespacePrefixLen(p: string): int {.raises: [].} =
+      # `\\?\` or `\??\`, the separators spelled either way.
+      if p.len >= 4 and isSep(p[0]) and isSep(p[3]) and
+          ((isSep(p[1]) and p[2] == '?') or (p[1] == '?' and p[2] == '?')):
+        4
+      else:
+        0
+  else:
+    template isSep(c: char): bool = c == '/'
+    template fold(c: char): char = c
+    proc namespacePrefixLen(p: string): int {.raises: [].} = 0
+  let dirStart = namespacePrefixLen(fragmentDir)
+  let pathStart = namespacePrefixLen(record.path)
+  var d = fragmentDir.len
+  while d > dirStart + 1 and isSep(fragmentDir[d - 1]):
+    dec d
+  let n = d - dirStart
+  if n <= 0 or record.path.len - pathStart <= n or
+      not isSep(record.path[pathStart + n]):
+    return false
+  for i in 0 ..< n:
+    if fold(record.path[pathStart + i]) != fold(fragmentDir[dirStart + i]):
+      return false
+  true
+
 proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   ## Emit ``record`` to the (osPid, threadId)
   ## fragment under ``fragmentDir``. The file handle is cached in a
@@ -2114,6 +2332,9 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   ## descriptor's identity (it may have been replaced by the tracee) is
   ## validated at every point that touches the descriptor — flush, marker
   ## write, close, oversize direct write — not on every append.
+  # The monitor's own transport is never evidence (`recordNamesTransport`).
+  if recordNamesTransport(record, fragmentDir):
+    return
   # PRIMARY path is the SET transport
   # (nim-shm-gset). The superseded shared-memory dependency ring has been removed, so the only channels are the SET (Linux) and the
   # `.iomon-frag` file writer below (the retained macOS/Windows arm + the Linux
@@ -2261,6 +2482,17 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
                             path):
       raiseEnvelopeError(eeMalformed,
         "cannot open iomon fragment for append: " & path)
+
+  # The run is past its byte budget: this producer writes nothing more.
+  if captureBudgetExceeded():
+    if slot.isOpen:
+      retireFragmentSlot(slot, "")
+    return
+
+  # A pure observation this thread already wrote to this fragment adds nothing
+  # to the depfile (a set); see `seenObservationBefore`.
+  if seenObservationBefore(slot, record):
+    return
 
   # Compute exact frame size first (4-byte length prefix
   # + fixed 58-byte header + 4 + path-bytes + 4 + detail-bytes) so we

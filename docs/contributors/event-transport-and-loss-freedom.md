@@ -353,6 +353,28 @@ application cannot reap another's segments when they share a directory and
 cross-app pid reuse can no longer misfire. This is the existing boot-guarded
 staleness lifted to directory scope, then narrowed to per-app scope.
 
+The per-capture scratch DIRECTORIES (the fragment directory, the macOS
+sandbox-tools directory, the CLI's depfile root) follow the same owner-pid rule,
+from `io_mon/scratch_reclaim`, called at every `startMonitor` and rate-limited by
+a stamp file. Their names (`<prefix>-<pid>-<unix>-<ns>-<nonce>`) carry no boot
+id, so the creation time stands in for it: a directory is reclaimed when its
+creator pid is not running, or is running but started after the directory was
+created (a reused pid, which also covers a reboot). Doubtful cases are kept. A
+host that is terminated rather than killed does not need the reaper: it forwards
+the signal to its tree and releases before dying (`io_mon/host_termination`).
+
+**The monitor's own transport is not evidence.** A record that names a path
+inside the active run's fragment directory is never written
+(`writer.recordNamesTransport`). Everything there (the per-process fragments, a
+nested host's published evidence, the blessing pin, the tree ledger) belongs to
+the monitor, not to the action. A host nested inside a monitored tree publishes
+its evidence into the enclosing run's fragment directory through stdio, one
+`write` per buffer; before this rule the enclosing shim recorded each of those
+writes as the nested process's output, a channel that grew with the nested
+capture itself (75,636 write records in one measured macOS capture). On Windows
+the match treats `\` and `/` alike, ignores ASCII case and a `\\?\` or `\??\`
+prefix, because a nested host opens its fragments by the extended-length form.
+
 **Open questions for the transport choice:** (1) **variable-length keys** — a shared append-only
 **intern arena** (buckets store an offset) vs fixed `PATH_MAX` buckets;
 (2) **membership sufficiency** — confirm every record class is derivable from set
@@ -406,7 +428,8 @@ not depend on the transport, and the interface (§6) keeps it swappable.
 
 ## 4. No fallback file
 
-**The `.iomon-frag` per-process file spill is removed as a producer path.** Its
+**The `.iomon-frag` per-process file spill is removed as a producer path**
+wherever a set is provided (§4.2 lists the Linux paths that provide none). Its
 two historical jobs are both subsumed:
 
 - _Durability across producer death_ → provided by consumer-owned ring memory
@@ -417,8 +440,9 @@ two historical jobs are both subsumed:
 What remains on disk is only the **canonical final depfile** the consumer writes
 after draining — that is output, not a per-producer spill.
 
-An **unattached ring** (`dpsUnavailable` / `REPRO_MONITOR_DEP_SHM` unset) is
-treated as a **hard error, not a reason to write a file**:
+A producer **told to use a set that it cannot attach** (`dpsUnavailable`: a
+`REPRO_MONITOR_DEP_SHM` that names a set which cannot be mapped, or a set whose
+consumer is gone) treats it as a **hard error, not a reason to write a file**:
 
 > **LF-2 (no orphan spill).** If a producer finds no ring to attach, it was not
 > launched under a real io-mon consumer. There is therefore no one to read
@@ -438,8 +462,40 @@ no consumer. LF-2 makes it structurally impossible — there is no file to grow.
 
 The interim `FragmentMaxBytesDefault` byte-cap leak-guard added to `writer.nim`
 (cap the fragment, write a `fragment-byte-cap-reached` loss marker, close the fd)
-is a **stopgap for platforms still on the file path** (§5). On Linux it is
-deleted together with the file producer.
+is a **stopgap for platforms still on the file path** (§5). On Linux it still
+guards the file paths §4.2 lists, and goes when they do.
+
+### 4.2 Where Linux still writes fragments
+
+On Linux the shim chooses its transport from one variable. When
+`REPRO_MONITOR_DEP_SHM` names a set, every record goes into it and nothing goes
+to a file (LF-2 above). When the variable is **absent**, the shim writes
+`.iomon-frag` files into `REPRO_MONITOR_FRAGMENT_DIR`, the same file transport
+macOS and Windows use. Three Linux paths reach it:
+
+- **`REPRO_MONITOR_DEP_SHM_DISABLE`.** `runMonitored` hosts no set and the
+  launcher's own loss markers go to the fragment directory too. This is the
+  pure-file baseline that LF-6 (§7) is measured against, and the tests that
+  grade the file writer use it.
+- **A host that provides no set.** A host other than `runMonitored` that sets
+  `REPRO_MONITOR_FRAGMENT_DIR` and no `REPRO_MONITOR_DEP_SHM` gets the file
+  transport, and reads its fragments with `mergeFragments`.
+- **A set the host could not create.** When `runMonitored` fails to create
+  its set, it names none, and the run takes the file transport as it would
+  under `REPRO_MONITOR_DEP_SHM_DISABLE`.
+
+None is an orphan spill: on each, the host that named the fragment directory
+is the consumer that reads it. Nor is any a per-record fallback: the choice is
+made once, when the producer starts, and a record on the set route never moves
+to a file.
+
+A host that hosts no set must therefore make sure its child does not see
+someone else's. `runMonitored` removes `REPRO_MONITOR_DEP_SHM` from the child's
+environment whenever it hosts no set of its own, whether the value was
+inherited from an enclosing monitor or passed in `FsSnoopRequest.env`.
+Otherwise the inner run's shims would publish into the enclosing run's set, the
+inner run would read an empty fragment directory, and the enclosing run would
+gain records of a process tree that is not its own.
 
 ---
 
@@ -450,13 +506,16 @@ platform once that platform's set producer exists.
 
 | Platform    | Producer mechanism                                        | Set producer                                   | File fallback                                 |
 | ----------- | --------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------- |
-| **Linux**   | `LD_PRELOAD` shim + raw-syscall substrate                 | present (attaches via `REPRO_MONITOR_DEP_SHM`) | **removed**                                   |
+| **Linux**   | `LD_PRELOAD` shim + raw-syscall substrate                 | present (attaches via `REPRO_MONITOR_DEP_SHM`) | **removed** from the set route; §4.2          |
 | **macOS**   | interpose + `mach_vm_remap` body-patch / EndpointSecurity | not yet                                        | retained until the macOS set producer lands   |
 | **Windows** | injected hooks (`CreateRemoteThread` + `LoadLibraryW`)    | not yet                                        | retained until the Windows set producer lands |
 
-The Linux producer publishes into the set and writes no `.iomon-frag`, and the
-launcher's own loss markers go into the same set. The table is updated as each
-producer arm lands.
+Under a host that provides a set, the Linux producer publishes into the set and
+writes no `.iomon-frag`, and the launcher's own loss markers go into the same
+set. The file writer remains reachable on Linux only where no set is provided
+at all: the LF-6 baseline, a host without a set, and a set the host could not
+create (§4.2). The table is updated
+as each producer arm lands.
 
 ---
 
@@ -678,4 +737,5 @@ a new citation of a number not listed here is a defect.
   not batching, are what keep it fast: a re-observed path is one
   compare-and-swap that finds the element present.
 - **No file producer on a platform whose set producer exists** (Linux today;
-  macOS/Windows tracked per-OS in §5).
+  macOS/Windows tracked per-OS in §5), except where no set is provided at all
+  (§4.2).

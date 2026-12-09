@@ -32,6 +32,10 @@ import io_mon/writer
 
 proc writeRecord(seq: uint64; osPid, threadId: uint64;
                  path: string): MonitorRecord =
+  # Callers name paths outside the fragment directory: a record about the
+  # fragment directory itself is the monitor's transport and is never written
+  # (`writer.recordNamesTransport`), and these tests are about where the
+  # fragment lands, not about what it records.
   # A write, not a read: reads raise the read-tail sentinel, whose marker is a
   # file of its own and not this test's subject.
   MonitorRecord(kind: mrFileWrite, observationKind: moFileWrite, seq: seq,
@@ -66,7 +70,7 @@ when defined(posix):
       let dir = createTempDir("io_mon_dirhandle_plain_", "")
       defer: removeDir(dir)
       check openFragmentDirHandle(dir) >= 0
-      appendFragmentRecord(dir, writeRecord(1, 100, 200, dir / "a"))
+      appendFragmentRecord(dir, writeRecord(1, 100, 200, "/work/a"))
       closeFragmentSlot()
       let frag = fragmentPath(dir, 100, 200)
       check fileExists(frag)
@@ -83,7 +87,7 @@ when defined(posix):
       let target = host / "stolen.iomon-frag"
       createSymlink(target, fragmentPath(dir, 101, 200))
       check openFragmentDirHandle(dir) >= 0
-      appendRefused(dir, writeRecord(1, 101, 200, dir / "b"))
+      appendRefused(dir, writeRecord(1, 101, 200, "/work/b"))
       check not fileExists(target)
 
     test "a hard link at a fragment's name is refused, the linked file unchanged":
@@ -96,7 +100,7 @@ when defined(posix):
       writeFile(hostFrag, "host-bytes")
       createHardlink(hostFrag, fragmentPath(dir, 102, 200))
       check openFragmentDirHandle(dir) >= 0
-      appendRefused(dir, writeRecord(1, 102, 200, dir / "c"))
+      appendRefused(dir, writeRecord(1, 102, 200, "/work/c"))
       check readFile(hostFrag) == "host-bytes"
 
     test "re-pointing the directory's path does not move the records":
@@ -112,7 +116,7 @@ when defined(posix):
       check openFragmentDirHandle(dir) >= 0
       moveDir(dir, moved)
       createSymlink(other, dir)
-      appendFragmentRecord(dir, writeRecord(1, 103, 200, dir / "d"))
+      appendFragmentRecord(dir, writeRecord(1, 103, 200, "/work/d"))
       closeFragmentSlot()
       check fileExists(fragmentPath(moved, 103, 200))
       check not fileExists(fragmentPath(other, 103, 200))
@@ -133,7 +137,7 @@ when defined(posix):
         let target = host / "stolen.iomon-frag"
         createSymlink(target, fragmentPath(base / "frag", 104, 200))
         check openFragmentDirHandle(spelled) >= 0
-        appendRefused(spelled, writeRecord(1, 104, 200, spelled / "e"))
+        appendRefused(spelled, writeRecord(1, 104, 200, "/work/e"))
         check not fileExists(target)
         closeFragmentSlot()
         closeFragmentDirHandle()
@@ -145,7 +149,7 @@ when defined(posix):
         removeDir(dir)
         removeDir(other)
       check openFragmentDirHandle(dir) >= 0
-      appendRefused(other, writeRecord(1, 105, 200, other / "f"))
+      appendRefused(other, writeRecord(1, 105, 200, "/work/f"))
       check not fileExists(fragmentPath(other, 105, 200))
 
     test "a directory path that is a symlink cannot be pinned":

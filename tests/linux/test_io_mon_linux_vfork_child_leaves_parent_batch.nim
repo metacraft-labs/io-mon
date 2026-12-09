@@ -188,20 +188,19 @@ suite "a vfork child leaves its parent's fragment batch alone":
       ## process's environment (`foreign_preload_isolation` has already taken
       ## a harness's self-propagating preload out of it).
       var env: seq[(string, string)] = @[]
-      # The file transport: the host creates no set, and an enclosing
-      # monitor's set (`repro test` runs this program under one) must not be
-      # inherited either, or the shims would publish there instead.
-      var unset: seq[string] = @[]
+      # The file transport: the host creates no set, and drops an enclosing
+      # monitor's (`repro test` runs this program under one) from the child's
+      # environment itself
+      # (tests/linux/test_io_mon_dep_shm_disable_drops_inherited_set.nim).
       if fileTransport:
         env.add(("REPRO_MONITOR_DEP_SHM_DISABLE", "1"))
-        unset.add("REPRO_MONITOR_DEP_SHM")
       let outPath = work / (tag & ".out")
       let previousShim = getEnv("REPRO_MONITOR_SHIM_LIB")
       putEnv("REPRO_MONITOR_SHIM_LIB", shim)
       try:
         result.res = runMonitored(FsSnoopRequest(
           command: @[host, mode, work, outPath],
-          depFilePath: work / (tag & ".iomon"), env: env, unsetEnv: unset))
+          depFilePath: work / (tag & ".iomon"), env: env))
       finally:
         if previousShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", previousShim)
         else: delEnv("REPRO_MONITOR_SHIM_LIB")
