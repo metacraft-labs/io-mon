@@ -31,6 +31,19 @@
 ##   same way after printing. A program that ignores a signal, or handles it
 ##   itself (a `setControlCHook`, a daemon's shutdown handler), keeps what it
 ##   installed.
+## * On Linux, the terminating-signal handler of an io-mon monitor shim counts
+##   as the default too. A host that is itself monitored (the CLI run inside
+##   a monitored build action, or inside another `io-mon run`) carries an
+##   enclosing shim, and that shim installs a handler for SIGHUP, SIGINT,
+##   SIGTERM and the other default-terminating signals in every process it
+##   enters: it flushes the process's pending records, restores the
+##   disposition it found (`SIG_DFL` here) and raises the signal again. So it
+##   ends the process as the default disposition would. Without this rule
+##   such a host never took SIGTERM or SIGHUP over (SIGINT only worked because
+##   the Nim runtime replaces the shim's SIGINT handler with its own), and a
+##   terminated monitored host orphaned its tree and left its scratch behind.
+##   Restoring the shim's handler on release and re-raising runs the shim's
+##   flush last, as before.
 ## * A second terminating signal ends the host at once, as the default
 ##   disposition would have. A root that ignores the forwarded signal cannot
 ##   keep the host alive against a sender who insists.
@@ -89,6 +102,42 @@ when defined(posix):
       ## `SIG_DFL` and raises the signal again, so it ends the process as the
       ## default disposition would.
 
+  when defined(linux):
+    type DlInfo {.importc: "Dl_info", header: "<dlfcn.h>", bycopy.} = object
+      dli_fname: cstring  ## The path of the object containing the address.
+      dli_fbase: pointer  ## The base address that object is loaded at.
+
+    proc c_dladdr(address: pointer; info: ptr DlInfo): cint {.
+      importc: "dladdr", header: "<dlfcn.h>".}
+      ## https://man7.org/linux/man-pages/man3/dladdr.3.html
+
+    var RTLD_NOLOAD {.importc: "RTLD_NOLOAD", header: "<dlfcn.h>".}: cint
+
+    const MonitorShimImageMarker = "repro_linux_monitor_shim_image_marker"
+      ## A function every io-mon Linux shim image exports, and nothing else
+      ## defines (`src/io_mon/shim/linux_preload.nim`).
+
+    proc isMonitorShimHandler(handler: pointer): bool =
+      ## Whether `handler` lies in an io-mon monitor shim image: the loaded
+      ## object containing it exports `MonitorShimImageMarker`, and that
+      ## definition lies in the same object (a lookup through the object's
+      ## handle also searches its dependencies). The only handlers such an
+      ## image installs for the guarded signals are its flush-and-re-raise
+      ## terminating-signal handlers. The object is already loaded, so
+      ## `RTLD_NOLOAD` only takes a reference, which is dropped again.
+      var info: DlInfo
+      if c_dladdr(handler, addr info) == 0 or info.dli_fname == nil or
+          info.dli_fbase == nil:
+        return false
+      let image = dlopen(info.dli_fname, RTLD_LAZY or RTLD_NOLOAD)
+      if image == nil:
+        return false
+      let marker = dlsym(image, MonitorShimImageMarker)
+      var markerInfo: DlInfo
+      result = marker != nil and c_dladdr(marker, addr markerInfo) != 0 and
+        markerInfo.dli_fbase == info.dli_fbase
+      discard dlclose(image)
+
   proc isDefaultDisposition(sig: cint; current: var Sigaction): bool =
     if c_sigaction(sig, nil, addr current) != 0:
       return false
@@ -98,9 +147,13 @@ when defined(posix):
     if handler == cast[pointer](SIG_DFL):
       return true
     when declared(nimRuntimeSignalHandler):
-      handler == cast[pointer](nimRuntimeSignalHandler)
-    else:
-      false
+      if handler == cast[pointer](nimRuntimeSignalHandler):
+        return true
+    when defined(linux):
+      # SIG_IGN is not an address in any object, so dladdr refuses it.
+      if handler != cast[pointer](SIG_IGN) and isMonitorShimHandler(handler):
+        return true
+    false
 
   proc dieByDefault(sig: cint) =
     posix.signal(sig, SIG_DFL)

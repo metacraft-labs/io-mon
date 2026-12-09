@@ -18,8 +18,14 @@
 ## governs:
 ##
 ##   * NATIVE arm -- N explicit `ReadFile` calls on a known file produce
-##     EXACTLY N read records for that file, and ZERO of them come from the
-##     NT layer.
+##     EXACTLY ONE `ReadFile` read record for that file, and ZERO from the NT
+##     layer. One, not N: a read is a pure observation, and the fragment
+##     writer keeps one copy per identity per producer thread, as the Linux
+##     dependency set does (`writer.seenObservationBefore`). The identity
+##     drops the byte count, so N reads of one file are one observation. The
+##     reads still go through the NT layer N times, so a double count there
+##     still shows as an `NtReadFile` record, which carries its own detail
+##     and so its own identity.
 ##   * MSYS arm -- the file the Cygwin child read is recorded as a read
 ##     ATTRIBUTED TO THAT CHILD's own pid: the pid has its own
 ##     `mrProcessStart`, and a `mrProcessSpawn` names it as a child. A read
@@ -101,9 +107,10 @@ proc runNativeReadProbe(): int =
   if monitored.exitCode != 0:
     return 2
 
-  # The reads were seen at all...
+  # The reads were seen, as the one observation N reads of a file are (see
+  # the header)...
   let win32Reads = readsOfProbeFile(monitored.records, "ReadFile")
-  if win32Reads != NativeReadCount:
+  if win32Reads != 1:
     return 10 + win32Reads
   # ...and the NT layer under them did NOT record them a second time.
   let ntReads = readsOfProbeFile(monitored.records, "NtReadFile")

@@ -2517,6 +2517,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
           "REPRO_MONITOR_SHIM_LIB")
 
     h.fragmentDir = createLocalTempDir("repro-fs-snoop-fragments")
+    # The run's byte budget, before anything is spawned (`io_mon/capture_budget`):
+    # Windows writes the same per-process fragment files as macOS.
+    createCaptureBudget(h.fragmentDir, request.captureBudgetBytes)
     # The action's blessing, pinned by the host before the root exists
     # (`io_mon/blessed_daemon`): the shims honour only this value.
     h.pinContent = hostPinContent(

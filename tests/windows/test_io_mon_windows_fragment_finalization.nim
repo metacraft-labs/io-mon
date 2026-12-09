@@ -2,6 +2,12 @@
 ## without either dropping dependency evidence or replacing the command result
 ## with a cleanup error. A handle that remains locked past the bounded retry is
 ## missing evidence and must force the merged depfile incomplete.
+##
+## The one record each case writes names an input in a separate temp directory,
+## outside the fragment directory: a record about the fragment directory itself
+## is the monitor's own transport and is never written
+## (`writer.recordNamesTransport`), and these cases are about finalization, not
+## about what the fragment records.
 
 when not defined(windows):
   {.error: "windows-only test".}
@@ -54,6 +60,11 @@ proc startLocker(fragment, readyPath: string; holdMs: int): Process =
   close(result)
   raise newException(IOError, "lock helper did not become ready")
 
+proc createInputDir(): string =
+  ## A directory for the incidental input path, apart from the fragment
+  ## directory (see the header).
+  createTempDir("io_mon_fragment_finalization_input_", "")
+
 proc writeFragment(dir, inputPath: string) =
   appendFragmentRecord(dir, MonitorRecord(
     kind: mrFileRead,
@@ -71,8 +82,12 @@ suite "Windows fragment finalization":
     defer:
       try: removeDir(dir)
       except CatchableError: discard
+    let inputDir = createInputDir()
+    defer:
+      try: removeDir(inputDir)
+      except CatchableError: discard
 
-    let inputPath = dir / "input.txt"
+    let inputPath = inputDir / "input.txt"
     writeFragment(dir, inputPath)
     let readyPath = dir / "locker.ready"
     let locker = startLocker(onlyFragment(dir), readyPath, 200)
@@ -89,8 +104,12 @@ suite "Windows fragment finalization":
     defer:
       try: removeDir(dir)
       except CatchableError: discard
+    let inputDir = createInputDir()
+    defer:
+      try: removeDir(inputDir)
+      except CatchableError: discard
 
-    writeFragment(dir, dir / "input.txt")
+    writeFragment(dir, inputDir / "input.txt")
     let readyPath = dir / "locker.ready"
     let locker = startLocker(onlyFragment(dir), readyPath, 10_000)
     defer:

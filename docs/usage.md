@@ -66,10 +66,10 @@ is scanned at most once every ten minutes; a `repro-fs-snoop-reclaim.stamp`
 file there records the last scan. POSIX only.
 
 **Capture budget.** A run has a byte budget for everything its capture writes,
-8 GiB by default; `--capture-budget <bytes>` sets another. On macOS, where the
-capture is written as per-process fragment files, the host puts a small
-`capture-budget` page in the run's fragment directory, and every monitored
-process adds the bytes it writes. Past the budget each process stops writing,
+8 GiB by default; `--capture-budget <bytes>` sets another. On macOS and
+Windows, where the capture is written as per-process fragment files, the host
+puts a small `capture-budget` page in the run's fragment directory, and every
+monitored process adds the bytes it writes. Past the budget each process stops writing,
 records a `capture-budget-exceeded` loss, and the depfile is graded
 `mcIncomplete`, so it is never cached. `run` then prints a line starting
 `MONITOR DEFECT:` with the bytes used and the fragment count, and exits with the

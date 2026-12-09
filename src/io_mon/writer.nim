@@ -2123,10 +2123,14 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
   if not sameIdentity:
     slot.fragmentBytes = 0
     slot.overCap = false
-  # The run's byte budget page, mapped once per process and directory.
+  # The run's byte budget page, mapped once per process and directory. Windows
+  # writes fragments too, so it is charged there as well; it has no pinned
+  # directory handle and maps the page by path.
   when defined(posix):
     mapCaptureBudget(if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32,
                      fragmentDir)
+  else:
+    mapCaptureBudget(-1'i32, fragmentDir)
   precomputeSigSafeCommittedFrame(slot[])
   # Join the process-global registry so a shutdown sweep on
   # ANY thread can reach this batch. No-op after the first open per thread.
@@ -2265,13 +2269,44 @@ proc recordNamesTransport(record: MonitorRecord;
   ## that grows with the nested capture itself. Nothing in the fragment
   ## directory is an action's dependency or output, so no record about it is
   ## evidence.
+  ##
+  ## On Windows a path names the same file under more than one spelling, and
+  ## the shim records the spelling the process passed: `\` and `/` are both
+  ## separators, ASCII letters compare without case (as NTFS and the Win32
+  ## path layer do), and a `\\?\` (Win32) or `\??\` (NT) prefix only selects
+  ## the namespace. A nested host opens its fragments through
+  ## `paths.extendedPath`, so the very writes this rule exists for arrive with
+  ## the `\\?\` prefix. Comparing bytes with only `/` as the separator matched
+  ## nothing on Windows, where the directory is `C:\…\repro-fs-snoop-…`.
+  ## Allocation-free: this runs on every record.
+  when defined(windows):
+    template isSep(c: char): bool = c == '/' or c == '\\'
+    template fold(c: char): char =
+      (if c == '/': '\\'
+       elif c in {'A' .. 'Z'}: chr(ord(c) + 32)
+       else: c)
+    proc namespacePrefixLen(p: string): int {.raises: [].} =
+      # `\\?\` or `\??\`, the separators spelled either way.
+      if p.len >= 4 and isSep(p[0]) and isSep(p[3]) and
+          ((isSep(p[1]) and p[2] == '?') or (p[1] == '?' and p[2] == '?')):
+        4
+      else:
+        0
+  else:
+    template isSep(c: char): bool = c == '/'
+    template fold(c: char): char = c
+    proc namespacePrefixLen(p: string): int {.raises: [].} = 0
+  let dirStart = namespacePrefixLen(fragmentDir)
+  let pathStart = namespacePrefixLen(record.path)
   var d = fragmentDir.len
-  while d > 1 and fragmentDir[d - 1] == '/':
+  while d > dirStart + 1 and isSep(fragmentDir[d - 1]):
     dec d
-  if d == 0 or record.path.len <= d or record.path[d] != '/':
+  let n = d - dirStart
+  if n <= 0 or record.path.len - pathStart <= n or
+      not isSep(record.path[pathStart + n]):
     return false
-  for i in 0 ..< d:
-    if record.path[i] != fragmentDir[i]:
+  for i in 0 ..< n:
+    if fold(record.path[pathStart + i]) != fold(fragmentDir[dirStart + i]):
       return false
   true
 

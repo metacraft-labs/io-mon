@@ -43,7 +43,7 @@ nim-stackable-hooks
 # nim-shm-gset to io-mon's develop set (its `depends` edges in the workspace
 # manifest), so `repro lock refresh` pins it alongside its siblings; this pin
 # should be dropped then.
-# fbb5cf93 is the revision `flake.nix` pins `shm-gset-src` to, so the ordinary
+# d0bef921 is the revision `flake.nix` pins `shm-gset-src` to, so the ordinary
 # checkout and `nix build .#default` compile the same nim-shm-gset (keep the
 # two in step, as for nim-stackable-hooks above). It moved from 43a61120 to
 # 6333cc91 on 2026-10-30 (shard files are preallocated so a full tmpfs is
@@ -56,7 +56,9 @@ nim-stackable-hooks
 # source for SHM_GSET_SRC"). It moved to fbb5cf93 on 2026-12-05, the
 # revision `flake.nix` had pinned since 8710cfc: src/io_mon/shm/
 # blessed_pin_words.nim calls `readPolicyWord` on a producer, which 803a4faa
-# lacks, so a lane that cloned 803a4faa could not compile io-mon.
+# lacks, so a lane that cloned 803a4faa could not compile io-mon. It moved to
+# 693906d5 on 2026-12-07 (the chain byte budget the Linux capture budget
+# uses) and then to d0bef921 (a pool retires a chain that grew).
 #
 # Spelled '!=' rather than '='. It was added when a record-store lock did pin
 # nim-shm-gset (at 8a9f2f13), which made a plain '=' an unacknowledged
