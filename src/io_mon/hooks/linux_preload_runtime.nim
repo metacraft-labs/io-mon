@@ -1293,6 +1293,10 @@ extern int ct_trapsig_stub_wait_begin(long nr, const long *args, int *saved,
     __attribute__((visibility("hidden")));
 extern void ct_trapsig_stub_wait_end(int saved)
     __attribute__((visibility("hidden")));
+extern int ct_trapsig_stub_trap_wait_begin(const long *args)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_stub_trap_wait_end(void)
+    __attribute__((visibility("hidden")));
 extern void ct_trapsig_before_sigreturn(unsigned long sp)
     __attribute__((visibility("hidden")));
 #endif
@@ -3300,7 +3304,10 @@ static int ct_raw_process_is_single_threaded(void) {
  *                 parameter is 2 * the virtual trap bit before the call +
  *                 the bit after it;
  *   CT_CTX_WAIT   a mask-taking wait under the virtualisation; the
- *                 parameter is the virtual trap bit to restore after it.
+ *                 parameter is the virtual trap bit to restore after it;
+ *   CT_CTX_TWAIT  an rt_sigtimedwait whose set holds the trap signal, under
+ *                 the virtualisation (linux_trap_signal.c, "Waits on the
+ *                 trap signal"); no parameter.
  * Numbers newer than some C libraries' headers are spelt out (x86-64,
  * arch/x86/entry/syscalls/syscall_64.tbl). */
 #ifndef SYS_io_pgetevents
@@ -3321,6 +3328,7 @@ static int ct_raw_process_is_single_threaded(void) {
 #define CT_CTX_PLAIN 0
 #define CT_CTX_MASK 1
 #define CT_CTX_WAIT 2
+#define CT_CTX_TWAIT 3
 #define CT_INLINE_CTX_CALLS(X)                                                \
   /* The signal mask, and an inline signal return's frame. */                 \
   X(SYS_rt_sigprocmask, CT_CTX_PLAIN, 0)                                      \
@@ -3339,6 +3347,7 @@ static int ct_raw_process_is_single_threaded(void) {
   X(SYS_epoll_pwait2, CT_CTX_WAIT, 0) X(SYS_epoll_pwait2, CT_CTX_WAIT, 1)     \
   /* A signal the caller sends to itself, and waiting for one. */             \
   X(SYS_rt_sigtimedwait, CT_CTX_PLAIN, 0)                                     \
+  X(SYS_rt_sigtimedwait, CT_CTX_TWAIT, 0)                                     \
   X(SYS_kill, CT_CTX_PLAIN, 0) X(SYS_tkill, CT_CTX_PLAIN, 0)                  \
   X(SYS_tgkill, CT_CTX_PLAIN, 0) X(SYS_rt_sigqueueinfo, CT_CTX_PLAIN, 0)      \
   X(SYS_rt_tgsigqueueinfo, CT_CTX_PLAIN, 0)                                   \
@@ -3423,7 +3432,7 @@ __asm__(
   ".hidden ct_inline_clone_stubs\n"
   ".type ct_inline_clone_stubs, @function\n"
   "ct_inline_clone_stubs:\n"
-  ".rept 87 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
+  ".rept 88 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
   "  syscall\n"
   "  int3\n"
   "  int3\n"
@@ -3440,7 +3449,7 @@ __asm__(
   ".popsection\n");
 extern const unsigned char ct_inline_sigreturn_stub[]
     __attribute__((visibility("hidden")));
-_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 87,
+_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 88,
                "the .rept count above spells CT_INLINE_CLONE_STUBS_PER_SITE");
 
 /* Per site and kind, the tid of the thread that last sent a fork-like clone
@@ -3506,6 +3515,29 @@ static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
                      ? CT_INLINE_CLONE_VM_PROCESS
                      : CT_INLINE_CLONE_VM_SHARED;
   return 1;
+}
+
+/* Whether `pc` is the first instruction (the `syscall`) of a CT_CTX_TWAIT
+ * stub of a patched site: an rt_sigtimedwait on the trap signal the handler
+ * sent there and whose call has not run (linux_trap_signal.c,
+ * ct_ts_complete_unissued_wait). The handler returns a program to that
+ * address, and a signal delivered before the `syscall` runs reports it as
+ * the interrupted instruction pointer. */
+static int ct_inline_ctx_class(long nr, int kind, int param);
+__attribute__((visibility("hidden"))) int
+ct_inline_ctx_unissued_trap_wait(unsigned long pc) {
+  unsigned long base = (unsigned long)ct_inline_clone_stubs;
+  if (pc < base) return 0;
+  unsigned long offset = pc - base;
+  if (offset % CT_INLINE_CLONE_STUB_SIZE != 0) return 0;
+  unsigned long index = offset / CT_INLINE_CLONE_STUB_SIZE;
+  if (index >= (unsigned long)CT_INLINE_CLONE_STUB_COUNT) return 0;
+  if (index / CT_INLINE_CLONE_STUBS_PER_SITE >=
+      (unsigned long)ct_inline_syscall_site_count_value)
+    return 0;
+  int cls = ct_inline_ctx_class(SYS_rt_sigtimedwait, CT_CTX_TWAIT, 0);
+  return cls >= 0 && index % CT_INLINE_CLONE_STUBS_PER_SITE ==
+                         (unsigned long)(CT_INLINE_CTX_FIRST_SLOT + cls);
 }
 
 /* The stub index a trap at `trap_rip` came from, or -1. */
@@ -3745,6 +3777,15 @@ static int ct_inline_ctx_route(long nr, const long *args, long *override,
     return how == 2 ? ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0)
                     : ct_inline_ctx_class(nr, CT_CTX_WAIT, saved);
   }
+  if (nr == SYS_rt_sigtimedwait) {
+    /* A set that holds the trap signal is the virtualisation's
+     * (linux_trap_signal.c, "Waits on the trap signal"): a delivery it
+     * already holds is answered in the handler. */
+    if (!ct_trapsig_active()) return ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0);
+    int how = ct_trapsig_stub_trap_wait_begin(args);
+    if (how == 0) return -1;
+    return ct_inline_ctx_class(nr, how == 2 ? CT_CTX_PLAIN : CT_CTX_TWAIT, 0);
+  }
   if (nr == SYS_kill || nr == SYS_tkill || nr == SYS_tgkill ||
       nr == SYS_rt_sigqueueinfo || nr == SYS_rt_tgsigqueueinfo)
     return ct_inline_signal_targets_caller(nr, args)
@@ -3779,6 +3820,8 @@ static void ct_inline_ctx_stub_trap(
     ct_trapsig_stub_mask_end(args, result, call->param >> 1, call->param & 1);
   else if (call->kind == CT_CTX_WAIT)
     ct_trapsig_stub_wait_end(call->param);
+  else if (call->kind == CT_CTX_TWAIT)
+    ct_trapsig_stub_trap_wait_end();
   unsigned long site_address = ct_inline_syscall_sites[site];
   int held = ct_inline_ctx_holds_in_flight(call->nr);
   if (!held) {

@@ -110,6 +110,12 @@
  *   - A held delivery is pending: sigpending(2) and rt_sigpending (through
  *     syscall(2) or a trapped site) report the kernel's pending set plus
  *     the trap signal while the calling thread or the process holds one.
+ *   - A wait ON the trap signal (sigwait, sigwaitinfo, sigtimedwait,
+ *     __sigtimedwait64 on 32-bit ARM, rt_sigtimedwait through syscall(2) or
+ *     a trapped site) takes a held delivery, and one that arrives at any
+ *     time during the wait, as the kernel does: for the length of the call
+ *     the trap signal is blocked for real and what the shim holds is queued
+ *     to the kernel again ("Waits on the trap signal").
  *   - A task created by a raw clone with CLONE_VM | CLONE_SETTLS (libc's
  *     clone, syscall(2), a trapped site) starts on a TLS block the shim
  *     never wrote; the kernel gave it its creator's mask, so the creator's
@@ -146,13 +152,7 @@
  *   - a process-directed trap signal that a thread takes and forwards to
  *     another (ct_ts_forward_process_delivery) arrives with the forwarder's
  *     siginfo (a tgkill from this process), not the sender's;
- *   - a wait ON the trap signal (sigwait, sigwaitinfo, sigtimedwait,
- *     rt_sigtimedwait) never takes a delivery the shim holds, although
- *     sigpending reports it; one sent while the thread is inside the wait
- *     is taken (the kernel dequeues a signal of the waited set that arrives
- *     during the wait whether or not it is blocked: kernel/signal.c,
- *     do_sigtimedwait);
- *   - a signalfd never reads a held trap signal. A signalfd reports what
+ *   - a signalfd never reports the trap signal. A signalfd reports what
  *     the kernel has pending for the reading thread and the process when
  *     it is read or polled, through any path (read, poll, epoll, select,
  *     io_uring, a raw syscall at any site, another process the fd was
@@ -161,7 +161,9 @@
  *     handler at the next return to user mode. Keeping the trap signal
  *     pending for a signalfd would mean blocking it for real outside a
  *     system call, in every thread that could take it, and the next
- *     patched site on such a thread would end the process.
+ *     patched site on such a thread would end the process. A trap signal
+ *     sent while the program blocks it stays pending in the program's view
+ *     (sigpending reports it), and a wait on it, or unblocking it, takes it.
  *
  * ASYNC-SIGNAL SAFETY. Everything reachable from the trap handler
  * (ct_trapsig_deliver, ct_trapsig_filter_syscall, ct_trapsig_exec_*) uses
@@ -519,6 +521,12 @@ struct ct_ts_thread {
   volatile int vblocked;  /* the trap signal is in the virtual mask */
   volatile int held;      /* an asynchronous delivery waits for unblock */
   volatile int shell_window; /* nesting of shell windows (ct_trapsig_shell_prepare) */
+  /* Nesting of waits on the trap signal ("Waits on the trap signal"):
+   * trap_wait for one that blocks it for real around the call, stub_wait
+   * for a trapped rt_sigtimedwait sent to its resume stub (x86-64). While
+   * either is set the thread is out of the forwarding registry. */
+  volatile int trap_wait;
+  volatile int stub_wait;
   siginfo_t held_info;
 };
 static __thread struct ct_ts_thread ct_ts_tls
@@ -666,6 +674,8 @@ static struct ct_ts_thread *ct_ts_thread_for_task(void) {
   slot->thread.held = 0;
   /* A reused slot must not carry a window its previous task opened. */
   slot->thread.shell_window = 0;
+  slot->thread.trap_wait = 0;
+  slot->thread.stub_wait = 0;
   __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
   return &slot->thread;
 }
@@ -694,6 +704,23 @@ static int ct_ts_tid_blocked(int tid) {
 }
 
 static void ct_ts_run_held(struct ct_ts_thread *t);
+static void ct_ts_complete_unissued_wait(struct ct_ts_thread *t,
+    void *ucontext);
+static int ct_ts_wait_set_has_trap(const void *set);
+static long ct_ts_trap_wait_raw(long nr, const long *args, int in_handler);
+
+/* Whether a thread belongs in the forwarding registry: it blocks the trap
+ * signal and is not waiting on it. A thread inside a wait on the trap
+ * signal is a recipient of a process-directed delivery, as the kernel
+ * wakes a thread whose wait takes the signal, blocked or not
+ * (kernel/signal.c, wants_signal: do_sigtimedwait clears the waited set
+ * from the thread's blocked mask while it sleeps). */
+static int ct_ts_listed(const struct ct_ts_thread *t) {
+  return t->vblocked && t->trap_wait == 0 && t->stub_wait == 0;
+}
+static void ct_ts_relist(struct ct_ts_thread *t) {
+  if (t == &ct_ts_tls) ct_ts_note_blocked_tid(t->tid, ct_ts_listed(t));
+}
 
 /* Whether the calling task has a trap signal pending in the program's
  * view: a delivery held for this thread, or one held for the process
@@ -708,7 +735,7 @@ static int ct_ts_holds_delivery(const struct ct_ts_thread *t) {
 static void ct_ts_set_vblocked(struct ct_ts_thread *t, int blocked) {
   int was = t->vblocked;
   t->vblocked = blocked;
-  if (t == &ct_ts_tls && was != blocked) ct_ts_note_blocked_tid(t->tid, blocked);
+  if (was != blocked) ct_ts_relist(t);
   if (was && !blocked) ct_ts_run_held(t);
 }
 
@@ -961,6 +988,9 @@ CT_TS_HIDDEN int ct_trapsig_deliver(int signum, siginfo_t *info,
     } else if (info != NULL) {
       ct_ts_forward_process_delivery(info);
     }
+    /* Interrupted at a trapped rt_sigtimedwait whose `syscall` has not run:
+     * the call takes what is now held. */
+    ct_ts_complete_unissued_wait(t, ucontext);
     return CT_TRAPSIG_HANDLED;
   }
   ct_ts_call_handler(t, &act, signum, info, ucontext);
@@ -1267,6 +1297,8 @@ static void ct_ts_call_with_context(struct ct_ts_thread *t,
   if (t->vblocked != after) ct_ts_set_vblocked_in_handler(t, after);
 }
 
+static void ct_ts_trap_wait_after_handler(struct ct_ts_thread *t, void *uc);
+
 static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
   if (sig <= 0 || sig > 64) return;
   struct ct_ts_thread *t = ct_ts_thread_for_task();
@@ -1286,6 +1318,7 @@ static void ct_ts_win_stub(int sig, siginfo_t *info, void *uc) {
     ct_ts_call_with_context(t, &a, sig, info, uc);
   else
     ((void (*)(int))a.handler)(sig);
+  ct_ts_trap_wait_after_handler(t, uc);
 }
 
 /* The stub's real action for the program's action `act`. */
@@ -1866,6 +1899,20 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
                   : 0;
     return 1;
   }
+  /* A wait on a set that holds the trap signal ("Waits on the trap
+   * signal"). Another size, or an unreadable set, is the kernel's to
+   * refuse. */
+  if (nr == SYS_rt_sigtimedwait
+#ifdef SYS_rt_sigtimedwait_time64
+      || nr == SYS_rt_sigtimedwait_time64
+#endif
+      ) {
+    if (args[3] != CT_KSIGSET_SIZE ||
+        !ct_ts_wait_set_has_trap((const void *)args[0]))
+      return 0;
+    *result = ct_ts_trap_wait_raw(nr, args, ucontext != NULL);
+    return 1;
+  }
   /* The waits restore the mask they replaced when they return, which in
    * the trap handler is the interrupted context's mask (see
    * ct_ts_sigprocmask_in_context), so they need nothing of the context. */
@@ -2062,6 +2109,262 @@ CT_TS_HIDDEN void ct_trapsig_shell_done(int blocked) {
   ct_ts_win_close(ct_ts_thread_for_task());
   errno = saved_errno;
 }
+
+/* ------------------------------------------------------------------ */
+/* Waits on the trap signal.                                            */
+/*
+ * sigwait, sigwaitinfo, sigtimedwait (and __sigtimedwait64 on 32-bit ARM),
+ * and rt_sigtimedwait through syscall(2) or a trapped site, whose set holds
+ * the trap signal, take a trap signal that is pending in the program's view
+ * when the wait starts, and one that arrives at any time during it, as the
+ * kernel does. A delivery is pending in the program's view while the shim
+ * holds it: the kernel cannot keep it pending, because the trap signal is
+ * never really blocked while the program's code runs. A wait is a system
+ * call, so for its length the trap signal is blocked for real and what the
+ * shim holds is given back to the kernel (ct_ts_trap_wait_begin / _end):
+ *
+ *   1. A window opens ("Shell windows"): every program handler stands
+ *      behind ct_ts_win_stub, which unblocks the trap signal for the
+ *      handler's run, so a handler that interrupts the wait reaches its
+ *      patched sites.
+ *   2. With every signal blocked: the trap signal is blocked for real; the
+ *      thread leaves the forwarding registry (ct_ts_listed); and a delivery
+ *      held for the thread, or else one held for the process, is queued to
+ *      the thread again with its own siginfo (rt_tgsigqueueinfo), where it
+ *      is now pending for real (ct_ts_trap_wait_requeue). The other one, if
+ *      both are held, stays held: the thread's own pending signal is the
+ *      one the kernel dequeues first (kernel/signal.c, dequeue_signal), and
+ *      a standard signal queued twice to one thread is merged.
+ *   3. The wait runs: glibc's own function for the libc entry points, so
+ *      its cancellation point, its EINTR loop (sigwait) and its siginfo
+ *      handling are glibc's; the raw call otherwise. It dequeues a pending
+ *      or arriving trap signal as it would without the shim, in the
+ *      kernel's order among the other signals of the set. A trap signal
+ *      that reaches the thread while a program handler runs inside the wait
+ *      (the stub unblocked it) is held by ct_trapsig_deliver, and queued
+ *      again when the handler returns to the stub, before the stub's
+ *      rt_sigreturn restores the block (ct_ts_trap_wait_after_handler), so
+ *      a hold made at any point of the wait reaches the kernel's queue.
+ *   4. With every signal blocked again: a trap signal still pending for
+ *      real (the wait returned another signal, a timeout or EINTR) is taken
+ *      back, keyed as ct_trapsig_deliver keys a delivery (SI_TKILL for the
+ *      thread, anything else for the process, forwarded to a thread whose
+ *      virtual mask allows it); the registry and the real mask are
+ *      restored; the window closes. A thread cancelled inside the wait does
+ *      the same from a cancellation cleanup handler. A thread whose virtual
+ *      mask allows the trap signal takes nothing back: restoring the mask
+ *      delivers what is pending to the virtual disposition, as the kernel
+ *      delivers a pending signal that is no longer blocked (inside the trap
+ *      handler, when the handler's rt_sigreturn restores the program's
+ *      mask).
+ *
+ * A trapped rt_sigtimedwait on x86-64 runs from its site's resume stub, in
+ * the program's own context ("Calls issued from a resume stub"), where the
+ * trap signal cannot be blocked for real: the stub's int3 after the call
+ * would then be fatal. There (ct_trapsig_stub_trap_wait_begin), with every
+ * signal blocked until the trap handler's rt_sigreturn, a delivery already
+ * held is answered in the handler at once (steps 1 to 4, the raw call
+ * returning immediately); otherwise a window opens and the call goes to its
+ * stub. The only point where a hold can still be made before the stub's
+ * `syscall` runs is the stub's first instruction, where the rt_sigreturn
+ * lands: a signal delivered there sees that address in its context. So
+ * when a hold is made by a trap signal delivered there, or by one that
+ * reaches the thread while a program handler interrupted there runs, the
+ * call is completed in that context with the held delivery: its siginfo
+ * is written as the kernel would, the result is the trap signal, and the
+ * stub resumes past its `syscall` (ct_ts_complete_unissued_wait). A hold
+ * made once the call is in the kernel is the kernel's: the call takes the
+ * signal itself, or returns EINTR for the program handler that ran, and the
+ * hold stays pending for the next wait, as it would without the shim. */
+
+/* Take what the calling task holds: the thread's delivery first, else the
+ * process's. Run with every signal blocked. 1 when `out` was filled. */
+static int ct_ts_take_held(struct ct_ts_thread *t, siginfo_t *out) {
+  if (t->held) {
+    memcpy(out, &t->held_info, sizeof(*out));
+    t->held = 0;
+    return 1;
+  }
+  int expected = 1;
+  if (__atomic_compare_exchange_n(&ct_ts_process_held, &expected, 2, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    memcpy(out, &ct_ts_process_held_info, sizeof(*out));
+    __atomic_store_n(&ct_ts_process_held, 0, __ATOMIC_RELEASE);
+    return 1;
+  }
+  return 0;
+}
+
+/* Step 2 (and the requeue after a handler): what the task holds is queued
+ * to the thread again. The caller has every signal blocked, and the trap
+ * signal stays blocked for real afterwards, so it stays pending. */
+static void ct_ts_trap_wait_requeue(struct ct_ts_thread *t) {
+  siginfo_t info;
+  if (!ct_ts_take_held(t, &info)) return;
+  ct_ts_raw(SYS_rt_tgsigqueueinfo, ct_ts_getpid(), ct_ts_gettid(),
+            CT_TRAP_SIGNAL, (long)&info, 0, 0);
+}
+
+/* Step 4: a trap signal pending for real is held again. The caller has
+ * every signal blocked. At most two are pending (the thread's own and the
+ * process's: a standard signal is not queued twice). */
+static void ct_ts_trap_wait_take_back(struct ct_ts_thread *t) {
+  unsigned char one[CT_KSIGSET_SIZE];
+  memset(one, 0, sizeof(one));
+  ct_kmask_set_trap(one, 1);
+  /* The kernel's timespec for rt_sigtimedwait: two longs on both
+   * architectures (32-bit ARM's SYS_rt_sigtimedwait takes 32-bit times). */
+  long zero[2] = {0, 0};
+  for (int i = 0; i < 2; ++i) {
+    siginfo_t info;
+    long sig = ct_ts_raw(SYS_rt_sigtimedwait, (long)one, (long)&info,
+        (long)zero, CT_KSIGSET_SIZE, 0, 0);
+    if (sig != CT_TRAP_SIGNAL) return;
+    if (info.si_code == SI_TKILL) {
+      if (!t->held) {
+        memcpy(&t->held_info, &info, sizeof(info));
+        t->held = 1;
+      }
+    } else {
+      ct_ts_forward_process_delivery(&info);
+    }
+  }
+}
+
+struct ct_ts_trap_wait {
+  struct ct_ts_thread *t;
+  int in_handler;   /* inside the shim's trap handler (a trapped site) */
+  int was_blocked;  /* the trap signal was blocked for real at the start */
+  int done;
+};
+
+/* Steps 1 and 2. errno is preserved. */
+static void ct_ts_trap_wait_begin(struct ct_ts_trap_wait *w, int in_handler) {
+  int saved_errno = errno;
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  w->t = t;
+  w->in_handler = in_handler;
+  w->done = 0;
+  ct_ts_win_open(t);
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  w->was_blocked = ct_kmask_has_trap(saved);
+  t->trap_wait++;
+  ct_ts_relist(t);
+  ct_ts_trap_wait_requeue(t);
+  ct_kmask_set_trap(saved, 1);
+  ct_ts_restore_mask(saved);
+  errno = saved_errno;
+}
+
+/* Step 4. Runs once, whether the wait returned or was cancelled. errno is
+ * preserved. Inside the trap handler the block stays until the handler's
+ * rt_sigreturn, which installs the program's own mask: a trap signal still
+ * pending then (on a thread that does not block it virtually) is delivered
+ * in the program's context, as ct_ts_set_vblocked_in_handler arranges. */
+static void ct_ts_trap_wait_end(struct ct_ts_trap_wait *w) {
+  if (w->done) return;
+  w->done = 1;
+  int saved_errno = errno;
+  struct ct_ts_thread *t = w->t;
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  if (t->vblocked) ct_ts_trap_wait_take_back(t);
+  if (t->trap_wait > 0) t->trap_wait--;
+  ct_ts_relist(t);
+  if (!w->in_handler) ct_kmask_set_trap(saved, w->was_blocked);
+  ct_ts_restore_mask(saved);
+  ct_ts_win_close(t);
+  errno = saved_errno;
+}
+
+static void ct_ts_trap_wait_cleanup(void *w) {
+  ct_ts_trap_wait_end((struct ct_ts_trap_wait *)w);
+}
+
+/* Whether a wait's set (as the kernel will be given it) holds the trap
+ * signal and the virtualisation must see to it. An unreadable set is the
+ * kernel's to refuse. */
+static int ct_ts_wait_set_has_trap(const void *set) {
+  if (!ct_ts_active || set == NULL) return 0;
+  unsigned char copy[CT_KSIGSET_SIZE];
+  if (ct_ts_copy_in(copy, set, sizeof(copy)) != 0) return 0;
+  return ct_kmask_has_trap(copy);
+}
+
+/* After a program handler ran behind ct_ts_win_stub: on a thread inside a
+ * wait that blocks the trap signal for real, a delivery held while the
+ * handler ran is queued for that wait (step 3); a trapped rt_sigtimedwait
+ * the handler interrupted before its `syscall` ran takes it
+ * (ct_ts_complete_unissued_wait). Every signal is blocked first and stays
+ * blocked until the stub's rt_sigreturn installs the interrupted context's
+ * mask: the stub unblocked the trap signal for the handler's run, so a
+ * hold made between the test and that rt_sigreturn would otherwise reach
+ * neither the wait's queue nor the unissued call, and a wait resumed after
+ * it (sigwait's EINTR loop, the stub's `syscall`) would never see it. */
+static void ct_ts_trap_wait_after_handler(struct ct_ts_thread *t, void *uc) {
+  if (!ct_ts_active || (t->trap_wait <= 0 && t->stub_wait <= 0)) return;
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  if (t->trap_wait > 0) ct_ts_trap_wait_requeue(t);
+  ct_ts_complete_unissued_wait(t, uc);
+}
+
+/* rt_sigtimedwait (and rt_sigtimedwait_time64 on 32-bit ARM) through
+ * syscall(2) or a trapped site answered in the handler: the raw call
+ * between steps 2 and 4. */
+static long ct_ts_trap_wait_raw(long nr, const long *args, int in_handler) {
+  struct ct_ts_trap_wait w;
+  ct_ts_trap_wait_begin(&w, in_handler);
+  long r = ct_ts_raw(nr, args[0], args[1], args[2], args[3], 0, 0);
+  ct_ts_trap_wait_end(&w);
+  return r;
+}
+
+#if defined(__x86_64__)
+/* linux_preload_runtime.nim: whether `pc` is the first instruction (the
+ * `syscall`) of a trapped rt_sigtimedwait's resume stub whose call began
+ * with ct_trapsig_stub_trap_wait_begin. */
+extern int ct_inline_ctx_unissued_trap_wait(unsigned long pc)
+    __attribute__((visibility("hidden")));
+
+static void ct_ts_complete_unissued_wait(struct ct_ts_thread *t,
+    void *ucontext) {
+  if (t->stub_wait <= 0 || ucontext == NULL) return;
+  if (!t->held && __atomic_load_n(&ct_ts_process_held, __ATOMIC_ACQUIRE) != 1)
+    return;
+  greg_t *g = ((ucontext_t *)ucontext)->uc_mcontext.gregs;
+  if (!ct_inline_ctx_unissued_trap_wait((unsigned long)g[REG_RIP])) return;
+  /* The stub's registers carry the program's call: rax the number, rdi
+   * the set, rsi the siginfo, rdx the timeout, r10 the set's size. */
+  unsigned char set[CT_KSIGSET_SIZE];
+  if (g[REG_R10] != CT_KSIGSET_SIZE ||
+      ct_ts_copy_in(set, (const void *)g[REG_RDI], sizeof(set)) != 0 ||
+      !ct_kmask_has_trap(set))
+    return;
+  siginfo_t info;
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  int got = ct_ts_take_held(t, &info);
+  ct_ts_restore_mask(saved);
+  if (!got) return;
+  /* As the kernel: the signal is dequeued, and a siginfo that cannot be
+   * written fails the call with EFAULT (kernel/signal.c,
+   * sys_rt_sigtimedwait). */
+  long result = CT_TRAP_SIGNAL;
+  if (g[REG_RSI] != 0 &&
+      ct_ts_copy_out((void *)g[REG_RSI], &info, sizeof(info)) != 0)
+    result = -EFAULT;
+  g[REG_RAX] = (greg_t)result;
+  g[REG_RIP] += 2; /* past the stub's `syscall` (0f 05), to its int3 */
+}
+#else
+static void ct_ts_complete_unissued_wait(struct ct_ts_thread *t,
+    void *ucontext) {
+  (void)t;
+  (void)ucontext;
+}
+#endif
 
 /* ------------------------------------------------------------------ */
 /* libc entry points.                                                   */
@@ -2560,12 +2863,14 @@ CT_TS_EXPORT int posix_spawnattr_setsigmask(posix_spawnattr_t *attr,
  * is passed as a copy with the real bit and no record; any other set is
  * passed unchanged. glibc's own function does the call, so its
  * cancellation point, its EINTR handling and its siginfo fixup are
- * glibc's. Nothing here blocks the trap signal or takes a delivery the
- * shim holds (a residual stated above): a trap signal of the set that
- * arrives while the thread is inside the wait is the kernel's to dequeue.
- * Pure normalisation: no activation needed, async-signal-safe. The raw
- * rt_sigtimedwait and signalfd4 are left as they are: their set is the
- * kernel's 8 bytes, and the bytes after it need not belong to it. */
+ * glibc's. A wait whose set holds the trap signal runs between the steps
+ * of "Waits on the trap signal" (CT_TS_TRAP_WAIT), so it takes a delivery
+ * the shim holds; any other wait is passed through, which is pure
+ * normalisation: no activation needed, async-signal-safe. signalfd is
+ * only normalised: it never reports the trap signal (a limit stated in
+ * the header). The raw rt_sigtimedwait and signalfd4 get no normalisation:
+ * their set is the kernel's 8 bytes, and the bytes after it need not
+ * belong to it. */
 static const sigset_t *ct_ts_kernel_set(const sigset_t *given,
                                         sigset_t *copy) {
   const sigset_t *set = given;
@@ -2577,18 +2882,41 @@ static const sigset_t *ct_ts_kernel_set(const sigset_t *given,
   return copy;
 }
 
+/* `call` (glibc's wait on `set`) between the steps of "Waits on the trap
+ * signal" when the set holds the trap signal; as it stands otherwise. The
+ * end is registered as a cancellation cleanup handler too: the waits are
+ * cancellation points, and a thread cancelled in one must not run its own
+ * cleanup handlers with the trap signal blocked for real. */
+#define CT_TS_TRAP_WAIT(set, call) \
+  ({ \
+    int _r; \
+    if (!ct_ts_wait_set_has_trap(set)) { \
+      _r = (call); \
+    } else { \
+      struct ct_ts_trap_wait _w; \
+      ct_ts_trap_wait_begin(&_w, 0); \
+      pthread_cleanup_push(ct_ts_trap_wait_cleanup, &_w); \
+      _r = (call); \
+      pthread_cleanup_pop(0); \
+      ct_ts_trap_wait_end(&_w); \
+    } \
+    _r; \
+  })
+
 CT_TS_EXPORT int sigwait(const sigset_t *given, int *sig) {
   if (real_sigwait == NULL) ct_trapsig_prime();
   if (real_sigwait == NULL) return ENOSYS;
   sigset_t copy;
-  return real_sigwait(ct_ts_kernel_set(given, &copy), sig);
+  const sigset_t *set = ct_ts_kernel_set(given, &copy);
+  return CT_TS_TRAP_WAIT(set, real_sigwait(set, sig));
 }
 
 CT_TS_EXPORT int sigwaitinfo(const sigset_t *given, siginfo_t *info) {
   if (real_sigwaitinfo == NULL) ct_trapsig_prime();
   if (real_sigwaitinfo == NULL) { errno = ENOSYS; return -1; }
   sigset_t copy;
-  return real_sigwaitinfo(ct_ts_kernel_set(given, &copy), info);
+  const sigset_t *set = ct_ts_kernel_set(given, &copy);
+  return CT_TS_TRAP_WAIT(set, real_sigwaitinfo(set, info));
 }
 
 CT_TS_EXPORT int sigtimedwait(const sigset_t *given, siginfo_t *info,
@@ -2596,7 +2924,8 @@ CT_TS_EXPORT int sigtimedwait(const sigset_t *given, siginfo_t *info,
   if (real_sigtimedwait == NULL) ct_trapsig_prime();
   if (real_sigtimedwait == NULL) { errno = ENOSYS; return -1; }
   sigset_t copy;
-  return real_sigtimedwait(ct_ts_kernel_set(given, &copy), info, timeout);
+  const sigset_t *set = ct_ts_kernel_set(given, &copy);
+  return CT_TS_TRAP_WAIT(set, real_sigtimedwait(set, info, timeout));
 }
 
 #if defined(__arm__)
@@ -2605,7 +2934,8 @@ CT_TS_EXPORT int __sigtimedwait64(const sigset_t *given, siginfo_t *info,
   if (real_sigtimedwait64 == NULL) ct_trapsig_prime();
   if (real_sigtimedwait64 == NULL) { errno = ENOSYS; return -1; }
   sigset_t copy;
-  return real_sigtimedwait64(ct_ts_kernel_set(given, &copy), info, timeout);
+  const sigset_t *set = ct_ts_kernel_set(given, &copy);
+  return CT_TS_TRAP_WAIT(set, real_sigtimedwait64(set, info, timeout));
 }
 #endif
 
@@ -3423,9 +3753,9 @@ CT_TS_HIDDEN void ct_trapsig_stub_mask_end(const long *args, long result,
  * slot's copy without it (see the slots above): *override is then the
  * value that replaces argument *override_arg (0-based) for the stub, else
  * 0. Without the bit for real, an asynchronous trap signal that arrives
- * during the wait is held by the virtual view and ends the wait with
- * EINTR, where the kernel would have left it pending (the residual
- * "waiting on the trap signal" in the header). */
+ * during the wait is held by the virtual view; the shim's handler that
+ * holds it ends the wait with EINTR, where the kernel would have left it
+ * pending without waking the wait. */
 CT_TS_HIDDEN int ct_trapsig_stub_wait_begin(long nr, const long *args,
                                             int *saved, long *override,
                                             int *override_arg) {
@@ -3475,6 +3805,50 @@ CT_TS_HIDDEN int ct_trapsig_stub_wait_begin(long nr, const long *args,
 /* At the wait's stub trap: the program's own mask again. */
 CT_TS_HIDDEN void ct_trapsig_stub_wait_end(int saved) {
   ct_ts_set_vblocked_in_handler(ct_ts_thread_for_task(), saved);
+}
+
+/* Before a trapped rt_sigtimedwait is sent to its stub ("Waits on the trap
+ * signal"). Returns 2 to send it as it stands (the virtualisation is not
+ * active, or the set does not hold the trap signal, or the kernel will
+ * refuse it); 0 when it is answered in the handler (a delivery is held:
+ * ct_trapsig_filter_syscall takes it); 1 to send it to the stub of its
+ * class (CT_CTX_TWAIT), with a window open and the thread out of the
+ * forwarding registry until the stub's trap (ct_trapsig_stub_trap_wait_end).
+ * With the set holding the trap signal, every signal stays blocked from
+ * here until the handler's rt_sigreturn installs the program's mask, so no
+ * hold is made between this test and the stub's first instruction. */
+CT_TS_HIDDEN int ct_trapsig_stub_trap_wait_begin(const long *args) {
+  if (args[3] != CT_KSIGSET_SIZE ||
+      !ct_ts_wait_set_has_trap((const void *)args[0]))
+    return 2;
+  unsigned char interrupted[CT_KSIGSET_SIZE];
+  ct_ts_block_all(interrupted);
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  /* A delivery held for the process is made this thread's now: another
+   * thread could otherwise take it between this test and the requeue of
+   * ct_ts_trap_wait_raw, which would then wait inside the handler, with
+   * every signal blocked, for one that is gone. */
+  int expected = 1;
+  if (!t->held &&
+      __atomic_compare_exchange_n(&ct_ts_process_held, &expected, 2, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    memcpy(&t->held_info, &ct_ts_process_held_info, sizeof(t->held_info));
+    __atomic_store_n(&ct_ts_process_held, 0, __ATOMIC_RELEASE);
+    t->held = 1;
+  }
+  if (t->held) return 0;
+  ct_ts_win_open(t);
+  t->stub_wait++;
+  ct_ts_relist(t);
+  return 1;
+}
+
+/* At the stub's trap of such a call. */
+CT_TS_HIDDEN void ct_trapsig_stub_trap_wait_end(void) {
+  struct ct_ts_thread *t = ct_ts_thread_for_task();
+  if (t->stub_wait > 0) t->stub_wait--;
+  ct_ts_relist(t);
+  ct_ts_win_close(t);
 }
 
 /* Before an inline rt_sigreturn is issued from the program's stack. The
