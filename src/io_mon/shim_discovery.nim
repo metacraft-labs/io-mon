@@ -48,7 +48,7 @@ proc candidateShimLibraries(): seq[string] =
 proc findShimLibrary*(): string =
   ## **Public** — the build engine's ``monitoredAction``
   ## now seeds ``REPRO_MONITOR_SHIM_LIB`` on the action's env at wrap
-  ## time, so the daemon-spawned ``repro internal fs-snoop`` subprocess
+  ## time, so the daemon-spawned ``repro internal io monitor`` subprocess
   ## resolves the shim without inheriting the user's shell environment.
   ##
   ## Lookup order:
