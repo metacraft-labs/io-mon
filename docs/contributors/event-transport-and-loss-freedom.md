@@ -371,7 +371,9 @@ the monitor, not to the action. A host nested inside a monitored tree publishes
 its evidence into the enclosing run's fragment directory through stdio, one
 `write` per buffer; before this rule the enclosing shim recorded each of those
 writes as the nested process's output, a channel that grew with the nested
-capture itself (75,636 write records in one measured macOS capture).
+capture itself (75,636 write records in one measured macOS capture). On Windows
+the match treats `\` and `/` alike, ignores ASCII case and a `\\?\` or `\??\`
+prefix, because a nested host opens its fragments by the extended-length form.
 
 **Open questions for the transport choice:** (1) **variable-length keys** — a shared append-only
 **intern arena** (buckets store an offset) vs fixed `PATH_MAX` buckets;

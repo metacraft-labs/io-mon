@@ -17,6 +17,7 @@ import std/[os, strutils, tempfiles, unittest]
 
 import io_mon
 import io_mon/writer
+from io_mon/paths import extendedPath
 
 proc opened(seq, osPid, threadId: uint64; path: string): MonitorRecord =
   MonitorRecord(kind: mrFileOpen, observationKind: moFileOpen, seq: seq,
@@ -57,6 +58,16 @@ suite "io-mon fragment writer — the monitor's own transport is not evidence":
       appendFragmentRecord(dir, mutation(s, osPid, tid, dir / "nested-1.2-77-1.iomon-frag"))
       inc s
       appendFragmentRecord(dir, opened(s, osPid, tid, dir / "blessed-daemon"))
+      when defined(windows):
+        # The spelling a nested host's own writes arrive in: it opens its
+        # fragments through `paths.extendedPath` (`\\?\` prefix), and a
+        # Windows path may differ in letter case and separator.
+        inc s
+        appendFragmentRecord(dir, written(s, osPid, tid,
+          extendedPath(dir / "nested-1.2-78-1.iomon-frag.partial")))
+        inc s
+        appendFragmentRecord(dir, written(s, osPid, tid,
+          (dir / "NESTED-1.2-79-1.iomon-frag").toUpperAscii.replace('\\', '/')))
       # Not inside it: a sibling whose name only shares the prefix, and a real
       # output elsewhere.
       inc s
@@ -67,7 +78,11 @@ suite "io-mon fragment writer — the monitor's own transport is not evidence":
       closeFragmentSlot()
       var inside, outside = 0
       for r in readFragmentRecords(fragmentPath(dir, osPid, tid)):
-        if r.path.startsWith(dir & "/"): inc inside
+        # `dir / x` joins with `DirSep` (`\` on Windows); `/` is accepted too.
+        # A spelling the writer failed to drop is not in `dir`'s exact form,
+        # so it counts as outside and fails the check below.
+        if r.path.startsWith(dir & DirSep) or r.path.startsWith(dir & "/"):
+          inc inside
         elif r.path.len > 0: inc outside
       check inside == 0
       check outside == 2
