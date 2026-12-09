@@ -350,8 +350,10 @@ jobs:
           # Same revision as .github/sibling-repos and shm-gset-src in flake.nix
           # (src/io_mon/writer.nim calls `emitNoGrow`, which arrived in 7bc81ad2;
           # src/io_mon/shm/blessed_pin_words.nim calls a producer's
-          # `readPolicyWord`, which arrived in fbb5cf93).
-          ref: fbb5cf93abbb4f51fc10d9f1d5f67fd3c02bddf7
+          # `readPolicyWord`, which arrived in fbb5cf93; the Linux capture
+          # budget uses the chain budget of 693906d5, and d0bef921 is the pin
+          # since 5693a90).
+          ref: d0bef92147533b0767246dc37f0340c358c91e0d
           path: nim-shm-gset
           token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
