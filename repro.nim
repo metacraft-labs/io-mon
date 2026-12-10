@@ -403,6 +403,11 @@ package io_mon:
           # fixture exits 139 with an enclosing shim and passes all 39 cases
           # under this policy (diagnostic e13a98f, Linux job 110498730972).
           "test_io_mon_linux_stdio_ipc.nim",
+          # Sets up a live io_uring ring on purpose, unmonitored as a control
+          # and under a private shim. Under an enclosing shim the "control"
+          # is monitored too, and its live ring is an unknown-scope loss that
+          # would cost the whole `repro test` session its cache hits.
+          "test_io_mon_linux_io_uring_file_io.nim",
           "test_io_mon_raw_renameat2.nim",
           # These build their own shim and compare a bare (shim-free) or
           # LD_PRELOAD-only child with an io-mon-monitored one. Deleting

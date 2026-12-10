@@ -4354,32 +4354,39 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # probes. XZ uses these raw syscalls to install its optional sandbox.
     true
   of LinuxSysIoUringSetup, LinuxSysIoUringEnter:
-    # Python 3.13's stdlib uses io_uring under the hood for
-    # its internal buffering / signal-fd / eventfd wake-ups when the
-    # kernel supports it (WSL2 with recent kernels + native Linux since
-    # ~5.19). The io_uring_setup+io_uring_enter pair fires 47× per meson
-    # invocation on the pixman recipe alone, tripping
-    # `libc raw syscall unsupported nr=425 / 426` with the fail-closed
-    # policy that SYS_gettid used to get.
+    # A setup that FAILED created no ring, so nothing can be lost: it is
+    # supported with nothing to record. This keeps a runtime that probes for
+    # io_uring, finds it disabled or absent and falls back to plain
+    # read/write cacheable (this arm was first added after `unsupported
+    # nr=425/426` records on the pixman meson setup; which program issued them
+    # was not identified, and whether those setups succeeded was not
+    # recorded). An `io_uring_enter` counts as "no ring" only for the errors
+    # that say so (-ENOSYS, -EPERM, -EBADF, -EOPNOTSUPP); any other result,
+    # -EINTR or -EBUSY included, proves a live ring, which under SQPOLL does
+    # I/O whatever enter returns.
     #
-    # Classify as supported without recording. The tradeoff:
+    # A SUCCESSFUL setup stays the fail-closed `unsupported nr=425/426`
+    # event-loss. A live ring can open, read, stat and rename files through
+    # submission entries no hook sees, and with SQPOLL without making any
+    # further system call, so the scope of what the run read is unknown: a
+    # detected possible loss of unbounded scope, which the consumer must
+    # invalidate conservatively (an unrecognised `unsupported nr=<N>` is
+    # unknown-scope loss there). `io_uring_enter` on a ring whose setup was
+    # not observed in the tree is the same loss.
     #
-    #   * Python's own io_uring usage in the stdlib does NOT perform
-    #     file-open / file-read / file-write against sources or outputs
-    #     — those still route through the normal open(2) / read(2) /
-    #     write(2) libc symbols the shim already hooks and observes.
-    #   * A monitored application that DELIBERATELY submits real I/O
-    #     SQEs would go unmonitored — this is a genuine residual for
-    #     io-mon's Linux backend and is called out in
-    #     `io_mon/capabilities.nim`'s `linux-preload-hooks` backend
-    #     profile. A future `-During:on` extension can decode SQEs.
-    #
-    # Pinned by
-    # `tests/linux/test_io_mon_linux_stdio_ipc.nim`'s "raw libc
-    # io_uring_setup probe (failing) is supported (no event-loss)"
-    # test (which now also runs on kernels that succeed — the return
-    # value polarity is deliberately checked by the classifier).
-    true
+    # This arm only sees calls that reach it: the libc syscall(2) wrapper
+    # and inline sites the scan traps. liburing issues inline syscalls from
+    # an image under /usr/lib or /nix/store, which the scan skips
+    # (`isSystemRuntimeMappingPath`), and aarch64 has no inline trapping, so
+    # a ring set up that way is still unobserved and is not graded by this
+    # arm. Pinned by tests/linux/test_io_mon_linux_io_uring_file_io.nim and
+    # the "raw libc io_uring_setup probe" test in
+    # test_io_mon_linux_stdio_ipc.nim.
+    if number == LinuxSysIoUringSetup:
+      rawSyscallFailed(callResult)
+    else:
+      callResult == -38 or callResult == -1 or callResult == -9 or
+        callResult == -95  # -ENOSYS, -EPERM, -EBADF, -EOPNOTSUPP
   else:
     false
 

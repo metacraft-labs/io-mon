@@ -2554,9 +2554,11 @@ int main(void) {
        "unsupported nr=446" in it.detail or
        "libc raw syscall unsupported" in it.detail))
 
-  test "raw libc io_uring_setup probe (failing) is supported (no event-loss)":
-    # Regression pin: Python 3.13's stdlib probes for io_uring
-    # availability at startup by invoking `syscall(SYS_io_uring_setup)` (nr=425).
+  test "raw libc io_uring_setup probe: failing is supported, a live ring is event-loss":
+    # Regression pin. The commit that added this test attributed the probe
+    # to Python 3.13's stdlib (not confirmed since: CPython 3.13 makes no
+    # io_uring call under strace): a runtime probes for io_uring by invoking
+    # `syscall(SYS_io_uring_setup)` (nr=425).
     # On kernels without io_uring the probe returns -ENOSYS and Python falls
     # back to poll/epoll. Before the fix the shim's classifier fell through
     # to `unsupported nr=425` event-loss, tripping mesonbin-setup with 47×
@@ -2565,10 +2567,13 @@ int main(void) {
     # unless setup succeeds first, but was included for symmetry).
     #
     # Policy: classify as supported ONLY when the probe returns a negative
-    # error (kernel doesn't support io_uring). A successful setup would mean
-    # a live ring where any subsequent io_uring_enter I/O happens invisibly
-    # to LD_PRELOAD — that must remain event-loss until io-mon grows real
-    # io_uring monitoring.
+    # error (kernel doesn't support io_uring). A successful setup means a
+    # live ring where any subsequent I/O happens invisibly to LD_PRELOAD (with
+    # SQPOLL, without even an io_uring_enter), so it MUST remain event-loss
+    # until io-mon grows real io_uring monitoring. The classifier is not told
+    # whether the program will use the ring; it can only fail closed on its
+    # existence.
+    # Both branches are asserted: whichever one the host kernel takes.
     let snoopBin = work / "io-mon"
     if not fileExists(snoopBin):
       let cli = run("nim", @[
@@ -2580,11 +2585,8 @@ int main(void) {
     let shimLib = buildPrivateLinuxShim(repoRoot)
 
     # The probe attempts io_uring_setup(1, &params). On kernels without
-    # io_uring the syscall returns -ENOSYS. If the kernel DOES support
-    # io_uring we still want the process to exit cleanly (rc=0) — the
-    # classifier's `callResult < 0` gate means we count actual usage as
-    # event-loss, but a successful setup + immediate close still requires
-    # no observation because our probe never enters the ring.
+    # io_uring (or with it disabled) the syscall fails and the probe exits 0;
+    # when a ring is set up it is closed at once and the probe exits 10.
     let probe = buildC(work, "raw_io_uring_setup", """
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -2617,6 +2619,7 @@ int main(void) {
     /* Kernel supports io_uring — close the ring immediately so the
      * probe never actually enters user-visible io_uring_enter usage. */
     syscall(__NR_close, fd);
+    return 10;
   }
   return 0;
 }
@@ -2629,15 +2632,20 @@ int main(void) {
     let cap = run(snoopBin, @["run", "--depfile", depfile, "--", probe],
       childEnv)
     checkpoint(cap.output)
-    check cap.code == 0
+    check cap.code in [0, 10]
 
     let dep = readMonitorDepFile(depfile)
-    # No event-loss for io_uring_setup regardless of whether the kernel
-    # supports it (fail → classified supported; success → the ring exists
-    # but our probe never issued an I/O op through it, so no io_uring_enter
-    # fires).
-    check not dep.records.anyIt(it.kind == mrEventLoss and
+    let setupLoss = dep.records.anyIt(it.kind == mrEventLoss and
       "unsupported nr=425" in it.detail)
+    checkpoint("ring set up: " & $(cap.code == 10) &
+      "; nr=425 event-loss: " & $setupLoss)
+    if cap.code == 10:
+      # A live ring: its later I/O would be unobserved, so the run is loss.
+      check setupLoss
+      check dep.completeness != mcComplete
+    else:
+      # No ring exists, nothing can have been lost.
+      check not setupLoss
     check not dep.records.anyIt(it.kind == mrEventLoss and
       "unsupported nr=426" in it.detail)
 
