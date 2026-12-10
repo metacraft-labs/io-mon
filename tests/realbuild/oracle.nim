@@ -536,8 +536,20 @@ proc batteryD_realBuildKill(workdir: string) =
   # Killer uses EXACT comm match (pkill -x cc1) so it cannot match the wrapping
   # bash script's own text (which contains the literal "cc1"). It fires for ~12s
   # to cover the whole compile; ninja's real exit code is preserved (NOT masked).
+  #
+  # GCC compiles in a `cc1` child; clang compiles in the driver process itself
+  # (integrated cc1), whose comm is `clang` or `clang-<ver>`, the same comm a
+  # nix `clang` wrapper script shows before it execs the real compiler. CMake
+  # picks clang where both are installed, and the `cc1`-only killer then never
+  # fired: the build finished and RUN A reported "compile finished before a
+  # kill landed" without testing anything. The second pattern matches a
+  # process whose ARGV starts with a clang binary, which the real compiler's
+  # does and the wrapper's (`<bash> <wrapper>/bin/clang …`), this script's
+  # (`bash -c …`) and strace's (RUN B) do not.
   let script = "( for _ in $(seq 1 240); do pkill -9 -x cc1 2>/dev/null; " &
-    "pkill -9 -x cc1plus 2>/dev/null; sleep 0.05; done ) & kpid=$!\n" &
+    "pkill -9 -x cc1plus 2>/dev/null; " &
+    "pkill -9 -f '^([^ ]*/)?clang(-[0-9.]+)?( |$)' 2>/dev/null; " &
+    "sleep 0.05; done ) & kpid=$!\n" &
     "ninja -C build; rc=$?\n" &
     "kill \"$kpid\" 2>/dev/null; wait \"$kpid\" 2>/dev/null\n" &
     "exit $rc"
