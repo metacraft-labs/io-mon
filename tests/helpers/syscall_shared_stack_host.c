@@ -26,6 +26,11 @@
  *   fail    syscall(SYS_clone, CLONE_VM | CLONE_VFORK | CLONE_THREAD |
  *           SIGCHLD, 0, ...), which the kernel refuses with EINVAL
  *           (CLONE_THREAD without CLONE_SIGHAND, clone(2))
+ *   settls  syscall(SYS_clone, CLONE_VM | CLONE_VFORK | CLONE_SETTLS |
+ *           SIGCHLD, 0, 0, 0, <the caller's own thread pointer>): a vfork
+ *           child that names a TLS block, as a sandbox helper on a minimal
+ *           TLS block does. Given the caller's own block it runs exactly as
+ *           the `clone` child does; only the flag differs
  *   fork    syscall(SYS_clone, SIGCHLD, 0, ...): a fork-like child with its
  *           own copy of the stack, which takes the ordinary route
  *   exec    vfork through syscall(2); the child execs this program as
@@ -157,6 +162,14 @@ static void run_case(const char *mode, const char *self, const char *dir) {
     clone3_args[6] = 0;                      /* stack_size */
     result = syscall_twice(SYS_clone3, (long)clone3_args,
                             (long)sizeof clone3_args);
+    if (result == 0) CHILD_EXIT(7);
+  } else if (strcmp(mode, "settls") == 0) {
+    unsigned long tp;
+    __asm__("movq %%fs:0, %0" : "=r"(tp)); /* the TCB's self-pointer */
+    result = syscall_twice(SYS_clone,
+                            (long)(CLONE_VM | CLONE_VFORK | CLONE_SETTLS |
+                                  SIGCHLD),
+                            0L, 0L, 0L, (long)tp);
     if (result == 0) CHILD_EXIT(7);
   } else if (strcmp(mode, "badargs") == 0) {
     /* The first page is never mapped (vm.mmap_min_addr). */

@@ -22,6 +22,14 @@
 ## unmonitored first (the control: the fixture itself is right) and then
 ## under `io-mon run`, which must give the same outcome.
 ##
+## What the capture records for each: a fork-like child is recorded by its
+## parent (an `mrProcessSpawn` naming its pid, `route=inline`) and records
+## its own process-start, with no loss; a CLONE_VM process is the one loss
+## its creator reports for it; a thread is a loss naming CLONE_THREAD (it
+## runs on thread-local state the shim did not set up for it); a refused call
+## made no child and records nothing. Through io-mon df61531 every one of
+## them was the event-loss `inline raw syscall unsupported nr=<n>`.
+##
 ## The second case grades the bookkeeping the `syscall(2)` route already does
 ## for a CLONE_VM process: the creator writes the child's tree-ledger entry
 ## and reports the CLONE_VM-process loss. A CLONE_VM child that outlives the
@@ -239,6 +247,7 @@ int main(int argc, char **argv) {
   if ((long)g_parent[R_RAX] != pid) bad |= 1 << R_RAX;
   if (bad) { fprintf(stderr, "parent: register/mask mismatch 0x%x\n", bad);
              return 5; }
+  printf("child pid %ld\n", pid);
   if (linger) {
     FILE *f = fopen(argv[4], "w");
     if (f == NULL) return 6;
@@ -351,11 +360,47 @@ suite "io-mon Linux shim: an inline clone with a child stack":
             "child exited 7" in cap.output
         let dep = readMonitorDepFile(depfile)
         checkpoint($dep.losses)
+        # Not the monitor's own synthetic record of the root (pid 0).
+        let spawns = dep.records.filterIt(it.kind == mrProcessSpawn and
+          it.osPid != 0)
+        checkpoint($spawns.mapIt(it.detail))
         # The site really was trapped: an unpatched `syscall` would leave
-        # no trace of the clone at all.
-        check dep.losses.anyIt(it.startsWith("inline raw syscall"))
-        check dep.losses.filterIt(it.startsWith(VmProcessLoss)).len ==
-          (if kind == "vm": 1 else: 0)
+        # no trace of the clone at all. What the trace is depends on the
+        # child (see the header). A refused call made no child and leaves
+        # none; it uses the same site, which the other cases show patched.
+        case kind
+        of "fork":
+          # A fork-like child: the parent records it, naming its pid, and
+          # the child records its own process-start. No loss.
+          var child = 0'u64
+          for line in cap.output.splitLines():
+            if line.startsWith("child pid "):
+              child = uint64(parseBiggestUInt(line["child pid ".len .. ^1]))
+          check child != 0
+          check spawns.len == 1
+          check spawns.allIt(it.childOsPid == child and
+            "route=inline" in it.detail and
+            detailToken(it.detail, "vfork") == "")
+          check dep.records.anyIt(it.kind == mrProcessStart and
+            it.osPid == child)
+          check dep.losses.len == 0
+          check dep.completeness == mcComplete
+        of "vm":
+          # A CLONE_VM process is its own loss, reported by its creator;
+          # the call itself adds nothing.
+          check dep.losses.filterIt(it.startsWith(VmProcessLoss)).len == 1
+          check dep.losses.len == 1
+          check spawns.len == 0
+        of "thread":
+          # A thread created outside pthread_create runs on thread-local
+          # state the shim did not set up for it: a loss that names it.
+          check dep.losses.anyIt(it.startsWith("inline raw syscall") and
+            "CLONE_THREAD" in it)
+          check spawns.len == 0
+        else:
+          check dep.losses.len == 0
+          check dep.completeness == mcComplete
+          check spawns.len == 0
 
     test "t_inline_clone_vm_child_gets_its_creator_ledger_entry":
       for call in ["clone", "clone3"]:

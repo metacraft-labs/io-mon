@@ -139,6 +139,10 @@ when defined(amd64):
     LinuxSysMkdirat               = 258.clong
     LinuxSysUnlinkat              = 263.clong
     LinuxSysSymlinkat             = 266.clong
+    LinuxSysClone                 = 56.clong
+    LinuxSysFork                  = 57.clong
+    LinuxSysVfork                 = 58.clong
+    LinuxSysClone3                = 435.clong
     # The 32-bit `*64` stat/mmap calls are armhf-only compat syscalls; x86-64
     # has only the native forms, so these are negative sentinels here.
     LinuxSysStat64                = -2001.clong  # no SYS_stat64 on this architecture
@@ -206,6 +210,10 @@ elif defined(arm64):
     LinuxSysMkdirat               = 34.clong
     LinuxSysUnlinkat              = 35.clong
     LinuxSysSymlinkat             = 36.clong
+    LinuxSysClone                 = 220.clong
+    LinuxSysFork                  = -1012.clong  # no SYS_fork on this architecture
+    LinuxSysVfork                 = -1013.clong  # no SYS_vfork on this architecture
+    LinuxSysClone3                = 435.clong
     # asm-generic (arm64) has only the native stat/mmap forms; the 32-bit
     # `*64` compat calls do not exist, so these are negative sentinels.
     LinuxSysStat64                = -2001.clong  # no SYS_stat64 on this architecture
@@ -277,6 +285,10 @@ elif defined(arm):
     LinuxSysMkdirat               = 323.clong
     LinuxSysUnlinkat              = 328.clong
     LinuxSysSymlinkat             = 331.clong
+    LinuxSysClone                 = 120.clong
+    LinuxSysFork                  = 2.clong
+    LinuxSysVfork                 = 190.clong
+    LinuxSysClone3                = 435.clong
     # 32-bit ARM EABI has no SYS_stat/lstat (native 64-bit-offset variants),
     # only the `*64` forms, and uses SYS_mmap2 rather than SYS_mmap. Their raw
     # numbers from arch/arm/tools/syscall.tbl, checked by the `_Static_assert`s.
@@ -291,6 +303,26 @@ else:
 {.emit: ["""
 #include <sys/syscall.h>
 _Static_assert(""", LinuxSysRenameat2, """ == SYS_renameat2, "LinuxSysRenameat2 != SYS_renameat2");
+#ifdef SYS_clone
+_Static_assert(""", LinuxSysClone, """ == SYS_clone, "LinuxSysClone != SYS_clone");
+#else
+_Static_assert(""", LinuxSysClone, """ < 0, "LinuxSysClone: SYS_clone is absent, so the Nim value must be a negative sentinel");
+#endif
+#ifdef SYS_fork
+_Static_assert(""", LinuxSysFork, """ == SYS_fork, "LinuxSysFork != SYS_fork");
+#else
+_Static_assert(""", LinuxSysFork, """ < 0, "LinuxSysFork: SYS_fork is absent, so the Nim value must be a negative sentinel");
+#endif
+#ifdef SYS_vfork
+_Static_assert(""", LinuxSysVfork, """ == SYS_vfork, "LinuxSysVfork != SYS_vfork");
+#else
+_Static_assert(""", LinuxSysVfork, """ < 0, "LinuxSysVfork: SYS_vfork is absent, so the Nim value must be a negative sentinel");
+#endif
+#ifdef SYS_clone3
+_Static_assert(""", LinuxSysClone3, """ == SYS_clone3, "LinuxSysClone3 != SYS_clone3");
+#else
+_Static_assert(""", LinuxSysClone3, """ < 0, "LinuxSysClone3: SYS_clone3 is absent, so the Nim value must be a negative sentinel");
+#endif
 #ifdef SYS_truncate
 _Static_assert(""", LinuxSysTruncate, """ == SYS_truncate, "LinuxSysTruncate != SYS_truncate");
 #else
@@ -4365,6 +4397,104 @@ proc repro_linux_raw_syscall_publishes_nothing(number, a3: clong): cint
   ## initialisation.
   if rawSyscallPublishesNothing(number, a3): 1 else: 0
 
+proc isRawChildCreation(number: clong): bool {.inline, raises: [].} =
+  ## fork, vfork, clone and clone3: the calls that make a child process or
+  ## thread. An architecture without one has a negative sentinel for it,
+  ## which no call number equals.
+  number == LinuxSysFork or number == LinuxSysVfork or
+    number == LinuxSysClone or number == LinuxSysClone3
+
+proc rawChildCreationName(number: clong): string {.raises: [].} =
+  if number == LinuxSysFork: "fork"
+  elif number == LinuxSysVfork: "vfork"
+  elif number == LinuxSysClone3: "clone3"
+  else: "clone"
+
+proc classifyRawChildCreation(number, callResult: clong;
+                              childClass: RawChildClass;
+                              inlineTrap: cint): bool {.raises: [].} =
+  ## A fork, vfork, clone or clone3 reached through syscall(2) or a trapped
+  ## inline `syscall`, recorded as the libc hooks record the child-process
+  ## relationship (`repro_hook_fork`, `repro_hook_posix_spawn`). Until this
+  ## existed each was the event-loss `... unsupported nr=<n>`, which graded
+  ## a capture incomplete although the shim does the child's bookkeeping.
+  ## `childClass` is the class of child the call made, decided at the call
+  ## and never read from program memory here (the C half's "THE CLASS OF
+  ## CHILD"): an inline trap is classified after the fact, when a clone3's
+  ## argument block may have been changed or freed.
+  ##
+  ## The rules, and why each holds:
+  ##  * A failed call (-errno, EFAULT included) made no child: nothing to
+  ##    record, and nothing lost. The libc fork hook records nothing either.
+  ##  * The child's own return (0) records nothing: the parent's record
+  ##    covers the call. The child is accounted for by itself: a FORK child
+  ##    runs the raw-fork child callback (`repro_linux_raw_fork_child`),
+  ##    which writes its tree-ledger entry and, when the parent was
+  ##    single-threaded, its process-start, as a libc fork child does; a
+  ##    child of a multi-threaded parent skips bookkeeping and reports what
+  ##    it skips. A vfork child's exec'd image records itself.
+  ##  * The parent (a child pid) of a FORK child records the spawn, naming the
+  ##    child: `mrProcessSpawn`, `childOsPid` = `result` = the child, as the
+  ##    libc fork hook does. On the syscall(2) route this runs in the creator
+  ##    before syscall(2) returns to the program, so it also writes the
+  ##    child's tree-ledger entry there, as the fork hook does (the child
+  ##    writes the same entry; the second write finds it there). An inline
+  ##    trap is classified only when the process drains its events, which
+  ##    may be after the child exited and its pid was reused, so it writes
+  ##    no entry: the child's own entry, written before it runs program
+  ##    code, is the one the guard reads, as before.
+  ##  * A VFORK child (vfork, or CLONE_VM | CLONE_VFORK) is recorded the same
+  ##    way, marked `vfork=1`: it runs in the parent's memory until it execs
+  ##    or exits and records a process-start only if it execs, so the merge
+  ##    expects none from it (`VforkSpawnToken` in io_mon/writer). On the
+  ##    syscall(2) route the parent has resumed, so the child has exec'd or
+  ##    exited, and its entry is written as for a FORK child.
+  ##  * A CLONE_VM process records nothing more: its creator has written its
+  ##    entry and reported the CLONE_VM-process loss before the call returned
+  ##    (`repro_linux_vm_process_parent`, the C half's "A CLONE_VM PROCESS IS
+  ##    EVENT-LOSS"), and it shares the creator's memory, so the creator must
+  ##    touch no more shared state than that.
+  ##  * A THREAD (CLONE_THREAD) created outside pthread_create stays a loss.
+  ##    It runs either on its creator's thread-local storage (without
+  ##    CLONE_SETTLS), so the shim's per-thread state (the fragment slot and
+  ##    its batch, the mute depth, the cached thread id) is shared by two
+  ##    running threads, or on a thread pointer the program set up itself,
+  ##    where the C library allocated no thread-local storage for the shim.
+  ##    Either way its records may be dropped, corrupt the creator's, or
+  ##    carry the creator's identity. A VFORK child with CLONE_SETTLS (a
+  ##    sandbox helper on a minimal TLS block) is the second case, so it is
+  ##    the same loss, not a `vfork=1` spawn: a hook it runs before it execs
+  ##    cannot record soundly, and the merge would expect nothing from it.
+  ##  * A class that could not be read: a loss, as an unclassified call.
+  if callResult <= 0:
+    # 0: the child; < 0: the kernel made no child.
+    return true
+  let route = if inlineTrap != 0: "inline" else: "syscall"
+  case childClass
+  of rccFork, rccVfork:
+    let child = int(callResult)
+    if inlineTrap == 0:
+      markChildInTreeLedger(child)
+    var record = baseRecord(mrProcessSpawn, moExecute)
+    record.childOsPid = uint64(child)
+    record.result = int64(child)
+    record.detail = rawChildCreationName(number) & " route=" & route
+    if childClass == rccVfork:
+      record.detail.add " " & VforkSpawnToken & "=1"
+    emitRecord(record)
+    true
+  of rccVmProcess:
+    true
+  of rccForeignTls:
+    emitEventLoss(rawSyscallSourceName(inlineTrap) & " nr=" & $number &
+      " created a task sharing its memory outside pthread_create " &
+      "(CLONE_THREAD, or CLONE_VFORK with CLONE_SETTLS): it runs on " &
+      "thread-local state the shim did not set up for it, so its evidence " &
+      "may be missing or carry its creator's identity", int64(number))
+    true
+  of rccUnknown:
+    false
+
 proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
                             inlineTrap: cint;
                             fdPaths = RawFdPaths()): bool {.raises: [].} =
@@ -4542,8 +4672,16 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
 proc recordRawSyscallClassification(number, a1, a2, a3, a4, a5, a6,
                                     callResult: clong; inlineTrap: cint)
     {.raises: [].} =
-  if classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult,
-                            inlineTrap):
+  if isRawChildCreation(number) and inlineTrap == 0:
+    # Through syscall(2), classified in the creator right after the call:
+    # the class captured before it (see `classifyRawChildCreation`). A
+    # trapped call's class comes with its event (`classifyTrappedInlineEvent`).
+    if classifyRawChildCreation(number, callResult,
+        (if callResult > 0: rawSyscallChildClass(number, a1, a2)
+         else: rccUnknown), inlineTrap):
+      return
+  elif classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult,
+                              inlineTrap):
     return
   emitEventLoss(rawSyscallSourceName(inlineTrap) &
     " unsupported nr=" & $number, int64(number))
@@ -4561,6 +4699,14 @@ proc classifyTrappedInlineEvent(index: int; number: clong;
   ## descriptor named is passed as `RawFdPaths`. A capture the event needed
   ## but could not get is event-loss.
   var a = args
+  if isRawChildCreation(number):
+    # The class of child was captured when it trapped; its clone3 argument
+    # block is not read again here (see `classifyRawChildCreation`).
+    if not classifyRawChildCreation(number, callResult,
+        rawSyscallEventChildClass(index), source):
+      emitEventLoss(rawSyscallSourceName(source) & " unsupported nr=" &
+        $number, int64(number))
+    return
   case rawSyscallEventCaptureState(index)
   of rcsFailed:
     emitEventLoss(rawSyscallSourceName(source) & " nr=" & $number &
@@ -5770,6 +5916,12 @@ proc repro_hook_entropy*(ctx: var EntropyContext) {.raises: [].} =
 proc repro_hook_raw_syscall*(number, a1, a2, a3, a4, a5, a6,
                              callResult: clong; inlineTrap: cint)
     {.raises: [].} =
+  if callResult == 0 and isRawChildCreation(number):
+    # The child's own return from a fork / vfork / clone / clone3 carries no
+    # evidence (its parent records the call; see `classifyRawChildCreation`).
+    # Returned before `bypassEvidence`: in the child of a multi-threaded
+    # parent, which skips bookkeeping, it is no evidence skipped either.
+    return
   if bypassEvidence():
     return
   let savedErrno = c_get_errno()
@@ -5929,19 +6081,47 @@ proc repro_linux_raw_fork_child(parentSingleThreaded: cint)
   ## held (`repro_hook_fork`), and reports any evidence it skips
   ## (`bypassEvidence`); recording the clone itself
   ## would otherwise wait on such a lock forever. A single-threaded parent's
-  ## child keeps recording, as before.
+  ## child keeps recording, under its own identity and into its own fragment,
+  ## and records its process-start, as the child of a hooked fork does.
   if parentSingleThreaded == 0:
     inForkChild = true
     # Keep this transition allocation-free and out of libc: another loaded
     # shim has not necessarily received its own child notification yet.
     # Diagnostics here could enter that image through an interposed helper
     # before it knows to avoid the parent's inherited locks.
+  # The pid, parent pid and thread id this thread cached are the parent's:
+  # no atfork child handler ran to drop them (`repro_linux_atfork_child`).
+  # Plain thread-local stores, so this is as safe as the flag above.
+  resetIdentityCaches()
   # The child's own tree-ledger entry: no atfork handler ran and the parent
   # wrote none. Allocation-free; libc's getpid/open/read/readlink/close are
   # thin syscall wrappers that take no lock.
   inc disabled
   markForkChildInTreeLedger()
   dec disabled
+  if parentSingleThreaded != 0 and initialized and not shouldBypass():
+    # A single-threaded parent's child records like the child of a hooked
+    # fork (`repro_hook_fork`): no other thread could hold a shim lock at
+    # the call, and the caller has just reclaimed the private heap's locks.
+    # Its records go to a fragment and a dep-set attachment of its own, not
+    # the parent's inherited ones, and it records its own process-start, so
+    # the parent's spawn record of it is matched (the raw-syscall
+    # classifier's `classifyRawChildCreation`). Before this the child wrote
+    # into the parent's slot under the parent's cached pid and recorded no
+    # start. Not in a context that cannot record (`shouldBypass`): the
+    # parent's spawn record is then unmatched, which grades the capture
+    # incomplete rather than dropping anything silently. A trapped inline
+    # call reaches here from its SIGTRAP handler, in the child's only
+    # thread, interrupted at a patched site of the program's own code, never
+    # inside the shim, so no shim lock is held there either. errno is the
+    # program's (a signal handler must leave it as it found it).
+    let savedErrno = c_get_errno()
+    withShimMuted:
+      discardFragmentSlotAfterFork()
+      try: discardDepQueueAfterFork(depShmPath)
+      except CatchableError: discard
+    recordProcessStart()
+    c_set_errno(savedErrno)
 
 proc ct_linux_preload_register_raw_fork(sample, child: pointer)
   {.importc, cdecl, raises: [].}

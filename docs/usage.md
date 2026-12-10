@@ -356,6 +356,26 @@ any other. On Linux it is the only record the spawning process writes that
 names the image a `posix_spawn` child runs, because glibc performs the child's
 `execve` below the interposed symbol (`tests/posix/test_io_mon_spawn_record_without_pid.nim`).
 
+On Linux, a `fork`, `vfork`, `clone` or `clone3` that a program makes through
+`syscall(2)` or its own inline `syscall` instruction is recorded too, by the
+parent, as an `mrProcessSpawn` naming the child (`childOsPid` and `result`
+are the child's pid; `detail` is the call's name and `route=syscall` or
+`route=inline`), as the libc `fork` hook records a fork. A child that runs in
+its creator's memory until it execs or exits (`vfork`, or a clone with
+`CLONE_VM | CLONE_VFORK`) is marked `vfork=1`: it records a process-start only
+if it execs, so the unmonitored-subtree check does not expect one from it, as
+for the child of glibc's `vfork(3)`, which writes no spawn record. Its execs
+are still checked: each monitored image it execs records one start, so a
+`vfork=1` child with more successful execs than process-starts ran its last
+image unmonitored, and the capture is incomplete. A failed call made no child
+and writes nothing. A `CLONE_VM` process writes no spawn record (it is graded
+by its own loss, below), and a thread created outside `pthread_create` (a raw
+`CLONE_THREAD` clone), or a vfork child given a TLS block of its own
+(`CLONE_SETTLS`), is an event loss naming both flags, because it runs on
+thread-local state the shim did not set up for it
+(`tests/linux/test_io_mon_linux_syscall_vfork_on_callers_stack.nim`,
+`tests/linux/test_io_mon_shim_inline_clone_child_stack.nim`).
+
 What a consumer should know:
 
 - **Physical, so judge it as one.** Symlinks are resolved and there is no `..`,

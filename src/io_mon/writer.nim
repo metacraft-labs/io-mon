@@ -2714,6 +2714,12 @@ const
   NonceToken = "nonce"              ## ipc-connect: per-connection nonce (R8)
   ChanToken = "chan"                ## ROUND-3 S1: external-content channel class
   RoleToken = "role"                ## ROUND-3 S1: external-content channel side
+  VforkSpawnToken* = "vfork"        ## spawn: `1` when the child shares its
+                                    ## creator's memory until it execs or
+                                    ## exits (vfork, or a CLONE_VM |
+                                    ## CLONE_VFORK clone): it records a
+                                    ## process-start only if it execs, so the
+                                    ## subtree check expects none from it
   ExecStatusToken = "execstatus"    ## Process-exec follow-up marker
                                     ## (``failed`` = execve returned an error,
                                     ## e.g. ENOENT for bash configure's platform
@@ -2778,6 +2784,14 @@ proc detailTokenDuplicate(detail, key: string): bool =
         return true
       seen = true
   false
+
+proc isVforkSpawn(record: MonitorRecord): bool =
+  ## A spawn whose child shares its creator's memory until it execs or exits
+  ## (`VforkSpawnToken`). Exempting it from the subtree check weakens nothing
+  ## a program could not weaken by omitting the record, so a duplicate token
+  ## needs no fail-closed treatment beyond requiring the value `1`.
+  record.kind == mrProcessSpawn and
+    detailToken(record.detail, VforkSpawnToken) == "1"
 
 proc trustedDetailToken(detail, key: string): string =
   ## Extract a detail token only when it is unique. Duplicate identity tokens are
@@ -2912,7 +2926,11 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ##     whole subtree (and every file it read) ran unmonitored (a posix_spawn into
   ##     a hardened/notarized binary, or break #1's spawn arm). A fork child is
   ##     safe: it inherits the loaded shim and emits its OWN process-start, so it
-  ##     is always matched.
+  ##     is always matched. A spawn marked `vfork=1` (`VforkSpawnToken`) is not
+  ##     checked here: its child runs in the creator's memory until it execs
+  ##     or exits and records a process-start only if it execs, so a child
+  ##     that exited without exec'ing has none. Its pid is held to the vfork
+  ##     form of (b) instead.
   ##
   ## (b) EXEC into an un-injectable image. An exec — `execve`, or a
   ##     POSIX_SPAWN_SETEXEC spawn (break #2) — REPLACES the current image in the
@@ -2924,7 +2942,13 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ##     `execCount(pid) >= startCount(pid)` (with execCount > 0) means the LAST
   ##     exec in that pid ran un-monitored — catching a SETEXEC into a hardened
   ##     binary (break #2, which the subtree fail-safe alone misses) AND a plain
-  ##     execve into one.
+  ##     execve into one. A pid named only by `vfork=1` spawns starts with no
+  ##     process-start of its own, so there every monitored image keeps its
+  ##     starts EQUAL to its execs, and `execCount(pid) > startCount(pid)`
+  ##     means its last exec ran unmonitored. That is stricter than the child
+  ##     of glibc's unhooked vfork(3), which has no spawn record and so no
+  ##     form of (b) at all (see below), and it never trips on a child that
+  ##     exits without exec'ing (no execs) or whose execs all failed.
   # ROUND-2 R7 — match on (pid, kernel-start-time), not the bare pid, so a wrapped
   # (recycled) child/peer pid cannot false-match a stale monitored process-start.
   let (startIdents, startPids) = processStartIdentities(records)
@@ -2970,7 +2994,7 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   var flaggedChildren: HashSet[ProcIdentity]
   for r in records:
     if r.kind == mrProcessSpawn and r.childOsPid != 0 and
-        r.childOsPid != r.osPid:
+        r.childOsPid != r.osPid and not isVforkSpawn(r):
       let duplicateChildStart = detailTokenDuplicate(r.detail, ChildStartTimeToken)
       let childStart = trustedDetailToken(r.detail, ChildStartTimeToken)
       let ident = (r.childOsPid, childStart)
@@ -3046,12 +3070,20 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   #     workloads and would still show up as an out-of-tree IPC
   #     connect if the child does any real I/O.
   var pidsWithAnchoredSpawn = initHashSet[uint64]()
+  # Pids named by a `vfork=1` spawn (and by no other): their initial image
+  # records no process-start, so each monitored exec adds one start to one
+  # exec, and only `execs > starts` means the last exec ran unmonitored.
+  var pidsWithVforkSpawn = initHashSet[uint64]()
   for r in records:
     if r.kind == mrProcessSpawn and r.childOsPid != 0 and
         r.childOsPid != r.osPid:
-      pidsWithAnchoredSpawn.incl r.childOsPid
+      if isVforkSpawn(r):
+        pidsWithVforkSpawn.incl r.childOsPid
+      else:
+        pidsWithAnchoredSpawn.incl r.childOsPid
   for pid, execs in execCount:
-    if pid notin pidsWithAnchoredSpawn:
+    let anchored = pid in pidsWithAnchoredSpawn
+    if not anchored and pid notin pidsWithVforkSpawn:
       continue
     # Subtract failed execs (execve returned an error) from
     # the tally: the exec never landed in an un-injectable image, so
@@ -3065,7 +3097,8 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
     if effectiveExecs <= 0:
       continue
     let starts = startCount.getOrDefault(pid)
-    if effectiveExecs >= starts:
+    if (anchored and effectiveExecs >= starts) or
+        (not anchored and effectiveExecs > starts):
       # Name the image, not just the pid. The pid is dead by the time anyone
       # reads this; the path is what the operator can act on (provision a
       # non-SIP build of it, or accept that this action cannot be cached).

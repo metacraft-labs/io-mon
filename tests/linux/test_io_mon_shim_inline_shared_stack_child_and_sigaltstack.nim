@@ -48,7 +48,9 @@
 ##       altstack-disable a raw query must not report SS_ONSTACK, and a raw
 ##                        disable of a stack libc installed must succeed;
 ##     the parent checks a canary on its stack and exits 3, and the depfile
-##     must report the trapped call, so the site really was patched;
+##     must report the trapped call, so the site really was patched (the
+##     parent's spawn record of a vfork or clone child, `route=inline`, or
+##     the event-loss of a trapped sigaltstack);
 ##   - a cgo Go program that runs a subprocess and then reads a file: three
 ##     lines and exit 3, under `io-mon run` and with the shim merely
 ##     preloaded, and its raw open of the file is recorded;
@@ -243,19 +245,19 @@ package main
 import "C"
 
 import (
-	"fmt"
-	"os"
-	"os/exec"
+    "fmt"
+    "os"
+    "os/exec"
 )
 
 func main() {
-	C.hi()
-	fmt.Fprintln(os.Stderr, "Go: stderr before exec")
-	out, err := exec.Command(os.Args[1]).CombinedOutput()
-	data, rerr := os.ReadFile("in-go-exec.txt")
-	fmt.Printf("Go: after exec err=%v out=%q read=%s rerr=%v\n", err, out,
-		data, rerr)
-	os.Exit(3)
+    C.hi()
+    fmt.Fprintln(os.Stderr, "Go: stderr before exec")
+    out, err := exec.Command(os.Args[1]).CombinedOutput()
+    data, rerr := os.ReadFile("in-go-exec.txt")
+    fmt.Printf("Go: after exec err=%v out=%q read=%s rerr=%v\n", err, out,
+        data, rerr)
+    os.Exit(3)
 }
 """
 
@@ -271,46 +273,46 @@ package main
 import "C"
 
 import (
-	"fmt"
-	"os"
-	"runtime"
-	"sync"
+    "fmt"
+    "os"
+    "runtime"
+    "sync"
 )
 
 type T struct{ x int }
 
 func deref(p *T) (err error) {
-	defer func() {
-		if r := recover(); r != nil {
-			err = fmt.Errorf("recovered")
-		}
-	}()
-	_ = p.x
-	return nil
+    defer func() {
+        if r := recover(); r != nil {
+            err = fmt.Errorf("recovered")
+        }
+    }()
+    _ = p.x
+    return nil
 }
 
 func main() {
-	const n = 8
-	sizes := make([]int, n)
-	errs := make([]error, n)
-	var ready, done sync.WaitGroup
-	ready.Add(n)
-	done.Add(n)
-	for i := 0; i < n; i++ {
-		go func(i int) {
-			defer done.Done()
-			// Never unlocked: the thread exits with the goroutine, and Go
-			// disables the signal stack it installed there.
-			runtime.LockOSThread()
-			ready.Done()
-			ready.Wait() // n distinct threads at once
-			sizes[i] = int(C.altstack_size())
-			errs[i] = deref(nil)
-		}(i)
-	}
-	done.Wait()
-	fmt.Printf("altstack=%v segv=%v\n", sizes, errs)
-	os.Exit(3)
+    const n = 8
+    sizes := make([]int, n)
+    errs := make([]error, n)
+    var ready, done sync.WaitGroup
+    ready.Add(n)
+    done.Add(n)
+    for i := 0; i < n; i++ {
+        go func(i int) {
+            defer done.Done()
+            // Never unlocked: the thread exits with the goroutine, and Go
+            // disables the signal stack it installed there.
+            runtime.LockOSThread()
+            ready.Done()
+            ready.Wait() // n distinct threads at once
+            sizes[i] = int(C.altstack_size())
+            errs[i] = deref(nil)
+        }(i)
+    }
+    done.Wait()
+    fmt.Printf("altstack=%v segv=%v\n", sizes, errs)
+    os.Exit(3)
 }
 """
 
@@ -357,12 +359,25 @@ suite "a trapped shared-stack child and a trapped sigaltstack run as unmonitored
     proc trapped(depfile: string; nr: int): bool =
       ## The depfile names a trapped inline call with this number, so the
       ## site was patched (the same evidence
-      ## test_io_mon_shim_inline_vfork_child_signal_mask.nim reads).
+      ## test_io_mon_shim_inline_vfork_child_signal_mask.nim reads). A
+      ## trapped vfork (58) or clone (56) is the parent's record of the
+      ## child it made, `route=inline`; a trapped sigaltstack (131) is not
+      ## a classified call, so it is still its event-loss.
       let dep = readMonitorDepFile(depfile)
       checkpoint($dep.records.mapIt(it.detail))
-      dep.records.anyIt(it.kind == mrEventLoss and
-                        it.detail.startsWith("inline raw syscall") and
-                        ("nr=" & $nr) in it.detail)
+      let call = case nr
+        of 58: "vfork"
+        of 56: "clone"
+        else: ""
+      if call.len > 0:
+        dep.records.anyIt(it.kind == mrProcessSpawn and
+                          it.detail.startsWith(call & " ") and
+                          "route=inline" in it.detail and
+                          detailToken(it.detail, "vfork") == "1")
+      else:
+        dep.records.anyIt(it.kind == mrEventLoss and
+                          it.detail.startsWith("inline raw syscall") and
+                          ("nr=" & $nr) in it.detail)
 
     template hostCase(mode, expected: string; nr: int) =
       ## A template, so that its checks fail the test that expands it.
