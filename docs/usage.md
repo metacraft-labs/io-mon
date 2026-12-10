@@ -253,7 +253,15 @@ summary records=4 processes=1 observations=3 eventLoss=0
 The `completeness=` field on the first line is the **honest completeness
 signal**: `mcComplete` means the capture is provably complete and the consumer
 may trust the observed set; `mcIncomplete` means the consumer must
-conservatively re-run. The record-kind tokens (`mrProcessStart`, `mrFileRead`,
+conservatively re-run. One cause on Linux is a monitored process that dies
+while one of its monitored calls is in flight, between the call's real effect
+and the record of it: the merge then writes the event loss
+`monitored call in flight at producer death pid=<p> tid=<t>`. A process
+killed while it is not inside a monitored call (computing, or blocked in a
+call the shim does not monitor) loses nothing, so killing it does not by
+itself make the run incomplete (see
+`docs/contributors/event-transport-and-loss-freedom.md` §2, "The in-flight
+word"). The record-kind tokens (`mrProcessStart`, `mrFileRead`,
 `mrFileWrite`, `mrPathProbe`, `mrLibraryLoad`, `mrIpcConnect`, `mrEventLoss`, …)
 correspond to `MonitorRecordKind`.
 

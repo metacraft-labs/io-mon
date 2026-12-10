@@ -113,6 +113,37 @@ data had reached no one but the killed thread, or the element was already in the
 set. Otherwise it is an event loss, and LF-1 applies: the route detects the open
 window and the edge is `mcIncomplete`.
 
+**The in-flight word is how the route detects it.** The shim cannot tell, at
+the instant of a death, whether the lost call reached anyone, so it does not
+try: each hooked call on the set route holds a word in a table the host owns,
+claimed before the real call and released after the call's record is published.
+The host creates the table (`in-flight-calls.iomon-words`, in the run's fragment
+directory) before it spawns the root, and every producer maps it shared at shim
+init, so a claimed word is in the host's pages at once and survives the producer
+(LF-3). After the run the merge (`writer.mergeFragments`) reads a word still set
+as the event loss `monitored call in flight at producer death`. Its scope is
+unknown: the word does not name the call, and the lost call may have been a
+write anywhere on the host. A producer that dies, by a signal or otherwise, with
+no word set lost nothing it had not published, and its capture is graded on what
+it published: a build whose tool kills its own helpers keeps its verdict when
+none of their calls was in flight. A call that does not return when it succeeds
+(`execve` and its kin, `exit`, `_exit`, `exit_group`) publishes its record
+before the real call and holds no word across it. The layout, the slot
+discipline and the places the brackets sit are in `src/io_mon/in_flight_words.nim`
+and "THE IN-FLIGHT WORDS" in `src/io_mon/hooks/linux_preload_runtime.nim`.
+Inline system calls the shim traps have their own equivalent, the armed loss
+file ("AN ARMED LOSS" in the same file). The file transport (§4.2), macOS and
+Windows do not hold the word yet: on the file transport a record is published
+when its batch is flushed, so the word will have to stay set while a thread's
+batch holds an unflushed record. Tests:
+`tests/linux/test_io_mon_kill_after_mutation_before_publish.nim` (a death with
+the word set is loss),
+`tests/linux/test_io_mon_kill_after_read_before_publish.nim` (the same for a
+`read` into memory another process maps and a `sendfile` into a pipe another
+process reads) and
+`tests/linux/test_io_mon_kill_with_no_call_in_flight_stays_complete.nim` (a
+death with no word set is not).
+
 **The data is a set, not a stream.** The high-volume traffic is file
 reads/writes/probes; the deliverable is the _distinct_ input set (reduction — a
 path read _and_ written — is derived at the single-threaded final merge, §3
@@ -735,7 +766,11 @@ a new citation of a number not listed here is a defect.
   read-tail pending/committed markers and their netting in `mergeFragments`, and
   the exit-time flush — has nothing to do on that route. Idempotent inserts,
   not batching, are what keep it fast: a re-observed path is one
-  compare-and-swap that finds the element present.
+  compare-and-swap that finds the element present. Publishing before the
+  return still leaves the call's own effect unrecorded if the producer dies
+  between the real call and the publish, so each hooked call holds an
+  in-flight word across that window, and a word left set by a dead producer
+  is the event loss `monitored call in flight at producer death` (§2).
 - **No file producer on a platform whose set producer exists** (Linux today;
   macOS/Windows tracked per-OS in §5), except where no set is provided at all
   (§4.2).
