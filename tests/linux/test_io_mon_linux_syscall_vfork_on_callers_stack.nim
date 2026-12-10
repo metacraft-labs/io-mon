@@ -38,16 +38,26 @@
 ##     so the interposer's front ran). There is no knob that leaves the patch
 ##     out, and this is the route the interposer takes where none is
 ##     installed (AArch64, or a patch that failed);
+##   * every capture is complete and carries no event loss. A child created
+##     through syscall(2) is a child-process relationship the shim records,
+##     not a call it cannot classify: through 8decbfc and df61531 every such
+##     call was the event-loss `libc raw syscall unsupported nr=<n>` (nr=58
+##     for vfork), which graded the capture incomplete although nothing was
+##     missing;
+##   * through the patched replacement (`main`), the parent records the
+##     child: one `mrProcessSpawn` from the parent naming the child's pid.
+##     A child that shares the parent's memory until it execs or exits
+##     (vfork, and the CLONE_VM | CLONE_VFORK clones) is marked `vfork=1`,
+##     because it records a process-start only if it execs; the fork-like
+##     clone's child records its own process-start, as a libc fork child
+##     does. A failed call made no child and records nothing. Through the
+##     interposer (`preinit`) the shim has not initialised yet and records
+##     nothing at all;
 ##   * the `exec` capture (on the file transport, which keeps every record's
-##     pid): the parent's reads before and after the vfork, and the child's
-##     new image (its process-start, naming the host: a raw execve reaches no
-##     exec hook, so there is no exec record) and its read are recorded. The
-##     vfork
-##     itself is recorded once, by the parent: a syscall(2) vfork or clone is
-##     not a classified raw call, so it is the event-loss
-##     `libc raw syscall unsupported nr=58`, and the capture is incomplete
-##     because of it (at 8decbfc a fork-like raw clone is recorded the same
-##     way); there is no other loss.
+##     pid): the parent's reads before and after the vfork, the parent's
+##     spawn record naming the child, and the child's new image (its
+##     process-start, naming the host: a raw execve reaches no exec hook, so
+##     there is no exec record) and its read are recorded.
 ##
 ## No mocks: the host, its children, the shim and the monitor host are real.
 ## Linux x86-64 only (the host's raw exits are x86-64 assembly); the
@@ -169,9 +179,61 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
           # The route the case claims: the shim's patch was (main) or was
           # not yet (preinit) in place when the call was made.
           check field(output, "patched") == patched
+          # A child made through syscall(2) is no loss (see the header).
+          let dep = res.depFile
+          check dep.records.filterIt(it.kind == mrEventLoss).len == 0
+          check res.completeness == mcComplete
+          # Not the monitor's own synthetic record of the root (pid 0).
+          let spawns = dep.records.filterIt(it.kind == mrProcessSpawn and
+            it.osPid != 0)
+          let childText = field(output, "child")
+          if where == "main" and childText.len > 0:
+            # The kernel made a child: the parent records it once, naming
+            # its pid, before syscall(2) returns to the program.
+            let parent = uint64(parseBiggestUInt(field(output, "parent")))
+            let child = uint64(parseBiggestUInt(childText))
+            check spawns.len == 1
+            check spawns.allIt(it.osPid == parent and it.childOsPid == child and
+              it.result == int64(child))
+            if mode == "fork":
+              # Its own copy of the shim records its own process-start.
+              check spawns.allIt(detailToken(it.detail, "vfork") == "")
+              check dep.records.anyIt(it.kind == mrProcessStart and
+                it.osPid == child)
+            else:
+              check spawns.allIt(detailToken(it.detail, "vfork") == "1")
+          else:
+            # No child (a failed call), or a shim not initialised yet.
+            check spawns.len == 0
+
+    test "a vfork through syscall(2) on a TLS block of its own " &
+        "(CLONE_SETTLS) runs as it does bare and is a loss, not a spawn":
+      # Such a child runs on a thread pointer the program set up, where the
+      # C library allocated no thread-local storage for the shim, so a hook
+      # it ran before exec'ing could not record soundly: the parent reports
+      # a loss naming the flag instead of a `vfork=1` spawn the merge would
+      # expect nothing from. Given the creator's own block, the child here
+      # runs exactly as the `clone` mode's does.
+      let control = bare("settls", "main")
+      require control.code == 0
+      check comparable(control.output) == "mode=settls " & sharedChild
+      let (output, res) = monitored("settls", "main")
+      check res.exitCode == 0
+      check comparable(output) == comparable(control.output)
+      check field(output, "patched") == "1"
+      let dep = res.depFile
+      let parent = uint64(parseBiggestUInt(field(output, "parent")))
+      let losses = dep.records.filterIt(it.kind == mrEventLoss)
+      check losses.len == 1
+      check losses.allIt(it.osPid == parent and
+        it.detail.startsWith("libc raw syscall nr=56 ") and
+        "CLONE_SETTLS" in it.detail)
+      check res.completeness == mcIncomplete
+      check dep.records.filterIt(it.kind == mrProcessSpawn and
+        it.osPid != 0).len == 0
 
     test "a vfork through syscall(2) whose child execs is recorded once, " &
-        "by the parent, with the child's new image":
+        "by the parent, with the child's new image, and is no loss":
       let (output, res) = monitored("exec", "main")
       require res.exitCode == 0
       require field(output, "waited") == "1"
@@ -189,14 +251,14 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
       check dep.records.anyIt(it.kind == mrProcessStart and
         it.osPid == child and it.path == host)
       check opened(work / "child.txt", child)
-      let vforkRecord = "libc raw syscall unsupported nr=58"
-      let losses = dep.records.filterIt(it.kind == mrEventLoss)
-      let vforks = losses.filterIt(vforkRecord in it.detail)
-      check vforks.len == 1
-      check vforks.allIt(it.osPid == parent)
-      check losses.filterIt(vforkRecord notin it.detail).len == 0
-      # Incomplete only because of that record (see the header).
-      check res.completeness == mcIncomplete
+      # The vfork is recorded once, by the parent, as the spawn of the child.
+      let spawns = dep.records.filterIt(it.kind == mrProcessSpawn and
+        it.osPid != 0)
+      check spawns.len == 1
+      check spawns.allIt(it.osPid == parent and it.childOsPid == child and
+        detailToken(it.detail, "vfork") == "1")
+      check dep.records.filterIt(it.kind == mrEventLoss).len == 0
+      check res.completeness == mcComplete
 
     removeDir(work)
   else:

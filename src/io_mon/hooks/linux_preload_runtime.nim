@@ -1013,6 +1013,9 @@ struct ct_raw_syscall_event {
   int how_set;
   unsigned long long how_flags;
   unsigned long long how_mode;
+  /* A successful fork / vfork / clone / clone3 in its creator: the class of
+   * child it made (CT_RAW_CHILD_*), decided when it trapped. */
+  int child_class;
 };
 static struct ct_raw_syscall_event ct_raw_syscall_events[CT_RAW_SYSCALL_EVENT_CAP];
 static long ct_raw_syscall_event_reserved = 0;
@@ -1482,6 +1485,125 @@ static int ct_raw_call_forks_process(long nr, long a1) {
 #endif
   (void)a1;
   return 0;
+}
+
+/* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
+ *
+ * The raw-syscall classifier (linux_preload.nim, classifyRawChildCreation)
+ * records such a call by what the kernel made, which the call's flags decide
+ * (clone(2)):
+ *   CT_RAW_CHILD_FORK        no CLONE_VM: a process with a private copy of
+ *                            the caller's memory (fork, a fork-like clone,
+ *                            and CLONE_VFORK without CLONE_VM);
+ *   CT_RAW_CHILD_VFORK       CLONE_VM | CLONE_VFORK, neither CLONE_THREAD
+ *                            nor CLONE_SETTLS (vfork itself): a process
+ *                            that runs in the caller's memory and on its
+ *                            thread-local state, with the caller suspended,
+ *                            until it execs or exits;
+ *   CT_RAW_CHILD_VM_PROCESS  CLONE_VM, neither CLONE_THREAD nor CLONE_VFORK
+ *                            (ct_clone_flags_make_vm_process);
+ *   CT_RAW_CHILD_FOREIGN_TLS CLONE_THREAD (which the kernel accepts only
+ *                            with CLONE_VM): a thread of the caller made
+ *                            outside pthread_create; or CLONE_VM |
+ *                            CLONE_VFORK with CLONE_SETTLS: a vfork child on
+ *                            a thread pointer the program set up itself (a
+ *                            sandbox helper's minimal TLS block), where the
+ *                            C library allocated no thread-local storage for
+ *                            the shim, so a hook the child runs before it
+ *                            execs cannot record soundly;
+ *   CT_RAW_CHILD_UNKNOWN     the flags could not be read.
+ * A clone3's flags live in memory the call points at, which a child that
+ * shares that memory may change, and which the program may free or reuse,
+ * once the call returns. So the class is decided as close to the call as the
+ * route allows and never later: before the call where the route runs code
+ * before it (the syscall(2) replacement's body and front, a trapped call's
+ * resume stub, whose class the stub's index names), and otherwise right after
+ * it, in the creator, before the call returns to the program (a trapped call
+ * replayed in place, which makes only a FORK child with its own copy of
+ * that memory). A trapped call's class is captured with its event, so the
+ * deferred classification of the event reads no program memory. */
+#define CT_RAW_CHILD_UNKNOWN 0
+#define CT_RAW_CHILD_FORK 1
+#define CT_RAW_CHILD_VM_PROCESS 2
+#define CT_RAW_CHILD_VFORK 3
+#define CT_RAW_CHILD_FOREIGN_TLS 4
+
+static int ct_raw_child_class_of_flags(unsigned long long flags) {
+  if ((flags & CLONE_VM) == 0) return CT_RAW_CHILD_FORK;
+  if ((flags & CLONE_THREAD) != 0) return CT_RAW_CHILD_FOREIGN_TLS;
+  if ((flags & CLONE_VFORK) != 0)
+    return (flags & CLONE_SETTLS) != 0 ? CT_RAW_CHILD_FOREIGN_TLS
+                                       : CT_RAW_CHILD_VFORK;
+  return CT_RAW_CHILD_VM_PROCESS;
+}
+
+/* The class of child call `nr` makes, read now. `a1` / `a2` are its first
+ * two arguments: clone's flags are a register value; clone3's are read from
+ * its argument block through ct_clone_args_read, which cannot fault. Any
+ * other call makes no child (CT_RAW_CHILD_UNKNOWN). */
+static int ct_raw_child_class_now(long nr, long a1, long a2) {
+  (void)a2;
+#ifdef SYS_fork
+  if (nr == SYS_fork) return CT_RAW_CHILD_FORK;
+#endif
+#ifdef SYS_vfork
+  if (nr == SYS_vfork) return CT_RAW_CHILD_VFORK;
+#endif
+#ifdef SYS_clone
+  if (nr == SYS_clone)
+    return ct_raw_child_class_of_flags((unsigned long long)(unsigned long)a1);
+#endif
+#ifdef SYS_clone3
+  if (nr == SYS_clone3) {
+    unsigned long long flags;
+    /* The kernel refuses a block smaller than its first version (EINVAL),
+     * and such a call makes no child, so only a readable flags word counts. */
+    if (a1 == 0 || (unsigned long)a2 < sizeof(flags) ||
+        ct_clone_args_read(&flags, a1, sizeof(flags)) != 0)
+      return CT_RAW_CHILD_UNKNOWN;
+    return ct_raw_child_class_of_flags(flags);
+  }
+#endif
+  return CT_RAW_CHILD_UNKNOWN;
+}
+
+/* The syscall(2) route's capture of a clone3's class, taken before the call
+ * by the replacement's body or front (ct_raw_clone3_capture_before) and read
+ * by the classifier the same call runs in the creator right after it
+ * (ct_linux_raw_syscall_child_class). Per thread, and naming the argument
+ * block it was taken for. It is overwritten before every clone3 this route
+ * issues and never cleared: a child that continues in the body's C on a new
+ * stack (a CLONE_VM clone that names one) shares this storage when it was
+ * created without CLONE_SETTLS, and clearing there could race the creator's
+ * read. A capture left from an earlier call is never read for a later one,
+ * because the later one captures first. */
+static __thread long ct_raw_clone3_captured_args = 0;
+static __thread int ct_raw_clone3_captured_class = CT_RAW_CHILD_UNKNOWN;
+
+static void ct_raw_clone3_capture_before(long nr, long a1, long a2) {
+#ifdef SYS_clone3
+  if (nr == SYS_clone3) {
+    ct_raw_clone3_captured_class = ct_raw_child_class_now(nr, a1, a2);
+    ct_raw_clone3_captured_args =
+        ct_raw_clone3_captured_class == CT_RAW_CHILD_UNKNOWN ? 0 : a1;
+    return;
+  }
+#endif
+  (void)nr;
+  (void)a1;
+  (void)a2;
+}
+
+/* For the classifier of a call made through syscall(2) (not a trapped one,
+ * whose class comes with its event): the class captured before the call
+ * when this thread's replacement captured one for this argument block, else
+ * read now (another image's route forwarded the call, or no capture ran). */
+int ct_linux_raw_syscall_child_class(long nr, long a1, long a2) {
+#ifdef SYS_clone3
+  if (nr == SYS_clone3 && a1 != 0 && ct_raw_clone3_captured_args == a1)
+    return ct_raw_clone3_captured_class;
+#endif
+  return ct_raw_child_class_now(nr, a1, a2);
 }
 
 /* A child cannot inherit a registration lock held by a vanished thread.
@@ -2895,9 +3017,14 @@ void ct_linux_retract_inline_loss_if_drained(void) {
   errno = saved_errno;
 }
 
-static void ct_record_raw_syscall_event(long nr, const long args[6],
-                                        long result, int source,
-                                        unsigned long address) {
+/* `child_class`: for a fork / vfork / clone / clone3, the class of child
+ * the call made when the caller decided it before the call (a resume stub's
+ * class), else CT_RAW_CHILD_UNKNOWN and it is decided here, right after the
+ * call (see "THE CLASS OF CHILD"). */
+static void ct_record_raw_syscall_event_child(long nr, const long args[6],
+                                              long result, int source,
+                                              unsigned long address,
+                                              int child_class) {
   for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
     if (__atomic_load_n(&ct_raw_subscribers[i], __ATOMIC_ACQUIRE) != NULL)
       ct_raw_subscriber_enqueue[i](nr, args, result, source, address);
@@ -2921,6 +3048,13 @@ static void ct_record_raw_syscall_event(long nr, const long args[6],
   event->source = source;
   event->address = address;
   ct_raw_capture_event(event);
+  /* Only the creator of a child records it; the child (0) and a failed call
+   * record nothing, so they need no class. */
+  event->child_class =
+      result <= 0 ? CT_RAW_CHILD_UNKNOWN
+      : child_class != CT_RAW_CHILD_UNKNOWN
+          ? child_class
+          : ct_raw_child_class_now(nr, args[0], args[1]);
   __atomic_store_n(&event->state, CT_RAW_EVENT_READY, __ATOMIC_RELEASE);
   /* Trapped after this process's final drain (another thread still running
    * while the main thread exits, or a later finaliser): no drain is
@@ -2932,6 +3066,13 @@ static void ct_record_raw_syscall_event(long nr, const long args[6],
   if (__atomic_load_n(&ct_inline_final_drain_pid, __ATOMIC_RELAXED) ==
       event->pid)
     ct_report_unclassified_inline_events();
+}
+
+static void ct_record_raw_syscall_event(long nr, const long args[6],
+                                        long result, int source,
+                                        unsigned long address) {
+  ct_record_raw_syscall_event_child(nr, args, result, source, address,
+                                    CT_RAW_CHILD_UNKNOWN);
 }
 
 void ct_linux_preload_raw_enqueue_v1(long nr, const long *args,
@@ -3148,6 +3289,14 @@ int ct_linux_raw_syscall_event_capture(long index, int slot, char **text,
   *text = ct_raw_capture_arena + event->cap_off[slot];
   *len = (long)event->cap_len[slot];
   return 1;
+}
+
+/* The class of child event `index` made (CT_RAW_CHILD_*; see "THE CLASS OF
+ * CHILD"), captured when it trapped; CT_RAW_CHILD_UNKNOWN for any other. */
+int ct_linux_raw_syscall_event_child_class(long index) {
+  if (index < 0 || index >= ct_linux_raw_syscall_event_count())
+    return CT_RAW_CHILD_UNKNOWN;
+  return ct_raw_syscall_events[index].child_class;
 }
 
 int ct_linux_raw_syscall_event_open_how(long index, unsigned long long *flags,
@@ -3467,11 +3616,16 @@ _Static_assert(sizeof(ct_inline_ctx_calls) / sizeof(ct_inline_ctx_calls[0]) ==
 #define CT_INLINE_CLONE_KIND_CLONE3 1
 #define CT_INLINE_CLONE_KIND_VFORK 2 /* always CT_INLINE_CLONE_VM_SHARED */
 #define CT_INLINE_CLONE_KINDS 3
-/* The class of child, decided from the flags before the call runs: */
+/* The class of child, decided from the flags before the call runs. A
+ * vfork child and a thread (or a vfork child on its own TLS block) are kept
+ * apart, although the stub treats them alike, because the parent's record of the call differs (see "THE CLASS OF
+ * CHILD"): at the second trap only the stub's index survives to say which. */
 #define CT_INLINE_CLONE_FORK 0       /* no CLONE_VM: a private copy */
 #define CT_INLINE_CLONE_VM_PROCESS 1 /* ct_clone_flags_make_vm_process */
-#define CT_INLINE_CLONE_VM_SHARED 2  /* a CLONE_VM thread or vfork child */
-#define CT_INLINE_CLONE_CLASSES 3
+#define CT_INLINE_CLONE_VM_SHARED 2  /* a CLONE_VM | CLONE_VFORK child */
+/* A CLONE_THREAD child, or a CLONE_VFORK child with CLONE_SETTLS. */
+#define CT_INLINE_CLONE_VM_FOREIGN_TLS 3
+#define CT_INLINE_CLONE_CLASSES 4
 /* After the clone stubs, each site has one stub for `sigaltstack` (see "A
  * TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER" below), then one per class
  * of call in CT_INLINE_CTX_CALLS (see "A TRAPPED CALL WHOSE EFFECT LIVES IN
@@ -3494,7 +3648,7 @@ __asm__(
   ".hidden ct_inline_clone_stubs\n"
   ".type ct_inline_clone_stubs, @function\n"
   "ct_inline_clone_stubs:\n"
-  ".rept 88 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
+  ".rept 91 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
   "  syscall\n"
   "  int3\n"
   "  int3\n"
@@ -3511,7 +3665,7 @@ __asm__(
   ".popsection\n");
 extern const unsigned char ct_inline_sigreturn_stub[]
     __attribute__((visibility("hidden")));
-_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 88,
+_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 91,
                "the .rept count above spells CT_INLINE_CLONE_STUBS_PER_SITE");
 
 /* Per site and kind, the tid of the thread that last sent a fork-like clone
@@ -3572,10 +3726,14 @@ static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
   /* A child with neither its own stack nor CLONE_VM gets a private copy of
    * the handler's frames and is replayed in place. */
   if (!known || (!named && (flags & CLONE_VM) == 0)) return 0;
-  *child_class = (flags & CLONE_VM) == 0 ? CT_INLINE_CLONE_FORK
-                 : ct_clone_flags_make_vm_process(flags)
-                     ? CT_INLINE_CLONE_VM_PROCESS
-                     : CT_INLINE_CLONE_VM_SHARED;
+  switch (ct_raw_child_class_of_flags(flags)) {
+  case CT_RAW_CHILD_FORK: *child_class = CT_INLINE_CLONE_FORK; break;
+  case CT_RAW_CHILD_VM_PROCESS: *child_class = CT_INLINE_CLONE_VM_PROCESS; break;
+  case CT_RAW_CHILD_FOREIGN_TLS:
+    *child_class = CT_INLINE_CLONE_VM_FOREIGN_TLS;
+    break;
+  default: *child_class = CT_INLINE_CLONE_VM_SHARED; break;
+  }
   return 1;
 }
 
@@ -3953,8 +4111,17 @@ static void ct_inline_clone_stub_trap(
   /* The creator (a failed call, or the parent of a child sharing this
    * memory): settle the trap bit it recorded for a child's own TLS. */
   if (child_class != CT_INLINE_CLONE_FORK) ct_trapsig_clone_after(nr, args, result);
-  ct_record_raw_syscall_event(nr, args, result, CT_RAW_SYSCALL_SOURCE_INLINE,
-                              site_address);
+  /* The class of child goes with the event as the stub's index names it,
+   * decided from the flags before the call: a clone3's argument block may
+   * have changed since (a child sharing this memory may have written it). */
+  static const int raw_class[CT_INLINE_CLONE_CLASSES] = {
+      [CT_INLINE_CLONE_FORK] = CT_RAW_CHILD_FORK,
+      [CT_INLINE_CLONE_VM_PROCESS] = CT_RAW_CHILD_VM_PROCESS,
+      [CT_INLINE_CLONE_VM_SHARED] = CT_RAW_CHILD_VFORK,
+      [CT_INLINE_CLONE_VM_FOREIGN_TLS] = CT_RAW_CHILD_FOREIGN_TLS};
+  ct_record_raw_syscall_event_child(nr, args, result,
+                                    CT_RAW_SYSCALL_SOURCE_INLINE,
+                                    site_address, raw_class[child_class]);
   __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(ucontext, result,
                                                        resume) == 0) {
@@ -5143,6 +5310,9 @@ ct_linux_preload_syscall_front_prepare(long *frame) {
   if (kind == CT_SYSCALL_FRONT_ORDINARY) return kind;
   int saved_errno = errno;
   ct_trapsig_clone_before(frame[0], frame + 1);
+  /* The class of child the classifier records, from the flags as the kernel
+   * is about to read them (see "THE CLASS OF CHILD"). */
+  ct_raw_clone3_capture_before(frame[0], frame[1], frame[2]);
   errno = saved_errno;
   return kind;
 }
@@ -5217,6 +5387,9 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   int forks = ct_raw_call_forks_process(nr, a1) && !CT_BYPASS() &&
               ct_raw_fork_sample != NULL && ct_raw_fork_child != NULL;
   int parent_single = forks ? CT_CALL_HOOK(ct_raw_fork_sample()) : 1;
+  /* The class of child the classifier records, from the flags as the kernel
+   * is about to read them (see "THE CLASS OF CHILD"). */
+  ct_raw_clone3_capture_before(nr, a1, a2);
   int execs = nr == SYS_execve
 #ifdef SYS_execveat
               || nr == SYS_execveat
@@ -9575,6 +9748,10 @@ proc cRawSyscallEventCapture(index: clong; slot: cint; text: ptr cstring;
   {.importc: "ct_linux_raw_syscall_event_capture", raises: [].}
 proc cRawSyscallEventOpenHow(index: clong; flags, mode: ptr culonglong): cint
   {.importc: "ct_linux_raw_syscall_event_open_how", raises: [].}
+proc cRawSyscallEventChildClass(index: clong): cint
+  {.importc: "ct_linux_raw_syscall_event_child_class", raises: [].}
+proc cRawSyscallChildClass(nr, a1, a2: clong): cint
+  {.importc: "ct_linux_raw_syscall_child_class", raises: [].}
 proc cRegisterInlineDrain(observer: proc() {.cdecl, raises: [].})
   {.importc: "ct_linux_preload_register_inline_drain", raises: [].}
 proc cArmInlineLossReport(dir: cstring; frame: pointer; frameLen: clong;
@@ -10273,6 +10450,37 @@ proc rawSyscallEventCapture*(index: int; slot: RawSyscallCaptureSlot):
   if len > 0:
     copyMem(addr copy[0], text, int(len))
   (true, copy)
+
+type
+  RawChildClass* = enum
+    ## The class of child a raw fork / vfork / clone / clone3 made
+    ## (CT_RAW_CHILD_* in the C half, "THE CLASS OF CHILD").
+    rccUnknown,    ## the flags could not be read
+    rccFork,       ## no CLONE_VM: a process with its own copy of memory
+    rccVmProcess,  ## CLONE_VM, neither CLONE_THREAD nor CLONE_VFORK
+    rccVfork,      ## CLONE_VM | CLONE_VFORK: runs in the creator's memory,
+                   ## the creator suspended, until it execs or exits
+    rccForeignTls  ## CLONE_THREAD (a thread of the creator), or
+                   ## CLONE_VM | CLONE_VFORK | CLONE_SETTLS (a vfork child on
+                   ## a thread pointer the program set up itself)
+
+proc toRawChildClass(value: cint): RawChildClass {.raises: [].} =
+  if value >= cint(ord(low(RawChildClass))) and
+      value <= cint(ord(high(RawChildClass))):
+    RawChildClass(value)
+  else:
+    rccUnknown
+
+proc rawSyscallEventChildClass*(index: int): RawChildClass {.raises: [].} =
+  ## The class of child trapped event `index` made, captured when it trapped
+  ## (never read from program memory now); `rccUnknown` for any other event.
+  toRawChildClass(cRawSyscallEventChildClass(clong(index)))
+
+proc rawSyscallChildClass*(nr, a1, a2: clong): RawChildClass {.raises: [].} =
+  ## For a call made through syscall(2), classified in its creator right
+  ## after the call: the class captured before it when this route captured
+  ## one, else read now (`ct_linux_raw_syscall_child_class`).
+  toRawChildClass(cRawSyscallChildClass(nr, a1, a2))
 
 proc rawSyscallEventOpenHow*(index: int):
     tuple[ok: bool, flags, mode: uint64] {.raises: [].} =
