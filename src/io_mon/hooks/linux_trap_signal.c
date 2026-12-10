@@ -121,20 +121,33 @@
  *     never wrote; the kernel gave it its creator's mask, so the creator's
  *     virtual trap bit is carried to it through a table keyed by the thread
  *     pointer the clone names (see "A raw clone with a TLS of its own").
+ *   - A raw syscall in an image the program scan excludes (another
+ *     runtime's own rt_sigaction under /nix/store) is patched like the
+ *     program's once the process has a patched site (linux_preload_runtime,
+ *     "THE TRAP SIGNAL'S GUARD"), so it goes through the same view. What
+ *     such a call changed before that is taken into the view
+ *     (ct_trapsig_resync, then "Changes the shim did not see" below): a
+ *     foreign real disposition becomes the virtual one, a real block on the
+ *     calling thread becomes its virtual block, and the actions it installed
+ *     are recorded as the program's, behind the stub where they belong.
  *
  * What the shim cannot see stays a residual:
- *   - a disposition or mask change by a raw syscall in an image the scan
- *     excludes (another runtime's own rt_sigaction under /nix/store); such
- *     a call reads ct_ts_win_stub rather than the program's action where
- *     the stub stands in front of it (an SA_SIGINFO handler, and while a
- *     shell window is open any handler), and a handler it installs is not
- *     behind the stub, so a patched site it reaches on a thread waiting in
- *     a window is fatal, and a trap bit it adds to its uc_sigmask is
- *     installed for real; nor is the action it installs recorded as the
- *     program's latest, so if it leaves SIG_DFL with SA_SIGINFO and
- *     SA_RESETHAND where the recorded action is an SA_RESETHAND handler
- *     without SA_SIGINFO, a query through the shim reads that SIG_DFL
- *     without SA_SIGINFO (ct_ts_win_is_reset);
+ *   - a thread that an image's constructors start inside dlopen, before the
+ *     scan that follows the dlopen has patched that image, and that blocks
+ *     the trap signal by a raw syscall there: no thread can change another
+ *     thread's mask, so a patched site it reaches later is fatal. Before a
+ *     process's first site such a thread is found in /proc and no site is
+ *     patched (reported as event loss); once sites exist, an image's code
+ *     can run before any interposer sees it mapped only inside dlopen. A
+ *     thread that blocks it by a raw syscall of an excluded image in the
+ *     instant between the runtime's two reads of /proc (before and after it
+ *     patches those images) leaves the images patched, so a site of theirs
+ *     that thread reaches is fatal;
+ *   - a trap disposition that an image's constructors install by a raw
+ *     syscall inside dlopen, before the scan that follows the dlopen: until
+ *     that scan takes it into the view (ct_trapsig_resync), a patched site
+ *     another thread reaches is delivered to that handler instead of the
+ *     shim's;
  *   - an SA_SIGINFO handler that a task sharing the process's memory
  *     without being it (a vfork child, a CLONE_VM process) installs for
  *     itself is installed as given, so a trap bit it adds to its uc_sigmask
@@ -807,6 +820,91 @@ static void ct_ts_write_disposition(const struct ct_ts_action *next,
 }
 
 /* ------------------------------------------------------------------ */
+/* Changes the shim did not see.                                        */
+/*
+ * The shim never leaves the trap signal's real disposition other than its
+ * handler, nor the signal really blocked while program code runs (only
+ * inside a call that runs none: a shell window, a wait on the trap signal,
+ * an exec). A raw rt_sigaction or rt_sigprocmask that no scan had patched
+ * yet can still have done either: an image the program scan excludes is
+ * patched only once the process has a patched site (linux_preload_runtime,
+ * "THE TRAP SIGNAL'S GUARD"), and its calls before that went straight to the
+ * kernel. Wherever the program reads or changes the trap signal's state, the
+ * real state is checked first, and such a change is taken into the virtual
+ * view and undone for real, as activation takes what was in place before
+ * it: what the program reads back is then what the kernel would have shown
+ * it without the shim. */
+
+/* How many of the owner's threads are between ct_trapsig_exec_prepare and
+ * the exec, with a virtual SIG_IGN applied to the real disposition so that
+ * the new image inherits it. That SIG_IGN is the shim's own, not a change to
+ * adopt: reinstalling the handler under it would hand the new image SIG_DFL.
+ * A successful exec replaces the process, so the count only ever goes back
+ * down on a failed one (ct_trapsig_exec_failed). */
+static volatile int ct_ts_exec_ignoring;
+
+/* A real trap disposition that is not the shim's handler becomes the owner's
+ * virtual disposition (the program's latest action), and the shim's handler
+ * is installed again. Under the writer lock, so a program sigaction made
+ * meanwhile is not overwritten by a stale read. */
+static void ct_ts_adopt_real_disposition(void) {
+  if (!ct_ts_active || ct_ts_handler == NULL ||
+      ct_ts_getpid() != ct_ts_owner_pid)
+    return;
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_lock();
+  struct ct_ksigaction k;
+  memset(&k, 0, sizeof(k));
+  if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, CT_TRAP_SIGNAL, 0, (long)&k,
+                              CT_KSIGSET_SIZE, 0, 0)) &&
+      k.handler != ct_ts_handler &&
+      !(k.handler == (void *)SIG_IGN &&
+        __atomic_load_n(&ct_ts_exec_ignoring, __ATOMIC_ACQUIRE) > 0)) {
+    struct ct_ts_disposition *d = &ct_ts_primary;
+    struct ct_ts_action next;
+    memset(&next, 0, sizeof(next));
+    next.handler = k.handler;
+    next.flags = (int)k.flags;
+    next.restorer = k.restorer;
+    memcpy(next.mask, k.mask, sizeof(next.mask));
+    __atomic_add_fetch(&d->seq, 1, __ATOMIC_ACQ_REL);
+    memcpy((void *)&d->action, &next, sizeof(next));
+    __atomic_add_fetch(&d->seq, 1, __ATOMIC_ACQ_REL);
+    ct_ts_install_real(ct_ts_real_flags(&next));
+  }
+  ct_ts_unlock();
+  ct_ts_restore_mask(saved);
+}
+
+/* `real_mask` is the calling thread's real mask (8 bytes, the kernel's).
+ * When it blocks the trap signal outside a block the shim made itself, the
+ * block becomes the thread's virtual one and the real one is lifted.
+ * Returns whether it did. */
+static int ct_ts_adopt_real_block(struct ct_ts_thread *t,
+                                  const unsigned char *real_mask) {
+  if (!ct_kmask_has_trap(real_mask)) return 0;
+  if (t->shell_window > 0 || t->trap_wait > 0 || t->stub_wait > 0) return 0;
+  ct_ts_set_vblocked(t, 1);
+  unsigned char one[CT_KSIGSET_SIZE];
+  memset(one, 0, sizeof(one));
+  ct_kmask_set_trap(one, 1);
+  ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)one, 0, CT_KSIGSET_SIZE, 0,
+            0);
+  return 1;
+}
+
+/* The virtual trap bit after `how` with a set whose trap bit is `bit`
+ * (set_given 0: a query), from `old_v`. */
+static int ct_ts_next_vblocked(int how, int set_given, int bit, int old_v) {
+  if (!set_given) return old_v;
+  if (how == SIG_BLOCK) return old_v || bit;
+  if (how == SIG_UNBLOCK) return old_v && !bit;
+  if (how == SIG_SETMASK) return bit;
+  return old_v;
+}
+
+/* ------------------------------------------------------------------ */
 /* Delivery to the virtual disposition.                                 */
 
 CT_TS_HIDDEN void ct_trapsig_die(int signum) {
@@ -1004,7 +1102,41 @@ CT_TS_HIDDEN int ct_trapsig_deliver(int signum, siginfo_t *info,
 static volatile int ct_ts_attr_lock;
 /* Defined with the shell windows below. */
 static volatile int ct_ts_win_lock;
+static void ct_ts_win_lock_take(void);
+static void ct_ts_win_lock_drop(void);
 static void ct_ts_win_adopt(void);
+
+/* Strip the trap signal from the sa_mask of every real handler that holds
+ * it, keeping it in what a query returns (ct_ts_samask_trap). Such a handler
+ * was installed without the interposers: before activation, or by a raw
+ * rt_sigaction the shim had not patched yet (ct_trapsig_resync). The
+ * kernel's own struct is read and written back, so the handler, flags and
+ * restorer stay exactly as they were. The read and the write back are one
+ * step under ct_ts_win_lock, which the owner's interposed rt_sigaction also
+ * holds (ct_ts_win_rt_sigaction): ct_trapsig_resync runs while other threads
+ * run, and an action a thread installed between the two would otherwise be
+ * overwritten by the stale one read before it. */
+static void ct_ts_strip_samasks(void) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_win_lock_take();
+  for (int sig = 1; sig <= 64; ++sig) {
+    if (sig == CT_TRAP_SIGNAL || sig == SIGKILL || sig == SIGSTOP) continue;
+    struct ct_ksigaction k;
+    if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      continue;
+    if (k.handler == (void *)SIG_DFL || k.handler == (void *)SIG_IGN ||
+        !ct_kmask_has_trap(k.mask))
+      continue;
+    ct_kmask_set_trap(k.mask, 0);
+    if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, (long)&k, 0,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      ct_ts_samask_trap[sig] = 1;
+  }
+  ct_ts_win_lock_drop();
+  ct_ts_restore_mask(saved);
+}
 
 static void ct_ts_atfork_child(void) {
   /* A fork child has a private copy: it owns it from now on. */
@@ -1015,6 +1147,8 @@ static void ct_ts_atfork_child(void) {
    * it would otherwise leave the child's pthread_attr_* spinning forever. */
   ct_ts_attr_lock = 0;
   ct_ts_win_lock = 0;
+  /* Only the forking thread is copied, and it was not inside an exec. */
+  ct_ts_exec_ignoring = 0;
   if (ct_ts_primary.seq & 1) ct_ts_primary.seq++;
   /* A fork child starts with no pending signals (fork(2)), so nothing the
    * parent held is the child's to deliver. */
@@ -1048,22 +1182,8 @@ CT_TS_HIDDEN void ct_trapsig_activate(void *handler) {
   /* Handlers installed before activation (by a library constructor that ran
    * before the shim's, or before a late scan) never went through the
    * interposers: strip the trap signal from their sa_mask now, keeping it in
-   * what a query returns. The kernel's own struct is read and written back,
-   * so the handler, flags and restorer stay exactly as they were. */
-  for (int sig = 1; sig <= 64; ++sig) {
-    if (sig == CT_TRAP_SIGNAL || sig == SIGKILL || sig == SIGSTOP) continue;
-    struct ct_ksigaction k;
-    if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
-                                CT_KSIGSET_SIZE, 0, 0)))
-      continue;
-    if (k.handler == (void *)SIG_DFL || k.handler == (void *)SIG_IGN ||
-        !ct_kmask_has_trap(k.mask))
-      continue;
-    ct_kmask_set_trap(k.mask, 0);
-    if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, (long)&k, 0,
-                                CT_KSIGSET_SIZE, 0, 0)))
-      ct_ts_samask_trap[sig] = 1;
-  }
+   * what a query returns. */
+  ct_ts_strip_samasks();
   pthread_atfork(NULL, NULL, ct_ts_atfork_child);
 }
 
@@ -1081,6 +1201,41 @@ CT_TS_HIDDEN void ct_trapsig_installed(void) {
   /* Handlers installed before activation go behind the stub as if set now
    * (see "Handlers given a context"). Only once the interposers are live,
    * so that a query never reads the stub back. */
+  ct_ts_win_adopt();
+}
+
+/* Called by the runtime after it has patched the raw syscalls of images the
+ * scan used to exclude, and before it patches the first site of a process
+ * (and again after every later scan): whatever such an image changed by a
+ * raw system call before its sites were patched never went through the
+ * interposers, so it is taken into the virtual view now, as activation takes
+ * what was in place before it.
+ *
+ *   - A real trap disposition that is not the shim's handler was installed
+ *     by such a call: it becomes the program's virtual disposition (its
+ *     latest action, which a query returns and a stray trap is delivered
+ *     to), and the shim's handler is installed again.
+ *   - The calling thread's real mask blocking the trap signal becomes its
+ *     virtual block, and the signal is unblocked for real.
+ *   - A handler whose sa_mask holds the trap signal has it stripped
+ *     (ct_ts_strip_samasks), and the actions installed meanwhile are recorded
+ *     as the program's latest, with an SA_SIGINFO handler put behind the stub
+ *     (ct_ts_win_adopt).
+ *
+ * Another thread's real mask cannot be changed from here; the runtime reads
+ * it from /proc before the first site of a process is patched and patches
+ * nothing while one blocks the signal. Only the owner of the shim's state
+ * resyncs: a task sharing its memory (a vfork child) has state of its own. */
+CT_TS_HIDDEN void ct_trapsig_resync(void) {
+  if (!ct_ts_active || ct_ts_handler == NULL) return;
+  if (ct_ts_getpid() != ct_ts_owner_pid) return;
+  ct_ts_adopt_real_disposition();
+  unsigned char mask[CT_KSIGSET_SIZE];
+  memset(mask, 0, sizeof(mask));
+  if (!ct_ts_failed(ct_ts_raw(SYS_rt_sigprocmask, SIG_BLOCK, 0, (long)mask,
+                              CT_KSIGSET_SIZE, 0, 0)))
+    (void)ct_ts_adopt_real_block(ct_ts_thread_for_task(), mask);
+  ct_ts_strip_samasks();
   ct_ts_win_adopt();
 }
 
@@ -1786,6 +1941,7 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     }
     if (sig == CT_TRAP_SIGNAL) {
       struct ct_ts_action old;
+      ct_ts_adopt_real_disposition();
       if (act != NULL) {
         struct ct_ts_action next;
         memset(&next, 0, sizeof(next));
@@ -1863,20 +2019,27 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
       return 1;
     }
     int old_v = t->vblocked;
-    int new_v = old_v;
-    if (set != NULL) {
-      int bit = ct_kmask_has_trap(copy);
-      if (how == SIG_BLOCK) new_v = old_v || bit;
-      else if (how == SIG_UNBLOCK) new_v = old_v && !bit;
-      else if (how == SIG_SETMASK) new_v = bit;
-      ct_kmask_set_trap(copy, 0);
-    }
+    int bit = set != NULL && ct_kmask_has_trap(copy);
+    if (set != NULL) ct_kmask_set_trap(copy, 0);
+    /* The old mask comes back here first, so a real block the shim did not
+     * make is seen (ct_ts_adopt_real_block); the program's oset is written
+     * after the change, as the kernel writes it, and a bad one fails the
+     * call with EFAULT then. */
+    unsigned char kold[CT_KSIGSET_SIZE];
+    memset(kold, 0, sizeof(kold));
     long r = ct_ts_raw(SYS_rt_sigprocmask, how, set != NULL ? (long)copy : 0,
-                        (long)oset, CT_KSIGSET_SIZE, 0, 0);
-    if (!ct_ts_failed(r) && oset != NULL) ct_kmask_set_trap(oset, old_v);
-    /* With the set read here, an EFAULT names oset, written after the
-     * change was made. */
-    if (set != NULL && (!ct_ts_failed(r) || r == -EFAULT))
+                        (long)kold, CT_KSIGSET_SIZE, 0, 0);
+    int adopted = 0;
+    if (!ct_ts_failed(r)) {
+      adopted = ct_ts_adopt_real_block(t, kold);
+      if (adopted) old_v = 1;
+      if (oset != NULL) {
+        ct_kmask_set_trap(kold, old_v);
+        if (ct_ts_copy_out(oset, kold, sizeof(kold)) != 0) r = -EFAULT;
+      }
+    }
+    int new_v = ct_ts_next_vblocked(how, set != NULL, bit, old_v);
+    if ((set != NULL || adopted) && (!ct_ts_failed(r) || r == -EFAULT))
       ct_ts_set_vblocked(t, new_v);
     *result = r;
     return 1;
@@ -2012,7 +2175,15 @@ CT_TS_HIDDEN void ct_trapsig_exec_prepare(struct ct_trapsig_exec_state *state) {
     memset(&ign, 0, sizeof(ign));
     ign.sa_handler = SIG_IGN;
     sigemptyset(&ign.sa_mask);
+    /* Counted before it is installed, so ct_ts_adopt_real_disposition on
+     * another thread never takes it for a foreign change. A task sharing the
+     * owner's memory without being it (a vfork child) has a disposition
+     * table of its own and is not counted. */
+    int owner = ct_ts_getpid() == ct_ts_owner_pid;
+    if (owner) __atomic_add_fetch(&ct_ts_exec_ignoring, 1, __ATOMIC_ACQ_REL);
     if (real_sigaction(CT_TRAP_SIGNAL, &ign, NULL) == 0) state->ignored = 1;
+    else if (owner)
+      __atomic_sub_fetch(&ct_ts_exec_ignoring, 1, __ATOMIC_ACQ_REL);
   }
   if (t->vblocked) {
     unsigned char one[CT_KSIGSET_SIZE];
@@ -2038,6 +2209,8 @@ CT_TS_HIDDEN void ct_trapsig_exec_failed(const struct ct_trapsig_exec_state *sta
     struct ct_ts_action act;
     ct_ts_read_disposition(ct_ts_disposition_for_task(0), &act);
     ct_ts_install_real(ct_ts_real_flags(&act));
+    if (ct_ts_getpid() == ct_ts_owner_pid)
+      __atomic_sub_fetch(&ct_ts_exec_ignoring, 1, __ATOMIC_ACQ_REL);
   }
 }
 
@@ -2547,6 +2720,7 @@ static int ct_ts_sigaction_impl(int sig, const struct sigaction *act,
   }
   if (sig == CT_TRAP_SIGNAL) {
     struct ct_ts_action old;
+    ct_ts_adopt_real_disposition();
     if (act != NULL) {
       struct ct_ts_action next;
       ct_ts_action_from_libc(&next, act);
@@ -2623,26 +2797,39 @@ static int ct_ts_mask_impl(ct_sigprocmask_fn real, int how,
   }
   struct ct_ts_thread *t = ct_ts_thread_for_task();
   int old_v = t->vblocked;
-  int new_v = old_v;
+  int bit = 0;
   sigset_t copy;
   const sigset_t *pass = NULL;
   if (set != NULL) {
     memcpy(&copy, set, sizeof(copy));
-    int bit = sigismember(&copy, CT_TRAP_SIGNAL) == 1;
-    if (how == SIG_BLOCK) new_v = old_v || bit;
-    else if (how == SIG_UNBLOCK) new_v = old_v && !bit;
-    else if (how == SIG_SETMASK) new_v = bit;
+    bit = sigismember(&copy, CT_TRAP_SIGNAL) == 1;
     sigdelset(&copy, CT_TRAP_SIGNAL);
     pass = &copy;
   }
-  int r = real(how, pass, oset);
+  /* The old mask always comes back, so a real block the shim did not make
+   * is seen (ct_ts_adopt_real_block); libc writes the kernel's 8 bytes of
+   * it, and only those are copied to the program's oset. */
+  sigset_t kold;
+  memset(&kold, 0, sizeof(kold));
+  int r = real(how, pass, &kold);
   if (r == 0) {
+    int adopted = ct_ts_adopt_real_block(t, (const unsigned char *)&kold);
+    if (adopted) old_v = 1;
+    if (set != NULL || adopted)
+      ct_ts_set_vblocked(t, ct_ts_next_vblocked(how, set != NULL, bit,
+                                                old_v));
     if (oset != NULL) {
+      /* Written after the change, through the kernel, so a bad pointer fails
+       * the call with EFAULT as libc's own call would, instead of faulting
+       * here. */
+      ct_kmask_set_trap((unsigned char *)&kold, old_v);
+      if (ct_ts_copy_out(oset, &kold, CT_KSIGSET_SIZE) != 0) {
+        if (returns_errno) return EFAULT;
+        errno = EFAULT;
+        return -1;
+      }
       ct_ts_clear_stamp(oset);
-      if (old_v) sigaddset(oset, CT_TRAP_SIGNAL);
-      else sigdelset(oset, CT_TRAP_SIGNAL);
     }
-    if (set != NULL) ct_ts_set_vblocked(t, new_v);
   }
   return r;
 }
@@ -3882,6 +4069,7 @@ struct ct_trapsig_exec_state { int blocked; int ignored; };
 CT_TS_HIDDEN void ct_trapsig_prime(void) {}
 CT_TS_HIDDEN void ct_trapsig_activate(void *handler) { (void)handler; }
 CT_TS_HIDDEN void ct_trapsig_installed(void) {}
+CT_TS_HIDDEN void ct_trapsig_resync(void) {}
 CT_TS_HIDDEN int ct_trapsig_handler_flags(void) { return 0; }
 CT_TS_HIDDEN int ct_trapsig_deliver(int signum, siginfo_t *info, void *uc) {
   (void)signum; (void)info; (void)uc;
