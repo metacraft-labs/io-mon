@@ -152,6 +152,13 @@
  *   - a process-directed trap signal that a thread takes and forwards to
  *     another (ct_ts_forward_process_delivery) arrives with the forwarder's
  *     siginfo (a tgkill from this process), not the sender's;
+ *   - the forwarder tells threads apart by tid and start time in clock
+ *     ticks (see ct_ts_blocked_tids), so a thread whose tid was reused
+ *     within the tick its previous, blocked owner started in still counts as
+ *     blocked: only a pid set on purpose (ns_last_pid, clone3's set_tid)
+ *     reuses a tid that fast. With more than 128 threads blocking the trap
+ *     signal at once, one missing from the table can be handed a
+ *     process-directed delivery, which it then holds for itself;
  *   - a signalfd never reports the trap signal. A signalfd reports what
  *     the kernel has pending for the reading thread and the process when
  *     it is read or polled, through any path (read, poll, epoll, select,
@@ -527,6 +534,9 @@ struct ct_ts_thread {
    * either is set the thread is out of the forwarding registry. */
   volatile int trap_wait;
   volatile int stub_wait;
+  /* The thread's start time (ct_ts_thread_start_time), read once when it
+   * is first listed as blocked; 0 until then. */
+  unsigned long long start;
   siginfo_t held_info;
 };
 static __thread struct ct_ts_thread ct_ts_tls
@@ -544,12 +554,35 @@ static volatile int ct_ts_process_held = 0;
 static siginfo_t ct_ts_process_held_info;
 
 /* Threads whose virtual mask blocks the trap signal, for forwarding a
- * process-directed delivery to one that does not. A thread missing from a
- * full table is taken as unblocked; the delivery then reaches it, it finds
- * itself blocked, and holds it for itself, which is still the kernel's
- * behaviour for a thread-directed signal. */
+ * process-directed delivery to one that does not.
+ *
+ * An entry names its thread by tid AND start time (field 22 of
+ * /proc/self/task/<tid>/stat), because nothing removes it when its thread
+ * ends: a thread can end by returning, by pthread_exit, by cancellation, by a
+ * raw exit at any site or inside a program handler, and the shim sees none of
+ * them all. The kernel reuses a tid once the pid space wraps, so an entry
+ * keyed by tid alone made a new thread that got the tid of an ended blocked
+ * one count as blocked, and a process-directed delivery skipped it although
+ * its mask allows the signal. An entry whose start time differs from the
+ * live thread's, or whose thread is gone, is stale: the forwarder ignores it,
+ * and an insert into a full table reclaims it, so ended threads cannot fill
+ * the table either. The start time counts clock ticks (USER_HZ), so it tells
+ * apart threads that started in different ticks; a tid reused within the
+ * tick its previous thread started in would need the whole pid space to wrap
+ * within that tick, or the next pid set on purpose (ns_last_pid, clone3's
+ * set_tid). Without a readable /proc the start time is 0 and the tid alone
+ * decides, as before.
+ *
+ * A thread missing from a table full of live blocked threads (more than
+ * CT_TS_BLOCKED_THREADS at once) is taken as unblocked; the delivery then
+ * reaches it, it finds itself blocked, and holds it for itself, which is the
+ * kernel's behaviour for a thread-directed signal. A slot being written holds
+ * CT_TS_SLOT_BUSY, which is never a tid; its start time is written before its
+ * tid is published. */
 #define CT_TS_BLOCKED_THREADS 128
+#define CT_TS_SLOT_BUSY (-1)
 static volatile int ct_ts_blocked_tids[CT_TS_BLOCKED_THREADS];
+static volatile unsigned long long ct_ts_blocked_starts[CT_TS_BLOCKED_THREADS];
 
 /* Per signal: the program's sa_mask for it held the trap signal (stripped
  * before it reached the kernel; restored in what a query returns). */
@@ -680,26 +713,155 @@ static struct ct_ts_thread *ct_ts_thread_for_task(void) {
   return &slot->thread;
 }
 
+/* The start time of thread `tid` of this process, in clock ticks since boot
+ * (field 22 of /proc/self/task/<tid>/stat), or 0 when it cannot be read: the
+ * thread is gone, or /proc is not mounted. Raw calls and a 64-byte buffer
+ * read in a loop, so it is safe in the trap handler. The command name in the
+ * second field may hold spaces and ')', so fields are counted from the last
+ * ')'; a name holds at most 15 bytes, too few to fake the 20 fields that
+ * follow it. Not inlined, so its buffers stay out of its callers' frames
+ * (ct_ts_task_start below reads the same field for the whole process). */
+static __attribute__((noinline)) unsigned long long
+ct_ts_thread_start_time(int tid) {
+  char path[48] = "/proc/self/task/";
+  char digits[12];
+  int len = 0, at = 16;
+  for (unsigned v = (unsigned)tid; v != 0 || len == 0; v /= 10)
+    digits[len++] = (char)('0' + v % 10);
+  while (len > 0) path[at++] = digits[--len];
+  memcpy(path + at, "/stat", 6);
+  long fd = ct_ts_raw(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC,
+                      0, 0, 0);
+  if (ct_ts_failed(fd)) return 0;
+  char buf[64];
+  int field = 0;
+  unsigned long long value = 0;
+  while (field <= 22) {
+    long n = ct_ts_raw(SYS_read, fd, (long)buf, sizeof(buf), 0, 0, 0);
+    if (n <= 0) break;
+    for (long i = 0; i < n && field <= 22; ++i) {
+      char c = buf[i];
+      if (c == ')') {
+        field = 2;
+        value = 0;
+      } else if (field == 0) {
+      } else if (c == ' ') {
+        ++field;
+      } else if (field == 22 && c >= '0' && c <= '9') {
+        value = value * 10 + (unsigned long long)(c - '0');
+      }
+    }
+  }
+  ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+  return field > 22 ? value : 0;
+}
+
+/* Whether a table entry (tid, start) names a thread that has ended: its tid
+ * is gone, or now names a thread that started at another time. */
+static int ct_ts_entry_stale(int tid, unsigned long long start) {
+  unsigned long long now = ct_ts_thread_start_time(tid);
+  if (now == 0) {
+    long fd = ct_ts_raw(SYS_openat, AT_FDCWD, (long)"/proc/self/task",
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+    if (ct_ts_failed(fd)) return 0; /* no /proc: nothing can be told */
+    ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+    return 1;
+  }
+  return start != 0 && start != now;
+}
+
+/* Publish (tid, start) in slot i, which the caller holds as CT_TS_SLOT_BUSY. */
+static void ct_ts_fill_blocked_slot(int i, int tid, unsigned long long start) {
+  __atomic_store_n(&ct_ts_blocked_starts[i], start, __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_ts_blocked_tids[i], tid, __ATOMIC_RELEASE);
+}
+
+/* List or unlist the calling thread, whose tid is `tid`. Only the thread
+ * itself writes an entry with its tid, so an entry with its tid and another
+ * start time is one an ended thread left: it is taken over or removed. */
 static void ct_ts_note_blocked_tid(int tid, int blocked) {
+  unsigned long long start = 0;
+  if (blocked) {
+    if (ct_ts_tls.tid == tid) {
+      if (ct_ts_tls.start == 0) ct_ts_tls.start = ct_ts_thread_start_time(tid);
+      start = ct_ts_tls.start;
+    } else {
+      start = ct_ts_thread_start_time(tid);
+    }
+  }
+  int found = 0;
   for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) {
-    if (ct_ts_blocked_tids[i] == tid) {
-      if (!blocked) __atomic_store_n(&ct_ts_blocked_tids[i], 0, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&ct_ts_blocked_tids[i], __ATOMIC_ACQUIRE) != tid)
+      continue;
+    if (blocked && !found &&
+        __atomic_load_n(&ct_ts_blocked_starts[i], __ATOMIC_RELAXED) == start) {
+      found = 1; /* already listed */
+    } else if (blocked && !found) {
+      int expected = tid;
+      if (__atomic_compare_exchange_n(&ct_ts_blocked_tids[i], &expected,
+                                      CT_TS_SLOT_BUSY, 0, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_RELAXED)) {
+        ct_ts_fill_blocked_slot(i, tid, start);
+        found = 1;
+      }
+    } else {
+      int expected = tid;
+      __atomic_compare_exchange_n(&ct_ts_blocked_tids[i], &expected, 0, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+  }
+  if (!blocked || found) return;
+  for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) {
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&ct_ts_blocked_tids[i], &expected,
+                                    CT_TS_SLOT_BUSY, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      ct_ts_fill_blocked_slot(i, tid, start);
       return;
     }
   }
-  if (!blocked) return;
+  /* Full: reclaim the slot of a thread that has ended. */
   for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) {
-    int expected = 0;
-    if (__atomic_compare_exchange_n(&ct_ts_blocked_tids[i], &expected, tid, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+    int other = __atomic_load_n(&ct_ts_blocked_tids[i], __ATOMIC_ACQUIRE);
+    if (other <= 0) continue;
+    unsigned long long other_start =
+        __atomic_load_n(&ct_ts_blocked_starts[i], __ATOMIC_RELAXED);
+    if (!ct_ts_entry_stale(other, other_start)) continue;
+    if (__atomic_compare_exchange_n(&ct_ts_blocked_tids[i], &other,
+                                    CT_TS_SLOT_BUSY, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_RELAXED)) {
+      /* The thread that now has that tid may have rewritten the entry
+       * between the check and the exchange: then it is live, and stays. */
+      unsigned long long now_start =
+          __atomic_load_n(&ct_ts_blocked_starts[i], __ATOMIC_RELAXED);
+      if (now_start != other_start) {
+        ct_ts_fill_blocked_slot(i, other, now_start);
+        continue;
+      }
+      ct_ts_fill_blocked_slot(i, tid, start);
       return;
+    }
   }
 }
 
+/* Whether the live thread `tid` is listed as blocking the trap signal: an
+ * entry with its tid and its start time (or one written without a start
+ * time, when /proc could not be read). */
 static int ct_ts_tid_blocked(int tid) {
-  for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i)
-    if (__atomic_load_n(&ct_ts_blocked_tids[i], __ATOMIC_ACQUIRE) == tid)
-      return 1;
+  unsigned long long now = 0;
+  int read_now = 0;
+  for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) {
+    if (__atomic_load_n(&ct_ts_blocked_tids[i], __ATOMIC_ACQUIRE) != tid)
+      continue;
+    unsigned long long start =
+        __atomic_load_n(&ct_ts_blocked_starts[i], __ATOMIC_RELAXED);
+    if (start == 0) return 1;
+    if (!read_now) {
+      now = ct_ts_thread_start_time(tid);
+      read_now = 1;
+    }
+    if (now == 0 || now == start) return 1;
+  }
   return 0;
 }
 
@@ -1020,8 +1182,10 @@ static void ct_ts_atfork_child(void) {
    * parent held is the child's to deliver. */
   ct_ts_tls.held = 0;
   ct_ts_process_held = 0;
+  /* The child's thread is a new task: its start time is its own. */
+  ct_ts_tls.start = 0;
   for (int i = 0; i < CT_TS_BLOCKED_THREADS; ++i) ct_ts_blocked_tids[i] = 0;
-  if (ct_ts_tls.vblocked) ct_ts_blocked_tids[0] = ct_ts_tls.tid;
+  if (ct_ts_tls.vblocked) ct_ts_note_blocked_tid(ct_ts_tls.tid, 1);
 }
 
 /* Called by the runtime just before it installs `handler` as the real trap

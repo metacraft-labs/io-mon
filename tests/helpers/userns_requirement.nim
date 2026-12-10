@@ -3,8 +3,9 @@
 ##
 ## Several Linux tests need an unprivileged user namespace: the pid-namespace
 ## cases of `test_io_mon_linux_tree_ledger`, the `/bin/sh` swap of
-## `test_io_mon_uninjectable_image_entry` and the overlay layout of
-## `test_io_mon_inline_site_table`. On a developer's host that refuses them
+## `test_io_mon_uninjectable_image_entry`, the overlay layout of
+## `test_io_mon_inline_site_table` and the reused-tid case of
+## `test_io_mon_linux_trap_signal_forwards_past_ended_threads`. On a developer's host that refuses them
 ## (Ubuntu 24.04 ships `kernel.apparmor_restrict_unprivileged_userns=1`, and a
 ## container may set `user.max_user_namespaces=0`) they report an explicit
 ## skip with the reason.
