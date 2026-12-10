@@ -1898,7 +1898,8 @@ type
                                ## request captures them
                                ## (`io_mon/stdio_capture`): drained from the
                                ## spawn until `releaseMonitor`, after the root
-                               ## has been reaped.
+                               ## has been reaped, or until the wait finds the
+                               ## root gone (`waitForMonitorRoot`).
     pinContent: string
       ## The pin the host wrote for the root (`hostPinContent`): the file in
       ## the fragment directory on every platform, and on Linux the set's
@@ -2004,9 +2005,14 @@ proc recordRootExit(h: var MonitorHandle; code: int) =
   h.exitCode = code
   h.exited = true
   when defined(linux) or defined(macosx):
-    if h.process != nil:
-      close(h.process)
-      h.process = nil
+    # Dropping the reaped `Process` closes nothing, and nothing needs closing:
+    # a root that is not captured was given the host's own streams
+    # (`poParentStreams`), so it has no pipe, and a captured root's pipe ends
+    # belong to the capture, which closes each once, the read end only at
+    # the release, since a descendant may still be writing
+    # (`io_mon/stdio_capture`). `osproc.close` would close that read end
+    # twice, once as stdout and again as stderr.
+    h.process = nil
 
 proc waitForMonitorRoot(h: var MonitorHandle) =
   ## BLOCK until the monitored root has exited, and record its status.
@@ -2028,7 +2034,18 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
     return
   when defined(linux) or defined(macosx):
     if h.process != nil:
-      recordRootExit(h, waitForExit(h.process))
+      let code =
+        try:
+          waitForExit(h.process)
+        except OSError as err:
+          # The release that would stop the capture is not reached on this
+          # path. When the root can no longer be waited for (a host that
+          # ignores SIGCHLD has the kernel reap it, and `waitpid` fails), the
+          # capture is stopped here instead: its drain is joined and its
+          # descriptors closed.
+          stopStdioCaptureIfRootLost(h.stdioCapture, err)
+          raise err
+      recordRootExit(h, code)
   elif defined(windows):
     # The Windows spawn is `stackable_hooks/windows_injector.runWithMonitorShim`,
     # which spawns AND waits in one blocking call and returns only a completed
@@ -2254,20 +2271,30 @@ proc `=destroy`*(h: MonitorHandle) =
     `=destroy`(value)
 
 when defined(linux) or defined(macosx):
-  proc startRootStdio(h: var MonitorHandle; request: FsSnoopRequest) =
-    ## Before a POSIX spawn: open the capture the request asks for
-    ## (`captureChildStdio`, written to `captureStdioPath` when that is set),
-    ## so a capture file that cannot be created fails the start before the
-    ## command runs. The Windows arm hands the same two fields to
-    ## `runWithMonitorShim`.
+  proc startRootStdio(h: var MonitorHandle; request: FsSnoopRequest;
+                      command: string) =
+    ## Before a POSIX spawn of `command`: open the capture the request asks
+    ## for (`captureChildStdio`, written to `captureStdioPath` when that is
+    ## set), so a capture file that cannot be created fails the start before
+    ## the command runs. A command `posix_spawnp` cannot start is refused
+    ## first, with the error the spawn raises for it, since `osproc` would
+    ## leave the captured spawn's pipes open (`checkSpawnable`). The Windows
+    ## arm hands the same two fields to `runWithMonitorShim`.
     if request.captureChildStdio:
+      checkSpawnable(command, request.cwd)
       if request.captureStdioPath.len > 0:
-        ensureParentDir(request.captureStdioPath)
+        try:
+          ensureParentDir(request.captureStdioPath)
+        except CatchableError as err:
+          raise newException(IOError,
+            "cannot create the directory of the stdio capture file " &
+              request.captureStdioPath & ": " & err.msg)
       openStdioCapture(h.stdioCapture, request.captureStdioPath)
 
   proc drainRootStdio(h: var MonitorHandle; request: FsSnoopRequest) =
-    ## Right after a POSIX spawn: drain the captured output while the root
-    ## runs, so the root never blocks on a full pipe (`io_mon/stdio_capture`).
+    ## Right after a POSIX spawn, inside `withRootSpawnLock`: take the
+    ## captured root's pipe ends and drain its output while it runs, so it
+    ## never blocks on a full pipe (`io_mon/stdio_capture`).
     if request.captureChildStdio:
       startStdioCapture(h.stdioCapture, h.process)
 
@@ -2353,13 +2380,16 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         effectiveCommand[1 .. ^1]
       else:
         @[]
-    startRootStdio(h, request)
-    h.process = startProcess(effectiveCommand[0],
-      workingDir = request.cwd,
-      args = childArgs,
-      env = spawnEnv,
-      options = stdioSpawnOptions(request.captureChildStdio))
-    drainRootStdio(h, request)
+    startRootStdio(h, request, effectiveCommand[0])
+    # One monitor at a time between `osproc`'s pipes and the capture taking
+    # them, so no root inherits another's (`io_mon/stdio_capture`).
+    withRootSpawnLock:
+      h.process = startProcess(effectiveCommand[0],
+        workingDir = request.cwd,
+        args = childArgs,
+        env = spawnEnv,
+        options = stdioSpawnOptions(request.captureChildStdio))
+      drainRootStdio(h, request)
     # ROUND-2 R1 — remember the root pid so the merge can PROVE the root was
     # monitored. A SIP/hardened/notarized root (e.g. /bin/cat) strips
     # DYLD_INSERT_LIBRARIES and emits no process-start; passing its pid to
@@ -2517,13 +2547,15 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         "uninjectable image: root spawn: " & rootLoss,
         if h.depSetLive and h.depSet.available: h.depSet.path0 else: "")
       h.rootUninjectable = true
-    startRootStdio(h, request)
-    h.process = startProcess(request.command[0],
-      workingDir = request.cwd,
-      args = childArgs,
-      env = spawnEnv,
-      options = stdioSpawnOptions(request.captureChildStdio))
-    drainRootStdio(h, request)
+    startRootStdio(h, request, request.command[0])
+    # See the macOS branch: no root inherits another monitor's pipes.
+    withRootSpawnLock:
+      h.process = startProcess(request.command[0],
+        workingDir = request.cwd,
+        args = childArgs,
+        env = spawnEnv,
+        options = stdioSpawnOptions(request.captureChildStdio))
+      drainRootStdio(h, request)
     # ROUND-2 R1 — see the macOS branch: prove the root was monitored.
     h.rootPid = uint64(h.process.processID)
     # The root's own creation time, read the moment it exists. Every process

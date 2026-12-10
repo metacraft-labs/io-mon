@@ -24,7 +24,13 @@
 ##   * a command that writes several times what a pipe holds, on both streams,
 ##     and exits 7: the run finishes (the capture is drained while the command
 ##     runs, so the command never blocks on a full pipe), the status is still
-##     7, and PATH holds every line, whole.
+##     7, and PATH holds every line, whole;
+##   * a command that leaves a descendant holding the pipe open: the run ends
+##     long before the descendant would, since the capture stops at the
+##     release instead of waiting for end of file, and PATH holds what was
+##     written before;
+##   * a PATH whose directory cannot be created: the run is refused before the
+##     command starts, with an error that names the capture file.
 ##
 ## Every case also reads the depfile: the capture must not change the
 ## completeness verdict the control gets.
@@ -36,7 +42,7 @@
 
 import foreign_preload_isolation
 
-import std/[os, osproc, strtabs, strutils, unittest]
+import std/[os, osproc, posix, strtabs, strutils, times, unittest]
 
 import io_mon
 import build_test_shim
@@ -57,6 +63,8 @@ const
     " ]; do echo \"$L\"; echo \"$L\" >&2; i=$((i+1)); done; " & markerCommand &
     "; exit " & $bulkStatus
   runBoundSeconds = 120
+  detachedSeconds = 30
+    ## How long the detached descendant would hold the pipe open.
 
 type CliRun = object
   code: int
@@ -199,5 +207,42 @@ suite "io-mon run --capture-stdio on Linux":
     check discarded.code == bulkStatus
     check bulkLine notin discarded.stdoutText
     check bulkLine notin discarded.stderrText
+
+  test "a descendant that keeps the pipe open does not hold the run":
+    let capture = work / "detached.txt"
+    let pidFile = work / "detached.pid"
+    removeFile(capture)
+    let started = epochTime()
+    let run = runCli(snoopBin, work, "detached",
+      @["run", "--capture-stdio-path", capture, "--depfile",
+        work / "detached.iomon", "--", "sh", "-c",
+        "echo A; sleep " & $detachedSeconds & " & echo $! > " &
+        quoteShell(pidFile) & "; echo B"], env)
+    let elapsed = epochTime() - started
+    if fileExists(pidFile):
+      let pid =
+        try: parseInt(readFile(pidFile).strip())
+        except ValueError: 0
+      if pid > 0:
+        discard posix.kill(Pid(pid), SIGKILL)
+    checkpoint("the run took " & formatFloat(elapsed, ffDecimal, 2) & " s")
+    check fileExists(pidFile)
+    check run.code == 0
+    check elapsed < detachedSeconds / 2
+    check readIfThere(capture) == "A\nB\n"
+
+  test "a PATH whose directory cannot be created is refused, naming the capture file":
+    let blocker = work / "a-file"
+    writeFile(blocker, "")
+    let capture = blocker / "sub" / "cap.txt"
+    let ranMarker = work / "refused-ran"
+    let run = runCli(snoopBin, work, "uncreatable-dir",
+      @["run", "--capture-stdio-path", capture, "--depfile",
+        work / "uncreatable.iomon", "--", "sh", "-c",
+        "touch " & quoteShell(ranMarker)], env)
+    check run.code != 0
+    check "stdio capture file" in run.stderrText
+    check capture in run.stderrText
+    check not fileExists(ranMarker)
 
   removeDir(work)
