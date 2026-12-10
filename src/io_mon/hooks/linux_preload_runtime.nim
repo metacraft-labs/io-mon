@@ -5023,8 +5023,40 @@ int ct_linux_preload_raw_owner_join(void *target) {
 #endif
 }
 
-long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
-                                          long a4, long a5, long a6) {
+/* A completed syscall(2) call, reported to this image's raw-syscall hook and
+ * to its V2 subscribers. */
+static void ct_raw_report_libc_syscall(long nr, long a1, long a2, long a3,
+                                       long a4, long a5, long a6,
+                                       long result) {
+  ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
+  if (CT_BYPASS() || primary == NULL) return;
+  CT_CALL_HOOK((primary(nr, a1, a2, a3, a4, a5, a6, result,
+                        CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+  for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
+    ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
+                                                      __ATOMIC_ACQUIRE);
+    if (callback != NULL)
+      CT_CALL_HOOK((callback(nr, a1, a2, a3, a4, a5, a6, result,
+                             CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+  }
+}
+
+/* The replacement's C body. On x86-64 the exported entry point is assembly
+ * (see "A syscall(2) CLONE WHOSE CHILD SHARES THE CALLER'S STACK" below),
+ * which jumps here, with the program's registers and stack as it found them,
+ * for every call but those; elsewhere the C body is the entry point. */
+#if defined(__x86_64__)
+#define CT_SYSCALL_REPLACEMENT_C ct_linux_preload_syscall_replacement_c
+long ct_linux_preload_syscall_replacement_c(long nr, long a1, long a2,
+                                            long a3, long a4, long a5,
+                                            long a6)
+    __attribute__((visibility("hidden"), used));
+#else
+#define CT_SYSCALL_REPLACEMENT_C ct_linux_preload_syscall_replacement
+#endif
+
+long CT_SYSCALL_REPLACEMENT_C(long nr, long a1, long a2, long a3, long a4,
+                              long a5, long a6) {
   int saved_errno = errno;
   /* Once installed, this replacement is what libc's syscall(2) -- and the
    * shim's own `syscall` interposer, whose body the same patch redirects --
@@ -5069,18 +5101,7 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_raw_owner_after_raw_fork(nr, a1, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
-  ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
-  if (!CT_BYPASS() && primary != NULL) {
-    CT_CALL_HOOK((primary(nr, a1, a2, a3, a4, a5, a6, result,
-                                      CT_RAW_SYSCALL_SOURCE_LIBC), 0));
-    for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
-      ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
-                                                        __ATOMIC_ACQUIRE);
-      if (callback != NULL)
-        CT_CALL_HOOK((callback(nr, a1, a2, a3, a4, a5, a6, result,
-                               CT_RAW_SYSCALL_SOURCE_LIBC), 0));
-    }
-  }
+  ct_raw_report_libc_syscall(nr, a1, a2, a3, a4, a5, a6, result);
   if (result < 0 && result >= -4095) {
     errno = (int)-result;
     return -1;
@@ -5088,6 +5109,231 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   errno = saved_errno;
   return result;
 }
+
+#if defined(__x86_64__)
+/* A syscall(2) CLONE WHOSE CHILD SHARES THE CALLER'S STACK.
+ *
+ * `vfork`, and a `clone` / `clone3` with CLONE_VM and no child stack, create
+ * a child that runs on the caller's own stack: a vfork child while its
+ * creator waits in the kernel, any other CLONE_VM child beside it. The C
+ * body above cannot issue such a call. Its raw entry point returns straight
+ * after the system call (see ct_raw_syscall6), but the child returns from
+ * it into the C body, goes on with the after-call work (the trap-signal
+ * bookkeeping, the raw-fork notification, the raw-syscall hooks), returns to
+ * the program, and the program goes on calling functions. Each of those
+ * frames lands on the memory that holds the suspended creator's frames
+ * below the program's call: the C body's own frame and the raw entry
+ * point's return address. When the child exits or execs, the creator
+ * resumes inside the raw entry point and returns through whatever the child
+ * left there: a host that exits 0 unmonitored died with SIGSEGV. glibc's
+ * own syscall(2) is a leaf function. It issues the call with the program's
+ * return address on top of the stack and nothing of its own below it, and
+ * returns straight after, so the creator depends only on that return
+ * address, which the program keeps intact by having the child call nothing
+ * before it execs or exits.
+ *
+ * So on x86-64 the exported entry point is the assembly below. Every other
+ * call goes on to the C body, with the program's registers and stack as the
+ * entry point found them. For these calls the bookkeeping that precedes the
+ * call runs in C (ct_linux_preload_syscall_shared_stack_before), before the
+ * child exists. The call is then issued as glibc issues it: from a `syscall`
+ * instruction of the entry point's own, with the program's return address on
+ * top of the stack and the program's arguments in the registers glibc's
+ * syscall(2) puts them in. The child returns to the program at once and
+ * touches nothing, not even errno, as a child sharing its creator's memory
+ * does on the trapped inline route (see "A TRAPPED CLONE THAT NAMES A CHILD
+ * STACK, OR SHARES THE CALLER'S, RUNS OUTSIDE THE HANDLER"). The creator
+ * finishes the after-call work in C once it resumes
+ * (ct_linux_preload_syscall_shared_stack_after), on the stack below the
+ * program's call, which a vfork child has given back by then. It reports the
+ * call to the raw-syscall hooks and sets errno as the C body would, then
+ * returns with the registers glibc's syscall(2) returns with, through the
+ * same return address. Which of three `syscall` instructions issued the call
+ * tells the creator what the call was: nothing of the creator's is kept
+ * across the call on the stack, or in thread-local memory, both of which the
+ * child shares.
+ *
+ * Nothing else the C body does applies to these calls: they neither end the
+ * image nor exec, the trap-signal filter handles none of them, and a
+ * CLONE_VM child is never fork-like (ct_raw_call_forks_process), so there is
+ * no fork sample to take and no fork-child reset to run.
+ *
+ * A CLONE_VM child that is not a vfork child runs beside its creator while
+ * the creator finishes the after-call work on the same stack. Unmonitored the
+ * creator would be running the program's own code there instead, so such a
+ * program already keeps its child off that stack. */
+#define CT_SYS_X86_64_CLONE 56
+#define CT_SYS_X86_64_VFORK 58
+#define CT_SYS_X86_64_CLONE3 435
+_Static_assert(SYS_clone == CT_SYS_X86_64_CLONE, "x86-64 clone number");
+_Static_assert(SYS_vfork == CT_SYS_X86_64_VFORK, "x86-64 vfork number");
+#ifdef SYS_clone3
+_Static_assert(SYS_clone3 == CT_SYS_X86_64_CLONE3, "x86-64 clone3 number");
+#endif
+
+/* Whether a syscall(2) call creates a child that runs on the caller's stack,
+ * read before the call as the kernel reads it (as
+ * ct_inline_clone_runs_outside_handler reads a trapped call). A clone3 whose
+ * argument block is smaller than the first version the kernel accepts is
+ * refused (EINVAL), and goes to the C body. */
+static int ct_syscall_child_shares_stack(long nr, const long *args) {
+  if (nr == CT_SYS_X86_64_VFORK) return 1;
+  if (nr == CT_SYS_X86_64_CLONE)
+    return ((unsigned long)args[0] & CLONE_VM) != 0 && args[1] == 0;
+  if (nr == CT_SYS_X86_64_CLONE3 && args[0] != 0 &&
+      (unsigned long)args[1] >= CT_CLONE3_ARGS_SIZE_VER0) {
+    unsigned long long flags = 0, stack = 0;
+    memcpy(&flags, (const char *)args[0] + CT_CLONE3_FLAGS_OFFSET,
+           sizeof(flags));
+    memcpy(&stack, (const char *)args[0] + CT_CLONE3_STACK_OFFSET,
+           sizeof(stack));
+    return (flags & CLONE_VM) != 0 && stack == 0;
+  }
+  return 0;
+}
+
+/* The call as the entry point saves it: call[0] is its number, call[1..6]
+ * its arguments and, once it has returned, call[7] its result. */
+int ct_linux_preload_syscall_shared_stack_before(const long *call)
+    __attribute__((visibility("hidden"), used));
+int ct_linux_preload_syscall_shared_stack_before(const long *call) {
+  if (!ct_syscall_child_shares_stack(call[0], call + 1)) return 0;
+  int saved_errno = errno;
+  ct_trapsig_clone_before(call[0], call + 1);
+  errno = saved_errno;
+  return 1;
+}
+
+/* In the creator only, once the call has returned (a child, or an error). */
+long ct_linux_preload_syscall_shared_stack_after(const long *call)
+    __attribute__((visibility("hidden"), used));
+long ct_linux_preload_syscall_shared_stack_after(const long *call) {
+  /* As the child left it: glibc's syscall(2) changes errno only on error. */
+  int saved_errno = errno;
+  long nr = call[0], result = call[7];
+  const long *args = call + 1;
+  ct_trapsig_clone_after(nr, args, result);
+  ct_raw_report_libc_syscall(nr, args[0], args[1], args[2], args[3], args[4],
+                             args[5], result);
+  if (result < 0 && result >= -4095) {
+    errno = (int)-result;
+    return -1;
+  }
+  errno = saved_errno;
+  return result;
+}
+
+/* The exported entry point (see above). On entry the registers hold
+ * syscall(2)'s arguments, the number in rdi and the first five arguments in
+ * rsi, rdx, rcx, r8 and r9, and 8(%rsp) holds the sixth; the patched
+ * `syscall` jumped here, so (%rsp) is the program's return address. Each
+ * call into C saves the call in a 72-byte block (the eight words above, and
+ * padding that keeps the stack 16-byte aligned at the call). The creator
+ * learns the call's number from the `syscall` instruction it resumes after,
+ * and carries it into the after-call block in r11, which the system call
+ * clobbered. */
+__asm__(
+  ".pushsection .text, \"ax\", @progbits\n"
+  ".p2align 4\n"
+  ".globl ct_linux_preload_syscall_replacement\n"
+  ".type ct_linux_preload_syscall_replacement, @function\n"
+  "ct_linux_preload_syscall_replacement:\n"
+  "  .cfi_startproc\n"
+#if defined(__CET__) && (__CET__ & 1)
+  "  endbr64\n"
+#endif
+  "  cmpq $" CT_STR(CT_SYS_X86_64_CLONE) ", %rdi\n"
+  "  je 1f\n"
+  "  cmpq $" CT_STR(CT_SYS_X86_64_VFORK) ", %rdi\n"
+  "  je 1f\n"
+  "  cmpq $" CT_STR(CT_SYS_X86_64_CLONE3) ", %rdi\n"
+  "  jne ct_linux_preload_syscall_replacement_c\n"
+  "1:\n"
+  "  subq $72, %rsp\n"
+  "  .cfi_adjust_cfa_offset 72\n"
+  "  movq %rdi, 0(%rsp)\n"
+  "  movq %rsi, 8(%rsp)\n"
+  "  movq %rdx, 16(%rsp)\n"
+  "  movq %rcx, 24(%rsp)\n"
+  "  movq %r8, 32(%rsp)\n"
+  "  movq %r9, 40(%rsp)\n"
+  "  movq 80(%rsp), %rax\n"
+  "  movq %rax, 48(%rsp)\n"
+  "  movq %rsp, %rdi\n"
+  "  call ct_linux_preload_syscall_shared_stack_before\n"
+  "  movq 0(%rsp), %rdi\n"
+  "  movq 8(%rsp), %rsi\n"
+  "  movq 16(%rsp), %rdx\n"
+  "  movq 24(%rsp), %rcx\n"
+  "  movq 32(%rsp), %r8\n"
+  "  movq 40(%rsp), %r9\n"
+  "  addq $72, %rsp\n"
+  "  .cfi_adjust_cfa_offset -72\n"
+  "  testl %eax, %eax\n"
+  "  jz ct_linux_preload_syscall_replacement_c\n"
+  /* As glibc's syscall(2) issues it. */
+  "  movq %rdi, %rax\n"
+  "  movq %rsi, %rdi\n"
+  "  movq %rdx, %rsi\n"
+  "  movq %rcx, %rdx\n"
+  "  movq %r8, %r10\n"
+  "  movq %r9, %r8\n"
+  "  movq 8(%rsp), %r9\n"
+  "  cmpl $" CT_STR(CT_SYS_X86_64_VFORK) ", %eax\n"
+  "  je 3f\n"
+  "  cmpl $" CT_STR(CT_SYS_X86_64_CLONE3) ", %eax\n"
+  "  je 4f\n"
+  "  syscall\n"
+  "  testq %rax, %rax\n"
+  "  jnz 2f\n"
+  "  ret\n"
+  "2:\n"
+  "  movl $" CT_STR(CT_SYS_X86_64_CLONE) ", %r11d\n"
+  "  jmp 7f\n"
+  "3:\n"
+  "  syscall\n"
+  "  testq %rax, %rax\n"
+  "  jnz 5f\n"
+  "  ret\n"
+  "5:\n"
+  "  movl $" CT_STR(CT_SYS_X86_64_VFORK) ", %r11d\n"
+  "  jmp 7f\n"
+  "4:\n"
+  "  syscall\n"
+  "  testq %rax, %rax\n"
+  "  jnz 6f\n"
+  "  ret\n"
+  "6:\n"
+  "  movl $" CT_STR(CT_SYS_X86_64_CLONE3) ", %r11d\n"
+  /* The creator: rax holds the result, r11 the number, and the argument
+   * registers still hold the arguments. */
+  "7:\n"
+  "  subq $72, %rsp\n"
+  "  .cfi_adjust_cfa_offset 72\n"
+  "  movq %r11, 0(%rsp)\n"
+  "  movq %rdi, 8(%rsp)\n"
+  "  movq %rsi, 16(%rsp)\n"
+  "  movq %rdx, 24(%rsp)\n"
+  "  movq %r10, 32(%rsp)\n"
+  "  movq %r8, 40(%rsp)\n"
+  "  movq %r9, 48(%rsp)\n"
+  "  movq %rax, 56(%rsp)\n"
+  "  movq %rsp, %rdi\n"
+  "  call ct_linux_preload_syscall_shared_stack_after\n"
+  "  movq 8(%rsp), %rdi\n"
+  "  movq 16(%rsp), %rsi\n"
+  "  movq 24(%rsp), %rdx\n"
+  "  movq 32(%rsp), %r10\n"
+  "  movq 40(%rsp), %r8\n"
+  "  movq 48(%rsp), %r9\n"
+  "  addq $72, %rsp\n"
+  "  .cfi_adjust_cfa_offset -72\n"
+  "  ret\n"
+  "  .cfi_endproc\n"
+  ".size ct_linux_preload_syscall_replacement, "
+  ".-ct_linux_preload_syscall_replacement\n"
+  ".popsection\n");
+#endif /* __x86_64__ */
 
 /* glibc's clone(3) wrapper issues the clone system call from inside libc,
  * where neither the syscall(2) replacement nor the inline-syscall trap sees it.

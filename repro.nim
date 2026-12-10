@@ -463,7 +463,11 @@ package io_mon:
           # Compares C hosts and cgo Go programs unmonitored with runs under
           # its private shim, and preloads that shim directly; an outer shim
           # would be loaded into the unmonitored controls too.
-          "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim"]) or
+          "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim",
+          # Compares a C host's syscall(2) clones unmonitored with runs under
+          # its private shim; an outer shim would replace syscall(2) in the
+          # unmonitored control too.
+          "test_io_mon_libc_syscall_shared_stack_child.nim"]) or
         (defined(windows) and source.extractFilename in [
         "test_io_mon_cli_exit_status.nim",
         "test_io_mon_windows_exit_status.nim",
