@@ -171,8 +171,10 @@ it skips wherever `sh` has no `msys-2.0.dll` beside it, as Git for Windows'
 Some Linux cases run part of the experiment in an unprivileged user
 namespace: the pid-namespace cases of `test_io_mon_linux_tree_ledger`
 (7, 13, 14 and 16), the `/bin/sh` swap and `wordexp` cases of
-`test_io_mon_uninjectable_image_entry`, and the overlay layout of
-`test_io_mon_inline_site_table`. A developer's host may refuse such a
+`test_io_mon_uninjectable_image_entry`, the overlay layout of
+`test_io_mon_inline_site_table`, and the pid-reuse cases of
+`test_io_mon_linux_trap_signal_side_slots`, which choose a child's pid
+through the namespace's `ns_last_pid`. A developer's host may refuse such a
 namespace: Ubuntu 23.10 and later set
 `kernel.apparmor_restrict_unprivileged_userns=1`, and a container may set
 `user.max_user_namespaces=0`. There those cases report an explicit skip with
@@ -190,7 +192,7 @@ must allow unprivileged user namespaces in its image.
 `test_io_mon_userns_requirement` checks both against a real kernel refusal.
 
 `repro test` always requires them. `repro.nim` declares
-`IO_MON_TEST_REQUIRE_USERNS=1` on the execute edges of those four test
+`IO_MON_TEST_REQUIRE_USERNS=1` on the execute edges of those test
 programs (`usesUserNamespaces`), whatever the caller exported, so the value is
 part of their cache key and a result recorded by a run that skipped is never
 replayed. The same edges declare `unshare` and `mount`, because an action

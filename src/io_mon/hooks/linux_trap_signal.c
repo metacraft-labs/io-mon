@@ -50,8 +50,12 @@
  *     treated as SIG_DFL, and an asynchronous delivery that the virtual mask
  *     blocks is held and runs when the program unblocks it.
  *   - A child that shares the parent's memory (vfork, CLONE_VM without
- *     CLONE_SIGHAND) keeps its own dispositions and masks: they live in a
- *     side table keyed by the child's pid / tid, never in the parent's.
+ *     CLONE_SIGHAND) keeps its own dispositions and masks until it execs or
+ *     exits: they live in side slots keyed by the child's pid / tid and its
+ *     identity (start time, pidfs inode), never in the parent's, so a later
+ *     child given the same id starts from its creator's state, as the
+ *     kernel starts it. A slot whose task has exited or exec'd is taken
+ *     again; one of a live task never is (the table grows instead).
  *   - An exec hands over the program's view: the virtual mask and a virtual
  *     SIG_IGN are applied to the real state just before it (undone if it
  *     fails); posix_spawn and pidfd_spawn get POSIX_SPAWN_SETSIGMASK with
@@ -204,6 +208,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -504,15 +510,6 @@ static struct ct_ts_disposition ct_ts_primary;
  * blocked so no handler of their own thread can wait for them. */
 static volatile int ct_ts_writer_lock = 0;
 
-/* Side slots for tasks that share this memory but are not its owner. */
-#define CT_TS_CHILD_SLOTS 32
-struct ct_ts_child_disposition {
-  volatile int pid;
-  struct ct_ts_disposition disposition;
-};
-static struct ct_ts_child_disposition ct_ts_child_dispositions[CT_TS_CHILD_SLOTS];
-static volatile unsigned ct_ts_child_disposition_next = 0;
-
 /* Per-thread virtual state. `tid` names the task the TLS belongs to: a task
  * whose tid differs uses this thread's TLS without owning it (a vfork child,
  * or a CLONE_VM task without CLONE_SETTLS), so it gets a side slot. */
@@ -532,12 +529,58 @@ struct ct_ts_thread {
 static __thread struct ct_ts_thread ct_ts_tls
     __attribute__((tls_model("initial-exec")));
 
+/* Side slots for tasks that share this memory but are not its owner (a
+ * vfork child, a CLONE_VM task): a disposition per process, keyed by pid,
+ * and a thread state per task, keyed by tid. Such a task keeps its state
+ * until it execs or exits, and a new one starts from its creator's.
+ *
+ *   - A slot is keyed by the id AND the task's identity: its start time
+ *     (proc(5), field 22 of /proc/self/stat for a process, of
+ *     /proc/thread-self/stat for a task) and the inode number of a pidfd
+ *     naming it (ct_ts_pidfd_ino). So a task the kernel gives a dead
+ *     task's id never adopts the dead task's disposition, mask or held
+ *     delivery. A slot with the caller's id and another identity is the
+ *     dead task's, and the caller takes it over.
+ *   - A slot is free again once its task can no longer use it: it has
+ *     exited, or it no longer shares this memory (it has exec'd). kcmp(2)
+ *     with KCMP_VM tells, and where kcmp is unavailable (no
+ *     CONFIG_KCMP, or a seccomp policy refuses it) kill(id, 0) failing with
+ *     ESRCH tells that it has exited.
+ *   - A slot of a live task is never taken from it: with every slot of the
+ *     table in use by live tasks, another table of CT_TS_CHILD_SLOTS is
+ *     mapped and chained (never unmapped; a mapping made by a task sharing
+ *     the memory is the owner's too). Only when that mapping fails is a slot
+ *     of a live task reused, round robin, as the last resort.
+ *
+ * Only the task named by a slot reads or writes its state, and a slot is
+ * taken (under ct_ts_slot_lock, with every signal blocked) only from a task
+ * that can no longer use it. When neither /proc nor pidfs (Linux 6.9) tells
+ * tasks apart, a slot is keyed by its id alone. */
+#define CT_TS_CHILD_SLOTS 32
+struct ct_ts_task_identity {
+  unsigned long long start;  /* proc(5) stat field 22, in clock ticks */
+  unsigned long long ino;    /* the inode of a pidfd naming it */
+};
+struct ct_ts_slot_key {
+  volatile int id;  /* 0: free; -1: being taken */
+  struct ct_ts_task_identity who;
+};
+struct ct_ts_child_disposition {
+  struct ct_ts_slot_key key;
+  struct ct_ts_disposition disposition;
+};
 struct ct_ts_child_thread {
-  volatile int tid;
+  struct ct_ts_slot_key key;
   struct ct_ts_thread thread;
 };
-static struct ct_ts_child_thread ct_ts_child_threads[CT_TS_CHILD_SLOTS];
-static volatile unsigned ct_ts_child_thread_next = 0;
+struct ct_ts_child_table {
+  struct ct_ts_child_disposition dispositions[CT_TS_CHILD_SLOTS];
+  struct ct_ts_child_thread threads[CT_TS_CHILD_SLOTS];
+  struct ct_ts_child_table *volatile next;
+};
+static struct ct_ts_child_table ct_ts_children;
+static volatile int ct_ts_slot_lock = 0;
+static volatile unsigned ct_ts_slot_evict_next = 0;
 
 /* A process-directed delivery held until some thread unblocks. */
 static volatile int ct_ts_process_held = 0;
@@ -616,27 +659,254 @@ static void ct_ts_read_disposition(const struct ct_ts_disposition *d,
   }
 }
 
+/* The start time, in clock ticks, of the task a proc(5) stat file
+ * describes, 0 when unreadable. Raw system calls only; allocation-free and
+ * async-signal-safe. Not inlined, so its buffer stays out of
+ * ct_trapsig_filter_syscall's frame, which every filtered call (and the
+ * "stack" case's bound) pays. Through field 22 the file is at most about
+ * 300 bytes: a 15-byte comm, then numbers of at most 20 digits. */
+static __attribute__((noinline)) unsigned long long ct_ts_stat_start(
+    const char *path) {
+  char buf[512];
+  long fd = ct_ts_raw(SYS_openat, AT_FDCWD, (long)path, O_RDONLY | O_CLOEXEC,
+                      0, 0, 0);
+  if (ct_ts_failed(fd)) return 0;
+  long n = ct_ts_raw(SYS_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
+  ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+  if (ct_ts_failed(n) || n <= 0) return 0;
+  buf[n] = '\0';
+  /* The command name may hold spaces and parentheses: fields resume after
+   * the last ')'. Field 3 (state) follows it; field 22 is 19 fields on. */
+  long i = n - 1;
+  while (i >= 0 && buf[i] != ')') --i;
+  if (i < 0) return 0;
+  int field = 2;
+  unsigned long long value = 0;
+  for (++i; i < n; ++i) {
+    if (buf[i] == ' ') {
+      if (++field > 22) return value;
+      continue;
+    }
+    if (field == 22 && buf[i] >= '0' && buf[i] <= '9')
+      value = value * 10 + (unsigned long long)(buf[i] - '0');
+  }
+  /* The read ended inside field 22 or before it. */
+  return 0;
+}
+
+/* Which side table. */
+enum { CT_TS_SLOT_DISPOSITION = 0, CT_TS_SLOT_THREAD = 1 };
+
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+/* pidfd_open(2)'s PIDFD_THREAD (Linux 6.9) is O_EXCL. */
+#define CT_TS_PIDFD_THREAD O_EXCL
+
+/* The inode number of a pidfd naming the calling process (or, for a thread
+ * slot, the calling task), 0 when none can be opened. Since Linux 6.9
+ * pidfds live on pidfs, which gives each task id the kernel hands out an
+ * inode number of its own that is never reused while the system runs. On
+ * an older kernel every pidfd shares one anonymous inode, so the number
+ * tells nothing and the start time alone tells tasks apart. */
+static __attribute__((noinline)) unsigned long long ct_ts_pidfd_ino(int kind) {
+  long fd = kind == CT_TS_SLOT_THREAD
+      ? ct_ts_raw(SYS_pidfd_open, ct_ts_gettid(), CT_TS_PIDFD_THREAD, 0, 0, 0,
+                  0)
+      : ct_ts_raw(SYS_pidfd_open, ct_ts_getpid(), 0, 0, 0, 0, 0);
+  if (ct_ts_failed(fd)) return 0;
+  struct statx sx;
+  memset(&sx, 0, sizeof(sx));
+  long r = ct_ts_raw(SYS_statx, fd, (long)"", AT_EMPTY_PATH, STATX_INO,
+                     (long)&sx, 0);
+  ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
+  if (ct_ts_failed(r) || (sx.stx_mask & STATX_INO) == 0) return 0;
+  return (unsigned long long)sx.stx_ino;
+}
+
+/* What tells the calling task apart from an earlier one with its id. The
+ * start time is in clock ticks (10 ms at the usual USER_HZ of 100), so on
+ * a kernel without pidfs a task that reuses the id of one started in the
+ * same tick is not told apart from it. */
+static void ct_ts_slot_identity(int kind, struct ct_ts_task_identity *who) {
+  who->start = ct_ts_stat_start(kind == CT_TS_SLOT_THREAD
+                                    ? "/proc/thread-self/stat"
+                                    : "/proc/self/stat");
+  who->ino = ct_ts_pidfd_ino(kind);
+}
+
+static struct ct_ts_slot_key *ct_ts_slot_at(struct ct_ts_child_table *t,
+                                            int kind, int i) {
+  return kind == CT_TS_SLOT_THREAD ? &t->threads[i].key
+                                   : &t->dispositions[i].key;
+}
+
+static struct ct_ts_child_table *ct_ts_table_next(
+    struct ct_ts_child_table *t) {
+  return __atomic_load_n(&t->next, __ATOMIC_ACQUIRE);
+}
+
+/* Whether a slot's identity is the calling task's. A part either side
+ * could not read (0) is not compared, so a read that fails for a moment
+ * (EMFILE, say) does not take the task's own state from it. */
+static int ct_ts_same_task(const struct ct_ts_task_identity *a,
+                           const struct ct_ts_task_identity *b) {
+  return (a->start == b->start || a->start == 0 || b->start == 0) &&
+         (a->ino == b->ino || a->ino == 0 || b->ino == 0);
+}
+
+/* The slot of the calling task (`id`, whose identity is read into `*who`
+ * the first time a slot with its id is seen), or NULL. */
+static struct ct_ts_slot_key *ct_ts_slot_find(int kind, int id,
+                                              struct ct_ts_task_identity *who,
+                                              int *have_who) {
+  for (struct ct_ts_child_table *t = &ct_ts_children; t != NULL;
+       t = ct_ts_table_next(t)) {
+    for (int i = 0; i < CT_TS_CHILD_SLOTS; ++i) {
+      struct ct_ts_slot_key *k = ct_ts_slot_at(t, kind, i);
+      if (__atomic_load_n(&k->id, __ATOMIC_ACQUIRE) != id) continue;
+      if (!*have_who) {
+        ct_ts_slot_identity(kind, who);
+        *have_who = 1;
+      }
+      if (ct_ts_same_task(&k->who, who)) return k;
+    }
+  }
+  return NULL;
+}
+
+#ifndef KCMP_VM
+#define KCMP_VM 1
+#endif
+
+/* Whether the task a slot names can no longer use it: it has exited, or it
+ * no longer shares this memory (it has exec'd, or this is the private copy
+ * of a fork). */
+static int ct_ts_slot_task_gone(int id) {
+#ifdef SYS_kcmp
+  long same = ct_ts_raw(SYS_kcmp, ct_ts_getpid(), id, KCMP_VM, 0, 0, 0);
+  if (same == 0) return 0;
+  if (!ct_ts_failed(same) || same == -ESRCH) return 1;
+#endif
+  return ct_ts_raw(SYS_kill, id, 0, 0, 0, 0, 0) == -ESRCH;
+}
+
+#if defined(SYS_mmap2)
+#define CT_TS_SYS_MMAP SYS_mmap2
+#else
+#define CT_TS_SYS_MMAP SYS_mmap
+#endif
+
+/* Another table after `last`, which every task of this memory then sees.
+ * NULL when none can be mapped. */
+static struct ct_ts_child_table *ct_ts_table_grow(
+    struct ct_ts_child_table *last) {
+  struct ct_ts_child_table *next = ct_ts_table_next(last);
+  if (next != NULL) return next;
+  long p = ct_ts_raw(CT_TS_SYS_MMAP, 0, sizeof(struct ct_ts_child_table),
+                     PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1,
+                     0);
+  if (ct_ts_failed(p)) return NULL;
+  /* Published once its slots read as free (an anonymous mapping is zero).
+   * Another task can only have linked one first if ct_ts_slot_lock was
+   * broken; its table is then the one used. */
+  if (__atomic_compare_exchange_n(&last->next, &next,
+                                  (struct ct_ts_child_table *)p, 0,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return (struct ct_ts_child_table *)p;
+  ct_ts_raw(SYS_munmap, p, sizeof(struct ct_ts_child_table), 0, 0, 0, 0);
+  return next;
+}
+
+/* Takes a slot for the calling task (`id`): one that is free, one
+ * whose task can no longer use it, or one of a new table. Returns it marked
+ * as being taken (id -1); the caller fills it, then publishes the id. Under
+ * ct_ts_slot_lock. */
+static struct ct_ts_slot_key *ct_ts_slot_take(int kind, int id) {
+  struct ct_ts_child_table *last = &ct_ts_children;
+  for (struct ct_ts_child_table *t = &ct_ts_children; t != NULL;
+       t = ct_ts_table_next(t)) {
+    last = t;
+    for (int i = 0; i < CT_TS_CHILD_SLOTS; ++i) {
+      struct ct_ts_slot_key *k = ct_ts_slot_at(t, kind, i);
+      int owner = __atomic_load_n(&k->id, __ATOMIC_ACQUIRE);
+      /* A slot with the caller's own id belongs to a task that has died:
+       * the caller would have found it otherwise. */
+      if (owner == 0 || owner == id ||
+          (owner > 0 && ct_ts_slot_task_gone(owner))) {
+        __atomic_store_n(&k->id, -1, __ATOMIC_RELEASE);
+        return k;
+      }
+    }
+  }
+  struct ct_ts_child_table *grown = ct_ts_table_grow(last);
+  if (grown != NULL) {
+    struct ct_ts_slot_key *k = ct_ts_slot_at(grown, kind, 0);
+    __atomic_store_n(&k->id, -1, __ATOMIC_RELEASE);
+    return k;
+  }
+  /* No memory for another table: the last resort is a live task's slot. */
+  unsigned i = __atomic_fetch_add(&ct_ts_slot_evict_next, 1,
+                                  __ATOMIC_RELAXED) % CT_TS_CHILD_SLOTS;
+  struct ct_ts_slot_key *k = ct_ts_slot_at(&ct_ts_children, kind, (int)i);
+  __atomic_store_n(&k->id, -1, __ATOMIC_RELEASE);
+  return k;
+}
+
+/* Bounded like ct_ts_lock: a lock word a task inherited mid-take, or held
+ * by a task that was killed, is broken rather than waited on forever. */
+static void ct_ts_slot_lock_take(void) {
+  for (unsigned long spins = 0;; ++spins) {
+    if (__atomic_exchange_n(&ct_ts_slot_lock, 1, __ATOMIC_ACQUIRE) == 0)
+      return;
+    if (spins > (1ul << 22)) return;
+    if (spins < CT_TS_READ_SPINS) ct_ts_cpu_relax();
+    else ct_ts_raw(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+  }
+}
+static void ct_ts_slot_lock_drop(void) {
+  __atomic_store_n(&ct_ts_slot_lock, 0, __ATOMIC_RELEASE);
+}
+
 /* The disposition this task reads and writes. */
 static struct ct_ts_disposition *ct_ts_disposition_for_task(int create) {
   int pid = ct_ts_getpid();
   if (pid == ct_ts_owner_pid) return &ct_ts_primary;
-  for (int i = 0; i < CT_TS_CHILD_SLOTS; ++i)
-    if (ct_ts_child_dispositions[i].pid == pid)
-      return &ct_ts_child_dispositions[i].disposition;
+  struct ct_ts_task_identity who = {0, 0};
+  int have_who = 0;
+  struct ct_ts_slot_key *k =
+      ct_ts_slot_find(CT_TS_SLOT_DISPOSITION, pid, &who, &have_who);
+  if (k != NULL)
+    return &((struct ct_ts_child_disposition *)k)->disposition;
   if (!create) return &ct_ts_primary; /* reads see the inherited copy */
   /* A new side slot, initialised from the disposition it shares memory
-   * with, which is what the kernel copied into the child's handler table. */
-  unsigned i = __atomic_fetch_add(&ct_ts_child_disposition_next, 1,
-                                  __ATOMIC_RELAXED) % CT_TS_CHILD_SLOTS;
-  struct ct_ts_child_disposition *slot = &ct_ts_child_dispositions[i];
-  struct ct_ts_action inherited;
-  ct_ts_read_disposition(&ct_ts_primary, &inherited);
-  slot->pid = 0;
-  __atomic_add_fetch(&slot->disposition.seq, 1, __ATOMIC_ACQ_REL);
-  memcpy((void *)&slot->disposition.action, &inherited, sizeof(inherited));
-  __atomic_add_fetch(&slot->disposition.seq, 1, __ATOMIC_ACQ_REL);
-  __atomic_store_n(&slot->pid, pid, __ATOMIC_RELEASE);
-  return &slot->disposition;
+   * with, which is what the kernel copied into the child's handler table.
+   * Every signal is blocked so that no handler of this task takes a second
+   * slot meanwhile. */
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_slot_lock_take();
+  k = ct_ts_slot_find(CT_TS_SLOT_DISPOSITION, pid, &who, &have_who);
+  if (k == NULL) {
+    if (!have_who) {
+      ct_ts_slot_identity(CT_TS_SLOT_DISPOSITION, &who);
+      have_who = 1;
+    }
+    k = ct_ts_slot_take(CT_TS_SLOT_DISPOSITION, pid);
+    struct ct_ts_disposition *d =
+        &((struct ct_ts_child_disposition *)k)->disposition;
+    struct ct_ts_action inherited;
+    ct_ts_read_disposition(&ct_ts_primary, &inherited);
+    if (d->seq & 1) d->seq++; /* left mid-write by a task that died */
+    __atomic_add_fetch(&d->seq, 1, __ATOMIC_ACQ_REL);
+    memcpy((void *)&d->action, &inherited, sizeof(inherited));
+    __atomic_add_fetch(&d->seq, 1, __ATOMIC_ACQ_REL);
+    k->who = who;
+    __atomic_store_n(&k->id, pid, __ATOMIC_RELEASE);
+  }
+  ct_ts_slot_lock_drop();
+  ct_ts_restore_mask(saved);
+  return &((struct ct_ts_child_disposition *)k)->disposition;
 }
 
 static int ct_ts_settls_take(int tid);
@@ -659,25 +929,39 @@ static struct ct_ts_thread *ct_ts_thread_for_task(void) {
     }
   }
   if (ct_ts_tls.tid == tid) return &ct_ts_tls;
-  for (int i = 0; i < CT_TS_CHILD_SLOTS; ++i)
-    if (ct_ts_child_threads[i].tid == tid)
-      return &ct_ts_child_threads[i].thread;
-  unsigned i = __atomic_fetch_add(&ct_ts_child_thread_next, 1,
-                                  __ATOMIC_RELAXED) % CT_TS_CHILD_SLOTS;
-  struct ct_ts_child_thread *slot = &ct_ts_child_threads[i];
-  slot->tid = 0;
-  slot->thread.tid = tid;
-  /* The kernel gave the child a copy of its creator's mask: on its
-   * creator's TLS when it runs there, through the clone table when the clone
-   * gave it a TLS of its own. */
-  slot->thread.vblocked = ct_ts_settls_take(tid) ? 1 : ct_ts_tls.vblocked;
-  slot->thread.held = 0;
-  /* A reused slot must not carry a window its previous task opened. */
-  slot->thread.shell_window = 0;
-  slot->thread.trap_wait = 0;
-  slot->thread.stub_wait = 0;
-  __atomic_store_n(&slot->tid, tid, __ATOMIC_RELEASE);
-  return &slot->thread;
+  struct ct_ts_task_identity who = {0, 0};
+  int have_who = 0;
+  struct ct_ts_slot_key *k =
+      ct_ts_slot_find(CT_TS_SLOT_THREAD, tid, &who, &have_who);
+  if (k != NULL) return &((struct ct_ts_child_thread *)k)->thread;
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  ct_ts_slot_lock_take();
+  k = ct_ts_slot_find(CT_TS_SLOT_THREAD, tid, &who, &have_who);
+  if (k == NULL) {
+    if (!have_who) {
+      ct_ts_slot_identity(CT_TS_SLOT_THREAD, &who);
+      have_who = 1;
+    }
+    k = ct_ts_slot_take(CT_TS_SLOT_THREAD, tid);
+    struct ct_ts_thread *t = &((struct ct_ts_child_thread *)k)->thread;
+    t->tid = tid;
+    /* The kernel gave the child a copy of its creator's mask: on its
+     * creator's TLS when it runs there, through the clone table when the
+     * clone gave it a TLS of its own. Nothing else carries over: a pending
+     * signal is the creator's, and a reused slot must not carry a window, a
+     * wait or a held delivery its previous task left. */
+    t->vblocked = ct_ts_settls_take(tid) ? 1 : ct_ts_tls.vblocked;
+    t->held = 0;
+    t->shell_window = 0;
+    t->trap_wait = 0;
+    t->stub_wait = 0;
+    k->who = who;
+    __atomic_store_n(&k->id, tid, __ATOMIC_RELEASE);
+  }
+  ct_ts_slot_lock_drop();
+  ct_ts_restore_mask(saved);
+  return &((struct ct_ts_child_thread *)k)->thread;
 }
 
 static void ct_ts_note_blocked_tid(int tid, int blocked) {
@@ -1015,6 +1299,7 @@ static void ct_ts_atfork_child(void) {
    * it would otherwise leave the child's pthread_attr_* spinning forever. */
   ct_ts_attr_lock = 0;
   ct_ts_win_lock = 0;
+  ct_ts_slot_lock = 0;
   if (ct_ts_primary.seq & 1) ct_ts_primary.seq++;
   /* A fork child starts with no pending signals (fork(2)), so nothing the
    * parent held is the child's to deliver. */
@@ -2391,38 +2676,10 @@ static struct {
 } ct_ts_own[CT_TS_OWN_SLOTS];
 static volatile unsigned ct_ts_own_next = 0;
 
-/* The calling task's start time in clock ticks, 0 when unreadable. Raw
- * system calls only; allocation-free and async-signal-safe. Not inlined,
- * so its buffer stays out of ct_trapsig_filter_syscall's frame, which
- * every filtered call (and the "stack" case's bound) pays. Through field
- * 22 the file is at most about 300 bytes: a 15-byte comm, then numbers of
- * at most 20 digits. */
-static __attribute__((noinline)) unsigned long long ct_ts_task_start(void) {
-  char buf[512];
-  long fd = ct_ts_raw(SYS_openat, AT_FDCWD, (long)"/proc/self/stat",
-                      O_RDONLY | O_CLOEXEC, 0, 0, 0);
-  if (ct_ts_failed(fd)) return 0;
-  long n = ct_ts_raw(SYS_read, fd, (long)buf, sizeof(buf) - 1, 0, 0, 0);
-  ct_ts_raw(SYS_close, fd, 0, 0, 0, 0, 0);
-  if (ct_ts_failed(n) || n <= 0) return 0;
-  buf[n] = '\0';
-  /* The command name may hold spaces and parentheses: fields resume after
-   * the last ')'. Field 3 (state) follows it; field 22 is 19 fields on. */
-  long i = n - 1;
-  while (i >= 0 && buf[i] != ')') --i;
-  if (i < 0) return 0;
-  int field = 2;
-  unsigned long long value = 0;
-  for (++i; i < n; ++i) {
-    if (buf[i] == ' ') {
-      if (++field > 22) return value;
-      continue;
-    }
-    if (field == 22 && buf[i] >= '0' && buf[i] <= '9')
-      value = value * 10 + (unsigned long long)(buf[i] - '0');
-  }
-  /* The read ended inside field 22 or before it. */
-  return 0;
+/* The calling process's start time in clock ticks, 0 when unreadable
+ * (ct_ts_stat_start). */
+static unsigned long long ct_ts_task_start(void) {
+  return ct_ts_stat_start("/proc/self/stat");
 }
 
 static void ct_ts_own_mark(int sig) {
