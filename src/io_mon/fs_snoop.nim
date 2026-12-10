@@ -14,6 +14,7 @@ import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
 when defined(macosx) or defined(linux):
   import io_mon/nested_capture
+  import io_mon/stdio_capture
 export shim_discovery  ## `findShimLibrary`/`ShimLibOverrideEnv` moved to their
                        ## own module (capture-machinery-free so a `--mm:refc`
                        ## consumer can locate the shim without compiling the
@@ -1892,6 +1893,12 @@ type
     when defined(linux) or defined(macosx):
       process: Process
       nestedCapture: NestedCapture
+      stdioCapture: StdioCapture
+                               ## The root's merged stdout+stderr when the
+                               ## request captures them
+                               ## (`io_mon/stdio_capture`): drained from the
+                               ## spawn until `releaseMonitor`, after the root
+                               ## has been reaped.
     pinContent: string
       ## The pin the host wrote for the root (`hostPinContent`): the file in
       ## the fragment directory on every platform, and on Linux the set's
@@ -2180,6 +2187,11 @@ proc releaseMonitor(h: var MonitorHandle) =
   if not h.active:
     return
   h.active = false
+  when defined(linux) or defined(macosx):
+    # The root has been reaped (see above), so what is left in the pipe is
+    # what it wrote before it exited, plus whatever a descendant that outlived
+    # it wrote since.
+    stopStdioCapture(h.stdioCapture)
   when defined(linux):
     if h.siteTableFd > 0:
       discard posix.close(h.siteTableFd)
@@ -2240,6 +2252,24 @@ proc `=destroy`*(h: MonitorHandle) =
   # `fieldPairs` means a field added later cannot silently start leaking.
   for name, value in fieldPairs(self[]):
     `=destroy`(value)
+
+when defined(linux) or defined(macosx):
+  proc startRootStdio(h: var MonitorHandle; request: FsSnoopRequest) =
+    ## Before a POSIX spawn: open the capture the request asks for
+    ## (`captureChildStdio`, written to `captureStdioPath` when that is set),
+    ## so a capture file that cannot be created fails the start before the
+    ## command runs. The Windows arm hands the same two fields to
+    ## `runWithMonitorShim`.
+    if request.captureChildStdio:
+      if request.captureStdioPath.len > 0:
+        ensureParentDir(request.captureStdioPath)
+      openStdioCapture(h.stdioCapture, request.captureStdioPath)
+
+  proc drainRootStdio(h: var MonitorHandle; request: FsSnoopRequest) =
+    ## Right after a POSIX spawn: drain the captured output while the root
+    ## runs, so the root never blocks on a full pipe (`io_mon/stdio_capture`).
+    if request.captureChildStdio:
+      startStdioCapture(h.stdioCapture, h.process)
 
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
@@ -2323,11 +2353,13 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         effectiveCommand[1 .. ^1]
       else:
         @[]
+    startRootStdio(h, request)
     h.process = startProcess(effectiveCommand[0],
       workingDir = request.cwd,
       args = childArgs,
       env = spawnEnv,
-      options = {poUsePath, poParentStreams})
+      options = stdioSpawnOptions(request.captureChildStdio))
+    drainRootStdio(h, request)
     # ROUND-2 R1 — remember the root pid so the merge can PROVE the root was
     # monitored. A SIP/hardened/notarized root (e.g. /bin/cat) strips
     # DYLD_INSERT_LIBRARIES and emits no process-start; passing its pid to
@@ -2485,11 +2517,13 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         "uninjectable image: root spawn: " & rootLoss,
         if h.depSetLive and h.depSet.available: h.depSet.path0 else: "")
       h.rootUninjectable = true
+    startRootStdio(h, request)
     h.process = startProcess(request.command[0],
       workingDir = request.cwd,
       args = childArgs,
       env = spawnEnv,
-      options = {poUsePath, poParentStreams})
+      options = stdioSpawnOptions(request.captureChildStdio))
+    drainRootStdio(h, request)
     # ROUND-2 R1 — see the macOS branch: prove the root was monitored.
     h.rootPid = uint64(h.process.processID)
     # The root's own creation time, read the moment it exists. Every process
