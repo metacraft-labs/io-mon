@@ -2396,6 +2396,11 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # the file route's, not byte-identical to it) is measured against.
     let depSetEnabled = shmGSetSupported and
       requestEnvValue(request, "REPRO_MONITOR_DEP_SHM_DISABLE").len == 0
+    # An in-flight word table an earlier run left in a reused fragment
+    # directory is not this run's: the merge reads any table it finds there.
+    # Removed whether or not this run hosts a set; one that does creates its
+    # own below.
+    discard tryRemoveFile(inFlightTablePath(h.fragmentDir))
     if depSetEnabled:
       # The appId scopes the SET's cross-restart reaper so one application never
       # reaps another's shared-memory segments (segment name gains an `{appId}~`

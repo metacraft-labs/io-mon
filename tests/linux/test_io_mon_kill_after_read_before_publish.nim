@@ -25,6 +25,14 @@
 ## shows the tracer, the shared buffer and the pipe do not downgrade the
 ## capture by themselves.
 ##
+## A FORK CHILD MUST NOT CLEAR ITS PARENT'S WORD. The third case: the traced
+## child calls `fork`, and is stopped at the syscall-exit of the fork in the
+## PARENT. The grandchild is not traced; it returns through the same hooked
+## `fork` bracket and exits while the parent is held, then the parent is
+## killed. The parent's word for its `fork` must still be set. The grandchild
+## leaves the bracket with the parent's token, and only the fork reset of
+## the thread identity keeps it from releasing the parent's slot.
+##
 ## NOT COVERED: a second THREAD of the killed process consuming the buffer.
 ## It holds the same word (the word belongs to the call, whoever consumes its
 ## data), but stopping one thread at a syscall-exit while another observes the
@@ -72,12 +80,21 @@ const tracerSource = """
 #include <sys/wait.h>
 #include <unistd.h>
 
-/* argv: tracer <kill|resume> <read|sendfile> <input> <expected-bytes> */
+/* argv: tracer <kill|resume> <read|sendfile|fork> <input> <expected-bytes> */
 #define INPUT_FD 77
 
 static int is_target(const char *how, long nr, unsigned long long a0,
                      unsigned long long a1) {
   if (strcmp(how, "read") == 0) return nr == SYS_read && a0 == INPUT_FD;
+  if (strcmp(how, "fork") == 0) {
+#ifdef SYS_fork
+    if (nr == SYS_fork) return 1;
+#endif
+#ifdef SYS_clone3
+    if (nr == SYS_clone3) return 1;
+#endif
+    return nr == SYS_clone;
+  }
 #ifdef SYS_sendfile
   if (nr == SYS_sendfile && a1 == INPUT_FD) return 1;
 #endif
@@ -112,10 +129,17 @@ int main(int argc, char **argv) {
     if (fd < 0 || dup2(fd, INPUT_FD) != INPUT_FD) { perror("open"); _exit(11); }
     close(fd);
     raise(SIGSTOP);
-    if (strcmp(argv[2], "read") == 0)
+    if (strcmp(argv[2], "read") == 0) {
       n = read(INPUT_FD, shared, want);
-    else
+    } else if (strcmp(argv[2], "fork") == 0) {
+      pid_t g = fork();
+      if (g == 0) _exit(0);     /* leaves through the hooked fork's bracket */
+      if (g < 0) { perror("fork"); _exit(14); }
+      if (waitpid(g, NULL, 0) != g) { perror("waitpid grandchild"); _exit(15); }
+      n = (ssize_t)want;
+    } else {
       n = sendfile(pipefd[1], INPUT_FD, NULL, want);
+    }
     if (n != (ssize_t)want) { perror("transfer"); _exit(12); }
     _exit(0);
   }
@@ -137,12 +161,39 @@ int main(int argc, char **argv) {
         last_a1 = info.entry.args[1];
       } else if (info.op == PTRACE_SYSCALL_INFO_EXIT &&
                  is_target(argv[2], last_nr, last_a0, last_a1) &&
-                 info.exit.rval == (long long)want &&
                  strcmp(argv[1], "kill") == 0) {
-        /* The kernel has done the transfer; the shim has not resumed. */
-        kill(pid, SIGKILL);
-        killed = 1;
-        continue;
+        if (strcmp(argv[2], "fork") == 0 && info.exit.rval > 0) {
+          /* The parent's side of its fork. The grandchild runs untraced
+           * through the same bracket to its _exit; wait until it is a
+           * zombie or gone, then kill the parent before its hook resumes. */
+          int gone = 0;
+          for (int i = 0; i < 500 && !gone; ++i) {
+            char path[64], stat[256];
+            FILE *f;
+            snprintf(path, sizeof path, "/proc/%lld/stat", (long long)info.exit.rval);
+            f = fopen(path, "r");
+            if (f == NULL) { gone = 1; break; }
+            memset(stat, 0, sizeof stat);
+            if (fgets(stat, sizeof stat, f) != NULL) {
+              char *close_paren = strrchr(stat, ')');
+              if (close_paren != NULL && close_paren[1] == ' ' &&
+                  close_paren[2] == 'Z')
+                gone = 1;
+            }
+            fclose(f);
+            if (!gone) usleep(10000);
+          }
+          if (!gone) { fprintf(stderr, "grandchild did not exit\n"); return 23; }
+          kill(pid, SIGKILL);
+          killed = 1;
+          continue;
+        }
+        if (strcmp(argv[2], "fork") != 0 && info.exit.rval == (long long)want) {
+          /* The kernel has done the transfer; the shim has not resumed. */
+          kill(pid, SIGKILL);
+          killed = 1;
+          continue;
+        }
       }
     } else if (WIFSTOPPED(st)) {
       sig = WSTOPSIG(st);          /* forward a real signal */
@@ -152,6 +203,8 @@ int main(int argc, char **argv) {
   /* The surviving process consumes the data the dead child moved. */
   if (strcmp(argv[2], "read") == 0) {
     consumed = memcmp(shared, argv[4], want) == 0;
+  } else if (strcmp(argv[2], "fork") == 0) {
+    consumed = 1;                /* nothing to consume: the fork is the call */
   } else {
     size_t have = 0;
     while (have < want) {
@@ -216,13 +269,20 @@ suite "io-mon Linux kill after a read or transfer and before its publish":
   proc inFlightLoss(dep: MonitorDepFile): bool =
     dep.records.anyIt(it.kind == mrEventLoss and isInFlightLossDetail(it.detail))
 
-  for how in ["read", "sendfile"]:
+  for how in ["read", "sendfile", "fork"]:
     test "control: a traced " & how & " resumed is recorded and complete":
       let (dep, input) = capture("resume", how)
       check dep.records.anyIt(input in it.path)
       check dep.completeness == mcComplete
       check not inFlightLoss(dep)
 
+  test "a parent killed after its fork returns, its child already gone, " &
+      "still holds its word":
+    let (dep, _) = capture("kill", "fork")
+    check dep.completeness == mcIncomplete
+    check inFlightLoss(dep)
+
+  for how in ["read", "sendfile"]:
     test "a child killed after a " & how & " whose data a surviving process " &
         "consumed is not complete":
       let (dep, _) = capture("kill", how)

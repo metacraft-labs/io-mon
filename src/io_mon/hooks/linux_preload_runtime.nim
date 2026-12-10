@@ -1462,10 +1462,12 @@ static long ct_inline_in_flight = 0;
  * which the merge reads the same way.
  *
  * A slot holds the claimer's (pid << 32 | tid), cached per thread. A release
- * stores 0 only when the slot still holds the releaser's value: a fork child
- * returns through the hooked fork's bracket with the parent's slot index, but
- * its cache was cleared below (ct_raw_owner_after_fork_child), so it leaves
- * the parent's word alone.
+ * stores 0 only when the slot still holds the releaser's value, and does
+ * nothing at all while the releaser's cached identity is unset: a fork child
+ * returns through the hooked fork's bracket with the parent's token, but a
+ * fork clears its cache (ct_inflight_after_fork_child, registered with
+ * pthread_atfork when the table is attached, and run by the raw-fork reset),
+ * so it leaves the parent's word, or the parent's overflow count, alone.
  *
  * Everything here is atomics, TLS and raw system calls: no lock, no
  * allocation, no hooked call; async-signal-safe. Until the table is attached
@@ -1521,6 +1523,11 @@ __attribute__((visibility("hidden")))
 void ct_inflight_release(long token) {
   uint64_t *table = __atomic_load_n(&ct_inflight_table, __ATOMIC_ACQUIRE);
   if (table == NULL || token == CT_INFLIGHT_NONE) return;
+  /* A thread whose identity is unset made no claim in this process: a fork
+   * child leaving the hooked fork's bracket, whose identity the fork reset
+   * cleared (ct_inflight_after_fork_child). Its token is the parent's, a
+   * slot index or the overflow count, and is not its to release. */
+  if (ct_inflight_self == 0) return;
   if (token == CT_INFLIGHT_OVERFLOW) {
     /* Release-ordered after the call's publish, like a slot's store. */
     __atomic_sub_fetch(table + ct_inflight_overflow_word, 1, __ATOMIC_RELEASE);
@@ -1528,8 +1535,7 @@ void ct_inflight_release(long token) {
   }
   uint64_t *slot = table + ct_inflight_header_words +
                    (uint64_t)token * (uint64_t)ct_inflight_stride_words;
-  if (__atomic_load_n(slot, __ATOMIC_RELAXED) == ct_inflight_self &&
-      ct_inflight_self != 0)
+  if (__atomic_load_n(slot, __ATOMIC_RELAXED) == ct_inflight_self)
     __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
 }
 
@@ -1537,6 +1543,8 @@ void ct_inflight_release(long token) {
 static inline void ct_inflight_release_scoped(long *token) {
   ct_inflight_release(*token);
 }
+
+static void ct_inflight_after_fork_child(void);
 
 /* Maps the host's table at `path` and checks the header the host wrote. The
  * layout comes from io_mon/in_flight_words.nim, through the caller. 1 when
@@ -1582,6 +1590,15 @@ int ct_linux_inflight_attach(const char *path, uint64_t magic, uint64_t version,
   ct_inflight_header_words = header_bytes / 8;
   ct_inflight_stride_words = stride_bytes / 8;
   ct_inflight_overflow_word = overflow_word;
+  /* The fork reset is registered here, with the table, and not only by the
+   * raw-syscall substrate's owner (ct_linux_preload_raw_owner_prepare), which
+   * is not installed on every architecture: without it a libc fork child
+   * would keep its parent's identity and release the parent's word. Before
+   * the table is published, so no claim can precede it. */
+  if (pthread_atfork(NULL, NULL, ct_inflight_after_fork_child) != 0) {
+    ct_raw_syscall6(SYS_munmap, (long)map, bytes, 0, 0, 0, 0);
+    return 0;
+  }
   __atomic_store_n(&ct_inflight_table, table, __ATOMIC_RELEASE);
   return 1;
 }
@@ -1606,8 +1623,22 @@ void ct_inflight_forget_identity(void) {
  * publishes nothing a death could lose. A thread parked in futex through
  * syscall(2) therefore holds no word, so a process that exits with parked
  * threads is not graded as a loss. */
-static int ct_inflight_raw_number_holds_word(long nr) {
+static int ct_inflight_raw_number_holds_word(long nr, long a1) {
   switch (nr) {
+#ifdef SYS_clone
+  case SYS_clone:
+    /* A child that shares the caller's memory (CLONE_VM) and returns through
+     * this frame -- a vfork-like clone with no new stack -- shares its TLS
+     * too, and would release the caller's word as its own, as for vfork. */
+    return (a1 & CLONE_VM) == 0;
+#endif
+#ifdef SYS_clone3
+  case SYS_clone3:
+    /* Its flags are in user memory, which this frame must not read before
+     * the kernel has checked the pointer: hold no word, as for a CLONE_VM
+     * clone. */
+    return 0;
+#endif
 #ifdef SYS_exit
   case SYS_exit:
 #endif
@@ -5287,7 +5318,7 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
   /* Held from before the raw call until its classification below has
    * published (see "THE IN-FLIGHT WORDS"). */
-  long inflight = ct_inflight_raw_number_holds_word(nr) && !CT_BYPASS()
+  long inflight = ct_inflight_raw_number_holds_word(nr, a1) && !CT_BYPASS()
                       ? ct_inflight_claim() : CT_INFLIGHT_NONE;
   ct_trapsig_clone_before(nr, trap_args);
   if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
@@ -9213,6 +9244,9 @@ FILE *popen(const char *command, const char *mode) {
     real_popen_ptr = (ct_popen_real_fn)ct_resolve("popen");
   if (real_popen_ptr == NULL) { errno = ENOSYS; return NULL; }
   int reportable = ct_shell_entry_reportable();
+  /* The shell runs before popen returns, and its entry is reported after:
+   * the word covers the window between (see "THE IN-FLIGHT WORDS"). */
+  long inflight = ct_inflight_claim();
   int trap_blocked = ct_trapsig_shell_prepare();
   FILE *stream;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
@@ -9224,6 +9258,7 @@ FILE *popen(const char *command, const char *mode) {
     errno = saved_errno;
   }
   if (stream != NULL && reportable) ct_report_shell_entry("popen");
+  ct_inflight_release(inflight);
   return stream;
 }
 

@@ -1753,7 +1753,6 @@ when defined(ioMonInFlightSignalDeathControl):
   # process killed by a signal leaves that word set whatever it was doing.
   # The control test must fail under this build, which shows that it tells
   # the in-flight rule from the death-by-signal rule.
-  proc ct_inflight_forget_identity() {.importc, cdecl, raises: [].}
   var lifetimeWordToken = clong(-1)
   proc claimLifetimeWord() {.raises: [].} =
     lifetimeWordToken = ct_inflight_claim()
@@ -1837,6 +1836,7 @@ proc repro_linux_arm_thread_exit_flush_c()
   {.importc, cdecl, raises: [].}
 proc repro_linux_disarm_thread_exit_flush_c()
   {.importc, cdecl, raises: [].}
+proc ct_inflight_forget_identity() {.importc, cdecl, raises: [].}
 proc c_pthread_atfork(prepare, parent, child: pointer): cint
   {.importc: "pthread_atfork", header: "<pthread.h>", raises: [].}
 proc repro_linux_atfork_child_c() {.importc, cdecl, raises: [].}
@@ -2030,6 +2030,11 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   ## Reset the child's inherited slot + registry so it never
   ## replays the parent's buffered frames or writes through the COW-shared
   ## fd. Muted so no record is emitted during the reset.
+  # The child's in-flight identity first: it must never release a word its
+  # parent claimed (linux_preload_runtime, "THE IN-FLIGHT WORDS"). The
+  # runtime registers the same reset; whichever runs first wins, and both
+  # are idempotent.
+  ct_inflight_forget_identity()
   # The child has a fresh pid/ppid/tid; drop the inherited (COW) caches
   # so `baseRecord` re-fetches them for the child's records. Runs inside fork()
   # in the child before fork() returns, so every child record sees fresh values.
@@ -2062,7 +2067,6 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
     except CatchableError: discard
   when defined(ioMonInFlightSignalDeathControl):
     if inFlightWordsAttached:
-      ct_inflight_forget_identity()
       claimLifetimeWord()
 
 proc sampleKillDiag(phase: string) {.raises: [].} =

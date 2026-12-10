@@ -146,7 +146,7 @@ batch holds an unflushed record. Tests:
 the word set is loss),
 `tests/linux/test_io_mon_kill_after_read_before_publish.nim` (the same for a
 `read` into memory another process maps and a `sendfile` into a pipe another
-process reads) and
+process reads, and a fork child that must not clear its parent's word) and
 `tests/linux/test_io_mon_kill_with_no_call_in_flight_stays_complete.nim` (a
 death with no word set is not).
 

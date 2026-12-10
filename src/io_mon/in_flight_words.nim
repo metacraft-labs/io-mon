@@ -12,7 +12,8 @@
 ##
 ## THE PROTOCOL. Each hooked call on the shared-set route holds a word in a
 ## table the HOST owns: the shim sets a word before the real call and clears
-## it after the call's record is published (`shim/linux_in_flight`). The table
+## it after the call's record is published ("THE IN-FLIGHT WORDS" in
+## `src/io_mon/hooks/linux_preload_runtime.nim`). The table
 ## is a file in the run's fragment directory, created by the host before it
 ## spawns the root and mapped shared by every producer, so a store into it is
 ## in the host's pages at once and survives the producer that made it, as a
@@ -39,9 +40,9 @@
 ##   two threads' words never share one). A slot holds 0 when free, otherwise
 ##   the claiming thread's `(pid shl 32) or tid`.
 ##
-## Only the host creates the file and only the merge reads it; the shim's side
-## is `src/io_mon/shim/linux_in_flight.nim`, which takes these constants from
-## here.
+## Only the host creates the file and only the merge reads it; the shim maps
+## it at init (`src/io_mon/shim/linux_preload.nim`, which passes these
+## constants to the runtime's `ct_linux_inflight_attach`).
 
 import std/[os, strutils]
 import io_mon/types
