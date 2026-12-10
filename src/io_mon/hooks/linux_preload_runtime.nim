@@ -639,6 +639,14 @@ type
     priority: int
     callback: ExitHook
 
+when defined(ioMonInFlightForceOverflow):
+  # Test-only: every in-flight claim takes the overflow count instead of a
+  # slot, so the overflow path runs on every hooked call; never set by the
+  # production build.
+  {.emit: """
+#define CT_INFLIGHT_FORCE_OVERFLOW 1
+""".}
+
 when defined(ioMonInlineWindowTest):
   # Test-only widened windows (see CT_INLINE_WINDOW_TEST); never set by the
   # production build.
@@ -1480,9 +1488,30 @@ static long ct_inflight_stride_words = 0;
 static long ct_inflight_overflow_word = 0;
 static __thread uint64_t ct_inflight_self = 0;
 static __thread uint64_t ct_inflight_hint = 0;
+/* This process's fork generation: a fork child's copy is one more than its
+ * parent's (ct_inflight_after_fork_child). Every token carries the epoch of
+ * the process that claimed it, and a release ignores a token of another
+ * epoch. A fork child leaves the hooked fork's bracket holding its parent's
+ * token, and by then it has usually claimed words of its own (its process
+ * start record reads the clock), so its identity alone cannot tell the
+ * token is not its own: the overflow count compares no value at all, and a
+ * child in a new pid namespace can have its parent's (pid, tid) numbers. */
+static uint64_t ct_inflight_epoch = 0;
 
+/* A token: CT_INFLIGHT_NONE; a slot, (epoch << 32) | index, never negative;
+ * or the overflow count, CT_INFLIGHT_OVERFLOW_BASE - epoch. */
 #define CT_INFLIGHT_NONE (-1L)
-#define CT_INFLIGHT_OVERFLOW (-2L)
+#define CT_INFLIGHT_OVERFLOW_BASE (-2L)
+#define CT_INFLIGHT_EPOCH_MASK 0x3fffffffULL
+
+static long ct_inflight_slot_token(uint64_t index) {
+  return (long)(((ct_inflight_epoch & CT_INFLIGHT_EPOCH_MASK) << 32) | index);
+}
+
+static long ct_inflight_overflow_token(void) {
+  return CT_INFLIGHT_OVERFLOW_BASE -
+         (long)(ct_inflight_epoch & CT_INFLIGHT_EPOCH_MASK);
+}
 
 static uint64_t ct_inflight_value(void) {
   uint64_t value = ct_inflight_self;
@@ -1503,6 +1532,11 @@ long ct_inflight_claim(void) {
   uint64_t value = ct_inflight_value();
   uint64_t mask = ct_inflight_slot_mask;
   uint64_t start = ct_inflight_hint;
+#ifdef CT_INFLIGHT_FORCE_OVERFLOW
+  mask = 0;
+  (void)start;
+  if (0)
+#endif
   for (uint64_t i = 0; i <= mask; ++i) {
     uint64_t index = (start + i) & mask;
     uint64_t *slot = table + ct_inflight_header_words +
@@ -1512,29 +1546,33 @@ long ct_inflight_claim(void) {
         __atomic_compare_exchange_n(slot, &expected, value, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
       ct_inflight_hint = index;
-      return (long)index;
+      return ct_inflight_slot_token(index);
     }
   }
   __atomic_add_fetch(table + ct_inflight_overflow_word, 1, __ATOMIC_SEQ_CST);
-  return CT_INFLIGHT_OVERFLOW;
+  return ct_inflight_overflow_token();
 }
 
 __attribute__((visibility("hidden")))
 void ct_inflight_release(long token) {
   uint64_t *table = __atomic_load_n(&ct_inflight_table, __ATOMIC_ACQUIRE);
   if (table == NULL || token == CT_INFLIGHT_NONE) return;
-  /* A thread whose identity is unset made no claim in this process: a fork
-   * child leaving the hooked fork's bracket, whose identity the fork reset
-   * cleared (ct_inflight_after_fork_child). Its token is the parent's, a
-   * slot index or the overflow count, and is not its to release. */
+  /* A token claimed in another process -- a fork child leaving the hooked
+   * fork's bracket with its parent's -- is not this process's to release.
+   * A thread whose identity is unset has claimed nothing since a fork. */
   if (ct_inflight_self == 0) return;
-  if (token == CT_INFLIGHT_OVERFLOW) {
+  if (token <= CT_INFLIGHT_OVERFLOW_BASE) {
+    if (token != ct_inflight_overflow_token()) return;
     /* Release-ordered after the call's publish, like a slot's store. */
     __atomic_sub_fetch(table + ct_inflight_overflow_word, 1, __ATOMIC_RELEASE);
     return;
   }
+  if (((uint64_t)token >> 32) != (ct_inflight_epoch & CT_INFLIGHT_EPOCH_MASK))
+    return;
+  uint64_t index = (uint64_t)token & 0xffffffffULL;
+  if (index > ct_inflight_slot_mask) return;
   uint64_t *slot = table + ct_inflight_header_words +
-                   (uint64_t)token * (uint64_t)ct_inflight_stride_words;
+                   index * (uint64_t)ct_inflight_stride_words;
   if (__atomic_load_n(slot, __ATOMIC_RELAXED) == ct_inflight_self)
     __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
 }
@@ -1605,15 +1643,23 @@ int ct_linux_inflight_attach(const char *path, uint64_t magic, uint64_t version,
 
 /* A fork child is a new process with one thread: its claims carry its own
  * pid and tid, and it must not release a slot its parent claimed. */
+static long ct_inflight_reset_pid;
+
 static void ct_inflight_after_fork_child(void) {
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   ct_inflight_self = 0;
+  if (ct_inflight_reset_pid == pid) return;
+  ct_inflight_reset_pid = pid;
+  ct_inflight_epoch += 1;
 }
 
-/* The same reset, for the shim's own fork-child handler (whose order against
- * the runtime's atfork handler is not fixed). Idempotent. */
+/* The same reset, for the shim's own fork-child handler, whose order against
+ * the runtime's atfork handlers is not fixed. The epoch moves once per fork
+ * however many of the resets run (ct_inflight_reset_pid). */
+
 __attribute__((visibility("hidden")))
 void ct_inflight_forget_identity(void) {
-  ct_inflight_self = 0;
+  ct_inflight_after_fork_child();
 }
 
 /* The syscall(2) routes claim a word only for a number that can publish an
@@ -1634,10 +1680,9 @@ static int ct_inflight_raw_number_holds_word(long nr, long a1) {
 #endif
 #ifdef SYS_clone3
   case SYS_clone3:
-    /* Its flags are in user memory, which this frame must not read before
-     * the kernel has checked the pointer: hold no word, as for a CLONE_VM
-     * clone. */
-    return 0;
+    /* The same rule, from the flags word of clone_args, read before the call
+     * as this route's fork handling already reads it. */
+    return a1 != 0 && ct_raw_call_forks_process(nr, a1);
 #endif
 #ifdef SYS_exit
   case SYS_exit:

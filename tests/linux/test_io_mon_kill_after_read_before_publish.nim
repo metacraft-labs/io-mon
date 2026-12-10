@@ -33,6 +33,16 @@
 ## leaves the bracket with the parent's token, and only the fork reset of
 ## the thread identity keeps it from releasing the parent's slot.
 ##
+## THE OVERFLOW COUNT. A call that finds every slot of the table taken holds
+## the table's overflow count instead of a slot. The same cases run again
+## under a shim built with `-d:ioMonInFlightForceOverflow`, where every
+## claim takes the count: the resumed controls must leave it at zero (every
+## claim released once, so no loss), and each kill must leave it set (the
+## loss names the calls without a slot). In the fork case the child leaves
+## the hooked fork's bracket holding its parent's overflow token after
+## claiming words of its own; a child that released it would zero the
+## parent's count and the kill would read `mcComplete`.
+##
 ## NOT COVERED: a second THREAD of the killed process consuming the buffer.
 ## It holds the same word (the word belongs to the call, whoever consumes its
 ## data), but stopping one thread at a syscall-exit while another observes the
@@ -246,14 +256,22 @@ suite "io-mon Linux kill after a read or transfer and before its publish":
   checkpoint(built.output)
   require built.code == 0
 
-  proc capture(mode, how: string): tuple[dep: MonitorDepFile; input: string] =
+  var overflowShimLib = ""
+  proc overflowShim(): string =
+    if overflowShimLib.len == 0:
+      overflowShimLib = buildPrivateLinuxShimWithFlags(repoRoot,
+        ["-d:ioMonInFlightForceOverflow"])
+    overflowShimLib
+
+  proc capture(mode, how: string; shim = ""):
+      tuple[dep: MonitorDepFile; input: string] =
     let input = work / (mode & "-" & how & "-input.txt")
     writeFile(input, inputText)
     let depfile = work / (mode & "-" & how & ".iomon")
     removeFile(depfile)
     var env = newStringTable(modeCaseSensitive)
     for k, v in envPairs(): env[k] = v
-    env["REPRO_MONITOR_SHIM_LIB"] = shimLib
+    env["REPRO_MONITOR_SHIM_LIB"] = if shim.len > 0: shim else: shimLib
     let res = run(snoopBin, @["run", "--depfile", depfile, "--",
       tracer, mode, how, input, inputText.strip()], env)
     doAssert res.code == 0, mode & "/" & how & " capture failed: " & res.output
@@ -289,5 +307,18 @@ suite "io-mon Linux kill after a read or transfer and before its publish":
       check dep.completeness == mcIncomplete
       # The downgrade is the word's: the dead child's call was in flight.
       check inFlightLoss(dep)
+
+  for how in ["read", "sendfile", "fork"]:
+    test "overflow count: a traced " & how & " resumed releases every claim":
+      let (dep, input) = capture("resume", how, overflowShim())
+      check dep.records.anyIt(input in it.path)
+      check dep.completeness == mcComplete
+      check not inFlightLoss(dep)
+
+    test "overflow count: a kill after a " & how & " leaves it set":
+      let (dep, _) = capture("kill", how, overflowShim())
+      check dep.completeness == mcIncomplete
+      check dep.records.anyIt(it.kind == mrEventLoss and
+        isInFlightLossDetail(it.detail) and "without a slot" in it.detail)
 
   removeDir(work)
