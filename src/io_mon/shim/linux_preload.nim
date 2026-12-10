@@ -2690,6 +2690,25 @@ proc emitUnscannedImagesLoss(status: InlineSyscallPatchStatus; source: string)
     " images=" & $status.imagesUnscanned &
     " first=" & firstUnscannedImageText(status))
 
+var trapGuardRefusalsReported = 0
+  ## `trapGuardRefusals` as of the last loss record emitted.
+
+proc emitTrapGuardRefusalLoss(status: InlineSyscallPatchStatus; source: string)
+    {.raises: [].} =
+  ## A scan left the program's raw syscalls unpatched because another thread
+  ## blocked the trap signal for real before the process's first site, by
+  ## code the shim did not see (a raw rt_sigprocmask in an image the scan had
+  ## not patched yet). A site reached on that thread would have ended the
+  ## process, so the sites stay unpatched and their calls unobserved: the
+  ## capture grades `mcIncomplete` on this loss.
+  if status.trapGuardRefusals <= trapGuardRefusalsReported:
+    return
+  trapGuardRefusalsReported = status.trapGuardRefusals
+  emitEventLoss("linux inline raw-syscall sites left unpatched: the trap " &
+    "signal is blocked for real on another thread source=" & source &
+    " tid=" & $status.trapGuardBlockedTid &
+    " scans=" & $status.trapGuardRefusals)
+
 var lateUnscannedImagesReported = 0
   ## `imagesUnscanned` as of the last loss record emitted: the startup record
   ## sets it, and a late scan emits again only when the count has grown, so
@@ -2716,6 +2735,7 @@ proc recordInlineSyscallCoverage(status: InlineSyscallPatchStatus) {.raises: [].
   emitThumbUnscannedLoss(status, "startup")
   emitUnscannedImagesLoss(status, "startup")
   lateUnscannedImagesReported = status.imagesUnscanned
+  emitTrapGuardRefusalLoss(status, "startup")
   if status.handlerInstalled and status.scanDiagnostic == lrsOk and
       status.firstPatchDiagnostic == lrsOk:
     return
@@ -2738,6 +2758,7 @@ proc recordLateInlineSyscallScanCoverage(status: InlineSyscallPatchStatus;
   if status.imagesUnscanned > lateUnscannedImagesReported:
     lateUnscannedImagesReported = status.imagesUnscanned
     emitUnscannedImagesLoss(status, source)
+  emitTrapGuardRefusalLoss(status, source)
   if status.handlerInstalled and status.scanDiagnostic == lrsOk and
       status.firstPatchDiagnostic == lrsOk:
     return

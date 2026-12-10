@@ -460,6 +460,10 @@ package io_mon:
           # stack the shim's trap paths add; an outer shim would be loaded
           # into the unmonitored controls too.
           "test_io_mon_linux_trap_signal_stays_the_shims.nim",
+          # Compares hosts that load a library from an excluded prefix
+          # unmonitored with runs under its private shim; an outer shim would
+          # be loaded into the unmonitored controls too.
+          "test_io_mon_linux_excluded_image_signal_calls.nim",
           # Compares C hosts and cgo Go programs unmonitored with runs under
           # its private shim, and preloads that shim directly; an outer shim
           # would be loaded into the unmonitored controls too.
@@ -532,7 +536,9 @@ package io_mon:
           "test_io_mon_linux_tree_ledger.nim",
           "test_io_mon_uninjectable_image_entry.nim",
           "test_io_mon_inline_site_table.nim",
-          "test_io_mon_userns_requirement.nim"]
+          "test_io_mon_userns_requirement.nim",
+          # Installs its excluded library under an overlay of /usr.
+          "test_io_mon_linux_excluded_image_signal_calls.nim"]
       let executeEnv =
         if usesUserNamespaces: @[("IO_MON_TEST_REQUIRE_USERNS", "1")]
         else: newSeq[(string, string)]()
