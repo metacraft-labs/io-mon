@@ -519,6 +519,20 @@ else:
   `MonitorDepFile`: `records`, `completeness`, summary, …). Convenience
   accessors `res.completeness` and `res.records` read through to `depFile`.
 
+**A host that creates the set itself (Linux).** `runMonitored` and
+`startMonitor` also create the run's in-flight word table: every monitored
+call holds a word in it from before its real call until its record is
+published, and the merge reads a word left set as the event loss
+`monitored call in flight at producer death`. A host that builds the
+shared-memory set by hand instead (with `nim-shm-gset`'s `startHost` and its
+own `REPRO_MONITOR_DEP_SHM`) must call `createInFlightTable(dir)`, where `dir`
+is the directory of the set's first shard, before it spawns anything.
+Without the table each producer that finds the set but no table publishes
+the event loss `in-flight word table unavailable (<path>)`, so every capture
+that host makes is `mcIncomplete`: the omission is loud, never a silent
+false `mcComplete`. The merge (`mergeFragments` on that directory) reads the
+table. Prefer `runMonitored`/`startMonitor`, which cannot forget the step.
+
 `REPRO_MONITOR_APP_ID` scopes the cross-restart reaper so one application never
 reaps another's shared-memory segments; it defaults to `"io-mon"`. A consumer
 that shares a segments directory (e.g. reprobuild/codetracer) sets it to its own

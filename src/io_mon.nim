@@ -17,6 +17,7 @@ import io_mon/writer
 import io_mon/reader
 import io_mon/render
 import io_mon/fs_snoop
+import io_mon/in_flight_words
 
 export types
 export capabilities
@@ -25,3 +26,4 @@ export writer
 export reader
 export render
 export fs_snoop
+export in_flight_words
