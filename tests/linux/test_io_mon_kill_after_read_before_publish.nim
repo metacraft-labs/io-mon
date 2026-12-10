@@ -30,8 +30,11 @@
 ## PARENT. The grandchild is not traced; it returns through the same hooked
 ## `fork` bracket and exits while the parent is held, then the parent is
 ## killed. The parent's word for its `fork` must still be set. The grandchild
-## leaves the bracket with the parent's token, and only the fork reset of
-## the thread identity keeps it from releasing the parent's slot.
+## leaves the bracket with the parent's token, and only the fork reset keeps
+## it from releasing the parent's slot. The tracee registers its own fork
+## child handler, which makes a monitored call, so the grandchild has claimed
+## a word of its own (and so has an identity again) before it leaves the
+## bracket: only the fork epoch in the token tells it the token is not its.
 ##
 ## THE OVERFLOW COUNT. A call that finds every slot of the table taken holds
 ## the table's overflow count instead of a slot. The same cases run again
@@ -80,6 +83,7 @@ const tracerSource = """
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -92,6 +96,13 @@ const tracerSource = """
 
 /* argv: tracer <kill|resume> <read|sendfile|fork> <input> <expected-bytes> */
 #define INPUT_FD 77
+
+/* The program's own fork-child handler: it runs after the shim's and makes
+ * a monitored call, so the child has claimed a word of its own before it
+ * leaves the hooked fork's bracket holding its parent's token. */
+static void child_probe(void) {
+  (void)access("/", F_OK);
+}
 
 static int is_target(const char *how, long nr, unsigned long long a0,
                      unsigned long long a1) {
@@ -142,7 +153,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[2], "read") == 0) {
       n = read(INPUT_FD, shared, want);
     } else if (strcmp(argv[2], "fork") == 0) {
-      pid_t g = fork();
+      pid_t g;
+      if (pthread_atfork(NULL, NULL, child_probe) != 0) _exit(16);
+      g = fork();
       if (g == 0) _exit(0);     /* leaves through the hooked fork's bracket */
       if (g < 0) { perror("fork"); _exit(14); }
       if (waitpid(g, NULL, 0) != g) { perror("waitpid grandchild"); _exit(15); }

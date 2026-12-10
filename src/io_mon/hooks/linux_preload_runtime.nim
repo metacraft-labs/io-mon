@@ -1498,14 +1498,18 @@ static __thread uint64_t ct_inflight_hint = 0;
  * child in a new pid namespace can have its parent's (pid, tid) numbers. */
 static uint64_t ct_inflight_epoch = 0;
 
-/* A token: CT_INFLIGHT_NONE; a slot, (epoch << 32) | index, never negative;
- * or the overflow count, CT_INFLIGHT_OVERFLOW_BASE - epoch. */
+/* A token is a `long`, 32 bits on armhf: CT_INFLIGHT_NONE; a slot,
+ * (epoch << CT_INFLIGHT_INDEX_BITS) | index, never negative; or the overflow
+ * count, CT_INFLIGHT_OVERFLOW_BASE - epoch. The epoch keeps 15 bits, so it
+ * repeats only after 32768 generations of fork without exec. */
 #define CT_INFLIGHT_NONE (-1L)
 #define CT_INFLIGHT_OVERFLOW_BASE (-2L)
-#define CT_INFLIGHT_EPOCH_MASK 0x3fffffffULL
+#define CT_INFLIGHT_INDEX_BITS 16
+#define CT_INFLIGHT_EPOCH_MASK 0x7fffULL
 
 static long ct_inflight_slot_token(uint64_t index) {
-  return (long)(((ct_inflight_epoch & CT_INFLIGHT_EPOCH_MASK) << 32) | index);
+  return (long)(((ct_inflight_epoch & CT_INFLIGHT_EPOCH_MASK)
+                 << CT_INFLIGHT_INDEX_BITS) | index);
 }
 
 static long ct_inflight_overflow_token(void) {
@@ -1567,9 +1571,10 @@ void ct_inflight_release(long token) {
     __atomic_sub_fetch(table + ct_inflight_overflow_word, 1, __ATOMIC_RELEASE);
     return;
   }
-  if (((uint64_t)token >> 32) != (ct_inflight_epoch & CT_INFLIGHT_EPOCH_MASK))
+  if (((uint64_t)token >> CT_INFLIGHT_INDEX_BITS) !=
+      (ct_inflight_epoch & CT_INFLIGHT_EPOCH_MASK))
     return;
-  uint64_t index = (uint64_t)token & 0xffffffffULL;
+  uint64_t index = (uint64_t)token & ((1ULL << CT_INFLIGHT_INDEX_BITS) - 1);
   if (index > ct_inflight_slot_mask) return;
   uint64_t *slot = table + ct_inflight_header_words +
                    index * (uint64_t)ct_inflight_stride_words;
@@ -1582,6 +1587,7 @@ static inline void ct_inflight_release_scoped(long *token) {
   ct_inflight_release(*token);
 }
 
+static void ct_inflight_before_fork(void);
 static void ct_inflight_after_fork_child(void);
 
 /* Maps the host's table at `path` and checks the header the host wrote. The
@@ -1596,7 +1602,8 @@ int ct_linux_inflight_attach(const char *path, uint64_t magic, uint64_t version,
   if (__atomic_load_n(&ct_inflight_table, __ATOMIC_ACQUIRE) != NULL) return 1;
   if (path == NULL || header_bytes <= 0 || header_bytes % 8 != 0 ||
       stride_bytes < 8 || stride_bytes % 8 != 0 || slot_count <= 0 ||
-      (slot_count & (slot_count - 1)) != 0 || overflow_word < 3 ||
+      (slot_count & (slot_count - 1)) != 0 ||
+      slot_count > (1L << CT_INFLIGHT_INDEX_BITS) || overflow_word < 3 ||
       overflow_word >= header_bytes / 8)
     return 0;
   long bytes = header_bytes + slot_count * stride_bytes;
@@ -1633,7 +1640,8 @@ int ct_linux_inflight_attach(const char *path, uint64_t magic, uint64_t version,
    * is not installed on every architecture: without it a libc fork child
    * would keep its parent's identity and release the parent's word. Before
    * the table is published, so no claim can precede it. */
-  if (pthread_atfork(NULL, NULL, ct_inflight_after_fork_child) != 0) {
+  if (pthread_atfork(ct_inflight_before_fork, NULL,
+                     ct_inflight_after_fork_child) != 0) {
     ct_raw_syscall6(SYS_munmap, (long)map, bytes, 0, 0, 0, 0);
     return 0;
   }
@@ -1643,7 +1651,17 @@ int ct_linux_inflight_attach(const char *path, uint64_t magic, uint64_t version,
 
 /* A fork child is a new process with one thread: its claims carry its own
  * pid and tid, and it must not release a slot its parent claimed. */
+/* The pid the epoch last advanced in. Several resets run in one fork child
+ * (the runtime's and the shim's atfork handlers, the raw-fork reset); only
+ * the first advances the epoch. The parent clears it before every fork it
+ * makes (ct_inflight_before_fork), so a child whose pid equals the one its
+ * parent recorded -- pid 1 of a new pid namespace forked by pid 1 of
+ * another -- still advances. */
 static long ct_inflight_reset_pid;
+
+static void ct_inflight_before_fork(void) {
+  ct_inflight_reset_pid = 0;
+}
 
 static void ct_inflight_after_fork_child(void) {
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
@@ -4299,6 +4317,8 @@ static void ct_linux_inline_syscall_sigtrap_handler(
    * had other threads, skips monitor bookkeeping until exec. */
   int forks = ct_raw_call_forks_process(regs.nr, regs.args[0]) &&
               ct_raw_fork_child != NULL;
+  if (ct_raw_call_forks_process(regs.nr, regs.args[0]))
+    ct_inflight_before_fork();
   int parent_single = forks ? ct_raw_process_is_single_threaded() : 1;
   /* Arm the loss before the call runs (see "AN ARMED LOSS"). A call that
    * ends the image or the thread is not armed: the drains above have just
@@ -5351,6 +5371,7 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   }
   int forks = ct_raw_call_forks_process(nr, a1) && !CT_BYPASS() &&
               ct_raw_fork_sample != NULL && ct_raw_fork_child != NULL;
+  if (ct_raw_call_forks_process(nr, a1)) ct_inflight_before_fork();
   int parent_single = forks ? CT_CALL_HOOK(ct_raw_fork_sample()) : 1;
   int execs = nr == SYS_execve
 #ifdef SYS_execveat
@@ -5447,6 +5468,7 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
   struct ct_clone_trampoline call = {fn, arg, 1};
   if (!CT_BYPASS() && ct_raw_fork_sample != NULL)
     call.parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
+  ct_inflight_before_fork();
   errno = saved_errno;
   return real_clone_ptr(ct_clone_child_entry, stack, flags, &call,
                         parent_tid, tls, child_tid);
@@ -5481,6 +5503,7 @@ pid_t _Fork(void) {
   int parent_single = 1;
   if (!CT_BYPASS() && ct_raw_fork_sample != NULL)
     parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
+  ct_inflight_before_fork();
   errno = saved_errno;
   pid_t pid = real();
   if (pid == 0) {
