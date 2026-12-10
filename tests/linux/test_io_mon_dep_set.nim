@@ -44,6 +44,7 @@ import foreign_preload_isolation
 import std/[algorithm, os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import io_mon/in_flight_words
 import io_mon/shm/dep_set_policy
 import io_mon/shm/dep_queue          # decode/encode element bytes ↔ MonitorRecord
 import shm_gset                        # attachSet reader / shmGSetSupported
@@ -215,6 +216,9 @@ suite "io-mon dep-set (nim-shm-gset real dedup element-key)":
     createDir(fragDir)
     var host = startHostT(fragDir, "setpub-run", IoMonKey)
     check host.available
+    # The host protocol: the in-flight word table beside the set, as
+    # runMonitored creates it (io_mon/in_flight_words).
+    check createInFlightTable(fragDir)
     check host.path0.endsWith(".shard0")
 
     let env = childEnvWith(shimLib, {
@@ -263,6 +267,9 @@ int main(int argc, char **argv) {
     createDir(fragDir)
     var host = startHostT(fragDir, "storm-run", IoMonKey)
     check host.available
+    # The host protocol: the in-flight word table beside the set, as
+    # runMonitored creates it (io_mon/in_flight_words).
+    check createInFlightTable(fragDir)
 
     let env = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
@@ -332,6 +339,9 @@ int main(int argc, char **argv) {
     createDir(fragDir)
     var host = startHostT(fragDir, "cross-process-open-run", IoMonKey)
     check host.available
+    # The host protocol: the in-flight word table beside the set, as
+    # runMonitored creates it (io_mon/in_flight_words).
+    check createInFlightTable(fragDir)
 
     let env = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
@@ -648,6 +658,9 @@ int main(int argc, char **argv) {
     createDir(okFragDir)
     var host = startHostT(okFragDir, "lf2-ok-run", IoMonKey)
     check host.available
+    # The host protocol: the in-flight word table beside the set, as
+    # runMonitored creates it (io_mon/in_flight_words).
+    check createInFlightTable(okFragDir)
     let okEnv = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
       "REPRO_MONITOR_FRAGMENT_DIR": okFragDir,
@@ -809,6 +822,9 @@ int main(int argc, char **argv) {
     createDir(fragDir)
     var host = startHostT(fragDir, "pipeline-run", IoMonKey)
     check host.available
+    # The host protocol: the in-flight word table beside the set, as
+    # runMonitored creates it (io_mon/in_flight_words).
+    check createInFlightTable(fragDir)
     check host.path0.endsWith(".shard0")
 
     let env = childEnvWith(shimLib, {
@@ -898,6 +914,9 @@ int main(int argc, char **argv) {
     createDir(fragDir)
     var host = startHostT(fragDir, "killed-run", IoMonKey)
     check host.available
+    # The host protocol: the in-flight word table beside the set, as
+    # runMonitored creates it (io_mon/in_flight_words).
+    check createInFlightTable(fragDir)
 
     let env = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,

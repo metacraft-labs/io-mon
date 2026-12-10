@@ -120,7 +120,13 @@ claimed before the real call and released after the call's record is published.
 The host creates the table (`in-flight-calls.iomon-words`, in the run's fragment
 directory) before it spawns the root, and every producer maps it shared at shim
 init, so a claimed word is in the host's pages at once and survives the producer
-(LF-3). After the run the merge (`writer.mergeFragments`) reads a word still set
+(LF-3). A producer finds the table beside the set's first shard, so a
+descendant that points `REPRO_MONITOR_FRAGMENT_DIR` elsewhere and keeps
+publishing into the inherited set still holds its words in that run's table. A
+producer on the set route that cannot map the table publishes the event loss
+`in-flight word table unavailable`, since its calls run with no word: a host
+that creates a set without `runMonitored` (§6) must also create the table
+(`createInFlightTable`) before it spawns anything. After the run the merge (`writer.mergeFragments`) reads a word still set
 as the event loss `monitored call in flight at producer death`. Its scope is
 unknown: the word does not name the call, and the lost call may have been a
 write anywhere on the host. A producer that dies, by a signal or otherwise, with

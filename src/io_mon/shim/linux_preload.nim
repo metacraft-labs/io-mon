@@ -3390,15 +3390,17 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
     if depShmPath.len > 0:
       attachDepQueueForShim(depShmPath)
-      # The host's in-flight word table (io_mon/in_flight_words), in the
-      # fragment directory beside the run's other control files. Every hooked
+      # The host's in-flight word table (io_mon/in_flight_words), beside the
+      # set's first shard in the run's fragment directory: it goes with the
+      # set this process publishes into, whatever REPRO_MONITOR_FRAGMENT_DIR
+      # a descendant was given. Every hooked
       # call on this route holds a word in it from before its real call until
       # its record is published, so a death in between is loss the merge
       # sees. Attached before the first hooked call this image records;
       # without it the calls would run with no word, which is reported below
       # once the process start is recorded.
-      inFlightWordsAttached = fragmentDir.len > 0 and
-        ct_linux_inflight_attach(cstring(inFlightTablePath(fragmentDir)),
+      inFlightWordsAttached =
+        ct_linux_inflight_attach(cstring(inFlightTablePathForSet(depShmPath)),
           InFlightMagic, InFlightVersion, clong(InFlightHeaderBytes),
           clong(InFlightSlotStride), clong(InFlightSlotCount),
           clong(InFlightOverflowWord)) == 1
@@ -3577,7 +3579,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # On the set route every hooked call holds an in-flight word; without the
     # table a death between a real call and its publish would go unseen.
     emitEventLoss(InFlightTableLossDetail & " (" &
-      inFlightTablePath(fragmentDir) & ")")
+      inFlightTablePathForSet(depShmPath) & ")")
   if not inlineLossReportArmed:
     # Nothing could report trapped events that end up unclassified, so this
     # capture cannot claim it would have noticed losing them.

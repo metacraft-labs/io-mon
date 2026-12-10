@@ -88,6 +88,15 @@ type
 proc inFlightTablePath*(fragmentDir: string): string =
   fragmentDir / InFlightTableName
 
+proc inFlightTablePathForSet*(setPath0: string): string =
+  ## The table a producer publishing into the set whose first shard is
+  ## `setPath0` maps. The host creates the set's shards and the table in the
+  ## same directory, the run's fragment directory, so the table goes with
+  ## the set. A descendant that points REPRO_MONITOR_FRAGMENT_DIR elsewhere
+  ## while it keeps publishing into the inherited set still holds its words
+  ## in the table the merge of that set reads.
+  inFlightTablePath(setPath0.parentDir)
+
 when defined(posix):
   import std/posix
 
