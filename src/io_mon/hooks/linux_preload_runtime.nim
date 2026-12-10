@@ -1652,6 +1652,30 @@ static inline void ct_inflight_release_scoped(long *token) {
 static void ct_inflight_before_fork(void);
 static void ct_inflight_after_fork_child(void);
 
+/* 1 when every byte of the open table `fd` is allocated on its filesystem. A
+ * store through MAP_SHARED into a page the filesystem has not allocated
+ * faults with SIGBUS when the filesystem is full -- it kills the monitored
+ * program instead of returning an error -- so a table with holes (created
+ * with ftruncate alone) is refused, whoever created it, and the caller
+ * reports the table as unavailable. The host allocates the whole file when
+ * it creates it (io_mon/in_flight_words.nim, createInFlightTable). Without
+ * statx the question cannot be answered, and the table is refused. */
+static int ct_inflight_fully_allocated(long fd, long bytes) {
+#if defined(SYS_statx) && defined(STATX_BLOCKS)
+  struct statx stx;
+  stx.stx_mask = 0;
+  stx.stx_blocks = 0;
+  long rc = ct_raw_syscall6(SYS_statx, fd, (long)"", AT_EMPTY_PATH,
+                            STATX_BLOCKS, (long)&stx, 0);
+  if (rc != 0 || (stx.stx_mask & STATX_BLOCKS) == 0) return 0;
+  return stx.stx_blocks * 512ULL >= (unsigned long long)bytes;
+#else
+  (void)fd;
+  (void)bytes;
+  return 0;
+#endif
+}
+
 /* Maps the host's table at `path` and checks the header the host wrote. The
  * layout comes from io_mon/in_flight_words.nim, through the caller. 1 when
  * attached, 0 when there is no usable table (the caller reports that as
@@ -1675,7 +1699,7 @@ int ct_linux_inflight_attach(const char *path, uint64_t magic, uint64_t version,
   /* A shorter file would fault on first touch: check the size first. */
   long size = ct_raw_syscall6(SYS_lseek, fd, 0, SEEK_END, 0, 0, 0);
   void *map = (void *)-1L;
-  if (size == bytes) {
+  if (size == bytes && ct_inflight_fully_allocated(fd, bytes)) {
 #ifdef SYS_mmap2
     map = (void *)ct_raw_syscall6(SYS_mmap2, 0, bytes, PROT_READ | PROT_WRITE,
                                   MAP_SHARED, fd, 0);

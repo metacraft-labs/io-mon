@@ -1915,6 +1915,9 @@ type
                                ## descendants — see `liveInjectedDescendants`.
                                ## `0` means "unknown", which disables the skip
                                ## and restores the exhaustive sweep.
+      inFlightTable: InFlightTable ## The in-flight word table this run's
+                                   ## set route uses, held open from before
+                                   ## the root exists until the merge.
       siteTableFd: cint        ## This host's descriptor of the sealed inline
                                ## site table it names to the tree, -1 (or 0
                                ## in a default handle, never opened) when none.
@@ -2185,6 +2188,7 @@ proc releaseMonitor(h: var MonitorHandle) =
     if h.siteTableFd > 0:
       discard posix.close(h.siteTableFd)
       h.siteTableFd = -1
+    closeInFlightTable(h.inFlightTable)
     if h.depSetLive:
       h.depSetLive = false
       # Announce the consumer is gone (a late orphan `emit` then fast-fails with
@@ -2433,7 +2437,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         # reads a word left set as a death with a call in flight. A table
         # that cannot be created is reported by each producer that finds it
         # missing, so it is never silent.
-        discard createInFlightTable(h.fragmentDir)
+        # The host holds it open until the merge, which reads the words
+        # through this descriptor: a process of the tree that removes or
+        # replaces the file cannot hide one (io_mon/in_flight_words).
+        h.inFlightTable = createInFlightTable(h.fragmentDir)
         injected.add ("REPRO_MONITOR_DEP_SHM", h.depSet.path0)
         # Export the resolved appId too, so a producer that re-derives the
         # reaper scope (or an in-tree consumer that shares the segments dir)
@@ -2803,7 +2810,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       acceptedSiteTable = h.siteTableIdentity,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
-      expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
+      expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)),
+      inFlightTable = h.inFlightTable)
   elif defined(windows):
     var launcherRecords: seq[MonitorRecord] = @[]
     if h.injection.monitoringSkipped:

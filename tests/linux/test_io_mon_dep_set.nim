@@ -218,7 +218,7 @@ suite "io-mon dep-set (nim-shm-gset real dedup element-key)":
     check host.available
     # The host protocol: the in-flight word table beside the set, as
     # runMonitored creates it (io_mon/in_flight_words).
-    check createInFlightTable(fragDir)
+    check createInFlightTable(fragDir).held
     check host.path0.endsWith(".shard0")
 
     let env = childEnvWith(shimLib, {
@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
     check host.available
     # The host protocol: the in-flight word table beside the set, as
     # runMonitored creates it (io_mon/in_flight_words).
-    check createInFlightTable(fragDir)
+    check createInFlightTable(fragDir).held
 
     let env = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
@@ -341,7 +341,7 @@ int main(int argc, char **argv) {
     check host.available
     # The host protocol: the in-flight word table beside the set, as
     # runMonitored creates it (io_mon/in_flight_words).
-    check createInFlightTable(fragDir)
+    check createInFlightTable(fragDir).held
 
     let env = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
@@ -660,7 +660,7 @@ int main(int argc, char **argv) {
     check host.available
     # The host protocol: the in-flight word table beside the set, as
     # runMonitored creates it (io_mon/in_flight_words).
-    check createInFlightTable(okFragDir)
+    check createInFlightTable(okFragDir).held
     let okEnv = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
       "REPRO_MONITOR_FRAGMENT_DIR": okFragDir,
@@ -824,7 +824,7 @@ int main(int argc, char **argv) {
     check host.available
     # The host protocol: the in-flight word table beside the set, as
     # runMonitored creates it (io_mon/in_flight_words).
-    check createInFlightTable(fragDir)
+    check createInFlightTable(fragDir).held
     check host.path0.endsWith(".shard0")
 
     let env = childEnvWith(shimLib, {
@@ -916,7 +916,7 @@ int main(int argc, char **argv) {
     check host.available
     # The host protocol: the in-flight word table beside the set, as
     # runMonitored creates it (io_mon/in_flight_words).
-    check createInFlightTable(fragDir)
+    check createInFlightTable(fragDir).held
 
     let env = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,

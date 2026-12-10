@@ -3864,7 +3864,14 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     observedInterest: set[EventCategory] = {};
     observedEvidenceScope: EvidenceScope = esFull;
     acceptedSiteTable = "";
-    expectedPinStamp = ""): MonitorDepFile =
+    expectedPinStamp = "";
+    inFlightTable = InFlightTable()): MonitorDepFile =
+  ## `inFlightTable` is the in-flight word table this capture's host created
+  ## and held open (`in_flight_words.createInFlightTable`). The words are
+  ## read through it, and a table the host could not create, or that is no
+  ## longer the file at its path, is graded as loss. The default reads the
+  ## fragment directory's table by path, if there is one.
+  ##
   ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
   ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
   ## is graded as one loss (`blessingPinStampLossCount`). Empty checks
@@ -3988,7 +3995,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # that died with no word set lost nothing it had not published, so a death
   # by a signal is not loss by itself. No table (the file transport, macOS,
   # Windows): nothing here.
-  records.add inFlightLossRecords(fragmentDir)
+  records.add inFlightLossRecords(fragmentDir, inFlightTable)
   # ROUND-3 S3c — warm-restart stale-fragment guard. `mergeFragments` does not
   # delete `.iomon-frag` files, so a REUSED fragment dir can carry a PRIOR run's
   # records (merge_attack.nim). Drop records whose owning process started under a
