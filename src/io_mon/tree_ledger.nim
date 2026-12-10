@@ -12,14 +12,14 @@
 ##
 ## WHY A FILE PER PROCESS AND NOT THE RECORD STREAM. The `mrProcessStart` /
 ## `mrProcessSpawn` records carry the same (pid, start time) identities, but
-## they are not usable for this:
-##  * they sit in the producer's batch until it flushes, and a process that
-##    stays alive and quiet never flushes it;
-##  * they are gated by the event interest (`ecProcessTree`), so a capture that
-##    did not ask for `proc` has none;
-## and either gap hides exactly the process the check is for. A ledger entry is
-## written synchronously, ungated, before the code that creates or becomes the
-## process returns to the program.
+## they are not usable for this: they sit in the producer's batch until it
+## flushes, and a process that stays alive and quiet never flushes it, which
+## hides exactly the process the check is for. (The event interest is not a
+## second gap: the shim publishes those kinds under every interest, and `proc`
+## only narrows the depfile after the merge; see
+## docs/contributors/event-interest-filter.md §1.2.) A ledger entry is written
+## synchronously, before the code that creates or becomes the process returns
+## to the program.
 ##
 ## WHO WRITES AN ENTRY (macOS shim, `shim/macos_interpose`; the Linux shim,
 ## `shim/linux_preload`, at the same four points):

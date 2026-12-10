@@ -79,10 +79,17 @@ func oldReaderCategories(s: string): set[LegacyEventCategory] =
     for legacy in LegacyEventCategory:
       if tok == legacyInterestToken(legacy): result.incl(legacy)
 
+const Lifecycle = {mrProcessStart, mrProcessExec, mrProcessSpawn}
+  ## The LIFECYCLE class (event-interest-filter.md §1.2), restated here
+  ## independently of `LifecycleKinds`: kinds that keep their `ecProcessTree`
+  ## category for the host filter, and that no shim gates, because
+  ## `mergeFragments` grades the tree from them.
+
 func wantedKinds(interest: set[EventCategory]): set[MonitorRecordKind] =
-  ## The record kinds `interest` asks for, by the shipped gate.
+  ## The record kinds a shim must emit under `interest`, by the shipped shim
+  ## gate: what `recordWanted` keeps, plus the LIFECYCLE kinds.
   for kind in MonitorRecordKind:
-    if recordWanted(interest, kind): result.incl(kind)
+    if shimRecordWanted(interest, kind): result.incl(kind)
 
 func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   ## WHAT A SHIM BUILT BEFORE THE CATEGORY SPLIT EMITS under a `REPRO_MONITOR_INTEREST` value.
@@ -438,11 +445,40 @@ suite "event-interest env channel (the value a SHIM is told)":
   ## A stamp over-stated is a false ACCEPT; an env value under-stated is a
   ## missing dependency under `mcComplete`. One vocabulary, two encoders.
 
+  test "t_the_shim_gate_passes_every_LIFECYCLE_kind_under_every_interest_set":
+    # The LIFECYCLE class (event-interest-filter.md §1.2), over all 256
+    # interest sets. The SHIM's gate passes the three lifecycle kinds whatever
+    # the interest, because the merge grades the tree from them; the HOST
+    # filter (`recordWanted`) still removes them exactly when `proc` was not
+    # asked for, so `proc` keeps narrowing the depfile; and the shim's gate
+    # exempts nothing else.
+    check LifecycleKinds == Lifecycle
+    for kind in Lifecycle:
+      check expectedCategory(kind) == some(ecProcessTree)
+    var hostRemoved = 0
+    for bits in 0'u16 ..< 256'u16:
+      var s: set[EventCategory] = {}
+      for cat in EventCategory:
+        if (bits and (1'u16 shl uint16(ord(cat)))) != 0: s.incl(cat)
+      for kind in MonitorRecordKind:
+        checkpoint($s & " : " & $kind)
+        if kind in Lifecycle:
+          check shimRecordWanted(s, kind)
+          check recordWanted(s, kind) == (ecProcessTree in normalizeInterest(s))
+          if not recordWanted(s, kind): inc hostRemoved
+        else:
+          check shimRecordWanted(s, kind) == recordWanted(s, kind)
+    # Not vacuous: the host filter removes the three kinds under each of the
+    # 127 non-empty interest sets without `proc` (the empty set means all).
+    check hostRemoved == 127 * Lifecycle.card
+
   test "t_the_shim_value_names_every_legacy_category_holding_a_wanted_kind":
     # THE RULE, over all 256 interest sets. `interestToShimTokens` emits a legacy
-    # spelling exactly when that legacy category holds a record kind this
-    # interest wants — so the padding is DERIVED from `legacyMemberKinds` and
-    # `recordWanted`, never written down.
+    # spelling exactly when that legacy category holds a record kind a shim
+    # must emit under this interest — so the padding is DERIVED from
+    # `legacyMemberKinds` and `shimRecordWanted` (the kinds `recordWanted` keeps
+    # plus the LIFECYCLE kinds), never written down. `proc` is therefore on the
+    # wire for every set.
     for bits in 0'u16 ..< 256'u16:
       var s: set[EventCategory] = {}
       for cat in EventCategory:
@@ -450,7 +486,7 @@ suite "event-interest env channel (the value a SHIM is told)":
       let wire = interestToShimTokens(s)
       var wanted: set[MonitorRecordKind] = {}
       for kind in MonitorRecordKind:
-        if recordWanted(s, kind): wanted.incl(kind)
+        if shimRecordWanted(s, kind): wanted.incl(kind)
       let tokens = wire.split(',')
       for legacy in LegacyEventCategory:
         let expected = (legacyMemberKinds(legacy) * wanted) != {}
@@ -458,12 +494,14 @@ suite "event-interest env channel (the value a SHIM is told)":
         check (legacyInterestToken(legacy) in tokens) == expected
 
   test "t_a_pre_DA5_shim_under_capture_is_impossible_over_every_interest_set":
-    # THE DELIVERABLE, as a property. Let `K` be the kinds the host wants and `E`
-    # the kinds a shim built before the category split emits under the value the host writes.
+    # THE DELIVERABLE, as a property. Let `K` be the kinds the host needs a shim
+    # to emit (the kinds it asked for plus the LIFECYCLE kinds its merge grades
+    # from) and `E` the kinds a shim built before the category split emits under
+    # the value the host writes.
     # `E ⊇ K` must hold for EVERY interest set: the old shim over-captures and
-    # the host filter narrows `E` back to `K`, which is the safe direction
-    # because that filter only ever REMOVES records and can never restore one
-    # the shim did not emit.
+    # the host filter narrows `E` back to what was asked for, which is the safe
+    # direction because that filter only ever REMOVES records and can never
+    # restore one the shim did not emit.
     #
     # Graded against the canonical-only encoder as the negative control, so
     # "nothing under-captures" cannot pass because the model sees no difference:
@@ -478,7 +516,7 @@ suite "event-interest env channel (the value a SHIM is told)":
         if (bits and (1'u16 shl uint16(ord(cat)))) != 0: s.incl(cat)
       var wanted: set[MonitorRecordKind] = {}
       for kind in MonitorRecordKind:
-        if recordWanted(s, kind): wanted.incl(kind)
+        if shimRecordWanted(s, kind): wanted.incl(kind)
       let missing = wanted - preDA5ShimKinds(interestToShimTokens(s)) -
         KindsNoLegacyShimHasAHookFor
       if missing != {}:
@@ -523,14 +561,19 @@ suite "event-interest env channel (the value a SHIM is told)":
     # The padding is for shims that predate the split. A CURRENT shim shares the
     # alias arm with the depfile decoder, so without the fence it would read the
     # padding as a widening and `--interest` would quietly stop narrowing
-    # anything. Round-tripped over all 256 sets.
+    # anything. Over all 256 sets the value decodes to exactly the request plus
+    # `proc`: the canonical part names `proc` for every set
+    # (event-interest-filter.md §3.3), so a current shim that gates the
+    # LIFECYCLE kinds by their category is asked for them, and nothing else is
+    # widened.
     for bits in 0'u16 ..< 256'u16:
       var s: set[EventCategory] = {}
       for cat in EventCategory:
         if (bits and (1'u16 shl uint16(ord(cat)))) != 0: s.incl(cat)
       let wire = interestToShimTokens(s)
       checkpoint($s & " -> `" & wire & "`")
-      check parseInterestTokens(wire) == normalizeInterest(s)
+      check parseInterestTokens(wire) == normalizeInterest(s) + {ecProcessTree}
+      check shimInterest(s) == normalizeInterest(s) + {ecProcessTree}
       check LegacyPaddingToken in wire.split(',')
     # Deleting the fence rule from `parseInterestTokens` reddens the line above.
     # This is that failure, spelled out, so the mechanism is visible: without the
@@ -539,6 +582,32 @@ suite "event-interest env channel (the value a SHIM is told)":
       {ecFileReads, ecPathProbes, ecFileWrites}
     check parseInterestTokens("file-reads," & LegacyPaddingToken & ",file") ==
       {ecFileReads}
+
+  test "t_a_shim_that_gates_LIFECYCLE_kinds_by_category_is_still_asked_for_them":
+    # event-interest-filter.md §3.3, the other half of naming `proc` for every
+    # interest set. A current-vocabulary shim whose gate is the category alone
+    # (`recordWanted` over the value it decodes: a shim built before its gate
+    # exempted the LIFECYCLE kinds) must still emit every kind the merge grades
+    # the tree from, or its narrowed capture grades as the full capture would
+    # not. Graded against the stamp's canonical-only encoder as the negative
+    # control: that value leaves `proc` out of the 127 non-empty sets without
+    # it, and under `file-reads` that shape graded `mcIncomplete` ("spawn child
+    # missing process-start") where the full capture graded `mcComplete`.
+    var notAsked = 0
+    var notAskedControl = 0
+    for bits in 0'u16 ..< 256'u16:
+      var s: set[EventCategory] = {}
+      for cat in EventCategory:
+        if (bits and (1'u16 shl uint16(ord(cat)))) != 0: s.incl(cat)
+      let gate = parseInterestTokens(interestToShimTokens(s))
+      let control = parseInterestTokens(interestToTokens(s))
+      for kind in Lifecycle:
+        if not recordWanted(gate, kind):
+          checkpoint($s & " -> `" & interestToShimTokens(s) & "` drops " & $kind)
+          inc notAsked
+        if not recordWanted(control, kind): inc notAskedControl
+    check notAsked == 0
+    check notAskedControl == 127 * Lifecycle.card
 
   test "t_no_value_that_ever_existed_carries_the_fence":
     # The fence changes how a value decodes, so it must be unreachable for every
@@ -574,10 +643,12 @@ suite "event-interest env channel (the value a SHIM is told)":
     check shimInterestFromEnv("") == FullInterest           # unset
     check shimInterestFromEnv("   ") == FullInterest
     # A value naming something real is still honoured exactly — the widening must
-    # not swallow a genuine narrowing.
+    # not swallow a genuine narrowing. (The value this build writes names `proc`
+    # beside the request, for the LIFECYCLE kinds; that is the whole widening.)
     check shimInterestFromEnv("file-reads") == {ecFileReads}
     check shimInterestFromEnv("file-reads,quantum") == {ecFileReads}
-    check shimInterestFromEnv(interestToShimTokens({ecEntropy})) == {ecEntropy}
+    check shimInterestFromEnv(interestToShimTokens({ecEntropy})) ==
+      {ecEntropy, ecProcessTree}
     # Today this is redundant with `normalizeInterest` inside `recordWanted`, and
     # the redundancy is asserted rather than assumed so that a future reader of
     # `gInterest` outside the emit funnel inherits the property.

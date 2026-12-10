@@ -2833,14 +2833,17 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   # Host-side event-interest filter (belt-and-suspenders — see
   # docs/contributors/event-interest-filter.md §5). The shim is meant to skip
   # emitting the categories the consumer did not ask for, so with a current shim
-  # nothing is dropped here. But the HOST is the source of truth for "the depfile
-  # contains only requested categories": an OLDER shim that ignores
-  # REPRO_MONITOR_INTEREST, or honours it and OVER-captures, still yields a
-  # correctly-filtered result. META/loss records (`recordWanted` returns true)
-  # are never dropped, so completeness is unaffected — disabling a category is a
-  # consumer choice, not data loss. Only when the interest is reduced AND
-  # something was actually dropped do we re-summarize and re-write the on-disk
-  # depfile to match the in-memory result.
+  # this drops only the LIFECYCLE kinds: the shim publishes `mrProcessStart` /
+  # `mrProcessExec` / `mrProcessSpawn` under every interest
+  # (`shimRecordWanted`), because `mergeFragments` above grades the tree from
+  # them, and this filter is the one place `proc` takes effect. But the HOST is
+  # also the source of truth for "the depfile contains only requested
+  # categories": an OLDER shim that ignores REPRO_MONITOR_INTEREST, or honours
+  # it and OVER-captures, still yields a correctly-filtered result. META/loss
+  # records (`recordWanted` returns true) are never dropped, so completeness is
+  # unaffected — disabling a category is a consumer choice, not data loss. Only
+  # when the interest is reduced AND something was actually dropped do we
+  # re-summarize and re-write the on-disk depfile to match the in-memory result.
   #
   # THE GUARANTEE IS ONE-DIRECTIONAL, AND THIS LOOP IS WHY: its only operation
   # is to REMOVE a record. Over-capture is repaired here; UNDER-capture cannot

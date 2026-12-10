@@ -2315,10 +2315,14 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # Event-interest gate (docs/contributors/event-interest-filter.md §4). Skip
   # the whole record — construction already happened at the call site, but the
   # expensive publish (gset insert + dedup, or fragment write) is avoided — for a
-  # category the consumer did not ask for. `recordWanted` returns true for
+  # category the consumer did not ask for. `shimRecordWanted` returns true for
   # META/loss kinds, so a suppressed interest can never drop an `mrEventLoss`
-  # (LF-1: that would risk a false `mcComplete`).
-  if not recordWanted(gInterest, record.kind):
+  # (LF-1: that would risk a false `mcComplete`), and for the LIFECYCLE kinds
+  # (`mrProcessStart`/`Exec`/`Spawn`) under every interest: the merge grades
+  # the tree from them, and the host filter removes them from the depfile
+  # afterwards when `proc` was not asked for
+  # (docs/contributors/event-interest-filter.md §1.2, §5).
+  if not shimRecordWanted(gInterest, record.kind):
     return false
   # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
   # not the program's input: it is written as a counted `mrParticipantElision`
