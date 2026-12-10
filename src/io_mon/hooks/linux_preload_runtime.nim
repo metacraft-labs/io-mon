@@ -1608,15 +1608,20 @@ long ct_inflight_claim(void) {
     uint64_t *slot = table + ct_inflight_header_words +
                      index * (uint64_t)ct_inflight_stride_words;
     uint64_t expected = 0;
+    /* The token, and so its epoch, is taken BEFORE the slot is: a fork from
+     * a signal handler between the two would otherwise hand the child a
+     * token of the child's epoch for a word the parent claimed. */
+    long token = ct_inflight_slot_token(index);
     if (__atomic_load_n(slot, __ATOMIC_RELAXED) == 0 &&
         __atomic_compare_exchange_n(slot, &expected, value, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
       ct_inflight_hint = index;
-      return ct_inflight_slot_token(index);
+      return token;
     }
   }
+  long token = ct_inflight_overflow_token();
   __atomic_add_fetch(table + ct_inflight_overflow_word, 1, __ATOMIC_SEQ_CST);
-  return ct_inflight_overflow_token();
+  return token;
 }
 
 __attribute__((visibility("hidden")))
@@ -1640,8 +1645,13 @@ void ct_inflight_release(long token) {
   if (index > ct_inflight_slot_mask) return;
   uint64_t *slot = table + ct_inflight_header_words +
                    index * (uint64_t)ct_inflight_stride_words;
-  if (__atomic_load_n(slot, __ATOMIC_RELAXED) == ct_inflight_self)
-    __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+  /* One compare-and-swap, not a load and a store: a fork from a signal
+   * handler between those two would let the child clear the word, another
+   * thread of the parent claim the free slot, and the parent's store then
+   * clear that thread's word. */
+  uint64_t expected = ct_inflight_self;
+  __atomic_compare_exchange_n(slot, &expected, 0, 0, __ATOMIC_RELEASE,
+                              __ATOMIC_RELAXED);
 }
 
 /* For a cleanup-scoped local (CT_OBSERVED_REAL): releases when the scope ends. */
