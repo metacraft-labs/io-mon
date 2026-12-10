@@ -1429,7 +1429,219 @@ static int ct_raw_call_forks_process(long nr, long a1) {
  * ARMED LOSS" below). */
 static long ct_inline_in_flight = 0;
 
+/* THE IN-FLIGHT WORDS: A CALL IN FLIGHT AT PRODUCER DEATH IS LOSS.
+ *
+ * The shim records an observation after the real call returns. A producer
+ * killed between the two leaves no element in the set, though the call may
+ * already have had its effect: a mutating call has changed the filesystem,
+ * and a read buffer may have reached another thread or process. So each
+ * hooked call on the shared-set route holds a word in a table the HOST owns
+ * (io_mon/in_flight_words.nim, which defines the layout and the name): the
+ * word is claimed before the real call and released after the call's record
+ * is published. The table is mapped MAP_SHARED, so a claimed word is in the
+ * host's pages at once and outlives this process. The merge reads a word
+ * still set after the run as "monitored call in flight at producer death".
+ *
+ * WHERE THE BRACKETS ARE. CT_CALL_HOOK claims around a hook that makes the
+ * real call and records it (read, write, open, stat, rename, spawn, ...).
+ * CT_OBSERVED_REAL claims just before an observe-only interposition's real
+ * call and releases when that function returns, after its CT_OBSERVE (a
+ * cleanup-scoped local, so every return path releases). The syscall(2)
+ * routes claim before the raw call and release after its classification.
+ * A call that does not return when it succeeds -- an exec, exit, _exit,
+ * exit_group -- holds no word across the real call: its record is published
+ * before it (CT_CALL_EXEC_HOOK and the raw exit/exec numbers are unbracketed).
+ *
+ * WHY PER CALL AND NOT PER THREAD. A slot is claimed by CAS from 0 for one
+ * call and stored back to 0 at its end, so the table never fills with the
+ * words of threads that have exited, and a nested call (a host signal handler
+ * that makes a hooked call) simply claims a second slot. A thread starts its
+ * search at the slot it used last, so the claim is normally one uncontended
+ * CAS on a line no other thread writes (slots are a cache line apart). A call
+ * that finds every slot taken counts itself in the header's overflow word,
+ * which the merge reads the same way.
+ *
+ * A slot holds the claimer's (pid << 32 | tid), cached per thread. A release
+ * stores 0 only when the slot still holds the releaser's value: a fork child
+ * returns through the hooked fork's bracket with the parent's slot index, but
+ * its cache was cleared below (ct_raw_owner_after_fork_child), so it leaves
+ * the parent's word alone.
+ *
+ * Everything here is atomics, TLS and raw system calls: no lock, no
+ * allocation, no hooked call; async-signal-safe. Until the table is attached
+ * (ct_linux_inflight_attach, at shim init on the set route) a claim is a
+ * no-op, as it is on the file transport. */
+static uint64_t *ct_inflight_table = NULL;
+static uint64_t ct_inflight_slot_mask = 0;
+static long ct_inflight_header_words = 0;
+static long ct_inflight_stride_words = 0;
+static long ct_inflight_overflow_word = 0;
+static __thread uint64_t ct_inflight_self = 0;
+static __thread uint64_t ct_inflight_hint = 0;
+
+#define CT_INFLIGHT_NONE (-1L)
+#define CT_INFLIGHT_OVERFLOW (-2L)
+
+static uint64_t ct_inflight_value(void) {
+  uint64_t value = ct_inflight_self;
+  if (value == 0) {
+    uint64_t pid = (uint32_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    uint64_t tid = (uint32_t)ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    value = (pid << 32) | tid;
+    ct_inflight_self = value;
+    ct_inflight_hint = tid * 2654435761ULL;
+  }
+  return value;
+}
+
+__attribute__((visibility("hidden")))
+long ct_inflight_claim(void) {
+  uint64_t *table = __atomic_load_n(&ct_inflight_table, __ATOMIC_ACQUIRE);
+  if (table == NULL) return CT_INFLIGHT_NONE;
+  uint64_t value = ct_inflight_value();
+  uint64_t mask = ct_inflight_slot_mask;
+  uint64_t start = ct_inflight_hint;
+  for (uint64_t i = 0; i <= mask; ++i) {
+    uint64_t index = (start + i) & mask;
+    uint64_t *slot = table + ct_inflight_header_words +
+                     index * (uint64_t)ct_inflight_stride_words;
+    uint64_t expected = 0;
+    if (__atomic_load_n(slot, __ATOMIC_RELAXED) == 0 &&
+        __atomic_compare_exchange_n(slot, &expected, value, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+      ct_inflight_hint = index;
+      return (long)index;
+    }
+  }
+  __atomic_add_fetch(table + ct_inflight_overflow_word, 1, __ATOMIC_SEQ_CST);
+  return CT_INFLIGHT_OVERFLOW;
+}
+
+__attribute__((visibility("hidden")))
+void ct_inflight_release(long token) {
+  uint64_t *table = __atomic_load_n(&ct_inflight_table, __ATOMIC_ACQUIRE);
+  if (table == NULL || token == CT_INFLIGHT_NONE) return;
+  if (token == CT_INFLIGHT_OVERFLOW) {
+    /* Release-ordered after the call's publish, like a slot's store. */
+    __atomic_sub_fetch(table + ct_inflight_overflow_word, 1, __ATOMIC_RELEASE);
+    return;
+  }
+  uint64_t *slot = table + ct_inflight_header_words +
+                   (uint64_t)token * (uint64_t)ct_inflight_stride_words;
+  if (__atomic_load_n(slot, __ATOMIC_RELAXED) == ct_inflight_self &&
+      ct_inflight_self != 0)
+    __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
+}
+
+/* For a cleanup-scoped local (CT_OBSERVED_REAL): releases when the scope ends. */
+static inline void ct_inflight_release_scoped(long *token) {
+  ct_inflight_release(*token);
+}
+
+/* Maps the host's table at `path` and checks the header the host wrote. The
+ * layout comes from io_mon/in_flight_words.nim, through the caller. 1 when
+ * attached, 0 when there is no usable table (the caller reports that as
+ * loss: calls would run without a word). Raw system calls only: the open and
+ * the mapping are the monitor's own and are not observations. */
+__attribute__((visibility("hidden")))
+int ct_linux_inflight_attach(const char *path, uint64_t magic, uint64_t version,
+                             long header_bytes, long stride_bytes,
+                             long slot_count, long overflow_word) {
+  if (__atomic_load_n(&ct_inflight_table, __ATOMIC_ACQUIRE) != NULL) return 1;
+  if (path == NULL || header_bytes <= 0 || header_bytes % 8 != 0 ||
+      stride_bytes < 8 || stride_bytes % 8 != 0 || slot_count <= 0 ||
+      (slot_count & (slot_count - 1)) != 0 || overflow_word < 3 ||
+      overflow_word >= header_bytes / 8)
+    return 0;
+  long bytes = header_bytes + slot_count * stride_bytes;
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                            O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0, 0, 0);
+  if (fd < 0) return 0;
+  /* A shorter file would fault on first touch: check the size first. */
+  long size = ct_raw_syscall6(SYS_lseek, fd, 0, SEEK_END, 0, 0, 0);
+  void *map = (void *)-1L;
+  if (size == bytes) {
+#ifdef SYS_mmap2
+    map = (void *)ct_raw_syscall6(SYS_mmap2, 0, bytes, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, fd, 0);
+#else
+    map = (void *)ct_raw_syscall6(SYS_mmap, 0, bytes, PROT_READ | PROT_WRITE,
+                                  MAP_SHARED, fd, 0);
+#endif
+  }
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  if ((long)map < 0 && (long)map >= -4095) return 0;
+  if (map == (void *)-1L) return 0;
+  uint64_t *table = (uint64_t *)map;
+  if (__atomic_load_n(&table[0], __ATOMIC_ACQUIRE) != magic ||
+      table[1] != version || table[2] != (uint64_t)slot_count) {
+    ct_raw_syscall6(SYS_munmap, (long)map, bytes, 0, 0, 0, 0);
+    return 0;
+  }
+  ct_inflight_slot_mask = (uint64_t)slot_count - 1;
+  ct_inflight_header_words = header_bytes / 8;
+  ct_inflight_stride_words = stride_bytes / 8;
+  ct_inflight_overflow_word = overflow_word;
+  __atomic_store_n(&ct_inflight_table, table, __ATOMIC_RELEASE);
+  return 1;
+}
+
+/* A fork child is a new process with one thread: its claims carry its own
+ * pid and tid, and it must not release a slot its parent claimed. */
+static void ct_inflight_after_fork_child(void) {
+  ct_inflight_self = 0;
+}
+
+/* The same reset, for the shim's own fork-child handler (whose order against
+ * the runtime's atfork handler is not fixed). Idempotent. */
+__attribute__((visibility("hidden")))
+void ct_inflight_forget_identity(void) {
+  ct_inflight_self = 0;
+}
+
+/* The syscall(2) routes claim a word only for a number that can publish an
+ * observation and returns. An exit or exec never returns when it succeeds
+ * (its end-of-image work is published before the call), and a number the
+ * classifier accepts without recording anything (futex, gettid, getpid)
+ * publishes nothing a death could lose. A thread parked in futex through
+ * syscall(2) therefore holds no word, so a process that exits with parked
+ * threads is not graded as a loss. */
+static int ct_inflight_raw_number_holds_word(long nr) {
+  switch (nr) {
+#ifdef SYS_exit
+  case SYS_exit:
+#endif
+#ifdef SYS_exit_group
+  case SYS_exit_group:
+#endif
+#ifdef SYS_execve
+  case SYS_execve:
+#endif
+#ifdef SYS_execveat
+  case SYS_execveat:
+#endif
+#ifdef SYS_vfork
+  case SYS_vfork:
+    /* The child returns through this frame sharing the parent's TLS, so it
+     * would release the parent's word as its own. */
+#endif
+#ifdef SYS_futex
+  case SYS_futex:
+#endif
+#ifdef SYS_gettid
+  case SYS_gettid:
+#endif
+#ifdef SYS_getpid
+  case SYS_getpid:
+#endif
+    return 0;
+  default:
+    return 1;
+  }
+}
+
 static void ct_raw_owner_after_fork_child(void) {
+  ct_inflight_after_fork_child();
   __atomic_store_n(&ct_raw_subscriber_lock, 0, __ATOMIC_RELAXED);
   /* The child has only the forking thread. Counts the parent's other threads
    * held at the fork would never be released here and would keep the armed
@@ -4278,11 +4490,22 @@ static int ct_preload_hooks_allowed(void) {
 }
 
 #define CT_BYPASS() (!ct_preload_hooks_allowed())
-#define CT_CALL_HOOK(expr) ({ \
+/* CT_CALL_HOOK holds an in-flight word across the hook (see "THE IN-FLIGHT
+ * WORDS"): the hooks it runs make the real call and publish its record before
+ * they return. CT_CALL_HOOK_NO_WORD is for a hook whose real call does not
+ * return when it succeeds (CT_CALL_EXEC_HOOK): a word claimed there would
+ * outlive the image that claimed it. */
+#define CT_CALL_HOOK_NO_WORD(expr) ({ \
   stackable_linux_preload_enter_hook(); \
   __typeof__(expr) _ct_result = (expr); \
   stackable_linux_preload_exit_hook(); \
   _ct_result; \
+})
+#define CT_CALL_HOOK(expr) ({ \
+  long _ct_inflight_token = ct_inflight_claim(); \
+  __typeof__(expr) _ct_hooked_result = CT_CALL_HOOK_NO_WORD(expr); \
+  ct_inflight_release(_ct_inflight_token); \
+  _ct_hooked_result; \
 })
 
 #define CT_CALL_EXEC_HOOK(expr) ({ \
@@ -4293,7 +4516,7 @@ static int ct_preload_hooks_allowed(void) {
     ct_exec_guard_pid = getpid(); \
     ct_exec_guard_resume_depth = stackable_linux_preload_current_depth(); \
   } \
-  __typeof__(expr) _ct_exec_result = CT_CALL_HOOK(expr); \
+  __typeof__(expr) _ct_exec_result = CT_CALL_HOOK_NO_WORD(expr); \
   ct_exec_guard_pid = _ct_previous_exec_pid; \
   ct_exec_guard_resume_depth = _ct_previous_exec_depth; \
   _ct_exec_result; \
@@ -5062,6 +5285,10 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   struct ct_trapsig_exec_state trap_exec;
   long result;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  /* Held from before the raw call until its classification below has
+   * published (see "THE IN-FLIGHT WORDS"). */
+  long inflight = ct_inflight_raw_number_holds_word(nr) && !CT_BYPASS()
+                      ? ct_inflight_claim() : CT_INFLIGHT_NONE;
   ct_trapsig_clone_before(nr, trap_args);
   if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
     result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
@@ -5081,6 +5308,7 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
                                CT_RAW_SYSCALL_SOURCE_LIBC), 0));
     }
   }
+  ct_inflight_release(inflight);
   if (result < 0 && result >= -4095) {
     errno = (int)-result;
     return -1;
@@ -7500,10 +7728,17 @@ void ct_linux_preload_register_observers(ct_probe_observer_fn probe,
   } \
 } while (0)
 
+/* Resolves the real function, then claims an in-flight word that the
+ * function's return releases, after its CT_OBSERVE published the record (a
+ * cleanup-scoped local, so no return path can leave the word set). It
+ * declares that local, so it is used once per function, at function scope. */
 #define CT_OBSERVED_REAL(slot, type, name, fail) do { \
   if ((slot) == NULL) (slot) = (type)ct_resolve(name); \
   if ((slot) == NULL) { errno = ENOSYS; return fail; } \
-} while (0)
+} while (0); \
+  long ct_inflight_scope_token \
+    __attribute__((cleanup(ct_inflight_release_scoped), unused)) = \
+    ct_inflight_claim()
 
 int access(const char *path, int mode) __attribute__((visibility("default")));
 int access(const char *path, int mode) {

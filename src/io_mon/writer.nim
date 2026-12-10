@@ -18,6 +18,7 @@ import io_mon/shm/dep_queue
 import shm_gset/transport as shmset
 import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
+import io_mon/in_flight_words
 
 const
   hostUsesFileFallback* = not defined(linux)
@@ -3977,6 +3978,17 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   if setRecords.len > 0:
     for r in setRecords:
       records.add r
+  # THE IN-FLIGHT WORDS (io_mon/in_flight_words; LF-7 in
+  # docs/contributors/event-transport-and-loss-freedom.md). On the Linux set
+  # route every hooked call holds a word in the host's table from before its
+  # real call until its record is published. Every producer is gone by now,
+  # so a word still set was left by one that died between the two: its call
+  # may have changed the filesystem, or handed data to another process,
+  # with no record of it. That is event loss of unknown scope. A producer
+  # that died with no word set lost nothing it had not published, so a death
+  # by a signal is not loss by itself. No table (the file transport, macOS,
+  # Windows): nothing here.
+  records.add inFlightLossRecords(fragmentDir)
   # ROUND-3 S3c — warm-restart stale-fragment guard. `mergeFragments` does not
   # delete `.iomon-frag` files, so a REUSED fragment dir can carry a PRIOR run's
   # records (merge_attack.nim). Drop records whose owning process started under a

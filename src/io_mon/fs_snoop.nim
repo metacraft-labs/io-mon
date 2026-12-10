@@ -47,6 +47,7 @@ when defined(linux) or defined(windows) or defined(macosx):
 when defined(linux):
   import std/[algorithm, monotimes, posix, sequtils]
   import io_mon/tree_ledger
+  import io_mon/in_flight_words
   import io_mon/inline_site_table
   from io_mon/proc_start_time import predatesRoot
   import io_mon/exec_image_injectability
@@ -2421,6 +2422,13 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       # through `releaseMonitor`'s `finish()` (markConsumerGone + unmap).
       h.depSetLive = h.depSet.available
       if h.depSetLive:
+        # The in-flight word table (io_mon/in_flight_words), before the root
+        # exists: every hooked call on the set route holds a word in it from
+        # before its real call until its record is published, and the merge
+        # reads a word left set as a death with a call in flight. A table
+        # that cannot be created is reported by each producer that finds it
+        # missing, so it is never silent.
+        discard createInFlightTable(h.fragmentDir)
         injected.add ("REPRO_MONITOR_DEP_SHM", h.depSet.path0)
         # Export the resolved appId too, so a producer that re-derives the
         # reaper scope (or an in-tree consumer that shares the segments dir)

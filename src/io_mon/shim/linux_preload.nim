@@ -44,6 +44,7 @@ from io_mon/paths import anchoredRelativePath, extendedPath,
 import io_mon/types
 import io_mon/linker_flag_probe
 import io_mon/tree_ledger
+import io_mon/in_flight_words
 import io_mon/posix_connect
 import io_mon/writer
 import io_mon/blessed_daemon
@@ -670,6 +671,9 @@ var
   # which case every record takes the file path unchanged. Remembered so the
   # fork-child atfork handler can RE-ATTACH the child fresh.
   depShmPath: string
+  # Whether this image mapped the host's in-flight word table at init (set
+  # route only). A fork child inherits the mapping with the rest of memory.
+  inFlightWordsAttached: bool
   # This incarnation's EXEC GENERATION, read
   # from REPRO_MONITOR_EXEC_GEN at init (0 when unset — the root launch) and
   # incremented across each exec through the child env. Folded into the SET
@@ -1732,6 +1736,39 @@ proc c_fd_proc_path(fd: cint; buf: pointer; len: csize_t): cint
   {.importc: "repro_linux_fd_proc_path", raises: [].}
 proc c_self_exe_path(buf: pointer; len: csize_t): cint
   {.importc: "repro_linux_self_exe_path", raises: [].}
+proc ct_inflight_claim(): clong {.importc, cdecl, raises: [].}
+proc ct_inflight_release(token: clong) {.importc, cdecl, raises: [].}
+proc ct_linux_inflight_attach(path: cstring; magic, version: uint64;
+                              headerBytes, strideBytes, slotCount,
+                              overflowWord: clong): cint
+  {.importc, cdecl, raises: [].}
+
+when defined(ioMonInFlightSignalDeathControl):
+  # TEST-ONLY NEGATIVE CONTROL (`-d:ioMonInFlightSignalDeathControl`), built
+  # only by `tests/linux/test_io_mon_kill_with_no_call_in_flight_stays_complete.nim`.
+  # It turns the merge's rule into "any death by a signal is loss": each
+  # process holds one more word for its whole life, claimed at shim init (and
+  # in a fork child) and released only on its orderly end (shim shutdown,
+  # which the exit destructor and the `_exit` hook run, and an exec). A
+  # process killed by a signal leaves that word set whatever it was doing.
+  # The control test must fail under this build, which shows that it tells
+  # the in-flight rule from the death-by-signal rule.
+  proc ct_inflight_forget_identity() {.importc, cdecl, raises: [].}
+  var lifetimeWordToken = clong(-1)
+  proc claimLifetimeWord() {.raises: [].} =
+    lifetimeWordToken = ct_inflight_claim()
+  proc releaseLifetimeWord() {.raises: [].} =
+    ct_inflight_release(lifetimeWordToken)
+    lifetimeWordToken = clong(-1)
+
+template withInFlightWord(body: untyped) =
+  ## Holds an in-flight word (io_mon/in_flight_words) across `body`, for a
+  ## replacement that makes its real call and publishes its record itself,
+  ## outside the runtime's CT_CALL_HOOK bracket (the vDSO replacements).
+  let inFlightToken = ct_inflight_claim()
+  body
+  ct_inflight_release(inFlightToken)
+
 proc c_raw_syscall6(nr, a1, a2, a3, a4, a5, a6: clong): clong
   {.importc: "repro_linux_raw_syscall6", cdecl, raises: [].}
   ## Bound to the exported portable wrapper, NOT to
@@ -2023,6 +2060,10 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
     # parent's inherited handle. Empty path ⇒ no ring, a harmless no-op.
     try: discardDepQueueAfterFork(depShmPath)
     except CatchableError: discard
+  when defined(ioMonInFlightSignalDeathControl):
+    if inFlightWordsAttached:
+      ct_inflight_forget_identity()
+      claimLifetimeWord()
 
 proc sampleKillDiag(phase: string) {.raises: [].} =
   ## Precise-attribution instrumentation for the parent-side
@@ -3349,6 +3390,18 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
     if depShmPath.len > 0:
       attachDepQueueForShim(depShmPath)
+      # The host's in-flight word table (io_mon/in_flight_words), in the
+      # fragment directory beside the run's other control files. Every hooked
+      # call on this route holds a word in it from before its real call until
+      # its record is published, so a death in between is loss the merge
+      # sees. Attached before the first hooked call this image records;
+      # without it the calls would run with no word, which is reported below
+      # once the process start is recorded.
+      inFlightWordsAttached = fragmentDir.len > 0 and
+        ct_linux_inflight_attach(cstring(inFlightTablePath(fragmentDir)),
+          InFlightMagic, InFlightVersion, clong(InFlightHeaderBytes),
+          clong(InFlightSlotStride), clong(InFlightSlotCount),
+          clong(InFlightOverflowWord)) == 1
     let blessedValue = getEnv(BlessedDaemonEnvVar)
     # The root's value is the action's (`blessedPinVerdictAt`): compared
     # before anything below acts on this process's own.
@@ -3518,6 +3571,13 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   sampleKillDiagArgvOnce()
   sampleKillDiag("init")
   recordProcessStart()
+  when defined(ioMonInFlightSignalDeathControl):
+    if inFlightWordsAttached: claimLifetimeWord()
+  if depShmPath.len > 0 and not inFlightWordsAttached:
+    # On the set route every hooked call holds an in-flight word; without the
+    # table a death between a real call and its publish would go unseen.
+    emitEventLoss(InFlightTableLossDetail & " (" &
+      inFlightTablePath(fragmentDir) & ")")
   if not inlineLossReportArmed:
     # Nothing could report trapped events that end up unclassified, so this
     # capture cannot claim it would have noticed losing them.
@@ -3598,6 +3658,8 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
   ## not strand any live worker thread's buffered tail on exit. Muted so the
   ## teardown emits no new records (`withShimMuted`).
   sampleKillDiag("shutdown-enter")
+  when defined(ioMonInFlightSignalDeathControl):
+    releaseLifetimeWord()
   recordInlineSyscallTrapCoverage()
   # LIBRARY-LOAD OBSERVATION — the closing scan. Its job is less to find new
   # libraries (the load-time scans do that) than to CLOSE THE ACCOUNT: it is the
@@ -5432,62 +5494,68 @@ proc installLinuxVdsoPatches() {.raises: [].} =
 
 proc repro_vdso_clock_gettime*(clockId: cint; tp: pointer): cint
     {.exportc, cdecl, dynlib, raises: [].} =
-  let ret = c_raw_syscall6(LinuxSysClockGettime, clong(clockId), ptrArg(tp),
-    0, 0, 0, 0)
-  result = syscallResultToCint(ret)
-  let savedErrno = c_get_errno()
-  if not bypassEvidence() and result == 0:
-    recordTimeRead("clock_gettime:" & $clockId)
-  c_set_errno(savedErrno)
+  withInFlightWord:
+    let ret = c_raw_syscall6(LinuxSysClockGettime, clong(clockId), ptrArg(tp),
+      0, 0, 0, 0)
+    result = syscallResultToCint(ret)
+    let savedErrno = c_get_errno()
+    if not bypassEvidence() and result == 0:
+      recordTimeRead("clock_gettime:" & $clockId)
+    c_set_errno(savedErrno)
 
 proc repro_vdso_gettimeofday*(tv, tz: pointer): cint
     {.exportc, cdecl, dynlib, raises: [].} =
-  let ret = c_raw_syscall6(LinuxSysGettimeofday, ptrArg(tv), ptrArg(tz),
-    0, 0, 0, 0)
-  result = syscallResultToCint(ret)
-  let savedErrno = c_get_errno()
-  if not bypassEvidence() and result == 0:
-    recordTimeRead("gettimeofday")
-  c_set_errno(savedErrno)
+  withInFlightWord:
+    let ret = c_raw_syscall6(LinuxSysGettimeofday, ptrArg(tv), ptrArg(tz),
+      0, 0, 0, 0)
+    result = syscallResultToCint(ret)
+    let savedErrno = c_get_errno()
+    if not bypassEvidence() and result == 0:
+      recordTimeRead("gettimeofday")
+    c_set_errno(savedErrno)
 
 proc repro_vdso_time*(tloc: ptr clong): clong
     {.exportc, cdecl, dynlib, raises: [].} =
-  result = syscallResultToClong(c_raw_syscall6(LinuxSysTime, ptrArg(tloc),
-    0, 0, 0, 0, 0))
-  let savedErrno = c_get_errno()
-  if not bypassEvidence() and result != -1:
-    recordTimeRead("time")
-  c_set_errno(savedErrno)
+  withInFlightWord:
+    result = syscallResultToClong(c_raw_syscall6(LinuxSysTime, ptrArg(tloc),
+      0, 0, 0, 0, 0))
+    let savedErrno = c_get_errno()
+    if not bypassEvidence() and result != -1:
+      recordTimeRead("time")
+    c_set_errno(savedErrno)
 
 proc repro_vdso_clock_getres*(clockId: cint; res: pointer): cint
     {.exportc, cdecl, dynlib, raises: [].} =
-  let ret = c_raw_syscall6(LinuxSysClockGetres, clong(clockId), ptrArg(res),
-    0, 0, 0, 0)
-  result = syscallResultToCint(ret)
-  let savedErrno = c_get_errno()
-  if not shouldBypass() and result == 0:
-    recordTimeRead("clock_getres:" & $clockId)
-  c_set_errno(savedErrno)
+  withInFlightWord:
+    let ret = c_raw_syscall6(LinuxSysClockGetres, clong(clockId), ptrArg(res),
+      0, 0, 0, 0)
+    result = syscallResultToCint(ret)
+    let savedErrno = c_get_errno()
+    if not shouldBypass() and result == 0:
+      recordTimeRead("clock_getres:" & $clockId)
+    c_set_errno(savedErrno)
 
 proc repro_vdso_getcpu*(cpu, node: ptr cuint; unused: pointer): cint
     {.exportc, cdecl, dynlib, raises: [].} =
-  let ret = c_raw_syscall6(LinuxSysGetcpu, ptrArg(cpu), ptrArg(node),
-    ptrArg(unused), 0, 0, 0)
-  result = syscallResultToCint(ret)
-  let savedErrno = c_get_errno()
-  if not bypassEvidence() and result == 0:
-    recordObservedNonFile(mrSysctlRead, moSysctlRead, "getcpu",
-      "linux vdso getcpu")
-  c_set_errno(savedErrno)
+  withInFlightWord:
+    let ret = c_raw_syscall6(LinuxSysGetcpu, ptrArg(cpu), ptrArg(node),
+      ptrArg(unused), 0, 0, 0)
+    result = syscallResultToCint(ret)
+    let savedErrno = c_get_errno()
+    if not bypassEvidence() and result == 0:
+      recordObservedNonFile(mrSysctlRead, moSysctlRead, "getcpu",
+        "linux vdso getcpu")
+    c_set_errno(savedErrno)
 
 proc repro_vdso_getrandom*(buf: pointer; buflen: csize_t; flags: cuint): clong
     {.exportc, cdecl, dynlib, raises: [].} =
-  result = syscallResultToClong(c_raw_syscall6(LinuxSysGetrandom, ptrArg(buf),
-    clong(buflen), clong(flags), 0, 0, 0))
-  let savedErrno = c_get_errno()
-  if not bypassEvidence() and result >= 0:
-    recordNonDeterministic("getrandom")
-  c_set_errno(savedErrno)
+  withInFlightWord:
+    result = syscallResultToClong(c_raw_syscall6(LinuxSysGetrandom, ptrArg(buf),
+      clong(buflen), clong(flags), 0, 0, 0))
+    let savedErrno = c_get_errno()
+    if not bypassEvidence() and result >= 0:
+      recordNonDeterministic("getrandom")
+    c_set_errno(savedErrno)
 
 proc repro_hook_getenv*(ctx: var GetenvContext) {.raises: [].} =
   if bypassEvidence():
@@ -5901,6 +5969,8 @@ proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   drainInlineRawSyscallEvents()
   discard repro_monitor_shim_flush()
   sampleKillDiag("execve-post-flush")
+  when defined(ioMonInFlightSignalDeathControl):
+    releaseLifetimeWord()
   callNext(ctx)
   # Control only returns here if the execve syscall FAILED
   # (successful execve replaces the address space; the caller never

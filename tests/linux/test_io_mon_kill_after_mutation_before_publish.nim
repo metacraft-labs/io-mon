@@ -24,13 +24,15 @@
 ## recorded and the capture is `mcComplete`. That shows the tracer neither hides
 ## the record nor downgrades the capture by itself.
 ##
-## EXPECTED-FAILURE STATUS. On the current head the killed case grades
-## `mcComplete` with no record of the unlink, so the
-## defect is present. The case is a strict expected failure
-## (`tests/helpers/expected_failure.nim`): it is green while `checkFixed` fails
-## and every fixture `check` holds, and it turns the suite red with UNEXPECTED
-## PASS once the fix makes `checkFixed` hold. The fix then renames
-## `expectedFailure` to `test` and `checkFixed` to `check`, weakening nothing.
+## THE FIX. Every hooked call on the shared-set route holds an in-flight word
+## in a table the host owns (`src/io_mon/in_flight_words.nim`): set before the
+## real call, cleared after the record is published. The child dies at the
+## syscall-exit stop with its `unlink` word set, and the merge reads the word
+## as the event loss "monitored call in flight at producer death", so the
+## capture is `mcIncomplete`. This case was a strict expected failure until
+## the word landed; it is now an ordinary test, with the same assertion.
+## `test_io_mon_kill_with_no_call_in_flight_stays_complete.nim` is its
+## control: a death with no word set is not loss.
 ##
 ## NOT COVERED: the read cases (another thread, or another process through a
 ## shared mapping, consuming a `read()` buffer before the publish) and the
@@ -45,8 +47,8 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import io_mon/in_flight_words
 import build_test_shim
-import expected_failure
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -176,12 +178,15 @@ suite "io-mon Linux kill after a mutation and before its publish":
     let (dep, victim) = capture("resume")
     check dep.records.anyIt(it.kind == mrPathMutation and victim in it.path)
     check dep.completeness == mcComplete
+    check not dep.records.anyIt(it.kind == mrEventLoss and
+      isInFlightLossDetail(it.detail))
 
-  expectedFailure "a child killed after the unlink and before its publish is recorded or downgrades":
+  test "a child killed after the unlink and before its publish is recorded or downgrades":
     let (dep, victim) = capture("kill")
-    checkFixed dep.records.anyIt(it.kind == mrPathMutation and victim in it.path) or
+    check dep.records.anyIt(it.kind == mrPathMutation and victim in it.path) or
       dep.completeness == mcIncomplete
+    # The downgrade is the word's: the dead child's call was in flight.
+    check dep.records.anyIt(it.kind == mrEventLoss and
+      isInFlightLossDetail(it.detail))
 
   removeDir(work)
-
-reportExpectedFailures()
