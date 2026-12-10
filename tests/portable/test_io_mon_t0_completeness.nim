@@ -318,9 +318,11 @@ suite "io-mon T3a IPC-breakaway downgrade (unmonitoredSubtreeLossCount)":
     check " peeruid=0 " in details[0]
     check details[0].endsWith(" path=/nix/var/nix/daemon-socket/socket")
 
-  test "a TRUSTED daemon (reported its reads) is exempt from downgrade":
-    # The peer pid 999 is out-of-tree, but a breakaway report accounted for its
-    # reads, so it is trusted and does NOT downgrade (BuildXL Trusted-Tools).
+  test "a caller-TRUSTED daemon pid is exempt from downgrade":
+    # The peer pid 999 is out-of-tree, but the CALLER trusts that pid (a
+    # consumer's own trust in a daemon process), so it does NOT downgrade.
+    # `mergeFragments` passes no such pids: a breakaway report accounts for one
+    # connection, below.
     var trusted = initHashSet[uint64]()
     trusted.incl 999'u64
     let records = @[start(100), ipc(100, 999)]
@@ -328,6 +330,37 @@ suite "io-mon T3a IPC-breakaway downgrade (unmonitoredSubtreeLossCount)":
     # …while an UNTRUSTED peer still downgrades even with a trusted set present.
     let records2 = @[start(100), ipc(100, 999), ipc(100, 777)]
     check unmonitoredSubtreeLossCount(records2, trusted) == 1
+
+  test "an ACCOUNTED connection is exempt for its own client only":
+    # A cooperating daemon's report accounts for ONE client's connection to it
+    # (BuildXL Trusted-Tools), never for the daemon's pid: client 200's
+    # connection to the same daemon is not covered and still downgrades.
+    var accounted = initHashSet[AccountedConnection]()
+    accounted.incl((client: 100'u64, daemon: 999'u64, daemonStart: ""))
+    check unmonitoredSubtreeLossCount(@[start(100), ipc(100, 999)],
+      accounted = accounted) == 0
+    let details = unmonitoredSubtreeLossDetails(
+      @[start(100), start(200), ipc(100, 999), ipc(200, 999)],
+      accounted = accounted)
+    check details.len == 1
+    check details[0].startsWith(IpcPeerLossPrefix & "pid=200 peer=999 ")
+
+  test "an ACCOUNTED connection names its daemon by start time (R7)":
+    # Accounted: client 100's connection to the daemon that started at 8000.
+    # The same client's connect to a process that reused the pid (started at
+    # 8500) is another connection and downgrades; a connect that names no start
+    # (the Linux and Windows shims stamp none) degrades to (client, pid).
+    var accounted = initHashSet[AccountedConnection]()
+    accounted.incl((client: 100'u64, daemon: 999'u64, daemonStart: "8000"))
+    check unmonitoredSubtreeLossCount(@[startAt(100, "5000"),
+      ipcPeerAt(100, 999, "8000")], accounted = accounted) == 0
+    let reused = unmonitoredSubtreeLossDetails(@[startAt(100, "5000"),
+      ipcPeerAt(100, 999, "8000"), ipcPeerAt(100, 999, "8500")],
+      accounted = accounted)
+    check reused.len == 1
+    check " peerstart=8500 " in reused[0]
+    check unmonitoredSubtreeLossCount(@[startAt(100, "5000"), ipc(100, 999)],
+      accounted = accounted) == 0
 
   test "IPC and spawn/exec losses accumulate independently":
     # The root-spawn synthetic anchors pid 100's initial-start
@@ -572,6 +605,100 @@ suite "io-mon R8 authenticated breakaway-report folding (mergeFragments)":
     check mergeFragments(frag, work / "out.iomon", reportDir, currentRunId = runId).completeness ==
       mcIncomplete
     removeDir(work)
+
+  proc ipcLossDetails(dep: MonitorDepFile): seq[string] =
+    for r in dep.records:
+      if r.kind == mrEventLoss and
+          r.detail.startsWith(UnmonitoredSubtreeLossPrefix & IpcPeerLossPrefix):
+        result.add r.detail
+
+  test "a `daemonstart` naming the observed daemon keeps mcComplete":
+    let work = getTempDir() / ("io-mon-r8-dstart-" & $getCurrentProcessId())
+    removeDir(work); createDir(work)
+    let reportDir = work / "reports"
+    createDir(reportDir)
+    let frag = clientFrag(work, 4242'u64, 9999'u64)  # peerstart 8000
+    let served = "/some/served/dstart.h"
+    writeFile(reportDir / "dstart.io-mon-report",
+      "io-mon-breakaway-report v1\nrun " & runId & "\nclient 4242\ndaemon 9999\n" &
+        "daemonstart 8000\nread " & served & "\ncomplete\n")
+    let dep = mergeFragments(frag, work / "out.iomon", reportDir, currentRunId = runId)
+    check dep.completeness == mcComplete
+    var sawServed = false
+    for r in dep.records:
+      if r.path == served and r.observationKind == moFileRead: sawServed = true
+    check sawServed
+    removeDir(work)
+
+  test "a `daemonstart` picks ONE daemon among the processes a pid named":
+    # The client reached the daemon (started 8000) and, after the pid was
+    # reused, another process (started 8500). A report naming start 8000
+    # accounts for the first connection only; the second still downgrades.
+    let work = getTempDir() / ("io-mon-r8-dstart-reuse-" & $getCurrentProcessId())
+    removeDir(work); createDir(work)
+    let reportDir = work / "reports"
+    createDir(reportDir)
+    let frag = clientFrag(work, 4242'u64, 9999'u64)  # peerstart 8000
+    appendFragmentRecord(frag, ipcPeerAt(4242'u64, 9999'u64, "8500",
+      "/tmp/sccache.sock", runId, "noncefeedface"))
+    let served = "/some/served/dstart-reuse.h"
+    writeFile(reportDir / "dstart.io-mon-report",
+      "io-mon-breakaway-report v1\nrun " & runId & "\nclient 4242\ndaemon 9999\n" &
+        "daemonstart 8000\nread " & served & "\ncomplete\n")
+    let dep = mergeFragments(frag, work / "out.iomon", reportDir, currentRunId = runId)
+    check dep.completeness == mcIncomplete
+    let losses = ipcLossDetails(dep)
+    checkpoint("ipc losses: " & $losses)
+    check losses.len == 1 and " peerstart=8500 " in losses[0]
+    var sawServed = false
+    for r in dep.records:
+      if r.path == served and r.observationKind == moFileRead: sawServed = true
+    check sawServed
+    removeDir(work)
+
+  test "a `daemonstart` against a connect that recorded no start degrades":
+    # The Linux and Windows shims stamp no `peerstart` on a connect, so the
+    # report's start cannot be checked against it: like R7's bare-pid fallback,
+    # the client's connection to that pid is accounted for rather than a
+    # downgrade invented.
+    let work = getTempDir() / ("io-mon-r8-dstart-nostart-" & $getCurrentProcessId())
+    removeDir(work); createDir(work)
+    let reportDir = work / "reports"
+    createDir(reportDir)
+    let frag = work / "frags"
+    createDir(frag)
+    appendFragmentRecord(frag, startAt(4242'u64, "7000", runId))
+    appendFragmentRecord(frag, MonitorRecord(kind: mrIpcConnect,
+      observationKind: moIpcConnect, osPid: 4242'u64, childOsPid: 9999'u64,
+      path: "/tmp/sccache.sock", detail: "connect af_unix peer=9999"))
+    writeFile(reportDir / "dstart.io-mon-report",
+      "io-mon-breakaway-report v1\nrun " & runId & "\nclient 4242\ndaemon 9999\n" &
+        "daemonstart 8000\nread /some/served/nostart.h\ncomplete\n")
+    check mergeFragments(frag, work / "no.iomon", currentRunId = runId).completeness ==
+      mcIncomplete
+    check mergeFragments(frag, work / "out.iomon", reportDir,
+      currentRunId = runId).completeness == mcComplete
+    removeDir(work)
+
+  test "MALFORMED: a duplicate, zero or non-numeric `daemonstart` rejects the report":
+    for (tag, lines) in [("dup", "daemonstart 8000\ndaemonstart 8000\n"),
+        ("zero", "daemonstart 0\n"), ("text", "daemonstart soon\n")]:
+      let work = getTempDir() / ("io-mon-r8-dstart-" & tag & "-" &
+        $getCurrentProcessId())
+      removeDir(work); createDir(work)
+      let reportDir = work / "reports"
+      createDir(reportDir)
+      let frag = clientFrag(work, 4242'u64, 9999'u64)
+      let decoy = "/stale/build/daemonstart-" & tag & ".h"
+      writeFile(reportDir / "bad.io-mon-report",
+        "io-mon-breakaway-report v1\nrun " & runId &
+          "\nclient 4242\ndaemon 9999\n" & lines & "read " & decoy & "\ncomplete\n")
+      let dep = mergeFragments(frag, work / "out.iomon", reportDir, currentRunId = runId)
+      checkpoint("case " & tag)
+      check dep.completeness == mcIncomplete
+      for r in dep.records:
+        check r.path != decoy
+      removeDir(work)
 
   test "a report for ANOTHER build's client pid is ignored (per-build isolation)":
     let work = getTempDir() / ("io-mon-r8-iso-" & $getCurrentProcessId())

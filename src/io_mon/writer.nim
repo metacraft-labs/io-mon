@@ -2868,8 +2868,42 @@ proc childIsMonitored(childPid: uint64; childStart: string;
   else:
     childPid in pids
 
+type
+  AccountedConnection* = tuple[client: uint64, daemon: uint64,
+                               daemonStart: string]
+    ## A connection that a cooperating daemon's breakaway report accounts for
+    ## (`loadBreakawayReports`): the monitored CLIENT that made it, to the daemon
+    ## named by its pid and kernel start time. `daemonStart` is the report's
+    ## `daemonstart`, else the `peerstart` the shim stamped on the client's
+    ## connect, else "" (neither names one). A report covers this connection and
+    ## no other: another client's connection to the same daemon, or this
+    ## client's connection to a process that reused the daemon's pid, is not
+    ## accounted for and still downgrades.
+
+proc connectionAccounted(accounted: HashSet[AccountedConnection];
+    client, daemon: uint64; daemonStart: string): bool =
+  ## Is the connection from `client` to the process `daemon`, started at
+  ## `daemonStart` ("" when the record does not say), one a report accounts for?
+  ## A record that names the daemon's start time must match it exactly, so a
+  ## report for a daemon that exited does not cover the process that reused its
+  ## pid. A record that names none (the Linux and Windows connects and the Linux
+  ## socket reads carry no `peerstart`) degrades to (client, pid), as
+  ## `childIsMonitored` degrades to the bare pid: still this client's connections
+  ## only, never every connection to the pid.
+  if daemon == 0 or accounted.len == 0:
+    return false
+  if daemonStart.len > 0:
+    return (client: client, daemon: daemon, daemonStart: daemonStart) in
+      accounted
+  for c in accounted:
+    if c.client == client and c.daemon == daemon:
+      return true
+  false
+
 proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
-    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]()): seq[string] =
+    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]();
+    accounted: HashSet[AccountedConnection] =
+      initHashSet[AccountedConnection]()): seq[string] =
   ## T0 — EARN mcComplete. A successful child exit MUST NOT hide a monitor
   ## failure: a capture is complete only when the evidence shows it is.
   ##
@@ -2899,10 +2933,15 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ##     processes are legitimately talking over a socket and we must NOT downgrade
   ##     (the cardinal-sin guard). Otherwise (peer pid known but NOT in the set, OR
   ##     peer pid UNKNOWN) the peer is an out-of-tree breakaway ⇒ one loss ⇒
-  ##     `mcIncomplete` (a conservative re-run). `trustedPeerPids` exempts peers a
-  ##     COOPERATING daemon has reported its reads for (BuildXL Trusted-Tools /
+  ##     `mcIncomplete` (a conservative re-run). `accounted` exempts the
+  ##     connections a COOPERATING daemon's report accounts for, each for its own
+  ##     client and daemon start time only (BuildXL Trusted-Tools /
   ##     Shared-Compilation breakaway compensation; see `mergeFragments` +
-  ##     `loadBreakawayReports`): an accounted-for daemon need not force a re-run.
+  ##     `loadBreakawayReports`): an accounted-for connection need not force a
+  ##     re-run, while any other connection to the same daemon still does.
+  ##     `trustedPeerPids` exempts every connection to a peer pid the CALLER
+  ##     trusts (a consumer's own trust in a daemon process); `mergeFragments`
+  ##     passes none.
   ##
   ## (a) SPAWN with no child process-start. Every INJECTED process emits an
   ##     `mrProcessStart` with its own osPid. A recorded `mrProcessSpawn`
@@ -3076,8 +3115,9 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   # Dedup so a client that connects to the same daemon many times counts once:
   # key on the peer pid when known, else on the destination (an unknown-peer
   # socket is keyed by its address/path). A peer that is a monitored in-tree
-  # process (its pid emitted process-start) OR a trusted daemon that reported its
-  # reads is fully accounted for and never downgrades — the cardinal-sin guard.
+  # process (its pid emitted process-start), or a connection a daemon's report
+  # accounts for, is fully accounted for and never downgrades — the cardinal-sin
+  # guard.
   var flaggedPeers: HashSet[string]
   for r in records:
     if r.kind == mrIpcConnect:
@@ -3086,11 +3126,14 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
       let peerStart = trustedDetailToken(r.detail, PeerStartTimeToken)
       # A peer is INSIDE the tree iff its (pid, start-time) identity matches a
       # monitored process-start (R7 — a recycled peer pid with a different start
-      # time is NOT in-tree), OR a trusted daemon accounted for its reads. Either
-      # way: no downgrade (the cardinal-sin guard for legitimate intra-tree IPC).
+      # time is NOT in-tree). The connection is ACCOUNTED FOR iff a report covers
+      # THIS client's connection to that daemon (pid and start time) — not every
+      # connection to the pid — or the caller trusts the peer pid. Either way: no
+      # downgrade (the cardinal-sin guard for legitimate intra-tree IPC).
       if peer != 0 and not duplicatePeerStart and
           (childIsMonitored(peer, peerStart, startIdents, startPids) or
-           peer in trustedPeerPids):
+           peer in trustedPeerPids or
+           connectionAccounted(accounted, r.osPid, peer, peerStart)):
         continue
       # The blessed daemon connection (io_mon/blessed_daemon): the shim, inside
       # the monitored process, found this connect to be to the one endpoint
@@ -3122,8 +3165,10 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
         " path=" & r.path)
 
 proc unmonitoredSubtreeLossCount*(records: openArray[MonitorRecord];
-    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]()): int =
-  unmonitoredSubtreeLossDetails(records, trustedPeerPids).len
+    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]();
+    accounted: HashSet[AccountedConnection] =
+      initHashSet[AccountedConnection]()): int =
+  unmonitoredSubtreeLossDetails(records, trustedPeerPids, accounted).len
 
 proc nonDeterminismObservationCount*(records: openArray[MonitorRecord]): int =
   ## Count observed non-deterministic inputs without making a cache policy
@@ -3143,7 +3188,9 @@ proc nonDeterminismLossCount*(records: openArray[MonitorRecord]): int
   0
 
 proc externalContentLossCount*(records: openArray[MonitorRecord];
-    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]()): int =
+    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]();
+    accounted: HashSet[AccountedConnection] =
+      initHashSet[AccountedConnection]()): int =
   ## ROUND-3 S1 (content-channel downgrade) — returns the number of synthetic
   ## event-loss records to inject because the merged evidence proves the build
   ## CONSUMED CONTENT from a channel whose producer is OUTSIDE the monitored tree:
@@ -3192,11 +3239,14 @@ proc externalContentLossCount*(records: openArray[MonitorRecord];
   ## `mrExternalContent` consume carries its producer's pid in `childOsPid` when
   ## the kernel could name one (`SO_PEERCRED` / `LOCAL_PEERPID` on a unix socket;
   ## 0 for a pipe, a FIFO or an inet socket). A consume whose producer emitted an
-  ## `mrProcessStart` — or is a `trustedPeerPids` daemon that accounted for its own
-  ## reads — is inside the monitored tree, its inputs were captured with it, and it
-  ## must NOT downgrade, PAIRED OR NOT. This is the same cardinal-sin guard, and
-  ## the same (pid, start-time) identity test, that `unmonitoredSubtreeLossCount`
-  ## case (c) already applies to `mrIpcConnect` peers.
+  ## `mrProcessStart` is inside the monitored tree, its inputs were captured with
+  ## it, and it must NOT downgrade, PAIRED OR NOT. Nor must a consume over a
+  ## connection a daemon's breakaway report accounts for (`accounted`: THIS
+  ## consumer's connection to that daemon, by pid and start time — a report for
+  ## another client's connection does not cover it), or from a pid the caller
+  ## trusts (`trustedPeerPids`). This is the same cardinal-sin guard, and the same
+  ## (pid, start-time) identity test, that `unmonitoredSubtreeLossCount` case (c)
+  ## already applies to `mrIpcConnect` peers.
   ##
   ## Both directions still fail safe. An unknown producer (`childOsPid == 0`) falls
   ## through to the unchanged pairing logic, so a genuinely external channel — an
@@ -3250,7 +3300,8 @@ proc externalContentLossCount*(records: openArray[MonitorRecord];
     if producer != 0 and not detailTokenDuplicate(r.detail, PeerStartTimeToken):
       let producerStart = detailToken(r.detail, PeerStartTimeToken)
       if childIsMonitored(producer, producerStart, startIdents, startPids) or
-          producer in trustedPeerPids:
+          producer in trustedPeerPids or
+          connectionAccounted(accounted, r.osPid, producer, producerStart):
         continue
     if key notin flagged:
       flagged.incl key
@@ -3271,11 +3322,13 @@ type
   BreakawayFold = object
     ## Result of folding a directory of cooperating-daemon breakaway reports into
     ## a merge: synthetic file-read records to ADD to the depfile (so the
-    ## daemon-served files become visible dependencies) and the set of daemon pids
-    ## that accounted for their reads (so the IPC-connect check does NOT downgrade
-    ## a connection to such a trusted daemon).
+    ## daemon-served files become visible dependencies) and the connections the
+    ## reports account for (so neither the IPC-connect check nor the
+    ## content-channel check downgrades THOSE connections). One accepted report
+    ## accounts for one client's connection to one daemon, never for the daemon's
+    ## pid: another connection to the same daemon still downgrades.
     reads: seq[MonitorRecord]
-    trustedPeerPids: HashSet[uint64]
+    accounted: HashSet[AccountedConnection]
 
   BreakawayAuthContext* = object
     ## ROUND-2 R8 — the per-invocation facts a breakaway report must be checked
@@ -3288,6 +3341,13 @@ type
     connectedPeers*: HashSet[string]
       ## "client:daemon" pid pairs the shim OBSERVED the client connect to (from
       ## `mrIpcConnect`). A report is bound to a real, recorded connection.
+    connectedPeerStarts*: Table[string, HashSet[string]]
+      ## For each `connectedPeers` pair, the daemon start times the shim stamped
+      ## on those connects (`peerstart`; "" for a connect that carried none). A
+      ## report accounts for the connection to ONE daemon, named by pid and start
+      ## time, so it is bound to one of these (see `loadBreakawayReports`); two
+      ## different starts under one pair mean the pid was reused between the
+      ## client's connects.
     validNonces*: HashSet[string]
       ## The per-connection nonces the shim recorded on `mrIpcConnect`. A report
       ## that carries a `nonce` must echo one of these.
@@ -3308,6 +3368,11 @@ type
       ## is still recognised as in-tree-authored.
 
 const
+  UnverifiablePeerStart = "(duplicate peerstart)"
+    ## What `breakawayAuthContext` records as the daemon start of a connect that
+    ## carries more than one `peerstart` token: ambiguous evidence, which must not
+    ## read as "no start recorded" (see `trustedDetailToken`). It contains a
+    ## space, so no token of a record or a report can ever equal it.
   BreakawayReportCompleteToken* = "complete"
     ## ROUND-2 R8 — a cooperating daemon MUST emit a bare `complete` line to assert
     ## "this report fully accounts for everything I did on this client's behalf".
@@ -3334,6 +3399,7 @@ proc breakawayAuthContext*(records: openArray[MonitorRecord]):
   ## ROUND-2 R8 — extract the report-authentication context from the merged
   ## records (DRY: one source of truth shared by `mergeFragments`).
   result.connectedPeers = initHashSet[string]()
+  result.connectedPeerStarts = initTable[string, HashSet[string]]()
   result.validNonces = initHashSet[string]()
   result.inTreeOutputPaths = initHashSet[string]()
   result.inTreeOutputInos = initHashSet[string]()
@@ -3359,7 +3425,15 @@ proc breakawayAuthContext*(records: openArray[MonitorRecord]):
           result.runId = run
     of mrIpcConnect:
       if r.childOsPid != 0:
-        result.connectedPeers.incl($r.osPid & ":" & $r.childOsPid)
+        let pair = $r.osPid & ":" & $r.childOsPid
+        result.connectedPeers.incl pair
+        let peerStart =
+          if detailTokenDuplicate(r.detail, PeerStartTimeToken):
+            UnverifiablePeerStart
+          else:
+            detailToken(r.detail, PeerStartTimeToken)
+        result.connectedPeerStarts.mgetOrPut(pair,
+          initHashSet[string]()).incl peerStart
       let nonce = trustedDetailToken(r.detail, NonceToken)
       if nonce.len > 0:
         result.validNonces.incl nonce
@@ -3414,6 +3488,8 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
   ##   run <run-id>            # this invocation's REPRO_MONITOR_SESSION
   ##   client <client-pid>
   ##   daemon <daemon-pid>
+  ##   daemonstart <usec>      # optional: the daemon's kernel start time, as the
+  ##                           # shim stamps it in the connect's `peerstart`
   ##   nonce <nonce>           # optional: a per-connection nonce the shim recorded
   ##   read <abs-path>
   ##   read <abs-path>
@@ -3421,6 +3497,16 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
   ##
   ## (BuildXL prior art: "Trusted Tools / Shared Compilation" + breakaway-process
   ## compensation, PR #1175.)
+  ##
+  ## WHAT A REPORT ACCOUNTS FOR: one connection — the monitored client that made
+  ## it, in this run, to the daemon named by its pid and kernel start time
+  ## (docs/site/content/guides/monitoring-builds.md, "Compiler Daemons &
+  ## Breakaway Processes"). The fold returns those connections
+  ## (`AccountedConnection`), never the daemon's pid: an earlier version trusted
+  ## the bare pid, which forgave every connection to it, and every read it
+  ## produced, for the whole run — a daemon that served two monitored clients
+  ## and reported one left the other's inputs unrecorded under `mcComplete`, and
+  ## a report for a daemon that exited covered the process that reused its pid.
   ##
   ## ROUND-2 R8 — a round-2 adversarial campaign DEFEATED the un-authenticated
   ## fold two ways (research/.../r2_machinery):
@@ -3437,7 +3523,12 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
   ##      known (defeats 3c: a stale/cross-run report carries a different run id);
   ##   3. the shim actually OBSERVED the client connect to that daemon pid
   ##      (`mrIpcConnect` peer binding) — a report cannot be fabricated for a
-  ##      connection the monitor never saw;
+  ##      connection the monitor never saw — and to ONE daemon under that pid: a
+  ##      `daemonstart` must be the `peerstart` of such a connect (a connect that
+  ##      recorded no start cannot contradict it, the R7 bare-pid degrade), and a
+  ##      report without one takes the start the client's connects to that pid
+  ##      recorded, which must be a single value (two mean the pid was reused
+  ##      between them, and the report cannot say which daemon it speaks for);
   ##   4. if it carries a `nonce`, the nonce matches one the shim recorded for an
   ##      observed connection (per-connection binding strengthening);
   ##   5. it explicitly asserts `complete` AND lists ≥1 `read` — a report that makes
@@ -3468,7 +3559,7 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
   ## structural endgame; the checks here reject the res4_forge probe and every report
   ## that does not non-trivially and run-correctly account for an observed connection.
   result.reads = @[]
-  result.trustedPeerPids = initHashSet[uint64]()
+  result.accounted = initHashSet[AccountedConnection]()
   if reportDir.len == 0 or not dirExists(extendedPath(reportDir)):
     return
   for kind, path in walkDir(extendedPath(reportDir)):
@@ -3501,9 +3592,9 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
     if not hasMagic:
       continue
     var clientPid, daemonPid: uint64 = 0
-    var reportRun, reportNonce: string = ""
+    var reportRun, reportNonce, reportDaemonStart: string = ""
     var declaredComplete = false
-    var sawClient, sawDaemon, sawRun, sawNonce = false
+    var sawClient, sawDaemon, sawDaemonStart, sawRun, sawNonce = false
     var malformedReport = false
     var readPaths: seq[string] = @[]
     for rawLine in content.splitLines():
@@ -3551,6 +3642,23 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
         except ValueError:
           malformedReport = true
           break
+      of "daemonstart":
+        # A kernel start time, spelled as the shim spells `peerstart` (decimal,
+        # no leading zeros) so the two compare as strings. Zero is the shim's
+        # "could not read it" and names no process.
+        if sawDaemonStart:
+          malformedReport = true
+          break
+        sawDaemonStart = true
+        try:
+          let start = uint64(parseBiggestUInt(toks[1]))
+          if start == 0:
+            malformedReport = true
+            break
+          reportDaemonStart = $start
+        except ValueError:
+          malformedReport = true
+          break
       of "run":
         if sawRun:
           malformedReport = true
@@ -3575,9 +3683,33 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
     # 2. run-id scoping — defeats stale / cross-run folding (3c).
     if auth.runId.len == 0 or reportRun != auth.runId:
       continue
-    # 3. the connection must have been OBSERVED by the shim.
-    if daemonPid == 0 or
-        ($clientPid & ":" & $daemonPid) notin auth.connectedPeers:
+    # 3. the connection must have been OBSERVED by the shim...
+    let pair = $clientPid & ":" & $daemonPid
+    if daemonPid == 0 or pair notin auth.connectedPeers:
+      continue
+    # ...to ONE daemon under that pid, named by its kernel start time: the
+    # report's `daemonstart` when it gives one, else the start the client's
+    # connects to that pid recorded. A report accounts for that connection only.
+    var observedStarts = auth.connectedPeerStarts.getOrDefault(pair)
+    if observedStarts.len == 0:
+      observedStarts.incl ""   # a context built without start times: unknown
+    if UnverifiablePeerStart in observedStarts:
+      continue
+    var accountedStart = ""
+    if sawDaemonStart:
+      # It must name a daemon this client reached. A connect that recorded no
+      # start cannot contradict it (R7: degrade to the bare pid, never invent a
+      # downgrade); one that recorded a different start is another process.
+      if reportDaemonStart notin observedStarts and "" notin observedStarts:
+        continue
+      accountedStart = reportDaemonStart
+    elif observedStarts.len == 1:
+      for start in observedStarts:
+        accountedStart = start
+    else:
+      # Named by pid alone, while the client's connects to that pid reached
+      # more than one process (the pid was reused between them): the report
+      # cannot say which one it accounts for.
       continue
     # 4. a supplied nonce must match a recorded one (optional strengthening).
     if reportNonce.len > 0 and reportNonce notin auth.validNonces:
@@ -3591,8 +3723,11 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
         break
     if not declaredComplete or not hasRead:
       continue
-    # Authenticated — trust the daemon and fold its reads in as real dependencies.
-    result.trustedPeerPids.incl daemonPid
+    # Authenticated — account for THIS connection (the client's, to the daemon
+    # named by pid and start time; not every connection to the pid) and fold
+    # the daemon's reads in as real dependencies.
+    result.accounted.incl((client: clientPid, daemon: daemonPid,
+      daemonStart: accountedStart))
     for rp in readPaths:
       if rp.len == 0:
         continue
@@ -4120,13 +4255,15 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # art). Fold any cooperating-daemon reports from `breakawayReportDir` (an
   # explicit arg, else the `IO_MON_BREAKAWAY_REPORT_DIR` env var) into the merge
   # BEFORE the completeness check: the daemon-reported reads become real
-  # dependencies in the depfile, and the reporting daemons' pids are exempted
-  # from the IPC-connect downgrade so an accounted-for daemon need not force a
-  # re-run. See loadBreakawayReports.
+  # dependencies in the depfile, and the connection each report accounts for —
+  # its client's, to the daemon named by pid and start time — is exempted from
+  # the IPC-connect and content-channel downgrades, so an accounted-for
+  # connection need not force a re-run. Any other connection to the same daemon
+  # still downgrades. See loadBreakawayReports.
   let reportDir =
     if breakawayReportDir.len > 0: breakawayReportDir
     else: getEnv(IoMonBreakawayReportDirEnv)
-  var trustedPeerPids = initHashSet[uint64]()
+  var accounted = initHashSet[AccountedConnection]()
   if reportDir.len > 0:
     # ROUND-2 R8 — authenticate reports against what the shim actually observed
     # (run id, connected peers, recorded nonces) so a forged / partial / stale
@@ -4135,7 +4272,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
       breakawayAuthContext(records))
     for rd in fold.reads:
       records.add rd
-    trustedPeerPids = fold.trustedPeerPids
+    accounted = fold.accounted
   # T0/T3a — downgrade completeness when the merged evidence proves some
   # spawn/exec subtree ran UN-monitored (un-injectable spawn child or a
   # SETEXEC/execve into a hardened image) OR a client talked to an out-of-tree
@@ -4145,7 +4282,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # rather than a false skip — self-flagged by io-mon, not left solely to the
   # consumer. See
   # unmonitoredSubtreeLossCount.
-  let subtreeLosses = unmonitoredSubtreeLossDetails(records, trustedPeerPids)
+  let subtreeLosses = unmonitoredSubtreeLossDetails(records,
+    accounted = accounted)
   for loss in subtreeLosses:
     records.add MonitorRecord(kind: mrEventLoss,
       observationKind: moEventLoss,
@@ -4158,11 +4296,12 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # channel a monitored process itself created+fed is paired and does NOT downgrade
   # (the cardinal-sin guard); an inherited socket/pipe is record-not-downgrade
   # (socket provenance is owned by the IPC-connect machinery). Tree membership: a consume
-  # whose PRODUCER is a monitored pid (or a trusted reporting daemon) does not
-  # downgrade either, pairing or no pairing — hence `trustedPeerPids` is threaded
-  # in, exactly as it is for the subtree check above. See
-  # externalContentLossCount.
-  let externalContentLosses = externalContentLossCount(records, trustedPeerPids)
+  # whose PRODUCER is a monitored pid, or that arrived over a connection a
+  # daemon's report accounts for, does not downgrade either, pairing or no
+  # pairing — hence `accounted` is threaded in, exactly as it is for the subtree
+  # check above. See externalContentLossCount.
+  let externalContentLosses = externalContentLossCount(records,
+    accounted = accounted)
   for _ in 0 ..< externalContentLosses:
     records.add MonitorRecord(kind: mrEventLoss,
       observationKind: moEventLoss,

@@ -175,14 +175,43 @@ suite "io-mon content-channel tree membership (externalContentLossCount)":
     rec.detail = rec.detail & " peerstart=222"
     check externalContentLossCount(@[start(100), start(101), rec]) == 1
 
-  test "a TRUSTED reporting daemon peer does not downgrade":
-    # The breakaway-report exemption `unmonitoredSubtreeLossCount` already grants
-    # IPC peers, now threaded into the content-channel guard by the same caller.
+  test "a caller-TRUSTED producer pid does not downgrade":
+    # The pid trust a caller grants `unmonitoredSubtreeLossCount` for IPC peers,
+    # threaded into the content-channel guard by the same caller.
     let recs = @[
       start(100),
       extPeer("opaque", "read", "localfd:0:9001", peer = 777, pid = 100)]
     check externalContentLossCount(recs) == 1
     check externalContentLossCount(recs, toHashSet([777'u64])) == 0
+
+  test "an ACCOUNTED connection forgives its own client's reads only":
+    # A breakaway report accounts for client 100's connection to daemon 777.
+    # Client 100's read from the daemon is covered; client 101's read from the
+    # same daemon, over a connection of its own, is not.
+    let accounted = toHashSet([(client: 100'u64, daemon: 777'u64,
+      daemonStart: "")])
+    let own = @[
+      start(100), start(101),
+      extPeer("opaque", "read", "localfd:0:9001", peer = 777, pid = 100)]
+    check externalContentLossCount(own, accounted = accounted) == 0
+    let other = @[
+      start(100), start(101),
+      extPeer("opaque", "read", "localfd:0:9002", peer = 777, pid = 101)]
+    check externalContentLossCount(other, accounted = accounted) == 1
+    # A read naming the producer's start time must match the accounted daemon:
+    # a process that reused pid 777 later is not that daemon.
+    let named = toHashSet([(client: 100'u64, daemon: 777'u64,
+      daemonStart: "111")])
+    let sameDaemon = @[
+      start(100),
+      extPeer("opaque", "read", "localfd:0:9001", peer = 777, pid = 100,
+        peerStart = "111")]
+    check externalContentLossCount(sameDaemon, accounted = named) == 0
+    let reusedPid = @[
+      start(100),
+      extPeer("opaque", "read", "localfd:0:9001", peer = 777, pid = 100,
+        peerStart = "222")]
+    check externalContentLossCount(reusedPid, accounted = named) == 1
 
   test "an UNNAMED producer (pipe/FIFO/inet) is unchanged by the membership guard":
     # `childOsPid == 0` means the channel could not name a peer; the record falls
