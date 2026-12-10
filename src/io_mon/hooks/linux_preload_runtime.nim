@@ -1680,14 +1680,25 @@ void ct_inflight_forget_identity(void) {
   ct_inflight_after_fork_child();
 }
 
-/* The syscall(2) routes claim a word only for a number that can publish an
- * observation and returns. An exit or exec never returns when it succeeds
- * (its end-of-image work is published before the call), and a number the
- * classifier accepts without recording anything (futex, gettid, getpid)
- * publishes nothing a death could lose. A thread parked in futex through
- * syscall(2) therefore holds no word, so a process that exits with parked
- * threads is not graded as a loss. */
-static int ct_inflight_raw_number_holds_word(long nr, long a1) {
+/* The shim's classifier: nonzero for a raw number whose classification
+ * publishes no record, no observation and no event loss
+ * (shim/linux_preload.nim, rawSyscallPublishesNothing, the one list). Weak:
+ * a build without the shim has no classifier, and every number then holds a
+ * word. */
+extern int repro_linux_raw_syscall_publishes_nothing(long nr, long a3)
+    __attribute__((weak));
+
+/* The syscall(2) routes claim a word only for a number that can publish a
+ * record and returns. An exit or exec never returns when it succeeds (its
+ * end-of-image work is published before the call), and a number the
+ * classifier answers with no record at all (futex, gettid, getpid, a
+ * signal-mask change, ...: rawSyscallPublishesNothing) has nothing a death
+ * could lose. A thread parked in futex through syscall(2) therefore holds no
+ * word, so a process that exits with parked threads is not graded as a loss.
+ * A number the classifier does not know (wait4, nanosleep, ...) publishes the
+ * event loss "unsupported" after it returns, so it holds a word like any
+ * other. */
+static int ct_inflight_raw_number_holds_word(long nr, long a1, long a3) {
   switch (nr) {
 #ifdef SYS_clone
   case SYS_clone:
@@ -1719,18 +1730,10 @@ static int ct_inflight_raw_number_holds_word(long nr, long a1) {
     /* The child returns through this frame sharing the parent's TLS, so it
      * would release the parent's word as its own. */
 #endif
-#ifdef SYS_futex
-  case SYS_futex:
-#endif
-#ifdef SYS_gettid
-  case SYS_gettid:
-#endif
-#ifdef SYS_getpid
-  case SYS_getpid:
-#endif
     return 0;
   default:
-    return 1;
+    return repro_linux_raw_syscall_publishes_nothing == NULL ||
+           !repro_linux_raw_syscall_publishes_nothing(nr, a3);
   }
 }
 
@@ -5384,7 +5387,7 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
   /* Held from before the raw call until its classification below has
    * published (see "THE IN-FLIGHT WORDS"). */
-  long inflight = ct_inflight_raw_number_holds_word(nr, a1) && !CT_BYPASS()
+  long inflight = ct_inflight_raw_number_holds_word(nr, a1, a3) && !CT_BYPASS()
                       ? ct_inflight_claim() : CT_INFLIGHT_NONE;
   ct_trapsig_clone_before(nr, trap_args);
   if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))

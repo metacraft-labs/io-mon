@@ -4200,6 +4200,107 @@ proc classifyRawPathMutation(number, a1, a2, a3, callResult: clong;
     return false
   true
 
+proc rawSyscallPublishesNothing(number, a3: clong): bool {.raises: [].} =
+  ## The raw numbers whose classification (`classifyRawFileSyscall`) publishes
+  ## no record at all: no observation and no event loss, whatever the result.
+  ## The classifier answers them from here, so this is the one list. The
+  ## `syscall(2)` route asks it too (`repro_linux_raw_syscall_publishes_nothing`
+  ## below): a call that publishes nothing has nothing a death could lose, so
+  ## it holds no in-flight word (linux_preload_runtime, "THE IN-FLIGHT
+  ## WORDS"). A number outside it publishes a record, or the event loss
+  ## "unsupported", and holds a word.
+  case number
+  of LinuxSysGettid, LinuxSysFstat64, LinuxSysGetpid, LinuxSysCapget,
+      LinuxSysPkeyAlloc, LinuxSysPkeyFree, LinuxSysRtSigaction,
+      LinuxSysRtSigprocmask, LinuxSysCapset, LinuxSysFutex,
+      LinuxSysLandlockCreateRuleset, LinuxSysLandlockAddRule,
+      LinuxSysLandlockRestrictSelf, LinuxSysIoUringSetup, LinuxSysIoUringEnter:
+    # LinuxSysGettid:
+    # SYS_gettid (nr=186) returns the calling thread's tid: no I/O side
+    # effects, no filesystem interaction, no observation to record. Classify
+    # as supported so callers like meson's Python runtime (which invokes
+    # `syscall(SYS_gettid)` per-thread) do not trip `unsupported nr=186`
+    # event-loss. That was measured as the residual
+    # `libc raw syscall unsupported nr=186` class on mesonbin-setup.
+    # LinuxSysFstat64:
+    # `fstat64(fd, buf)` queries an already-open descriptor. The file was
+    # observed when it was opened (and its identity recorded then); fstat
+    # introduces no new path dependency and reads no external input, so it is
+    # classified as supported with nothing to record. armhf-only: the native
+    # stat/lstat tables elsewhere have no plain fstat case either.
+    # LinuxSysGetpid, LinuxSysCapget, LinuxSysPkeyAlloc, LinuxSysPkeyFree:
+    # Pure queries of the calling process's own state (its pid; its
+    # capability sets) or management of its own protection-key slots. None
+    # reads the filesystem or any external input, so there is no dependency
+    # to record and nothing to lose. Node 24 calls capget at startup and
+    # Chromium calls getpid/pkey_* through syscall(2); each used to make the
+    # whole run mcIncomplete.
+    # LinuxSysRtSigaction, LinuxSysRtSigprocmask:
+    # Change or query the calling process's signal dispositions or the
+    # calling thread's signal mask. Chromium's process launcher resets every
+    # handler this way in the child between fork and exec. Neither reads the
+    # filesystem or any external input, so there is no dependency to record
+    # and nothing to lose.
+    # LinuxSysCapset:
+    # Changes the calling thread's capability sets (Chromium drops
+    # capabilities at startup). It reads nothing; it can only change what
+    # LATER calls are allowed to do, and those calls are observed through
+    # their own hooks, failures included (a denied open is recorded as a
+    # probe). So there is no dependency here either.
+    # LinuxSysFutex:
+    # SYS_futex only coordinates threads through caller-owned memory. It does
+    # not access filesystem state or introduce an external input, so treating
+    # it as unknown event loss makes ordinary threaded tools permanently
+    # non-cacheable without protecting any dependency channel.
+    # LinuxSysLandlockCreateRuleset, LinuxSysLandlockAddRule, LinuxSysLandlockRestrictSelf:
+    # Landlock only narrows the caller's future filesystem access. Creating a
+    # ruleset observes kernel capability state, adding a rule refers to an fd
+    # whose open was already monitored, and restricting the current thread has
+    # no filesystem read of its own. Subsequent allowed filesystem operations
+    # still pass through the regular hooks; denied operations are captured as
+    # probes. XZ uses these raw syscalls to install its optional sandbox.
+    # LinuxSysIoUringSetup, LinuxSysIoUringEnter:
+    # Python 3.13's stdlib uses io_uring under the hood for
+    # its internal buffering / signal-fd / eventfd wake-ups when the
+    # kernel supports it (WSL2 with recent kernels + native Linux since
+    # ~5.19). The io_uring_setup+io_uring_enter pair fires 47× per meson
+    # invocation on the pixman recipe alone, tripping
+    # `libc raw syscall unsupported nr=425 / 426` with the fail-closed
+    # policy that SYS_gettid used to get.
+    #
+    # Classify as supported without recording. The tradeoff:
+    #
+    #   * Python's own io_uring usage in the stdlib does NOT perform
+    #     file-open / file-read / file-write against sources or outputs
+    #     — those still route through the normal open(2) / read(2) /
+    #     write(2) libc symbols the shim already hooks and observes.
+    #   * A monitored application that DELIBERATELY submits real I/O
+    #     SQEs would go unmonitored — this is a genuine residual for
+    #     io-mon's Linux backend and is called out in
+    #     `io_mon/capabilities.nim`'s `linux-preload-hooks` backend
+    #     profile. A future `-During:on` extension can decode SQEs.
+    #
+    # Pinned by
+    # `tests/linux/test_io_mon_linux_stdio_ipc.nim`'s "raw libc
+    # io_uring_setup probe (failing) is supported (no event-loss)"
+    # test (which now also runs on kernels that succeed — the return
+    # value polarity is deliberately checked by the classifier).
+    true
+  of LinuxSysMmap, LinuxSysMmap2, LinuxSysMprotect, LinuxSysPkeyMprotect:
+    # A mapping or protection change that grants no PROT_EXEC records nothing
+    # (the classifier's arm for these explains why); one that grants it is
+    # "unsupported" event loss.
+    not protIncludesExec(intArg(a3))
+  else:
+    false
+
+proc repro_linux_raw_syscall_publishes_nothing(number, a3: clong): cint
+    {.exportc, cdecl, raises: [].} =
+  ## For the runtime's `syscall(2)` route (`ct_inflight_raw_number_holds_word`).
+  ## A set lookup only: it runs on the hot path, before and without the shim's
+  ## initialisation.
+  if rawSyscallPublishesNothing(number, a3): 1 else: 0
+
 proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
                             inlineTrap: cint;
                             fdPaths = RawFdPaths()): bool {.raises: [].} =
@@ -4210,6 +4311,8 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
   ## must not touch the live descriptor table: it describes descriptors as
   ## they were, and the numbers may name other files by now.
   let trackFd = inlineTrap == 0
+  if rawSyscallPublishesNothing(number, a3):
+    return true
   case number
   of LinuxSysOpen:
     # A failed open is a probe (a missing path is a negative dependency), and
@@ -4283,14 +4386,6 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
       LinuxSysMkdir, LinuxSysMkdirat, LinuxSysSymlink, LinuxSysSymlinkat,
       LinuxSysTruncate:
     classifyRawPathMutation(number, a1, a2, a3, callResult, inlineTrap)
-  of LinuxSysGettid:
-    # SYS_gettid (nr=186) returns the calling thread's tid: no I/O side
-    # effects, no filesystem interaction, no observation to record. Classify
-    # as supported so callers like meson's Python runtime (which invokes
-    # `syscall(SYS_gettid)` per-thread) do not trip `unsupported nr=186`
-    # event-loss. That was measured as the residual
-    # `libc raw syscall unsupported nr=186` class on mesonbin-setup.
-    true
   of LinuxSysGetrandom:
     # `getrandom(2)` reached through libc's raw `syscall()` rather than
     # through the `getrandom()` symbol. Nim's own `std/sysrand` does exactly
@@ -4346,35 +4441,6 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     observeMunmapResult(cast[pointer](a1), cast[csize_t](a2),
       (if rawSyscallFailed(callResult): -1.cint else: 0.cint))
     true
-  of LinuxSysFstat64:
-    # `fstat64(fd, buf)` queries an already-open descriptor. The file was
-    # observed when it was opened (and its identity recorded then); fstat
-    # introduces no new path dependency and reads no external input, so it is
-    # classified as supported with nothing to record. armhf-only: the native
-    # stat/lstat tables elsewhere have no plain fstat case either.
-    true
-  of LinuxSysGetpid, LinuxSysCapget, LinuxSysPkeyAlloc, LinuxSysPkeyFree:
-    # Pure queries of the calling process's own state (its pid; its
-    # capability sets) or management of its own protection-key slots. None
-    # reads the filesystem or any external input, so there is no dependency
-    # to record and nothing to lose. Node 24 calls capget at startup and
-    # Chromium calls getpid/pkey_* through syscall(2); each used to make the
-    # whole run mcIncomplete.
-    true
-  of LinuxSysRtSigaction, LinuxSysRtSigprocmask:
-    # Change or query the calling process's signal dispositions or the
-    # calling thread's signal mask. Chromium's process launcher resets every
-    # handler this way in the child between fork and exec. Neither reads the
-    # filesystem or any external input, so there is no dependency to record
-    # and nothing to lose.
-    true
-  of LinuxSysCapset:
-    # Changes the calling thread's capability sets (Chromium drops
-    # capabilities at startup). It reads nothing; it can only change what
-    # LATER calls are allowed to do, and those calls are observed through
-    # their own hooks, failures included (a denied open is recorded as a
-    # probe). So there is no dependency here either.
-    true
   of LinuxSysEventfd2, LinuxSysMemfdCreate:
     # Create anonymous kernel objects — an event counter, or an anonymous
     # file that has no name in any filesystem. Neither depends on filesystem
@@ -4406,48 +4472,6 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     if inlineTrap != 0 and callResult > 0 and not fdPaths.overridden(intArg(a1)):
       return false
     recordRawGetdents(intArg(a1), callResult, fdPaths)
-  of LinuxSysFutex:
-    # SYS_futex only coordinates threads through caller-owned memory. It does
-    # not access filesystem state or introduce an external input, so treating
-    # it as unknown event loss makes ordinary threaded tools permanently
-    # non-cacheable without protecting any dependency channel.
-    true
-  of LinuxSysLandlockCreateRuleset, LinuxSysLandlockAddRule,
-      LinuxSysLandlockRestrictSelf:
-    # Landlock only narrows the caller's future filesystem access. Creating a
-    # ruleset observes kernel capability state, adding a rule refers to an fd
-    # whose open was already monitored, and restricting the current thread has
-    # no filesystem read of its own. Subsequent allowed filesystem operations
-    # still pass through the regular hooks; denied operations are captured as
-    # probes. XZ uses these raw syscalls to install its optional sandbox.
-    true
-  of LinuxSysIoUringSetup, LinuxSysIoUringEnter:
-    # Python 3.13's stdlib uses io_uring under the hood for
-    # its internal buffering / signal-fd / eventfd wake-ups when the
-    # kernel supports it (WSL2 with recent kernels + native Linux since
-    # ~5.19). The io_uring_setup+io_uring_enter pair fires 47× per meson
-    # invocation on the pixman recipe alone, tripping
-    # `libc raw syscall unsupported nr=425 / 426` with the fail-closed
-    # policy that SYS_gettid used to get.
-    #
-    # Classify as supported without recording. The tradeoff:
-    #
-    #   * Python's own io_uring usage in the stdlib does NOT perform
-    #     file-open / file-read / file-write against sources or outputs
-    #     — those still route through the normal open(2) / read(2) /
-    #     write(2) libc symbols the shim already hooks and observes.
-    #   * A monitored application that DELIBERATELY submits real I/O
-    #     SQEs would go unmonitored — this is a genuine residual for
-    #     io-mon's Linux backend and is called out in
-    #     `io_mon/capabilities.nim`'s `linux-preload-hooks` backend
-    #     profile. A future `-During:on` extension can decode SQEs.
-    #
-    # Pinned by
-    # `tests/linux/test_io_mon_linux_stdio_ipc.nim`'s "raw libc
-    # io_uring_setup probe (failing) is supported (no event-loss)"
-    # test (which now also runs on kernels that succeed — the return
-    # value polarity is deliberately checked by the classifier).
-    true
   else:
     false
 
