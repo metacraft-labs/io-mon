@@ -249,8 +249,11 @@ type
     ## The classes of observation a consumer can opt in / out of. See
     ## docs/contributors/event-interest-filter.md. Gating a category makes io-mon
     ## skip record construction and the gset publish for the
-    ## `MonitorRecordKind`s in it — at the shims' one `emitRecord` funnel, and at
-    ## the host filter. It does NOT skip installing the hook: `gInterest` has
+    ## `MonitorRecordKind`s in it — at the shims' one emit funnel, and at the
+    ## host filter — except the LIFECYCLE kinds of `ecProcessTree`
+    ## (`LifecycleKinds`): the merge grades the process tree from them, so the
+    ## shims publish them under every interest and only the host filter removes
+    ## them. It does NOT skip installing the hook: `gInterest` has
     ## exactly one reader per shim and it is that funnel (swept, not assumed),
     ## so every interposition is still put in place whatever the interest is.
     ##
@@ -888,7 +891,11 @@ type
     cwd*: string
     # The observation categories this consumer wants. io-mon skips the work
     # (record build + gset publish, and where cheap the hook install) for the
-    # categories NOT in this set. See docs/contributors/event-interest-filter.md.
+    # categories NOT in this set, except the process lifecycle records
+    # (`LifecycleKinds`): those are always captured and graded, and left out of
+    # the depfile afterwards when `ecProcessTree` is not in the set. Without
+    # `ecFileWrites`, breakaway reports are not folded (`mergeFragments`). See
+    # docs/contributors/event-interest-filter.md.
     # The empty set is normalised to `FullInterest` on ingest, so an unset field
     # captures everything (the safe, back-compatible default) rather than
     # silently disabling all observation. META/loss records are never gated.
@@ -1092,9 +1099,11 @@ const FullInterest* = {EventCategory.low .. EventCategory.high}
 
 func categoryOf*(kind: MonitorRecordKind): Option[EventCategory] =
   ## The gate-able category a record kind belongs to, or `none` for a kind NO
-  ## interest set may suppress. THE ONE DEFINITION OF BOTH FACTS — every gate in
-  ## this project asks it, so "which consumer wants this record" and "may this
-  ## record be dropped at all" cannot drift apart into two tables.
+  ## interest set may suppress. Every gate in this project asks it, so "which
+  ## consumer wants this record" has one definition. "May the SHIM drop it" has
+  ## one more input, `LifecycleKinds`: those kinds have a category, so the host
+  ## filter narrows the depfile by it, but the shim's gate (`shimRecordWanted`)
+  ## never drops them, because the merge grades the process tree from them.
   ##
   ## `none` covers two classes, and the arms below keep them SEPARATE so the
   ## reason is legible at the point of decision rather than only in a comment:
@@ -1102,11 +1111,6 @@ func categoryOf*(kind: MonitorRecordKind): Option[EventCategory] =
   ## `mrExternalContent`, from which `mergeFragments` derives a synthetic
   ## `mrEventLoss` after the shim's gate has already run). See `EventCategory`
   ## for the measurement that retired `ecIpc` rather than renaming it.
-  ##
-  ## A category is what the HOST filter narrows the consumer's depfile by. It is
-  ## not on its own permission for the SHIM to decline the kind: the LIFECYCLE
-  ## kinds keep `ecProcessTree` and the shim's gate passes them under every
-  ## interest (`LifecycleKinds`, `shimRecordWanted`).
   ##
   ## Exhaustive over `MonitorRecordKind`, so a new kind must state its category
   ## — or state that it is ungate-able — here rather than silently defaulting.
@@ -1193,18 +1197,20 @@ const LifecycleKinds* = {mrProcessStart, mrProcessExec, mrProcessSpawn}
   ## So `proc` is applied to the consumer's PROJECTION only: the host filter
   ## (`recordWanted`) removes these kinds after the merge, and a capture that
   ## leaves `proc` out grades as the full capture does while its depfile carries
-  ## no process record. Pinned live by
-  ## `tests/posix/test_io_mon_grade_is_invariant_under_interest.nim`.
+  ## no process record. Pinned live at the Linux shim's gate by
+  ## `tests/linux/test_io_mon_lifecycle_shim_gate.nim`, which hands the shim a
+  ## value without `proc` with no host, and through the CLI by
+  ## `tests/posix/test_io_mon_grade_is_invariant_under_interest.nim`, which
+  ## sees the gate and `interestToShimTokens` only together.
 
 func shimRecordWanted*(interest: set[EventCategory];
                        kind: MonitorRecordKind): bool =
-  ## The SHIM's emit gate: may a producer told `interest` decline a record of
-  ## `kind`? It may decline exactly what `recordWanted` would remove, except a
-  ## LIFECYCLE kind, which it publishes under every interest
-  ## (event-interest-filter.md §1.2, §4). The Linux and macOS shims call this at
-  ## their one emit funnel, so the records the merge grades from are the same
-  ## whatever the consumer asked for, and no interest set can move the grade
-  ## (§6).
+  ## The SHIM's emit gate: should a producer told `interest` publish a record
+  ## of `kind`? `true` means publish. It answers as `recordWanted` does, except
+  ## for a LIFECYCLE kind, which it publishes under every interest
+  ## (event-interest-filter.md §1.2, §4). The Linux and macOS shims call this
+  ## at their one emit funnel, so the lifecycle records the merge grades the
+  ## tree from are the same whatever the consumer asked for (§6).
   kind in LifecycleKinds or recordWanted(interest, kind)
 
 func lifecycleCategories(): set[EventCategory] =

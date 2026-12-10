@@ -21,8 +21,22 @@
 ## `proc` was left out, so the narrowed capture lost the root's
 ## `mrProcessStart` at the producer and the merge reported the monitored root as
 ## an unmonitored subtree: `mcIncomplete` ("spawn child missing process-start")
-## where the full capture grades `mcComplete`. The main case below fails that
-## way when the shim gates the kinds again.
+## where the full capture grades `mcComplete`.
+##
+## WHAT REDDENS THIS TEST. Two changes closed the defect, and this test sees
+## them only together: the shims' gate passes the kinds (`shimRecordWanted`),
+## and the value a host hands the child names `proc` for every interest
+## (`interestToShimTokens`). A host built from this tree therefore never shows
+## a shim a value without `proc`, so reverting the gate alone leaves this test
+## green; the main case fails as above only when both are reverted. The gate
+## alone is pinned by `tests/linux/test_io_mon_lifecycle_shim_gate.nim`, which
+## sets the value by hand with no host.
+##
+## ONE DELIBERATE EXCEPTION, not exercised here: breakaway reports are folded
+## only when file writes were monitored (`mergeFragments`), so with a report
+## directory in effect, a capture whose interest leaves out `file-writes` and
+## whose tree talks to a reporting daemon grades `mcIncomplete` where the full
+## capture can grade `mcComplete`. This test's fixture talks to no daemon.
 ##
 ## CONTROL. The same two captures with `--interest file-reads,proc`, which never
 ## gated the kinds, grade the same. That shows a failure of the main case is
@@ -118,12 +132,19 @@ suite "io-mon grade is invariant under the event interest (live)":
   template carriesProcessRecords(dep: MonitorDepFile): bool =
     dep.records.anyIt(it.kind in {mrProcessStart, mrProcessExec, mrProcessSpawn})
 
+  template rootGuardFired(dep: MonitorDepFile): bool =
+    ## The loss the root guard reports for a root with no `mrProcessStart`.
+    ## Loss records are META, so the host filter keeps them in every depfile.
+    dep.records.anyIt(it.kind == mrEventLoss and
+      "spawn child missing process-start" in it.detail)
+
   let full = capture("full", @[])
 
   test "control: a narrowing that keeps proc grades as the full capture does":
     let withProc = capture("file-reads-proc", @["--interest", "file-reads,proc"])
     check capturedTheInput(full)
     check capturedTheInput(withProc)
+    check not rootGuardFired(withProc)
     check withProc.completeness == full.completeness
 
   test "a narrowing without proc grades as the full capture does":
@@ -133,11 +154,16 @@ suite "io-mon grade is invariant under the event interest (live)":
     check capturedTheInput(full)
     check capturedTheInput(narrow)
     check carriesProcessRecords(full)
+    check not rootGuardFired(full)
     # The property (event-interest-filter.md §6): the shim passed the root's
-    # mrProcessStart, so the root guard saw a monitored root.
+    # mrProcessStart, so the root guard saw a monitored root. Asserted on the
+    # loss itself as well as on the grade: two captures that are both
+    # `mcIncomplete` for some other reason would compare equal.
+    check not rootGuardFired(narrow)
     check narrow.completeness == full.completeness
-    # `proc` still narrows the consumer's projection (§1.2, §5): the host
-    # filter removed the lifecycle records after the merge graded them.
+    # `proc` still narrows the consumer's projection (event-interest-filter.md
+    # §1.2, §5): the host filter removed the lifecycle records after the merge
+    # graded them.
     check not carriesProcessRecords(narrow)
 
   removeDir(work)

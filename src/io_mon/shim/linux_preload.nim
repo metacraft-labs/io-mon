@@ -2340,17 +2340,17 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # measures nothing. So the expensive part — the gset insert + dedup, or the
   # fragment write — is what this skips.
   #
-  # A DIFFERENT PREDICATE FROM THE ONE ABOVE, deliberately. `recordWanted` gates
-  # on the record's KIND; this gates on its RESULT, and no refinement of
+  # A DIFFERENT PREDICATE FROM THE ONE ABOVE, deliberately. `shimRecordWanted`
+  # gates on the record's KIND; this gates on its RESULT, and no refinement of
   # `EventCategory` can do it because success is not a kind (measured: gating a
   # probes category yields 41,736 records where `reads-only` means 23,049,
   # discarding 2,066 successful probes and keeping 20,753 failed opens).
   #
   # `recordIsFailedExistenceLookup` answers false for every META kind BY
   # CONSTRUCTION — it asks `categoryOf`, the one definition of what META is — so
-  # exactly as with `recordWanted` above, a narrowed capture can never drop an
-  # `mrEventLoss` and manufacture a false `mcComplete` (LF-1). That is asserted
-  # exhaustively over `MonitorRecordKind` in
+  # exactly as with `shimRecordWanted` above, a narrowed capture can never drop
+  # an `mrEventLoss` and manufacture a false `mcComplete` (LF-1). That is
+  # asserted exhaustively over `MonitorRecordKind` in
   # `tests/portable/test_io_mon_evidence_scope.nim`, not left to this comment.
   if not recordInEvidenceScope(gEvidenceScope, record):
     return false

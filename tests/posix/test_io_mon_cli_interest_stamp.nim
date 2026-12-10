@@ -209,7 +209,9 @@ suite "io-mon CLI capture-scope stamp (live)":
     # kind a loss or the grade is derived from under every interest, the
     # LIFECYCLE kinds included, so the narrowed capture grades as the full one
     # does. `test_io_mon_grade_is_invariant_under_interest.nim` asserts that
-    # live; this file asserts the SCOPE the stamp states.
+    # live, and states the one deliberate exception (breakaway reports are
+    # folded only when file writes were monitored); this file asserts the SCOPE
+    # the stamp states.
     checkpoint("completeness: full=" & $full.completeness &
       " narrow=" & $narrow.completeness)
 
