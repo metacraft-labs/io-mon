@@ -19,6 +19,7 @@ import clispec
 
 import ./types
 import ./fs_snoop
+from ./paths import extendedPath
 import ./host_termination
 import ./render
 import ./cli_description
@@ -147,6 +148,20 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
     if parsed.request.depFilePath.len == 0:
       tempRoot = createLocalTempDir("repro-fs-snoop")
       parsed.request.depFilePath = tempRoot / "evidence.iomon"
+    else:
+      # A depfile path holds one run's depfile or nothing (docs/usage.md,
+      # "`io-mon run`"). The merge renames this run's depfile onto the path
+      # only once it is whole, so the earlier run's file goes BEFORE the
+      # command starts: a run that fails anywhere before that rename (a shim
+      # that cannot be found, a capture error, a merge that cannot write)
+      # then leaves nothing at the path for a consumer that reads it by path
+      # to take for this run's evidence. A file that cannot be removed ends
+      # the run here, before the command, as a capture error.
+      try:
+        removeFile(extendedPath(parsed.request.depFilePath))
+      except OSError as err:
+        raise newException(IOError, "cannot remove the earlier depfile at " &
+          parsed.request.depFilePath & " before the run: " & err.msg)
     # A terminating signal sent to this host ends the capture rather than
     # orphaning it (`io_mon/host_termination`). Taken before the spawn, so no
     # signal can end the host between the spawn and naming the root.

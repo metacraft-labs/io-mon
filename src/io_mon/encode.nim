@@ -8,7 +8,8 @@
 ## format cluster (types/codec/encode/reader/render) can be consumed without
 ## dragging in any shared-memory machinery.
 
-import std/[algorithm, sets, strutils]
+import std/[algorithm, atomics, sets, strutils]
+from std/os import getCurrentProcessId, moveFile, removeFile
 from io_mon/paths import extendedPath
 
 import io_mon/codec
@@ -35,6 +36,21 @@ proc writeBytes(outp: var File; bytes: seq[byte]) =
   let written = outp.writeBuffer(unsafeAddr bytes[0], bytes.len)
   if written != bytes.len:
     raiseEnvelopeError(eeMalformed, "short write to iomon depfile")
+
+proc closeChecked(outp: File; outputPath: string) =
+  ## Close `outp` and raise if the close failed. A stdio stream writes its
+  ## last buffered bytes when it is closed, and Nim's `close` discards the
+  ## status of that write, so a depfile whose tail never reached the file
+  ## would otherwise be published as written.
+  proc cFclose(f: File): cint {.importc: "fclose", header: "<stdio.h>".}
+  if cFclose(outp) != 0:
+    raiseEnvelopeError(eeMalformed,
+      "cannot finish writing iomon depfile: " & outputPath)
+
+# Separates the staging files of writers in one process. Two writers of one
+# path are a caller error, but the file they leave must still be one of the
+# two depfiles, whole, so they never share a staging file.
+var depfileStagingNonce: Atomic[uint64]
 
 # --------------------------------------------------------------------------
 # The FIXED frame header, stored/loaded at compile-time offsets.
@@ -396,6 +412,18 @@ proc writeCanonicalInPlace*(outputPath: string; records: var seq[MonitorRecord])
   ## RSS. The merge path already owns its record seq, so sort it in place, compute
   ## body length/checksum in one frame-at-a-time pass, then stream the envelope to
   ## disk in a second pass.
+  ##
+  ## PUBLISHED BY RENAME, never written in place (docs/usage.md, "`io-mon
+  ## run`"); the "in place" of the name is the sort of `records`, not the
+  ## file. The envelope goes to a staging file beside `outputPath`,
+  ## `<outputPath>.partial-<pid>-<n>`, in the same directory so the rename never
+  ## crosses a file system, and is renamed onto `outputPath` only after the
+  ## whole file is written and closed. A reader of `outputPath` therefore sees
+  ## the file that was there before or this one, whole: never a truncated one,
+  ## and never one still being written. A writer that fails before the rename
+  ## leaves `outputPath` as it was and removes its staging file; one that is
+  ## killed leaves `outputPath` as it was too, and its staging file behind.
+  ## `mergeFragments` and `writeCanonical` both publish through here.
   records.sort(canonicalOrder)
   for i in 0 ..< records.len:
     records[i].seq = uint64(i + 1)
@@ -407,29 +435,50 @@ proc writeCanonicalInPlace*(outputPath: string; records: var seq[MonitorRecord])
     bodyLen += uint64(frame.len)
     bodyChecksum = checksumUpdate(bodyChecksum, frame)
 
+  let staging = outputPath & ".partial-" & $getCurrentProcessId() & "-" &
+    $(depfileStagingNonce.fetchAdd(1'u64) + 1'u64)
   var outp: File
-  if not open(outp, extendedPath(outputPath), fmWrite):
+  if not open(outp, extendedPath(staging), fmWrite):
     raiseEnvelopeError(eeMalformed, "cannot open iomon depfile for write: " &
       outputPath)
+  var published = false
   try:
-    var header: seq[byte] = @[]
-    header.add IomonMagic.toBytes()
-    header.writeU16Le(IomonVersion)
-    header.writeU16Le(CanonicalFileKind)
-    header.writeU64Le(uint64(records.len))
-    header.writeU64Le(bodyLen)
-    outp.writeBytes(header)
+    var closed = false
+    try:
+      var header: seq[byte] = @[]
+      header.add IomonMagic.toBytes()
+      header.writeU16Le(IomonVersion)
+      header.writeU16Le(CanonicalFileKind)
+      header.writeU64Le(uint64(records.len))
+      header.writeU64Le(bodyLen)
+      outp.writeBytes(header)
 
-    for record in records:
-      outp.writeBytes(encodeFrame(record))
+      for record in records:
+        outp.writeBytes(encodeFrame(record))
 
-    var trailer: seq[byte] = @[]
-    trailer.add IomonTrailerMagic.toBytes()
-    trailer.writeU64Le(uint64(records.len))
-    trailer.writeU64Le(bodyChecksum)
-    outp.writeBytes(trailer)
+      var trailer: seq[byte] = @[]
+      trailer.add IomonTrailerMagic.toBytes()
+      trailer.writeU64Le(uint64(records.len))
+      trailer.writeU64Le(bodyChecksum)
+      outp.writeBytes(trailer)
+      # `fclose` releases the stream whether or not it succeeds.
+      closed = true
+      closeChecked(outp, outputPath)
+    finally:
+      if not closed:
+        close(outp)
+    try:
+      moveFile(extendedPath(staging), extendedPath(outputPath))
+    except OSError as err:
+      raiseEnvelopeError(eeMalformed, "cannot publish iomon depfile at " &
+        outputPath & ": " & err.msg)
+    published = true
   finally:
-    close(outp)
+    if not published:
+      try:
+        removeFile(extendedPath(staging))
+      except OSError:
+        discard
 
 proc writeCanonical*(outputPath: string; records: openArray[MonitorRecord]) =
   var owned = @records
