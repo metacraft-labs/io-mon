@@ -170,8 +170,10 @@ it skips wherever `sh` has no `msys-2.0.dll` beside it, as Git for Windows'
 
 Some Linux cases run part of the experiment in an unprivileged user
 namespace: the pid-namespace cases of `test_io_mon_linux_tree_ledger`
-(7, 13, 14 and 16), the `/bin/sh` swap and `wordexp` cases of
-`test_io_mon_uninjectable_image_entry`, and the overlay layout of
+(7, 13, 14 and 16), all of `test_io_mon_linux_tree_guard_sweep_vanish`
+(which runs itself in its own user and pid namespace, to place a pid with
+`ns_last_pid` and to ptrace a tree process), the `/bin/sh` swap and `wordexp`
+cases of `test_io_mon_uninjectable_image_entry`, and the overlay layout of
 `test_io_mon_inline_site_table`. A developer's host may refuse such a
 namespace: Ubuntu 23.10 and later set
 `kernel.apparmor_restrict_unprivileged_userns=1`, and a container may set

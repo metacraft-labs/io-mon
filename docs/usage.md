@@ -621,17 +621,26 @@ macOS guard does (see "The macOS tree-lifetime guard" below; on Linux an
 entry's start time is field 22 of `/proc/<pid>/stat`). A live ledger process
 that no longer carries the needles publishes
 `linux recorded descendants still live after root exit pids=<p,...> run=<id>`.
-A round of the guard reads the ledger, checks its entries and the needles, and
-reads the ledger again; it is conclusive only when nothing is live and both
-reads agree. A round whose second read found entries the first did not has not
+A round of the guard reads the ledger, checks its entries, sweeps the needles,
+checks the entries again, and reads the ledger again; it is conclusive only
+when nothing is live and both reads agree. An entry alive at the first check
+and gone at the second **vanished during the sweep**, and also makes the
+round inconclusive: `/proc` is listed in pid order, not as a snapshot, so such
+a process may have created a child at a pid the sweep had already passed and
+died before the sweep reached its own, and a child whose creator was killed
+before writing its entry is in neither. The next round checks what it left. A round whose second read found entries the first did not has not
 checked those processes (a fork child writes its own entry before it runs
 program code, and may clear its needles right after), so when the window has
-closed on such a round, and nothing else in it was live, the guard does not
-end there: it runs further rounds, one poll interval apart, until a round
-reads the same ledger twice and is graded like any other, or until
+closed on such a round (or on a round that saw an entry vanish), and nothing
+else in it was live, the guard does not end there: it runs further rounds,
+one poll interval apart, until a round reads the same ledger twice with no
+entry vanishing and is graded like any other, or until
 `IO_MON_LINUX_DESCENDANT_GRACE_CEILING_MS` (default 5000, never below the
 window) has passed since the guard started. Only that ceiling publishes
-`linux descendant guard could not settle the tree ledger: entries kept appearing after root exit entries=<n> grace-ms=<spent> ceiling-ms=<c> run=<id>`.
+`linux descendant guard could not settle the tree ledger: entries kept appearing after root exit entries=<n> grace-ms=<spent> ceiling-ms=<c> run=<id>`,
+or, when the last round's only obstacle was a vanished entry,
+`linux descendant guard could not settle the tree: recorded descendants kept exiting during the /proc sweep after root exit pids=<p,...> grace-ms=<spent> ceiling-ms=<c> run=<id>`
+(pinned by `tests/linux/test_io_mon_linux_tree_guard_sweep_vanish.nim`).
 The extension cannot complete a capture by itself: completion still needs a
 conclusive round with nothing live;
 a ledger that cannot be read, or has no entry for the root, publishes
@@ -785,8 +794,10 @@ can rely on:
   and to nothing else, so any other parent is the process that created it, and
   the child of a non-carrier is a non-carrier. Whatever is still unclassified
   makes the sweep inconclusive. A conclusive empty sweep proves that no
-  carrier was alive at the snapshot instant. Linux's scan stops at its first
-  empty sweep and does not have this rule. Without the parent rule, a host
+  carrier was alive at the snapshot instant. Linux's `/proc` listing is not a
+  snapshot, so its guard keeps the rule in the form that fits it: a ledger
+  process alive when the sweep starts and gone by its end makes the round
+  inconclusive (see the Linux guard above). Without the parent rule, a host
   busy with unrelated short-lived processes could keep every sweep
   inconclusive; with it, a trivial capture taken under four loops of
   continuous process churn stayed complete in 100 out of 100 runs.

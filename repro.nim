@@ -530,6 +530,7 @@ package io_mon:
       let usesUserNamespaces = defined(linux) and
         source.extractFilename in [
           "test_io_mon_linux_tree_ledger.nim",
+          "test_io_mon_linux_tree_guard_sweep_vanish.nim",
           "test_io_mon_uninjectable_image_entry.nim",
           "test_io_mon_inline_site_table.nim",
           "test_io_mon_userns_requirement.nim"]

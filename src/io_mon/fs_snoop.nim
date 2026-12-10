@@ -200,6 +200,17 @@ when defined(linux):
       start = stop + 1
     false
 
+  when defined(ioMonLinuxTreeGuardFaultTest):
+    var linuxTreeGuardSweepHook*: proc (pid: int)
+      {.nimcall, gcsafe, raises: [].}
+      ## TEST SEAM, compiled only under `-d:ioMonLinuxTreeGuardFaultTest`
+      ## (`tests/linux/test_io_mon_linux_tree_guard_sweep_vanish.nims`), so it
+      ## is absent from every shipped artefact and every other test binary.
+      ## Called by the `/proc` sweep for each pid it lists, before that pid is
+      ## classified. A test uses it to act at a chosen point INSIDE one sweep:
+      ## to let a tree process create a child behind the sweep and die before
+      ## the sweep reaches it, which no scheduler can be made to do on demand.
+
   proc liveInjectedDescendants(runId, fragmentDir: string; rootPid: uint64;
                                minStartTicks: uint64):
       tuple[pids: seq[int]; scanFailed: bool] =
@@ -340,6 +351,9 @@ when defined(linux):
         continue
       if pid == selfPid or uint64(pid) == rootPid:
         continue
+      when defined(ioMonLinuxTreeGuardFaultTest):
+        if linuxTreeGuardSweepHook != nil:
+          linuxTreeGuardSweepHook(pid)
 
       # (1) Can we read this process's environment at all? The old code found
       # this out by letting `readFile` raise after it had already read the stat
@@ -488,11 +502,12 @@ when defined(linux):
   proc waitForLinuxInjectedDescendants(fragmentDir, runId: string;
       rootPid: uint64; minStartTicks: uint64; depSetPath0 = "";
       rootUninjectable = false) =
-    ## The Linux descendant guard. Each round reads the TREE LEDGER, sweeps `/proc`
-    ## for this run's needles (`liveInjectedDescendants`), checks every ledger
-    ## entry for liveness (`liveLedgerEntries`) and reads the ledger again. A
-    ## round is conclusive only when the sweep finds no carrier, no entry is
-    ## live, and the second read found no entry the first did not.
+    ## The Linux descendant guard. Each round reads the TREE LEDGER, checks
+    ## every ledger entry for liveness (`liveLedgerEntries`), sweeps `/proc`
+    ## for this run's needles (`liveInjectedDescendants`), checks the entries
+    ## again and reads the ledger again. A round is conclusive only when the
+    ## sweep finds no carrier, no entry is live at either check, and the second
+    ## read found no entry the first did not.
     ##
     ## WHY THE LEDGER: `/proc/<pid>/environ` is the process's
     ## own stack (`env_start..env_end`), not a copy taken at exec, so a
@@ -509,6 +524,45 @@ when defined(linux):
     ## already reported as an image the shim cannot enter
     ## (`rootUninjectable`): its missing entry is that loss, not a second
     ## one, and the guard goes on to check the descendants it can see.
+    ##
+    ## WHY A LEDGER PROCESS THAT WAS ALIVE WHEN THE SWEEP STARTED ENDS NO
+    ## ROUND. `/proc` is not a snapshot: `readdir` lists it in pid order, a
+    ## batch at a time, so the sweep sees a process only if it exists when the
+    ## sweep reaches its slot. A tree process P alive during the sweep can
+    ## create a child C whose pid the sweep has already passed (any pid below
+    ## its position, as after pid wraparound) and die before the sweep reaches
+    ## P. The sweep then lists neither. The ledger names C once P's fork hook
+    ## or C's atfork handler writes its entry, but a P SIGKILLed between the
+    ## kernel's `fork` and that write, and a C not yet scheduled, leave no
+    ## entry before the round's second read. Ending on such a round graded a
+    ## capture complete while C was alive (the macOS census closes the same
+    ## hole with its vanished rule: a member in the snapshot that is gone by
+    ## its read makes the sweep inconclusive). So the entries are checked
+    ## before the sweep as well as after it, and an entry alive at the first
+    ## check and gone at the second VANISHED during the sweep: the round says
+    ## nothing about what it created, and the next round checks that, like a
+    ## round that only saw the ledger grow (below).
+    ##
+    ## Why a conclusive round then leaves no carrier and no ledger process
+    ## alive. Take any process X of the tree alive during the sweep:
+    ##  * X existed for the whole sweep: the sweep lists it, so X is a carrier
+    ##    unless its area has lost the needles. X cleared them, which it can do
+    ##    only by running program code, so after its entry was written
+    ##    (`io_mon/tree_ledger`); or X inherited an area its creator had
+    ##    cleared, and the creator wrote X's entry before its `fork` returned.
+    ##    An entry written before the first read is live at both checks; one
+    ##    written after it is ledger growth.
+    ##  * X was created during the sweep: by a process Y alive then that had
+    ##    already run program code (a fork is program code), so whose entry
+    ##    already existed. That entry was in the first read, and then Y was
+    ##    alive at the first check (it existed before that read and was alive
+    ##    later), or it was written after that read, which is ledger growth.
+    ## Outside the argument, as on macOS: a process created by a call no hook
+    ## sees that also clears its needles; and a creator that had cleared its
+    ## own needles, SIGKILLed before this round between the kernel's `fork`
+    ## and its ledger write, whose child has not yet run its atfork handler,
+    ## so neither the needles nor an entry exist. No rule about the sweep can
+    ## see that child; it needs evidence written before the `fork` itself.
     ##
     ## WHY A ROUND THAT ONLY SAW THE LEDGER GROW DOES NOT END THE WINDOW. An
     ## entry the second read finds and the first did not belongs to a process
@@ -528,7 +582,12 @@ when defined(linux):
     ## of them is caught live. The extension cannot complete a capture by
     ## itself: completion still needs a round with no carrier, no live entry
     ## and no growth, exactly as within the window. A live carrier or live
-    ## entry ends the window as before.
+    ## entry ends the window as before. A round whose only obstacle is a
+    ## vanished process (above) is extended the same way, and for the same
+    ## reason: the process is gone, and what it may have created is checked
+    ## by the next round. Only the ceiling publishes "recorded descendants
+    ## kept exiting during the /proc sweep", for a tree whose processes kept
+    ## exiting mid-sweep in every round until then.
     let graceMs = envInt("IO_MON_LINUX_DESCENDANT_GRACE_MS",
       LinuxInjectedDescendantGraceMsDefault, 0)
     let pollMs = envInt("IO_MON_LINUX_DESCENDANT_POLL_MS",
@@ -580,6 +639,9 @@ when defined(linux):
           "linux descendant guard failed: the tree ledger has no entry for " &
             "the root pid=" & $rootPid, depSetPath0)
         return
+      # The ledger processes alive as the sweep starts (see "WHY A LEDGER
+      # PROCESS THAT WAS ALIVE WHEN THE SWEEP STARTED ENDS NO ROUND" above).
+      let aliveAtStart = liveLedgerEntries(before, rootPid, minStartTicks)
       let live = liveInjectedDescendants(runId, fragmentDir, rootPid,
         minStartTicks)
       if live.scanFailed:
@@ -587,6 +649,9 @@ when defined(linux):
           "linux injected-descendant /proc scan failed", depSetPath0)
         return
       let recorded = liveLedgerEntries(before, rootPid, minStartTicks)
+      # Alive when the sweep started, gone by its end: each may have created
+      # a child the sweep had already passed.
+      let vanished = aliveAtStart.filterIt(it notin recorded)
       when defined(ioMonLinuxTreeGuardFaultTest):
         if linuxTreeGuardRoundHook != nil:
           linuxTreeGuardRoundHook(fragmentDir, round)
@@ -597,11 +662,15 @@ when defined(linux):
           depSetPath0)
         return
       let ledgerGrew = after != before
-      if live.pids.len == 0 and recorded.len == 0 and not ledgerGrew:
+      if live.pids.len == 0 and recorded.len == 0 and vanished.len == 0 and
+          not ledgerGrew:
         return
       let elapsedMs = int(inMilliseconds(getMonoTime() - start))
-      let onlyGrowth = live.pids.len == 0 and recorded.len == 0
-      if elapsedMs >= graceMs and not (onlyGrowth and elapsedMs < ceilingMs):
+      # Nothing live, only processes this round could not check: entries
+      # written during it, or children of a process that vanished during it.
+      let onlyUnchecked = live.pids.len == 0 and recorded.len == 0
+      if elapsedMs >= graceMs and
+          not (onlyUnchecked and elapsedMs < ceilingMs):
         let ledgerOnly = recorded.filterIt(it notin live.pids)
         if live.pids.len > 0:
           var detail = "linux injected descendants still live after root " &
@@ -615,6 +684,12 @@ when defined(linux):
           appendLauncherEventLoss(fragmentDir, runId,
             "linux recorded descendants still live after root exit pids=" &
               ledgerOnly.join(","), depSetPath0)
+        elif vanished.len > 0:
+          appendLauncherEventLoss(fragmentDir, runId,
+            "linux descendant guard could not settle the tree: recorded " &
+              "descendants kept exiting during the /proc sweep after root " &
+              "exit pids=" & vanished.join(",") & " grace-ms=" & $elapsedMs &
+              " ceiling-ms=" & $ceilingMs, depSetPath0)
         else:
           appendLauncherEventLoss(fragmentDir, runId,
             "linux descendant guard could not settle the tree ledger: " &
@@ -622,8 +697,9 @@ when defined(linux):
               " grace-ms=" & $elapsedMs & " ceiling-ms=" & $ceilingMs,
             depSetPath0)
         return
-      # Past the window, only new entries are left to check: the next round
-      # checks them, after one poll interval (never past the ceiling).
+      # Past the window, only new entries, or what a vanished process may
+      # have created, are left to check: the next round checks them, after
+      # one poll interval (never past the ceiling).
       let windowEnd = if elapsedMs >= graceMs: ceilingMs else: graceMs
       sleep(min(pollMs, windowEnd - elapsedMs))
 

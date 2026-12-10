@@ -24,7 +24,7 @@
 ## User contract: `docs/usage.md`, "The macOS tree-lifetime guard
 ## (normative)".
 ##
-## ── WHY ONE CLEAN SWEEP IS A PROOF (and why the Linux scan's is not) ──────
+## ── WHY ONE CLEAN SWEEP IS A PROOF ────────────────────────────────────────
 ##
 ## (Here "member" means a process whose area still carries a needle; the tree
 ## ledger covers the rest, below.) A sweep is CONCLUSIVE only when it finds no
@@ -50,12 +50,15 @@
 ## 60 trivial captures incomplete under four loops of process churn; 0 of 100
 ## with the rule).
 ##
-## The Linux scan stops at the first sweep that finds no live carrier, so a
-## carrier that forks after `readdir` passed its slot and then exits before its
-## own entry is read can hand the tree to a child the scan never lists. The
-## vanished rule closes that here. Its cost is a retry when an unrelated young
-## process happens to exit mid-sweep; a host whose churn never allows a clean
-## sweep inside the window grades the capture incomplete, never complete.
+## Without it, a carrier that forks after the sweep has passed its child's
+## slot and then exits before its own is read hands the tree to a child no
+## sweep lists. The vanished rule closes that here. (Linux's `/proc` listing
+## is not a snapshot, so the Linux guard states the rule through the tree
+## ledger: an entry alive when the sweep starts and gone by its end; see
+## `fs_snoop.waitForLinuxInjectedDescendants`.) Its cost is a retry when an
+## unrelated young process happens to exit mid-sweep; a host whose churn never
+## allows a clean sweep inside the window grades the capture incomplete, never
+## complete.
 ##
 ## ── WHAT THE CENSUS CANNOT SEE, AND WHY THAT IS STILL SOUND ───────────────
 ##
