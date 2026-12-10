@@ -126,15 +126,33 @@ publishing into the inherited set still holds its words in that run's table. A
 producer on the set route that cannot map the table publishes the event loss
 `in-flight word table unavailable`, since its calls run with no word: a host
 that creates a set without `runMonitored` (§6) must also create the table
-(`createInFlightTable`) before it spawns anything. After the run the merge (`writer.mergeFragments`) reads a word still set
-as the event loss `monitored call in flight at producer death`. Its scope is
+(`createInFlightTable`) before it spawns anything, and pass it to the merge.
+The host allocates every page of the file when it creates it, and a producer
+refuses a table with unallocated pages: a store through a shared mapping into
+an unallocated page faults with SIGBUS on a full filesystem, which would kill
+the monitored program instead of returning an error. The host holds the table
+open until the merge, which reads the words through that descriptor, so a
+process of the tree that removes or replaces the file hides no word; a table
+that is no longer the file at its path is itself the event loss
+`in-flight word table unavailable`. After the run the merge
+(`writer.mergeFragments`) reads a word still set as the event loss
+`monitored call in flight at producer death`. Its scope is
 unknown: the word does not name the call, and the lost call may have been a
 write anywhere on the host. A producer that dies, by a signal or otherwise, with
 no word set lost nothing it had not published, and its capture is graded on what
 it published: a build whose tool kills its own helpers keeps its verdict when
 none of their calls was in flight. A call that does not return when it succeeds
 (`execve` and its kin, `exit`, `_exit`, `exit_group`) publishes its record
-before the real call and holds no word across it. The layout, the slot
+before the real call and holds no word across it. Every other call through a
+hooked libc function holds a word, including calls that publish no record (a
+`write` to a pipe or the terminal, a `close`), so a death inside one is graded
+as loss too: `yes | head -n 1` is `mcIncomplete`, because `yes` dies of
+SIGPIPE inside `write`. The `syscall(2)` route holds no word for the numbers
+whose classification publishes nothing (`rawSyscallPublishesNothing` in
+`src/io_mon/shim/linux_preload.nim`). A word can also stay set in a process
+that did not die, when a thread is cancelled inside a hooked call or leaves
+one by `siglongjmp`; the run is then `mcIncomplete` though nothing was lost.
+Both err toward `mcIncomplete`, never toward a false `mcComplete`. The layout, the slot
 discipline and the places the brackets sit are in `src/io_mon/in_flight_words.nim`
 and "THE IN-FLIGHT WORDS" in `src/io_mon/hooks/linux_preload_runtime.nim`.
 Inline system calls the shim traps have their own equivalent, the armed loss
@@ -149,7 +167,12 @@ the word set is loss),
 process reads, a fork child that must not clear its parent's word, and the
 same cases on the overflow count) and
 `tests/linux/test_io_mon_kill_with_no_call_in_flight_stays_complete.nim` (a
-death with no word set is not).
+death with no word set is not),
+`tests/linux/test_io_mon_in_flight_table_storage.nim` (the table on a full
+tmpfs, a table with holes, a table removed or replaced during the run, and the
+interrupted pipeline) and
+`tests/linux/test_io_mon_raw_syscalls_that_publish_nothing.nim` (the
+`syscall(2)` numbers that hold no word).
 
 **The data is a set, not a stream.** The high-volume traffic is file
 reads/writes/probes; the deliverable is the _distinct_ input set (reduction — a

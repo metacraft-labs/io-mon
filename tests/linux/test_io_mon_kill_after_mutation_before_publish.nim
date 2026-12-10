@@ -34,9 +34,11 @@
 ## `test_io_mon_kill_with_no_call_in_flight_stays_complete.nim` is its
 ## control: a death with no word set is not loss.
 ##
-## NOT COVERED: the read cases (another thread, or another process through a
-## shared mapping, consuming a `read()` buffer before the publish) and the
-## kernel-side transfers (`sendfile`, `copy_file_range`, `splice`).
+## The read cases (another process consuming a `read()` buffer through a
+## shared mapping before the publish) and `sendfile` into a pipe another
+## process reads are in `test_io_mon_kill_after_read_before_publish.nim`.
+## NOT COVERED: a second thread of the same process consuming the buffer, and
+## `copy_file_range` and `splice`.
 ##
 ## NO MOCKS. The real CLI and shim; `ptrace` only chooses the instant of a real
 ## `SIGKILL`. `PTRACE_GET_SYSCALL_INFO` keeps the tracer free of

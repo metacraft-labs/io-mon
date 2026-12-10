@@ -499,14 +499,18 @@ proc batteryD_realBuildKill(workdir: string) =
   ## application, and the SET lives in consumer memory that outlives every
   ## producer. So a compiler SIGKILLed mid-flight loses ZERO of the reads it had
   ## already performed — every read that ACTUALLY happened before the kill is
-  ## captured. A cleanly-killed build is therefore legitimately `mcComplete`: the
-  ## kill is not an event loss. (The OLD "kill ⇒ mcIncomplete" expectation was an
+  ## captured. A build killed while its compiler computes is therefore
+  ## legitimately `mcComplete`: the kill is not an event loss. A kill that lands
+  ## inside a monitored call is (its in-flight word stays set). (The OLD "kill ⇒ mcIncomplete" expectation was an
   ## artefact of the file/batch transport losing the last un-flushed batch — a bug
   ## the SET transport fixed — NOT a completeness truth.)
   ##
-  ## Two runs. RUN A kills under io-mon directly (the pure LF-7 shape) and ASSERTS
-  ## the cleanly-killed build stays `mcComplete` — a deterministic result here
-  ## (kills don't spuriously downgrade a fully-observed build). RUN B does NOT
+  ## Two runs. RUN A kills under io-mon directly (the pure LF-7 shape) and
+  ## expects the killed build to stay `mcComplete` (kills don't spuriously
+  ## downgrade a fully-observed build); where the kill lands is not
+  ## deterministic, and a kill inside a monitored call or between an exec and
+  ## the new image's shim start-up is an honest `mcIncomplete`, reported as a
+  ## WARN with its losses. RUN B does NOT
   ## simply trust that `mcComplete`; it PROVES it is HONEST by re-running the SAME
   ## killed build under `strace -f` WRAPPING io-mon (both observers see the
   ## identical execution + identical kill) and confirming io-mon OBSERVED every
@@ -556,15 +560,17 @@ proc batteryD_realBuildKill(workdir: string) =
 
   # ==========================================================================
   # RUN A — the pure LF-7 scenario: SIGKILL under io-mon directly (no strace).
-  # This is the real headline shape and its completeness is DETERMINISTIC:
-  # empirically a mid-compile SIGKILL of cc1 yields `mcComplete` every time,
-  # because the SET transport publishes each read UNBUFFERED before returning the
-  # bytes, so the killed compiler's already-performed reads are ALL captured — the
-  # kill is not an event loss. We ASSERT that a cleanly-killed build stays
-  # `mcComplete` (kills don't spuriously downgrade a fully-observed build and
-  # defeat caching — the good property this campaign restored). A rare
-  # exec-accounting-boundary race can instead yield an honest `mcIncomplete`; that
-  # is NOT a false complete, so it degrades to a WARN rather than a hard failure.
+  # The SET transport publishes each read UNBUFFERED before returning the
+  # bytes, so the killed compiler's already-performed reads are ALL captured,
+  # and a kill that lands while the compiler is computing is not an event loss:
+  # the build stays `mcComplete` (kills don't spuriously downgrade a
+  # fully-observed build and defeat caching). The verdict is NOT
+  # deterministic, because where the kill lands is not: a kill inside a
+  # monitored call leaves its in-flight word set ("monitored call in flight at
+  # producer death"), and a kill between an exec and the new image's shim
+  # start-up is exec accounting's loss ("exec without post-exec
+  # process-start"). Both are honest `mcIncomplete`, never a false complete,
+  # so they degrade to a WARN that prints each loss, not a hard failure.
   # ==========================================================================
   let capA = capture(workdir / "killbuild-kill.iomon", @["bash", "-c", script], proj)
   ok "battery D kill (run A, direct): depfile produced despite mid-flight SIGKILL " &
@@ -577,9 +583,9 @@ proc batteryD_realBuildKill(workdir: string) =
         "(kills don't spuriously defeat caching)"
     else:
       echo "  [WARN] battery D kill (run A): killed build reported " &
-        $capA.dep.completeness & " (honest — a kill that raced an exec-accounting " &
-        "boundary; never a false complete). LF-7 expects mcComplete for a " &
-        "fully-observed kill."
+        $capA.dep.completeness & " (honest — the kill landed inside a " &
+        "monitored call or between an exec and the new image's shim start-up; " &
+        "never a false complete; the losses follow)."
       for r in capA.dep.records:
         if r.kind == mrEventLoss:
           echo "    loss: " & r.detail

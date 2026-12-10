@@ -254,12 +254,16 @@ The `completeness=` field on the first line is the **honest completeness
 signal**: `mcComplete` means the capture is provably complete and the consumer
 may trust the observed set; `mcIncomplete` means the consumer must
 conservatively re-run. One cause on Linux is a monitored process that dies
-while one of its monitored calls is in flight, between the call's real effect
-and the record of it: the merge then writes the event loss
-`monitored call in flight at producer death pid=<p> tid=<t>`. A process
-killed while it is not inside a monitored call (computing, or blocked in a
-call the shim does not monitor) loses nothing, so killing it does not by
-itself make the run incomplete (see
+while it is inside a monitored call: the merge then writes the event loss
+`monitored call in flight at producer death pid=<p> tid=<t>`. The word that
+marks the call is held from before the real call until its record is
+published, and it is held by every call through a function the shim hooks,
+including calls that publish no record (a `write` to a pipe or to the
+terminal, a `close`). So a process killed while blocked in such a call makes
+the run incomplete too: `yes | head -n 1` is `mcIncomplete`, because `yes`
+dies of SIGPIPE inside `write`. A process killed while it is not inside a
+monitored call (computing, or blocked in a call the shim does not monitor)
+loses nothing, so killing it does not by itself make the run incomplete (see
 `docs/contributors/event-transport-and-loss-freedom.md` §2, "The in-flight
 word"). The record-kind tokens (`mrProcessStart`, `mrFileRead`,
 `mrFileWrite`, `mrPathProbe`, `mrLibraryLoad`, `mrIpcConnect`, `mrEventLoss`, …)
@@ -526,12 +530,20 @@ published, and the merge reads a word left set as the event loss
 `monitored call in flight at producer death`. A host that builds the
 shared-memory set by hand instead (with `nim-shm-gset`'s `startHost` and its
 own `REPRO_MONITOR_DEP_SHM`) must call `createInFlightTable(dir)`, where `dir`
-is the directory of the set's first shard, before it spawns anything.
-Without the table each producer that finds the set but no table publishes
-the event loss `in-flight word table unavailable (<path>)`, so every capture
-that host makes is `mcIncomplete`: the omission is loud, never a silent
-false `mcComplete`. The merge (`mergeFragments` on that directory) reads the
-table. Prefer `runMonitored`/`startMonitor`, which cannot forget the step.
+is the directory of the set's first shard, before it spawns anything. It
+returns the table held open: keep it until the merge, pass it as
+`mergeFragments(..., inFlightTable = table)`, then `closeInFlightTable`. The
+merge reads the words through that descriptor, so a process of the tree that
+removes or replaces the file cannot hide one; a table no longer at its path,
+or one the host could not create (`held` is false, for example on a full
+`$TMPDIR`), is the event loss `in-flight word table unavailable`. The file is
+fully allocated when it is created, and a producer refuses a table with
+unallocated pages, because a store into one on a full filesystem would kill
+the monitored program with SIGBUS. Without the table each producer that finds
+the set but no table publishes `in-flight word table unavailable (<path>)`,
+so every capture that host makes is `mcIncomplete`: the omission is loud,
+never a silent false `mcComplete`. Prefer `runMonitored`/`startMonitor`,
+which cannot forget the step.
 
 `REPRO_MONITOR_APP_ID` scopes the cross-restart reaper so one application never
 reaps another's shared-memory segments; it defaults to `"io-mon"`. A consumer
