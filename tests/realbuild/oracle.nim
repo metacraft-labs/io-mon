@@ -580,6 +580,9 @@ proc batteryD_realBuildKill(workdir: string) =
         $capA.dep.completeness & " (honest — a kill that raced an exec-accounting " &
         "boundary; never a false complete). LF-7 expects mcComplete for a " &
         "fully-observed kill."
+      for r in capA.dep.records:
+        if r.kind == mrEventLoss:
+          echo "    loss: " & r.detail
   else:
     echo "  [WARN] battery D kill (run A): compile finished before a kill landed " &
       "(build exit 0); completeness=" & $capA.dep.completeness
