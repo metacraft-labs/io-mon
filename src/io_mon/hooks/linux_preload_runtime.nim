@@ -31,6 +31,14 @@ const FunctionStartsCHash =
   $cast[uint](trapSignalHashes.hash(staticRead("linux_function_starts.c")))
 {.compile: ("linux_function_starts.c",
             "linux_function_starts_" & FunctionStartsCHash & ".o").}
+# The syscall(2) replacement's assembly front (a child that shares the
+# caller's stack runs no C): see linux_syscall_front.h. Named after a hash of
+# the file and the header it instantiates, as above.
+const SyscallFrontCHash = $cast[uint](trapSignalHashes.hash(
+  staticRead("linux_syscall_replacement_front.c") &
+  staticRead("linux_syscall_front.h")))
+{.compile: ("linux_syscall_replacement_front.c",
+            "linux_syscall_replacement_front_" & SyscallFrontCHash & ".o").}
 
 const linuxPreloadBackend* = "stackable_hooks/platform/linux_preload"
 const
@@ -721,6 +729,16 @@ extern char **environ;
 # EVENT-LOSS" below. Included (all `static`) rather than linked, so this shim
 # exports no symbol of it.
 {.emit: execImageIncludeDirective.}
+
+# The syscall(2) front's kinds and clone3 layout, which the classification
+# below shares with the front's assembly (linux_syscall_front.h). Included by
+# absolute path, with the header's digest in the emitted text so an edit to
+# it regenerates this module's C (as execImageIncludeDirective does).
+const syscallFrontHeaderPath = currentSourcePath().parentDir() /
+  "linux_syscall_front.h"
+{.emit: "/* linux_syscall_front.h digest " &
+  $trapSignalHashes.hash(staticRead(syscallFrontHeaderPath)) & " */\n" &
+  "#include \"" & syscallFrontHeaderPath & "\"\n".}
 
 {.emit: """
 typedef long ssize_like_t;
@@ -1425,6 +1443,27 @@ static void ct_note_vm_process_parent(long child_pid) {
   ct_vm_process_parent(child_pid);
 }
 
+/* Reads the first `n` bytes of a clone3 call's struct clone_args BEFORE
+ * the kernel has accepted it, so the pointer is still the program's word
+ * alone: copied through the kernel, a bad one makes this return -1 (the
+ * call then fails in the kernel with EFAULT, as it does unmonitored)
+ * instead of faulting inside the shim. process_vm_readv on the calling
+ * process always passes the kernel's access check (same thread group;
+ * ptrace(2) "Ptrace access mode checking"); where a seccomp filter refuses
+ * it, the copy is made directly, as linux_trap_signal.c's ct_ts_copy_in
+ * does. errno is not touched (raw system calls). */
+static int ct_clone_args_read(void *dst, long a1, size_t n) {
+  struct iovec local = {dst, n};
+  struct iovec remote = {(void *)a1, n};
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long r = ct_raw_syscall6(SYS_process_vm_readv, pid, (long)&local, 1,
+                           (long)&remote, 1, 0);
+  if (r == (long)n) return 0;
+  if (r >= 0 || r == -EFAULT) return -1; /* a partial copy too */
+  memcpy(dst, (const void *)a1, n);
+  return 0;
+}
+
 static int ct_raw_call_forks_process(long nr, long a1) {
 #ifdef SYS_fork
   if (nr == SYS_fork) return 1;
@@ -1434,8 +1473,10 @@ static int ct_raw_call_forks_process(long nr, long a1) {
 #endif
 #ifdef SYS_clone3
   if (nr == SYS_clone3 && a1 != 0) {
+    /* Also asked before the call (an unreadable clone_args fails in the
+     * kernel with EFAULT and makes no process). */
     unsigned long long flags;
-    memcpy(&flags, (void *)a1, sizeof(flags));
+    if (ct_clone_args_read(&flags, a1, sizeof(flags)) != 0) return 0;
     return (flags & CLONE_VM) == 0;
   }
 #endif
@@ -4830,6 +4871,8 @@ static long ct_linux_preload_raw_syscall6(long nr, long a1, long a2, long a3,
   return result;
 }
 
+/* Defined in assembly (linux_syscall_replacement_front.c): the front of
+ * ct_linux_preload_syscall_body below. */
 long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
                                           long a4, long a5, long a6)
     __attribute__((visibility("default")));
@@ -5049,8 +5092,103 @@ int ct_linux_preload_raw_owner_join(void *target) {
 #endif
 }
 
-long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
-                                          long a4, long a5, long a6) {
+/* Whether a syscall(2) call makes a child that runs on the CALLER'S stack:
+ * vfork, or a clone or clone3 with CLONE_VM and no child stack. Such a call
+ * must run no C in the child (linux_syscall_front.h), so both syscall(2)
+ * entries -- the replacement below and the shim's `syscall` interposer --
+ * send it through their assembly front. Returns the front's kind
+ * (CT_SYSCALL_FRONT_*), or CT_SYSCALL_FRONT_ORDINARY. The clone3 arguments
+ * are read through ct_clone_args_read, as ct_raw_call_forks_process reads
+ * them; a clone_args the kernel would refuse (smaller than its first
+ * version, or unreadable) is ordinary and fails in the kernel. */
+__attribute__((visibility("hidden"))) int
+ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2) {
+#ifdef SYS_vfork
+  if (nr == SYS_vfork) return CT_SYSCALL_FRONT_VFORK;
+#endif
+#ifdef SYS_clone
+  /* clone(flags, stack, ...) on every architecture this shim supports. */
+  if (nr == SYS_clone)
+    return (a1 & CLONE_VM) != 0 && a2 == 0 ? CT_SYSCALL_FRONT_CLONE
+                                           : CT_SYSCALL_FRONT_ORDINARY;
+#endif
+#ifdef SYS_clone3
+  if (nr == SYS_clone3 && a1 != 0 &&
+      (unsigned long)a2 >= CT_SYSCALL_FRONT_CLONE3_SIZE_VER0) {
+    /* An unreadable clone_args is ordinary: the kernel refuses it with
+     * EFAULT and makes no child. */
+    unsigned long long head[CT_SYSCALL_FRONT_CLONE3_STACK_OFFSET / 8 + 1];
+    if (ct_clone_args_read(head, a1, sizeof(head)) != 0)
+      return CT_SYSCALL_FRONT_ORDINARY;
+    unsigned long long flags = head[CT_SYSCALL_FRONT_CLONE3_FLAGS_OFFSET / 8];
+    unsigned long long stack = head[CT_SYSCALL_FRONT_CLONE3_STACK_OFFSET / 8];
+    return (flags & CLONE_VM) != 0 && stack == 0 ? CT_SYSCALL_FRONT_CLONE3
+                                                 : CT_SYSCALL_FRONT_ORDINARY;
+  }
+#endif
+  (void)a1;
+  (void)a2;
+  return CT_SYSCALL_FRONT_ORDINARY;
+}
+
+/* The replacement's front, before a call whose child shares the caller's
+ * stack: what ct_linux_preload_syscall_body does before such a call (the
+ * trap-signal record of a CLONE_SETTLS child's creator; nothing else of the
+ * body applies to a vfork or a CLONE_VM clone, which is no fork, exec or
+ * exit). `frame` is {nr, a1, ..., a6}. errno is the program's. */
+__attribute__((visibility("hidden"), used)) int
+ct_linux_preload_syscall_front_prepare(long *frame) {
+  int kind = ct_linux_syscall_shares_callers_stack(frame[0], frame[1],
+                                                   frame[2]);
+  if (kind == CT_SYSCALL_FRONT_ORDINARY) return kind;
+  int saved_errno = errno;
+  ct_trapsig_clone_before(frame[0], frame + 1);
+  errno = saved_errno;
+  return kind;
+}
+
+/* The replacement's front, in the PARENT of such a call (or after it
+ * failed): what ct_linux_preload_syscall_body does after the call for the
+ * creator -- settle the trap-signal record, then the primary raw-syscall
+ * hook and the subscribers with the result, which record the call and, for
+ * a CLONE_VM process, write its tree-ledger entry
+ * (ct_linux_preload_after_raw_fork_syscall). The child returned straight to
+ * the program and did none of it, as the inline route's child does
+ * (ct_inline_clone_stub_trap). Returns syscall(2)'s value: -1 with errno for
+ * an error, otherwise the result with errno as the parent found it here (a
+ * vfork child may have changed it, as with glibc's syscall(2)). */
+__attribute__((visibility("hidden"), used)) long
+ct_linux_preload_syscall_front_finish(long result, const long *frame) {
+  int saved_errno = errno;
+  long nr = frame[0];
+  long args[6] = {frame[1], frame[2], frame[3], frame[4], frame[5], frame[6]};
+  ct_trapsig_clone_after(nr, args, result);
+  ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
+  if (!CT_BYPASS() && primary != NULL) {
+    CT_CALL_HOOK((primary(nr, args[0], args[1], args[2], args[3], args[4],
+                          args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+    for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
+      ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
+                                                        __ATOMIC_ACQUIRE);
+      if (callback != NULL)
+        CT_CALL_HOOK((callback(nr, args[0], args[1], args[2], args[3], args[4],
+                               args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+    }
+  }
+  if (result < 0 && result >= -4095) {
+    errno = (int)-result;
+    return -1;
+  }
+  errno = saved_errno;
+  return result;
+}
+
+/* The C replacement: every call but one whose child shares the caller's
+ * stack, which the front (ct_linux_preload_syscall_replacement,
+ * linux_syscall_replacement_front.c) finishes itself. */
+__attribute__((visibility("hidden"), used)) long
+ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
+                              long a5, long a6) {
   int saved_errno = errno;
   /* Once installed, this replacement is what libc's syscall(2) -- and the
    * shim's own `syscall` interposer, whose body the same patch redirects --

@@ -37,6 +37,17 @@ when defined(ioMonGlibcPrivateHeap):
               "linux_private_heap_" & PrivateHeapCHash & ".o").}
   {.passL: "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".}
 
+# The `syscall` interposer's assembly front (a child that shares the
+# caller's stack runs no C): see ../hooks/linux_syscall_front.h. Its object
+# is named after a hash of the file and that header, as above.
+import std/hashes as syscallFrontHashes
+const SyscallInterposerFrontCHash = $cast[uint](syscallFrontHashes.hash(
+  staticRead("linux_syscall_interposer_front.c") &
+  staticRead("../hooks/linux_syscall_front.h")))
+{.compile: ("linux_syscall_interposer_front.c",
+            "linux_syscall_interposer_front_" & SyscallInterposerFrontCHash &
+            ".o").}
+
 import std/[locks, os, strutils]
 from io_mon/paths import anchoredRelativePath, extendedPath,
   startsWithParentRef
@@ -1482,19 +1493,51 @@ static void repro_linux_resolve_libc_syscall(void) {
     dlsym(RTLD_NEXT, "syscall");
 }
 
-long syscall(long number, ...) __attribute__((visibility("default")));
-long syscall(long number, ...) {
-  va_list ap;
-  long a0, a1, a2, a3, a4, a5;
+/* The shim's `syscall` is an assembly front
+ * (linux_syscall_interposer_front.c, ../hooks/linux_syscall_front.h): a call
+ * whose child shares the caller's stack (syscall(SYS_vfork), or a clone or
+ * clone3 with CLONE_VM and no child stack) is issued by the front itself, so
+ * the child runs no C on the stack its suspended parent returns through;
+ * every other call reaches repro_linux_syscall_body below with syscall(2)'s
+ * arguments. */
+extern int ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2)
+    __attribute__((visibility("hidden")));
+
+/* Before a call whose child shares the caller's stack. This entry does
+ * nothing before such a call but forward it (no exit, exec or trap-signal
+ * work applies to a vfork or a CLONE_VM clone), so only the classification
+ * is left. */
+__attribute__((visibility("hidden"), used)) int
+repro_linux_syscall_front_prepare(long *frame) {
+  return ct_linux_syscall_shares_callers_stack(frame[0], frame[1], frame[2]);
+}
+
+/* In the parent of such a call, or after it failed: what this entry does
+ * after forwarding a call, its own raw-fork bookkeeping (a CLONE_VM
+ * process's tree-ledger entry), with syscall(2)'s value. A standing-down
+ * image gets here too: its front still issues the call itself, because
+ * forwarding it would run C in the child, and the bookkeeping stands down
+ * on its own (ct_note_vm_process_parent). The call is issued here rather
+ * than through the next definition of syscall(2), so a foreign interposer
+ * later in the lookup order does not see it; the runtime's replacement,
+ * where the patch is installed, issues it itself for the same reason. */
+__attribute__((visibility("hidden"), used)) long
+repro_linux_syscall_front_finish(long result, const long *frame) {
+  int saved_errno = errno;
+  long value = result;
+  if (result < 0 && result >= -4095) {
+    saved_errno = (int)-result;
+    value = -1;
+  }
+  ct_linux_preload_after_raw_fork_syscall(frame[0], frame[1], value);
+  errno = saved_errno;
+  return value;
+}
+
+__attribute__((visibility("hidden"), used)) long
+repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
+                         long a4, long a5) {
   repro_linux_resolve_libc_syscall();
-  /* Pull up to 6 args from varargs — matches glibc's syscall(3) contract
-   * of forwarding at most 6 args to the raw repro_raw_syscall6
-   * wrapper. Callers passing fewer args have zero-init trailing regs on
-   * every ABI we run on (x86_64 SysV / aarch64 AAPCS). */
-  va_start(ap, number);
-  a0 = va_arg(ap, long); a1 = va_arg(ap, long); a2 = va_arg(ap, long);
-  a3 = va_arg(ap, long); a4 = va_arg(ap, long); a5 = va_arg(ap, long);
-  va_end(ap);
   /* A standing-down image records nothing and has nothing to flush: it only
    * forwards, still recognising its own raw-fork child below. */
   int active = ct_linux_preload_image_active();
