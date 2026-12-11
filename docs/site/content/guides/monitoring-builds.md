@@ -112,6 +112,10 @@ If the daemon is trusted and cooperates with `io-mon`:
 - Point `IO_MON_BREAKAWAY_REPORT_DIR` at that location.
 - `io-mon` will merge the daemon's recorded reads into the main depfile and exempt the connection from downgrading completeness.
 
-A report accounts for one connection: the monitored client that made it, in this run, to the daemon named by its pid
-and kernel start time. Only that connection is exempt. Another connection to the same daemon that no report accounts
-for, such as a second request the daemon served concurrently, still makes the run `mcIncomplete`.
+A report accounts for one connection, named by its nonce. `io-mon` gives every IPC connection a monitored process makes
+an unguessable nonce, records it on the connection's `mrIpcConnect` record, and makes it available to the daemon. A
+report names this run, the monitored client and the daemon (by its pid and kernel start time), and echoes the nonce of
+the connection it accounts for, covering everything the daemon did for that connection. Only that connection is exempt.
+A report without a nonce, or with one `io-mon` did not record for a connection between that client and that daemon in
+this run, exempts nothing. Another connection that no report accounts for, such as a second connection from the same
+client or a second request the daemon served concurrently, still makes the run `mcIncomplete`.
