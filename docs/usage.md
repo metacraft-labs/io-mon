@@ -50,7 +50,9 @@ exit so an out-of-process caller can fail-safe).
 A SIGTERM, SIGINT or SIGHUP sent to `run` ends the capture, not just the CLI.
 While the command runs, the CLI takes those signals over (unless the program
 embedding it has already installed a handler or ignores them) and sends the same
-signal to the monitored command. Once that command exits, `run` finishes as
+signal to the monitored command. A signal the CLI's process inherited as ignored
+(`nohup io-mon run …`) stays ignored, also when the CLI itself runs under an
+enclosing io-mon capture. Once that command exits, `run` finishes as
 usual: it writes the depfile and deletes its scratch directories. Then it ends,
 killed by the signal it received, so a shell or `timeout` sees the same exit
 status as before. A second signal ends the CLI at once. SIGKILL cannot be

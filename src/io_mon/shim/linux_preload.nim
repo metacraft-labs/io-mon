@@ -1364,6 +1364,28 @@ static const int repro_linux_terminating_signals[] = {
   SIGPIPE, SIGTERM
 };
 
+/* Public query, looked up beside repro_linux_monitor_shim_image_marker:
+ * whether this image's terminating-signal handler for `signum`, when it runs,
+ * restores SIG_DFL before re-raising, so that it ends the process exactly as
+ * the default disposition would. That is so when the disposition it found
+ * and saved was SIG_DFL, or when it saved none (it then sets SIG_DFL). It is
+ * not so when the saved disposition was SIG_IGN (an ignore the process
+ * inherited, as under `nohup`): the handler then restores the ignore and the
+ * re-raised signal is discarded. Nor when it was a handler of the program's.
+ *
+ * io-mon's CLI host (src/io_mon/host_termination.nim) takes a terminating
+ * signal over only when the signal would otherwise end it. With this shim
+ * loaded the kernel reports the shim's handler instead of the inherited
+ * SIG_DFL or SIG_IGN, so the host asks here which of the two it replaced.
+ * It only reads the saved table, so it is async-signal-safe. */
+__attribute__((visibility("default")))
+int repro_linux_monitor_shim_restores_default_disposition(int signum) {
+  if (signum <= 0 || signum >= 32) return 0;
+  if (!repro_prev_sigaction_valid[signum]) return 1;
+  return (repro_prev_sigaction[signum].sa_flags & SA_SIGINFO) == 0 &&
+         repro_prev_sigaction[signum].sa_handler == SIG_DFL;
+}
+
 int repro_linux_install_terminating_signal_handlers(void) {
   size_t i;
   int installed = 0;
