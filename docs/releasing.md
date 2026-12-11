@@ -52,7 +52,10 @@ and a passing full native suite.
 4. Create the matching `v<version>` tag at that tested commit, reachable from
    `dev`. The tag workflow checks the successful dispatch at the same SHA,
    repeats the builds and tests, and verifies every draft asset's uploaded bytes
-   before publication. A retry refuses any differing existing asset.
+   before publication. For a signed release it first verifies the Sigstore
+   bundle of `SHA256SUMS` against the release workflow's exact identity, OIDC
+   issuer, repository, ref and commit; a bundle that does not verify keeps the
+   release a draft. A retry refuses any differing existing asset.
 5. Track the dispatched `publish-release` run in
    [metacraft-desktop-packages](https://github.com/metacraft-labs/metacraft-desktop-packages/actions/workflows/publish-release.yaml).
    Verify x86_64 in the live apt and RPM indices and install from
