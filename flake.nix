@@ -84,7 +84,7 @@
       # Bumped 693906d -> d0bef92 (2026-12-07, `agents`): a pool retires a
       # chain that grew on release instead of keeping it idle with all its
       # shards, so one runaway capture is not held resident afterwards.
-      url = "github:metacraft-labs/nim-shm-gset/f514975ef8ac7e4928853eb84ad8d7bbf7c8910b";
+      url = "github:metacraft-labs/nim-shm-gset/b87e0d78fcf6682099bdb3fe03cbcfb36cddd7e1";
       flake = false;
     };
     cli-spec-src = {
