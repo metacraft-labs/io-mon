@@ -57,6 +57,8 @@
       # cbcc139 -> 88de09a (2026-12-05): documentation only; the `agents` tip
       # the workspace's ../nim-stackable-hooks sibling sits on, which the
       # engine refuses when it differs from this pin.
+      # 88de09a -> af4cc49 (2026-12-10, `agents`): safe_tls refuses a pthread
+      # key outside the inline range.
       url = "github:metacraft-labs/nim-stackable-hooks/af4cc49aec9b72db67fbb394a4e56967834a0bce";
       flake = false;
     };
@@ -84,6 +86,12 @@
       # Bumped 693906d -> d0bef92 (2026-12-07, `agents`): a pool retires a
       # chain that grew on release instead of keeping it idle with all its
       # shards, so one runaway capture is not held resident afterwards.
+      # Bumped d0bef92 -> b95bb35 (`agents`): shard linking and chain
+      # retirement are serialized under a per-chain lock.
+      # Bumped b95bb35 -> f514975 -> b87e0d7 (`agents`): a shard opened by
+      # name is accepted only as a regular file and opened without blocking,
+      # so a monitored command that puts a FIFO in shard0's place cannot hang
+      # its own producer; b87e0d7 follows a symlink to a real shard again.
       url = "github:metacraft-labs/nim-shm-gset/b87e0d78fcf6682099bdb3fe03cbcfb36cddd7e1";
       flake = false;
     };
@@ -103,6 +111,9 @@
       # engine extracts this repository's repro.nim against the sibling and
       # needs `CliCommandLocations` (f1abde5), so at 6e0b4e7
       # tests/test_dev_shell_repro_shim_compiler.sh could not run.
+      # 4b25b3f -> 636f937 (`agents`): completion and program-note changes;
+      # the opt-in `clispec/program_note` now imports nim-exec-protocols,
+      # which io-mon does not import.
       url = "github:metacraft-labs/nim-cli-spec/636f937563bda303983a6aa939ed63f546c7e9e7";
       flake = false;
     };
