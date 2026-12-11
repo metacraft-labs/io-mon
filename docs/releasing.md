@@ -50,7 +50,9 @@ and a passing full native suite.
    updated; it cannot silently waive signing for future releases. Required
    ad-hoc Mach-O execution signatures do not imply Developer ID signing.
 4. Create the matching `v<version>` tag at that tested commit, reachable from
-   `dev`. The tag workflow checks the successful dispatch at the same SHA,
+   `dev` and descended from the current `stable` (`git merge-base --is-ancestor
+   origin/stable <commit>`), so that step 6 can fast-forward `stable` to it.
+   The tag workflow checks the successful dispatch at the same SHA,
    repeats the builds and tests, and verifies every draft asset's uploaded bytes
    before publication. For a signed release it first verifies the Sigstore
    bundle of `SHA256SUMS` against the release workflow's exact identity, OIDC
