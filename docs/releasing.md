@@ -55,7 +55,9 @@ and a passing full native suite.
    before publication. For a signed release it first verifies the Sigstore
    bundle of `SHA256SUMS` against the release workflow's exact identity, OIDC
    issuer, repository, ref and commit; a bundle that does not verify keeps the
-   release a draft. A retry refuses any differing existing asset.
+   release a draft. A retry of a release that is still a draft replaces the
+   draft's assets with its own, which pass the same checks; a retry of a
+   published release refuses any differing asset.
 5. Track the dispatched `publish-release` run in
    [metacraft-desktop-packages](https://github.com/metacraft-labs/metacraft-desktop-packages/actions/workflows/publish-release.yaml).
    Verify x86_64 in the live apt and RPM indices and install from
