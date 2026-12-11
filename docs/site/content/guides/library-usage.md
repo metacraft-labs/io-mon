@@ -54,6 +54,7 @@ try:
 
 except MonitorDepFileReaderError as e:
   echo "Corrupt or invalid depfile: ", e.msg
+  quit(1)
 ```
 
 For non-raising decoding, use `tryReadMonitorDepFile`:
