@@ -441,7 +441,10 @@ else:
 
 - `mergeFragments(fragmentDir, outputPath; breakawayReportDir = ""; expectedRootPid = 0): MonitorDepFile`
   — merge a capture's per-thread fragment logs into the canonical depfile and
-  compute completeness.
+  compute completeness. It reads only regular files and never blocks on an
+  entry of the directory; a fragment-named entry that is not a regular file
+  (a FIFO, a symlink, a directory) is reported as event loss, naming it, and
+  the capture is `mcIncomplete`.
 - `writeCanonical(outputPath, records)` / `encodeCanonical(records): seq[byte]`
   — encode an explicit record set (used by tests and by consumers that
   synthesize records).

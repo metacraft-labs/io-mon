@@ -1,6 +1,8 @@
 import std/[algorithm, atomics, locks, monotimes, os, sets, strutils, tables,
             times]
 from io_mon/paths import extendedPath
+import io_mon/regular_file
+export regular_file.NonRegularEntryError
 
 import io_mon/codec
 import io_mon/capabilities
@@ -334,9 +336,20 @@ when fragmentFileIsFd:
     ## fragment directory is pinned, only a fragment in it is opened, relative
     ## to its handle: no symlink is followed, only a regular file with one
     ## link is accepted, and a path anywhere else is refused.
+    ##
+    ## `O_NONBLOCK`, and only a regular file is accepted on either branch.
+    ## The monitored command can write the fragment directory, so it can put
+    ## a FIFO at its own fragment's name; a write-only open of a FIFO with no
+    ## reader would otherwise block this process in its own monitor for ever
+    ## (POSIX `open(2)`, `O_NONBLOCK`:
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html).
+    ## With `O_NONBLOCK` that open fails (ENXIO) and any other non-regular
+    ## entry is refused after `fstat`, so the append fails as for any other
+    ## open failure, and the merge grades the entry left at that name as
+    ## event loss. `O_NONBLOCK` changes nothing for a regular file.
     doAssert mode == fmAppend
     let Flags = posix.O_WRONLY or posix.O_CREAT or posix.O_APPEND or
-      posix.O_CLOEXEC
+      posix.O_CLOEXEC or posix.O_NONBLOCK
     f = noFragFile()
     if gFragDirFdPlus1 > 0:
       if parentDir(path) != gFragDirPath:
@@ -356,8 +369,14 @@ when fragmentFileIsFd:
       f = FragFile(fd)
       return true
     let fd = posix.open(cstring(path), Flags, posix.Mode(0o666))
+    if fd < 0:
+      return false
+    var st: posix.Stat
+    if posix.fstat(fd, st) != 0 or not posix.S_ISREG(st.st_mode):
+      discard posix.close(fd)
+      return false
     f = FragFile(fd)
-    fd >= 0
+    true
 
   proc writeBuffer(f: FragFile; buffer: pointer; len: Natural): int
       {.raises: [].} =
@@ -2631,7 +2650,10 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   markReadingSentinel(record)
 
 proc readFragmentRecords*(path: string): seq[MonitorRecord] =
-  let raw = readFile(extendedPath(path)).toBytes()
+  ## Raises `NonRegularEntryError` for an entry that is not a regular file
+  ## (`regular_file.readRegularFile`): it never blocks on a FIFO and never
+  ## follows a link.
+  let raw = readRegularFile(extendedPath(path)).toBytes()
   decodeFrames(raw)
 
 proc readFragmentRecordsTolerant*(path: string; cleanEof: var bool):
@@ -2641,8 +2663,10 @@ proc readFragmentRecordsTolerant*(path: string; cleanEof: var bool):
   ## instead of raising, so a SIGKILL'd producer's fragment can still
   ## be merged into the canonical depfile. ``cleanEof`` reports whether
   ## the fragment decoded fully (see ``decodeFramesTolerant``); a
-  ## ``false`` value MUST block cache publication (fail-closed).
-  let raw = readFile(extendedPath(path)).toBytes()
+  ## ``false`` value MUST block cache publication (fail-closed). Raises
+  ## `NonRegularEntryError` for an entry that is not a regular file, without
+  ## blocking on it (`regular_file.readRegularFile`).
+  let raw = readRegularFile(extendedPath(path)).toBytes()
   decodeFramesTolerant(raw, cleanEof)
 
 proc readFragmentRecordsTolerant*(path: string): seq[MonitorRecord] =
@@ -3520,10 +3544,13 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
       continue
     var content = ""
     try:
-      content = readFile(extendedPath(path))
+      content = readRegularFile(extendedPath(path))
     except IOError, OSError:
       # A report that vanished / is unreadable carries no evidence; skip it
-      # rather than abort the whole merge (benign producer race).
+      # rather than abort the whole merge (benign producer race). That
+      # includes an entry that is not a regular file (`NonRegularEntryError`):
+      # a FIFO named like a report is skipped without opening it for a
+      # blocking read, which would never return with no writer.
       continue
     var hasMagic = false
     for rawLine in content.splitLines():
@@ -3970,13 +3997,28 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # Recovered complete frames are still kept for diagnostics/streaming.
   var corruptFragments = 0
   var unreadableFragments = 0
+  # Fragment-named entries that are not regular files. A monitored command
+  # can write its own fragment directory, so it can leave a FIFO, a socket, a
+  # symlink or a directory at a fragment's name. `walkDir` reports a FIFO,
+  # socket or device as `pcFile`. Reading such an entry with `readFile` used
+  # to block for ever (a read-only open of a FIFO waits for a writer), so the
+  # read goes through `readRegularFile`, which never blocks and never follows
+  # a link. Each such entry is evidence the merge cannot use, so it is graded
+  # as event loss, like a fragment that cannot be read; it is never skipped
+  # silently and never followed.
+  var nonRegularFragments: seq[string] = @[]
   if dirExists(extendedPath(fragmentDir)):
     for kind, path in walkDir(extendedPath(fragmentDir)):
-      if kind == pcFile and path.endsWith(".iomon-frag"):
+      if kind != pcFile and path.endsWith(".iomon-frag"):
+        # A symlink (to anything) or a directory at a fragment's name. The
+        # producer writes neither, and following the link would read evidence
+        # from outside this capture.
+        nonRegularFragments.add extractFilename(path)
+      elif kind == pcFile and path.endsWith(".iomon-frag"):
         # TOCTOU tolerance: a monitored build spawns many short-lived children,
         # each writing its own .iomon-frag. A producer can remove/rotate its
         # fragment (or its whole per-process fragment dir) between this walkDir
-        # enumeration and the read below — `readFile` then raises IOError
+        # enumeration and the read below — `readRegularFile` then raises IOError
         # ("cannot open"). A vanished fragment carries no recoverable records, so
         # skip it rather than abort the WHOLE merge (which would fail the entire
         # monitored run on a benign cleanup race). OSError covers a directory
@@ -3991,6 +4033,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
           records.add readFragmentRecordsForMerge(path, cleanEof)
           if not cleanEof:
             inc corruptFragments
+        except NonRegularEntryError:
+          nonRegularFragments.add fragName
         except IOError, OSError:
           # A vanished entry is the benign walk/read race described above. Any
           # fragment that still exists but cannot be read is missing evidence,
@@ -4075,6 +4119,11 @@ proc mergeFragments*(fragmentDir, outputPath: string;
       records.add MonitorRecord(kind: mrEventLoss,
         observationKind: moEventLoss,
         detail: "unreadable iomon fragment in " & fragmentDir)
+  for name in nonRegularFragments:
+    records.add MonitorRecord(kind: mrEventLoss,
+      observationKind: moEventLoss,
+      detail: "iomon fragment entry is not a regular file: " & name &
+        " in " & fragmentDir)
   # ROUND-5 F (kill-before-flush) — net the IN-FRAGMENT read-tail markers. A
   # monitored process that buffered read records wrote a durable `read-tail-pending`
   # marker to its fragment the instant a batch went dirty, and a `read-tail-committed`

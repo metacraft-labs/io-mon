@@ -2088,7 +2088,15 @@ static int ct_write_loss_frame(const unsigned char *frame, long frame_len,
    * only the short file name is built here, whatever the directory's
    * length. The name differs from the thread's ordinary fragment by its
    * suffix, and a reused pid/tid appends another whole frame to it
-   * (O_APPEND), which the merge reads like any other. */
+   * (O_APPEND), which the merge reads like any other.
+   *
+   * O_NONBLOCK: the monitored program knows its pid and tid, so it can put a
+   * FIFO at this name first, and a write-only open of a FIFO with no reader
+   * waits for one for ever (POSIX open(2), O_NONBLOCK). Non-blocking, that
+   * open fails (ENXIO) and the frame is not written; the merge grades the
+   * non-regular entry it finds at the name as event loss instead. A full
+   * pipe with a reader fails the writev with EAGAIN the same way. It changes
+   * nothing for a regular file. */
   char name[96];
   const long cap = (long)sizeof(name) - 1;
   long at = 0;
@@ -2104,7 +2112,7 @@ static int ct_write_loss_frame(const unsigned char *frame, long frame_len,
   if (dirfd >= 0) {
     fd = ct_raw_syscall6(SYS_openat, dirfd, (long)name,
                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC |
-                             O_NOFOLLOW,
+                             O_NOFOLLOW | O_NONBLOCK,
                          0600, 0, 0);
     ct_raw_syscall6(SYS_close, dirfd, 0, 0, 0, 0, 0);
   }

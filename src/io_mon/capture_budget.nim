@@ -32,6 +32,7 @@
 ## An exec drops it; the new image maps the page again on its first open.
 
 import std/os
+import io_mon/regular_file
 when defined(posix):
   import std/posix
 
@@ -69,10 +70,15 @@ proc createCaptureBudget*(fragmentDir: string; budgetBytes: int64) =
 
 proc captureBudgetUsage*(fragmentDir: string): CaptureBudgetUsage =
   ## Host side: read the page back after the run (or at any time).
+  ##
+  ## The monitored command can write the fragment directory, so it can put a
+  ## FIFO or a link where the page was. `readRegularFile` reads only a regular
+  ## file, never blocks and never follows a link; any other entry reads as no
+  ## page (`present: false`), the same answer as a page that is missing.
   let path = fragmentDir / CaptureBudgetFileName
   var data: string
   try:
-    data = readFile(path)
+    data = readRegularFile(path)
   except IOError, OSError:
     return
   if data.len < sizeof(BudgetPage):
@@ -103,7 +109,8 @@ when defined(posix):
     ## The page, mapped shared and writable, or nil. Opened relative to
     ## `dirFd` (the pinned fragment directory) when it is valid, else by path;
     ## `O_NOFOLLOW`, and accepted only as a regular file with a single link.
-    let flags = posix.O_RDWR or O_NOFOLLOW_B or posix.O_CLOEXEC
+    let flags = posix.O_RDWR or O_NOFOLLOW_B or posix.O_CLOEXEC or
+      posix.O_NONBLOCK
     let fd =
       if dirFd >= 0: openatC(dirFd, cstring(CaptureBudgetFileName), flags)
       else: posix.open(cstring(fragmentDir / CaptureBudgetFileName), flags)
