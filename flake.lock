@@ -2157,17 +2157,17 @@
     "shm-gset-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796900389,
-        "narHash": "sha256-zxNAKE9qfHxX85DEmQWgtRMXlbnTRKkY1em7ZLj82qo=",
+        "lastModified": 1796989340,
+        "narHash": "sha256-Ha6WvdSHSAT8i9sXCqLpgNqXy54fakmkca+vBc0mbQM=",
         "owner": "metacraft-labs",
         "repo": "nim-shm-gset",
-        "rev": "b95bb3560702f364011977a562995cf9babccadd",
+        "rev": "f514975ef8ac7e4928853eb84ad8d7bbf7c8910b",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "nim-shm-gset",
-        "rev": "b95bb3560702f364011977a562995cf9babccadd",
+        "rev": "f514975ef8ac7e4928853eb84ad8d7bbf7c8910b",
         "type": "github"
       }
     },
