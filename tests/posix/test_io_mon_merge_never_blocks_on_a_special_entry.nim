@@ -30,7 +30,9 @@
 ## The shim obeys the same rule on its side: it opens its fragment with
 ## `O_NONBLOCK` and accepts only a regular file, and opens each loss frame
 ## with `O_NONBLOCK`, so a FIFO the command leaves at one of those names
-## cannot block the command inside its monitor either (the last two cases).
+## cannot block the command inside its monitor either. The shared
+## dependency set's shard files obey it too (nim-shm-gset opens them by name
+## only as regular files, without blocking): the last case.
 ##
 ## NO MOCKS: the real merge over real FIFOs, links and directories, and, on
 ## Linux, the real `io-mon run` CLI with the real shim over a real shell.
@@ -353,3 +355,43 @@ int main(int argc, char **argv) {
             check r.code == 0
             require fileExists(dep)
             check readMonitorDepFile(dep).completeness == mcIncomplete
+
+    test "a FIFO in place of the dependency set's shard0 does not block a growing producer":
+      # On the default transport the records go into the shared dependency
+      # set, whose first shard (`*.shard0`) lives in the fragment directory.
+      # The command swaps it for a FIFO, then emits enough distinct records
+      # to make the set grow; growing takes the chain lock by opening shard0,
+      # and a read-only open of a FIFO with no writer waits for ever.
+      # Measured with io-mon `95e6329` (nim-shm-gset `b95bb35`): the shell
+      # sat in `wait_for_partner` until a 120 s timeout. Control: the same
+      # loop without the swap exits 0, `mcComplete`, in under a second. Fixed
+      # in nim-shm-gset (its opens by name accept only a regular file and
+      # never block); the grower then counts a growth failure.
+      let work = createTempDir("io-mon-run-shard-fifo-", "")
+      defer: removeDir(work)
+      var env = newStringTable(modeCaseSensitive)
+      for k, v in envPairs():
+        if not k.startsWith("REPRO_MONITOR_") and k != "LD_PRELOAD":
+          env[k] = v
+      env["REPRO_MONITOR_SHIM_LIB"] = shim
+      const grow = "i=0; while [ $i -lt 20000 ]; do " &
+        "[ -e \"/nonexistent-io-mon-probe-$i\" ]; i=$((i+1)); done"
+      let ctlDep = work / "control.iomon"
+      let ctl = runBounded(cli, @["run", "--depfile", ctlDep, "--",
+        "/bin/sh", "-c", grow], env, 60_000)
+      require not ctl.timedOut
+      check ctl.code == 0
+      check readMonitorDepFile(ctlDep).completeness == mcComplete
+      let script = "cd \"$REPRO_MONITOR_FRAGMENT_DIR\" || exit 9; n=0; " &
+        "for f in *.shard0; do [ -f \"$f\" ] || continue; " &
+        "unlink \"$f\"; mkfifo \"$f\"; n=$((n+1)); done; " &
+        "[ $n -gt 0 ] || exit 8; cd /; " & grow
+      let dep = work / "shard-fifo.iomon"
+      let r = runBounded(cli, @["run", "--depfile", dep, "--",
+        "/bin/sh", "-c", script], env, 60_000)
+      check not r.timedOut
+      if not r.timedOut:
+        # 8 or 9 would mean the scenario never set up its FIFO.
+        check r.code == 0
+        require fileExists(dep)
+        check readMonitorDepFile(dep).completeness == mcIncomplete
