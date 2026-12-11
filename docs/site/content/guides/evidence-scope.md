@@ -81,5 +81,5 @@ if not observedEvidenceScopeCovers(dep, esFull):
   # Recompute or fall back to safe re-run
 ```
 
-- An absent scope stamp defaults to `esFull` for backwards compatibility.
+- Only a narrowing is stamped: a capture with no scope stamp is a full capture (`esFull`), and an empty or unfamiliar stamp is unevaluable.
 - Full evidence is strictly stronger than `reads-only`, so full captures are always valid for `reads-only` consumers.
