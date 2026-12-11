@@ -57,7 +57,7 @@
       # cbcc139 -> 88de09a (2026-12-05): documentation only; the `agents` tip
       # the workspace's ../nim-stackable-hooks sibling sits on, which the
       # engine refuses when it differs from this pin.
-      url = "github:metacraft-labs/nim-stackable-hooks/88de09a62b23204bac9ca3dd2660822213221863";
+      url = "github:metacraft-labs/nim-stackable-hooks/af4cc49aec9b72db67fbb394a4e56967834a0bce";
       flake = false;
     };
     shm-gset-src = {
@@ -84,7 +84,7 @@
       # Bumped 693906d -> d0bef92 (2026-12-07, `agents`): a pool retires a
       # chain that grew on release instead of keeping it idle with all its
       # shards, so one runaway capture is not held resident afterwards.
-      url = "github:metacraft-labs/nim-shm-gset/d0bef92147533b0767246dc37f0340c358c91e0d";
+      url = "github:metacraft-labs/nim-shm-gset/b95bb3560702f364011977a562995cf9babccadd";
       flake = false;
     };
     cli-spec-src = {
@@ -103,7 +103,7 @@
       # engine extracts this repository's repro.nim against the sibling and
       # needs `CliCommandLocations` (f1abde5), so at 6e0b4e7
       # tests/test_dev_shell_repro_shim_compiler.sh could not run.
-      url = "github:metacraft-labs/nim-cli-spec/4b25b3fda304a567be036dfadbe4ef42b0c93924";
+      url = "github:metacraft-labs/nim-cli-spec/636f937563bda303983a6aa939ed63f546c7e9e7";
       flake = false;
     };
   };
