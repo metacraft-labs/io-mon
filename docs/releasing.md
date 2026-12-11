@@ -67,9 +67,12 @@ and a passing full native suite.
    Homebrew tap and Scoop bucket, then run the publisher's live Homebrew and
    Scoop installation workflows. On each maintained Nix channel, install the
    package with `nix profile install` from the published branch on Linux
-   x86_64 and macOS ARM64, the systems the Nix package covers, and run its
-   capture check; Windows x86_64 is checked through Scoop. Every
-   installation check passes only when the installed package is the version
+   x86_64 and macOS ARM64, the systems the Nix package covers; Windows x86_64
+   is checked through Scoop. Every installation check, on every channel, runs
+   the capture smoke check through the installed `io-mon` command, which must
+   find its installed shim: a real child reads and writes files, the capture
+   is complete with zero event loss and records those files, and the child's
+   exit status is preserved. It passes only when the installed package is the version
    being released and its installed files equal the released archive's bytes;
    an older version served by a stale index or cache fails it. The producer
    carries no package repository keys or bucket credentials.
