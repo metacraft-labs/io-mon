@@ -79,7 +79,11 @@ import io_mon
 
 let dep = readMonitorDepFile("build.iomon")
 
-if dep.completeness == mcComplete and observedEvidenceScopeCovers(dep, esFull):
+# The categories this tool reads below: inputs, probes and outputs.
+const required = {ecFileReads, ecPathProbes, ecLibraryLoads, ecFileWrites}
+
+if dep.completeness == mcComplete and observedInterestCovers(dep, required) and
+    observedEvidenceScopeCovers(dep, esFull):
   echo "Provably complete capture with full evidence:"
   for record in dep.records:
     case record.kind
