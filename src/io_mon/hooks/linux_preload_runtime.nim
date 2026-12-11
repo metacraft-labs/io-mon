@@ -4512,13 +4512,245 @@ static int ct_preload_hooks_allowed(void) {
 }
 
 #define CT_BYPASS() (!ct_preload_hooks_allowed())
-#define CT_CALL_HOOK(expr) ({ \
+
+/* THE IN-FLIGHT WORD (LF-7; event-transport-and-loss-freedom.md §2).
+ *
+ * The shim publishes an observation after the real call returns, so a thread
+ * killed between the kernel completing a call and the publishing store would
+ * leave no element and nothing that says one is missing. Each hooked thread
+ * therefore owns a word in a table the host creates in the run's fragment
+ * directory before the spawn and keeps until the merge
+ * (src/io_mon/inflight_words.nim holds the layout's other half and the
+ * reader). The word holds the thread's identity from before the real call
+ * until the call's records are published, and is clear otherwise; the merge
+ * reports a word a dead thread left set as event loss.
+ *
+ * Which calls hold it: every dispatch through CT_CALL_HOOK and every
+ * CT_OBSERVED_REAL interposer, from before the real call to the end of its
+ * publish; and the syscall(2) replacement, around the real system call and
+ * its subscribers. A call that does not return on success (an exec, _exit,
+ * exit_group) holds none: nothing would clear the word after a successful
+ * call, and the hook publishes its record before the real call. Nor does a
+ * syscall(2) call that publishes nothing and may block, a futex wait above
+ * all (ct_raw_call_publishes_nothing). A hook whose
+ * call cannot publish an element the set does not already hold (a repeat
+ * read of a descriptor, a write to a pipe) drops the word before the real
+ * call (ct_linux_inflight_release), so a thread blocked in such a call, or
+ * killed by the SIGPIPE its write raised, is not reported.
+ *
+ * The level that set the word clears it (ct_inflight_begin answers 2 there),
+ * so a signal handler's hooked call nested in a call that dropped its word
+ * holds a word of its own, and one nested in a call that holds the word
+ * leaves it alone.
+ *
+ * Layout, in u64 words the host zeroed: a header of CT_INFLIGHT_HEADER_BYTES
+ * (magic, version, slot count, slot bytes; the bump cursor and the two
+ * overflow counters each on a cache line of their own), then slots of two
+ * words: [0] the call word, [1] the batch word, which the file transport's
+ * writer holds while this thread's batch is unflushed
+ * (ct_inflight_batch_mark). A thread claims a slot at its first use; once
+ * the table is full a thread counts itself in an overflow counter instead,
+ * which the merge reads too. A slot is not reused within a run. */
+#define CT_INFLIGHT_MAGIC 0x4c46494e4f4d4f49ULL /* "IOMONIFL" */
+#define CT_INFLIGHT_VERSION 1ULL
+#define CT_INFLIGHT_HEADER_BYTES 4096UL
+#define CT_INFLIGHT_SLOT_BYTES 16UL
+#define CT_INFLIGHT_SLOT_LIMIT (1UL << 20)
+#define CT_INFLIGHT_CURSOR_WORD 8
+#define CT_INFLIGHT_CALL_OVERFLOW_WORD 16
+#define CT_INFLIGHT_BATCH_OVERFLOW_WORD 24
+#define CT_INFLIGHT_TABLE_NAME "io-mon-inflight.words"
+#if defined(SYS_mmap2)
+#define CT_INFLIGHT_SYS_MMAP SYS_mmap2
+#else
+#define CT_INFLIGHT_SYS_MMAP SYS_mmap
+#endif
+
+static unsigned char *ct_inflight_base = NULL;
+static unsigned long ct_inflight_slot_count = 0;
+static __thread unsigned long long *ct_inflight_slot = NULL;
+static __thread unsigned long long ct_inflight_self = 0;
+static __thread unsigned int ct_inflight_depth = 0;
+static __thread unsigned char ct_inflight_claimed = 0;
+static __thread unsigned char ct_inflight_marked = 0;
+
+/* Called from shim init (linux_preload.nim) with the run's fragment
+ * directory. Raw system calls only: the shim interposes open, read and mmap.
+ * Answers 1 when the table is mapped. Without one (a host that made none) no
+ * word is held, as before the table existed. */
+__attribute__((visibility("hidden"), used)) int
+ct_linux_inflight_attach(const char *fragment_dir) {
+  if (__atomic_load_n(&ct_inflight_base, __ATOMIC_ACQUIRE) != NULL) return 1;
+  if (fragment_dir == NULL || fragment_dir[0] == '\0') return 0;
+  char path[PATH_MAX];
+  size_t dir_len = strlen(fragment_dir);
+  size_t name_len = sizeof(CT_INFLIGHT_TABLE_NAME) - 1;
+  if (dir_len + 1 + name_len + 1 > sizeof(path)) return 0;
+  memcpy(path, fragment_dir, dir_len);
+  path[dir_len] = '/';
+  memcpy(path + dir_len + 1, CT_INFLIGHT_TABLE_NAME, name_len + 1);
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                            O_RDWR | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  unsigned long long header[4] = {0, 0, 0, 0};
+  long got = ct_raw_syscall6(SYS_read, fd, (long)header, (long)sizeof(header),
+                             0, 0, 0);
+  unsigned long slots = 0;
+  if (got == (long)sizeof(header) && header[0] == CT_INFLIGHT_MAGIC &&
+      header[1] == CT_INFLIGHT_VERSION && header[3] == CT_INFLIGHT_SLOT_BYTES &&
+      header[2] > 0 && header[2] <= CT_INFLIGHT_SLOT_LIMIT)
+    slots = (unsigned long)header[2];
+  unsigned long bytes = CT_INFLIGHT_HEADER_BYTES + slots * CT_INFLIGHT_SLOT_BYTES;
+  /* A table shorter than its header says would fault on the first store past
+   * its end; such a table is not used. */
+  if (slots > 0 &&
+      ct_raw_syscall6(SYS_lseek, fd, 0, SEEK_END, 0, 0, 0) < (long)bytes)
+    slots = 0;
+  unsigned char *base = NULL;
+  if (slots > 0) {
+    long mapped = ct_raw_syscall6(CT_INFLIGHT_SYS_MMAP, 0, (long)bytes,
+                                  PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if ((unsigned long)mapped < (unsigned long)-4095L)
+      base = (unsigned char *)mapped;
+  }
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  if (base == NULL) return 0;
+  ct_inflight_slot_count = slots;
+  __atomic_store_n(&ct_inflight_base, base, __ATOMIC_RELEASE);
+  return 1;
+}
+
+static unsigned long long *ct_inflight_header_word(int index) {
+  return (unsigned long long *)__atomic_load_n(&ct_inflight_base,
+                                               __ATOMIC_ACQUIRE) + index;
+}
+
+static void ct_inflight_claim(void) {
+  unsigned char *base = __atomic_load_n(&ct_inflight_base, __ATOMIC_ACQUIRE);
+  ct_inflight_claimed = 1;
+  ct_inflight_slot = NULL;
+  ct_inflight_self =
+      ((unsigned long long)(unsigned long)ct_raw_syscall6(SYS_getpid, 0, 0, 0,
+                                                          0, 0, 0) << 32) |
+      (unsigned long long)(unsigned int)ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0,
+                                                        0, 0);
+  unsigned long long index = __atomic_fetch_add(
+      (unsigned long long *)base + CT_INFLIGHT_CURSOR_WORD, 1ULL,
+      __ATOMIC_RELAXED);
+  if (index < ct_inflight_slot_count)
+    ct_inflight_slot = (unsigned long long *)(base + CT_INFLIGHT_HEADER_BYTES +
+                                              (unsigned long)index *
+                                                  CT_INFLIGHT_SLOT_BYTES);
+}
+
+static void ct_inflight_mark(void) {
+  if (ct_inflight_marked) return;
+  if (!ct_inflight_claimed) ct_inflight_claim();
+  ct_inflight_marked = 1;
+  if (ct_inflight_slot != NULL)
+    __atomic_store_n(&ct_inflight_slot[0], ct_inflight_self, __ATOMIC_RELEASE);
+  else
+    __atomic_fetch_add(ct_inflight_header_word(CT_INFLIGHT_CALL_OVERFLOW_WORD),
+                       1ULL, __ATOMIC_RELEASE);
+}
+
+static void ct_inflight_unmark(void) {
+  if (!ct_inflight_marked) return;
+  if (ct_inflight_slot != NULL)
+    __atomic_store_n(&ct_inflight_slot[0], 0ULL, __ATOMIC_RELEASE);
+  else
+    __atomic_fetch_sub(ct_inflight_header_word(CT_INFLIGHT_CALL_OVERFLOW_WORD),
+                       1ULL, __ATOMIC_RELEASE);
+  ct_inflight_marked = 0;
+}
+
+/* 0: no table, nothing held. 1: held, the word was already set by an outer
+ * level. 2: held, and this level set the word. */
+static int ct_inflight_begin(void) {
+  if (__atomic_load_n(&ct_inflight_base, __ATOMIC_ACQUIRE) == NULL) return 0;
+  ct_inflight_depth++;
+  if (ct_inflight_marked) return 1;
+  ct_inflight_mark();
+  return 2;
+}
+
+static void ct_inflight_end(int held) {
+  if (held == 0) return;
+  if (ct_inflight_depth > 0) ct_inflight_depth--;
+  if (held == 2) ct_inflight_unmark();
+}
+
+static void ct_inflight_guard_end(int *held) { ct_inflight_end(*held); }
+
+/* For a hook whose call cannot publish an element the set does not already
+ * hold: drop the word before the real call. Only the outermost level may; a
+ * nested call would clear the word of the call it is nested in. */
+__attribute__((visibility("hidden"), used)) void
+ct_linux_inflight_release(void) {
+  if (ct_inflight_depth == 1) ct_inflight_unmark();
+}
+
+/* In a fork child (the atfork child handler and the raw fork paths, which
+ * may both run for one child): the thread-local state is a copy of the
+ * forking thread's and names the parent's slot. The child takes a slot of its
+ * own, set when the copied state had the word set (the fork call itself), and
+ * never stores to the parent's. */
+__attribute__((visibility("hidden"), used)) void
+ct_linux_inflight_after_fork_child(void) {
+  if (!ct_inflight_claimed) return;
+  unsigned long long pid = (unsigned long long)(unsigned long)ct_raw_syscall6(
+      SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if ((ct_inflight_self >> 32) == pid) return;
+  int was_marked = ct_inflight_marked;
+  ct_inflight_slot = NULL;
+  ct_inflight_claimed = 0;
+  ct_inflight_marked = 0;
+  if (was_marked) ct_inflight_mark();
+}
+
+/* The file transport's batch word (writer.nim): set while this thread's
+ * batch holds records not yet written to its fragment. Answers a token naming
+ * what was set, which the flush clears from whichever thread flushes it; 0
+ * when there is no table. Bit 0 of the token marks the overflow counter. */
+__attribute__((visibility("hidden"), used)) unsigned long long
+ct_inflight_batch_mark(void) {
+  if (__atomic_load_n(&ct_inflight_base, __ATOMIC_ACQUIRE) == NULL) return 0ULL;
+  if (!ct_inflight_claimed) ct_inflight_claim();
+  if (ct_inflight_slot != NULL) {
+    __atomic_store_n(&ct_inflight_slot[1], ct_inflight_self, __ATOMIC_RELEASE);
+    return (unsigned long long)(uintptr_t)&ct_inflight_slot[1];
+  }
+  unsigned long long *counter =
+      ct_inflight_header_word(CT_INFLIGHT_BATCH_OVERFLOW_WORD);
+  __atomic_fetch_add(counter, 1ULL, __ATOMIC_RELEASE);
+  return (unsigned long long)(uintptr_t)counter | 1ULL;
+}
+
+__attribute__((visibility("hidden"), used)) void
+ct_inflight_batch_unmark(unsigned long long token) {
+  unsigned long long *word = (unsigned long long *)(uintptr_t)(token & ~1ULL);
+  if (word == NULL) return;
+  if ((token & 1ULL) != 0)
+    __atomic_fetch_sub(word, 1ULL, __ATOMIC_RELEASE);
+  else
+    __atomic_store_n(word, 0ULL, __ATOMIC_RELEASE);
+}
+
+#define CT_CALL_HOOK_UNHELD(expr) ({ \
   stackable_linux_preload_enter_hook(); \
   __typeof__(expr) _ct_result = (expr); \
   stackable_linux_preload_exit_hook(); \
   _ct_result; \
 })
 
+#define CT_CALL_HOOK(expr) ({ \
+  int _ct_inflight_held = ct_inflight_begin(); \
+  __typeof__(expr) _ct_held_result = CT_CALL_HOOK_UNHELD(expr); \
+  ct_inflight_end(_ct_inflight_held); \
+  _ct_held_result; \
+})
+
+/* An exec or _exit holds no in-flight word (THE IN-FLIGHT WORD). */
 #define CT_CALL_EXEC_HOOK(expr) ({ \
   ct_restore_vfork_exec_guard(); \
   pid_t _ct_previous_exec_pid = ct_exec_guard_pid; \
@@ -4527,7 +4759,7 @@ static int ct_preload_hooks_allowed(void) {
     ct_exec_guard_pid = getpid(); \
     ct_exec_guard_resume_depth = stackable_linux_preload_current_depth(); \
   } \
-  __typeof__(expr) _ct_exec_result = CT_CALL_HOOK(expr); \
+  __typeof__(expr) _ct_exec_result = CT_CALL_HOOK_UNHELD(expr); \
   ct_exec_guard_pid = _ct_previous_exec_pid; \
   ct_exec_guard_resume_depth = _ct_previous_exec_depth; \
   _ct_exec_result; \
@@ -5353,6 +5585,23 @@ ct_linux_preload_syscall_front_finish(long result, const long *frame) {
   return result;
 }
 
+/* A system call that may block and that the shim records nothing for: the
+ * SYS_futex and io_uring arms of `classifyRawFileSyscall`
+ * (shim/linux_preload.nim). It holds no in-flight word (THE IN-FLIGHT WORD).
+ * Rust's standard library, for one, parks idle threads in
+ * syscall(SYS_futex), and a process that exits with a thread parked there
+ * had nothing in flight. */
+static int ct_raw_call_publishes_nothing(long nr) {
+#ifdef SYS_futex
+  if (nr == SYS_futex) return 1;
+#endif
+#ifdef SYS_io_uring_enter
+  if (nr == SYS_io_uring_enter) return 1;
+#endif
+  (void)nr;
+  return 0;
+}
+
 /* The C replacement: every call but one whose child shares the caller's
  * stack, which the front (ct_linux_preload_syscall_replacement,
  * linux_syscall_replacement_front.c) finishes itself. */
@@ -5398,12 +5647,30 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   long trap_args[6] = {a1, a2, a3, a4, a5, a6};
   struct ct_trapsig_exec_state trap_exec;
   long result;
+  /* The in-flight word (THE IN-FLIGHT WORD), held from before the real call
+   * until its subscribers below have published it; none for a call that does
+   * not return on success, nor for one that publishes nothing. */
+  int image_ends = execs
+#ifdef SYS_exit
+                   || nr == SYS_exit
+#endif
+#ifdef SYS_exit_group
+                   || nr == SYS_exit_group
+#endif
+      ;
+  int inflight_held =
+      !image_ends && !ct_raw_call_publishes_nothing(nr) && !CT_BYPASS() &&
+              __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE) != NULL
+          ? ct_inflight_begin()
+          : 0;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
   ct_trapsig_clone_before(nr, trap_args);
   if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
     result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
   ct_trapsig_clone_after(nr, trap_args, result);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
+  if (result == 0 && ct_raw_call_forks_process(nr, a1))
+    ct_linux_inflight_after_fork_child();
   ct_raw_owner_after_raw_fork(nr, a1, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
@@ -5418,6 +5685,7 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
                                CT_RAW_SYSCALL_SOURCE_LIBC), 0));
     }
   }
+  ct_inflight_end(inflight_held);
   if (result < 0 && result >= -4095) {
     errno = (int)-result;
     return -1;
@@ -7837,10 +8105,16 @@ void ct_linux_preload_register_observers(ct_probe_observer_fn probe,
   } \
 } while (0)
 
-#define CT_OBSERVED_REAL(slot, type, name, fail) do { \
+/* Resolves the real function, then holds the in-flight word (THE IN-FLIGHT
+ * WORD) until the interposer returns, after its CT_OBSERVE: the cleanup runs
+ * on every return path, once the return value is computed. One use per
+ * function body. */
+#define CT_OBSERVED_REAL(slot, type, name, fail) \
   if ((slot) == NULL) (slot) = (type)ct_resolve(name); \
   if ((slot) == NULL) { errno = ENOSYS; return fail; } \
-} while (0)
+  int ct_inflight_guard __attribute__((cleanup(ct_inflight_guard_end), \
+                                       unused)) = \
+      CT_BYPASS() ? 0 : ct_inflight_begin()
 
 int access(const char *path, int mode) __attribute__((visibility("default")));
 int access(const char *path, int mode) {
@@ -9315,6 +9589,9 @@ FILE *popen(const char *command, const char *mode) {
     real_popen_ptr = (ct_popen_real_fn)ct_resolve("popen");
   if (real_popen_ptr == NULL) { errno = ENOSYS; return NULL; }
   int reportable = ct_shell_entry_reportable();
+  /* The report below follows the real call: hold the in-flight word. */
+  int ct_inflight_guard __attribute__((cleanup(ct_inflight_guard_end))) =
+      reportable && !CT_BYPASS() ? ct_inflight_begin() : 0;
   int trap_blocked = ct_trapsig_shell_prepare();
   FILE *stream;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);

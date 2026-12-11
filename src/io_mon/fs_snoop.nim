@@ -2354,6 +2354,11 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       requestEnvValue(request, BlessedDaemonEnvVar),
       getEnv("REPRO_MONITOR_DEP_SHM"), getEnv("REPRO_MONITOR_FRAGMENT_DIR"))
     discard writeBlessedPinContent(h.fragmentDir, h.pinContent)
+    # LF-7: the in-flight word table (`io_mon/inflight_words`), before the
+    # spawn, so every producer of the tree finds it at shim init. A table
+    # that cannot be created is a launcher loss (below, once the set is up):
+    # without one, a producer killed inside a hooked call leaves no trace.
+    let inFlightTableError = createInFlightTable(h.fragmentDir)
     h.active = true
     discard monitorsStartedCount.fetchAdd(1'u64)
     ensureParentDir(request.depFilePath)
@@ -2429,6 +2434,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         # (event-transport-and-loss-freedom.md §6).
         injected.add ("REPRO_MONITOR_APP_ID", depSetAppId)
     injected.add ("REPRO_MONITOR_SHIM_LIB", shimLib)
+    if inFlightTableError.len > 0:
+      appendLauncherEventLoss(h.fragmentDir, h.runId,
+        InFlightLossDetail & " cannot be detected: " & inFlightTableError,
+        if h.depSetLive and h.depSet.available: h.depSet.path0 else: "")
     # The inline site table, when the caller supplied a usable one: opened by
     # THIS process, checked to be sealed and of this build's scanner, and named
     # to the tree through this process's own descriptor, so what the tree

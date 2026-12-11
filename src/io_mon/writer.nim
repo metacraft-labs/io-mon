@@ -18,6 +18,8 @@ import io_mon/shm/dep_queue
 import shm_gset/transport as shmset
 import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
+import io_mon/inflight_words
+export inflight_words
 
 const
   hostUsesFileFallback* = not defined(linux)
@@ -437,6 +439,10 @@ type
     # next emit forces a flush when ``now - batchOpenedAtNs`` exceeds
     # ``FragmentBatchMaxAgeNs``.
     batchLen: int
+    inFlightToken: uint64
+      ## The batch word (`ct_inflight_batch_mark`, LF-7): set while
+      ## `batchLen > 0`, cleared when the batch reaches the fragment, by
+      ## whichever thread writes it. 0 with no in-flight table.
     batchOpenedAtNs: int64
     # Amortise the staleness clock-read over many emits.
     # Reading the monotone clock on every emit costs ~20 ns/call which
@@ -1351,6 +1357,12 @@ proc sigSafeSlotFileId*(): uint64 {.raises: [].} =
   let slot = peekFragmentSlot()
   if slot == nil: 0'u64 else: slot.fileId
 
+proc releaseBatchWord(slot: ptr FragmentSlot) {.inline, raises: [].} =
+  ## The batch reached the fragment whole: clear its batch word (LF-7).
+  if slot.inFlightToken != 0:
+    inFlightBatchUnmark(slot.inFlightToken)
+    slot.inFlightToken = 0
+
 proc sigSafeBatchPtr*(): pointer {.raises: [].} =
   let slot = peekFragmentSlot()
   if slot == nil: nil else: addr slot.batchBuf[0]
@@ -1382,6 +1394,16 @@ proc sigSafeMarkSlotClosed*() {.raises: [].} =
   slot.batchLen = 0
   slot.readingSentinelActive = false
   slot.committedFrameLen = 0
+
+proc sigSafeTakeBatchToken*(): uint64 {.raises: [].} =
+  ## The calling thread's batch word token, cleared in the slot: the
+  ## signal-safe flush clears the word once the batch reached the fragment
+  ## whole. A POD read and store, async-signal-safe.
+  let slot = peekFragmentSlot()
+  if slot == nil:
+    return 0
+  result = slot.inFlightToken
+  slot.inFlightToken = 0
 
 proc fragmentHandleIsCurrent(): bool {.raises: [].}
 proc reopenFragmentHandle(): bool {.raises: [].}
@@ -1694,6 +1716,8 @@ proc retireFragmentSlot(slot: ptr FragmentSlot; detail: string) {.raises: [].} =
   slot.batchOpenedAtNs = 0
   slot.batchProbeCountdown = 0
   slot.readingSentinelActive = false
+  # The cap marker already grades the run incomplete.
+  releaseBatchWord(slot)
   # Leave osPid/threadId/fragmentDir set so the drop guard in
   # `appendFragmentRecord` recognises this retired producer key.
   unregisterFragmentSlot()
@@ -1760,6 +1784,7 @@ proc flushFragmentBatch*() =
   slot.batchLen = 0
   slot.batchOpenedAtNs = 0
   slot.batchProbeCountdown = 0
+  releaseBatchWord(slot)
   # ROUND-2 R5 — the buffered tail is now on disk; the kill-before-flush window
   # is closed for this batch, so retire the sentinel.
   clearReadingSentinel()
@@ -1857,6 +1882,9 @@ proc discardFragmentSlotAfterFork*() {.raises: [].} =
     slot.threadId = 0
     slot.ownerPid = 0
     slot.batchLen = 0
+    # The batch word names the parent's slot: the parent clears it when it
+    # flushes its own copy of this batch.
+    slot.inFlightToken = 0
     slot.batchOpenedAtNs = 0
     slot.batchProbeCountdown = 0
     # LEAK-GUARD — the child gets a clean byte budget under its own identity; a
@@ -1941,6 +1969,8 @@ proc flushAllRegisteredSlots*() =
           flushFile(slot.file)
           discard fragmentWriteCount.fetchAdd(1, moRelaxed)
           discard fragmentFlushCount.fetchAdd(1, moRelaxed)
+          # That thread's batch word (LF-7): its batch is now durable.
+          releaseBatchWord(slot)
           # ROUND-2 R5, cross-thread arm — RETIRE THE SWEPT THREAD'S
           # READ-TAIL SENTINEL.
           #
@@ -2615,6 +2645,11 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   putString(record.detail)
 
   slot.batchLen = cursor
+  # LF-7 on the file transport: the batch word stays set while this batch
+  # holds records its fragment does not (`ct_inflight_batch_mark`), so a
+  # death before the flush is a reported loss, not a silent one.
+  if slot.inFlightToken == 0:
+    slot.inFlightToken = inFlightBatchMark()
   # ROUND-2 R5 — the batch now holds a non-durable tail; mark the kill-before-flush
   # sentinel (once per dirty cycle). A subsequent flush retires it; an uncatchable
   # SIGKILL leaves it behind for `mergeFragments` to detect.
@@ -4002,6 +4037,10 @@ proc mergeFragments*(fragmentDir, outputPath: string;
             discard
           if not vanished:
             inc unreadableFragments
+  # LF-7: the in-flight words a dead producer left set
+  # (`io_mon/inflight_words`). Unstamped and pid 0, so the run scoping below
+  # keeps them: the table is this run's, created by its host before the spawn.
+  records.add inFlightLossRecords(fragmentDir)
   # Fold the SET-decoded records into the SAME
   # set as the file fragments. They are appended AS-IS (already run-stamped by the
   # producer) so they pass through the identical run-scoping / read-tail-net /

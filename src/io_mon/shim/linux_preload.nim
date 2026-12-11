@@ -1141,6 +1141,8 @@ extern int repro_linux_sig_safe_slot_fd(void);
 extern int repro_linux_sig_safe_slot_identity_matches(void);
 extern void* repro_linux_sig_safe_batch_ptr(void);
 extern long repro_linux_sig_safe_batch_len(void);
+extern unsigned long long repro_linux_sig_safe_take_batch_token(void);
+extern void ct_inflight_batch_unmark(unsigned long long token);
 extern void* repro_linux_sig_safe_committed_ptr(void);
 extern long repro_linux_sig_safe_committed_len(void);
 extern void repro_linux_sig_safe_mark_slot_closed(void);
@@ -1186,9 +1188,9 @@ static void repro_linux_sig_safe_flush_impl(int commit) {
    * committed marker's presence as retiring the pending sentinel. */
   {
     long len = repro_linux_sig_safe_batch_len();
+    long written = 0;
     if (len > 0) {
       void *p = repro_linux_sig_safe_batch_ptr();
-      long written = 0;
       while (written < len) {
         long n = repro_raw_syscall6(SYS_write, fd,
                                               (long)((char*)p + written),
@@ -1197,6 +1199,10 @@ static void repro_linux_sig_safe_flush_impl(int commit) {
         written += n;
       }
     }
+    /* The batch reached the fragment whole: clear its in-flight batch word
+     * (LF-7). A partial write leaves it set, and the death is a loss. */
+    if (written == len)
+      ct_inflight_batch_unmark(repro_linux_sig_safe_take_batch_token());
   }
   /* Inline events left unreported: put their loss frame into this
    * fragment, after the batch, through the descriptor checked above. */
@@ -1774,8 +1780,11 @@ void repro_linux_disarm_thread_exit_flush_c(void) {
  * frames nor writes through the COW-shared fd. Idempotent with the fork
  * hook's own reset (a second reset of an already-empty slot is a no-op). */
 extern void repro_linux_atfork_child(void);
+extern void ct_linux_inflight_after_fork_child(void);
 
 void repro_linux_atfork_child_c(void) {
+  /* First: the copied in-flight state names the parent's slot. */
+  ct_linux_inflight_after_fork_child();
   repro_linux_atfork_child();
 }
 """.}
@@ -1786,6 +1795,14 @@ proc c_gettid(): clong {.importc: "repro_linux_gettid", raises: [].}
 proc c_fileno(stream: pointer): cint
   {.importc: "fileno", header: "<stdio.h>", raises: [].}
 proc c_get_errno(): cint {.importc: "repro_linux_get_errno", raises: [].}
+# The in-flight word (LF-7; "THE IN-FLIGHT WORD" in
+# hooks/linux_preload_runtime.nim).
+proc c_inflight_attach(fragmentDir: cstring): cint
+  {.importc: "ct_linux_inflight_attach", cdecl, raises: [].}
+proc c_inflight_release()
+  {.importc: "ct_linux_inflight_release", cdecl, raises: [].}
+proc c_inflight_after_fork_child()
+  {.importc: "ct_linux_inflight_after_fork_child", cdecl, raises: [].}
 proc c_set_errno(value: cint) {.importc: "repro_linux_set_errno", raises: [].}
 proc c_errno_is_connect_in_progress(value: cint): cint
   {.importc: "repro_linux_errno_is_connect_in_progress", raises: [].}
@@ -1856,6 +1873,10 @@ proc repro_linux_sig_safe_committed_len(): clong {.exportc, cdecl, raises: [].} 
 
 proc repro_linux_sig_safe_mark_slot_closed() {.exportc, cdecl, raises: [].} =
   sigSafeMarkSlotClosed()
+
+proc repro_linux_sig_safe_take_batch_token(): culonglong
+    {.exportc, cdecl, raises: [].} =
+  culonglong(sigSafeTakeBatchToken())
 
 proc repro_linux_sig_safe_note_signal(signum: clong)
     {.exportc, cdecl, raises: [].} =
@@ -3431,6 +3452,12 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   withShimMuted:
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
+    # The run's in-flight word table (LF-7, `io_mon/inflight_words`), which
+    # the host created in the fragment directory before the spawn. From here
+    # every hooked call of this image holds this thread's word until its
+    # records are published.
+    if fragmentDir.len > 0:
+      discard c_inflight_attach(fragmentDir.cstring)
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
     # unset variable blesses nothing; a set one that does not parse blesses
     # nothing either, and every connect it would have covered says so.
@@ -3809,11 +3836,31 @@ proc recordFdWrite(fd: cint; bytes: clong) {.raises: [].} =
     record.flags = uint32(fd)
     emitRecord(record)
 
+proc readCanPublishNew(fd: cint): bool {.raises: [].} =
+  ## Whether a read of `fd` can publish an element the set does not hold yet
+  ## (`recordFdRead`): the first read of a tracked descriptor, or a read of
+  ## an untracked one not yet classified (`classifyEmptyFdRead`). When it
+  ## cannot, the hook drops the in-flight word before the real call
+  ## (`c_inflight_release`): a thread blocked on a pipe, a socket or a
+  ## terminal holds no word, so an exit or a kill that ends it is not a loss.
+  if participantBusy(mrFileRead) or participantBusy(mrExternalContent):
+    return true
+  if podFdHasPath(fd): not podFileReadMarkSeen(fd)
+  else: not emptyFdAlreadyClassified(fd)
+
+proc writeCanPublish(fd: cint): bool {.raises: [].} =
+  ## Whether a write to `fd` can publish anything (`recordFdWrite`): only a
+  ## tracked descriptor above stderr. A write to a pipe or a socket holds no
+  ## in-flight word, so the SIGPIPE it may raise is not a loss.
+  fd > 2 and podFdHasPath(fd)
+
 proc repro_hook_read*(ctx: var ReadContext) {.raises: [].} =
   if bypassEvidence():
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  if not (readCanPublishNew(ctx.fd)):
+    c_inflight_release()
   callNext(ctx)
   let savedErrno = c_get_errno()
   recordFdRead(ctx.fd, ctx.result)
@@ -3824,6 +3871,8 @@ proc repro_hook_pread*(ctx: var PreadContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  if not (readCanPublishNew(ctx.fd)):
+    c_inflight_release()
   callNext(ctx)
   let savedErrno = c_get_errno()
   recordFdRead(ctx.fd, ctx.result)
@@ -3834,6 +3883,8 @@ proc repro_hook_readv*(ctx: var ReadvContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  if not (readCanPublishNew(ctx.fd)):
+    c_inflight_release()
   callNext(ctx)
   let savedErrno = c_get_errno()
   recordFdRead(ctx.fd, ctx.result)
@@ -3844,6 +3895,8 @@ proc repro_hook_preadv*(ctx: var PreadvContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  if not (readCanPublishNew(ctx.fd)):
+    c_inflight_release()
   callNext(ctx)
   let savedErrno = c_get_errno()
   recordFdRead(ctx.fd, ctx.result)
@@ -3854,6 +3907,8 @@ proc repro_hook_write*(ctx: var WriteContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  if not (writeCanPublish(ctx.fd)):
+    c_inflight_release()
   callNext(ctx)
   let savedErrno = c_get_errno()
   recordFdWrite(ctx.fd, ctx.result)
@@ -5217,6 +5272,8 @@ proc repro_hook_sendfile*(ctx: var SendfileContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  if not (readCanPublishNew(ctx.inFd) or writeCanPublish(ctx.outFd)):
+    c_inflight_release()
   callNext(ctx)
   let savedErrno = c_get_errno()
   if ctx.result > 0:
@@ -5241,6 +5298,8 @@ proc repro_hook_splice*(ctx: var SpliceContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  if not (readCanPublishNew(ctx.fdIn) or writeCanPublish(ctx.fdOut)):
+    c_inflight_release()
   callNext(ctx)
   let savedErrno = c_get_errno()
   if ctx.result > 0:
@@ -5974,6 +6033,9 @@ proc repro_linux_raw_fork_sample(): cint {.cdecl, raises: [].} =
 
 proc repro_linux_raw_fork_child(parentSingleThreaded: cint)
     {.cdecl, raises: [].} =
+  # First, and allocation-free: the copied in-flight state names the
+  # parent's slot (`ct_linux_inflight_after_fork_child`).
+  c_inflight_after_fork_child()
   ## In the child of a raw fork-like system call (through syscall(2), an
   ## inline `syscall` the trap handler replays, glibc's clone(3) without
   ## CLONE_VM, or glibc's _Fork(3)), which ran no atfork handlers. A multi-threaded parent may have held any shim lock at that

@@ -189,6 +189,14 @@ proc podFdPathDel*(fd: cint) {.raises: [].} =
   if old != nil:
     c_free(cast[pointer](old))
 
+proc podFdHasPath*(fd: cint): bool {.raises: [].} =
+  ## Whether `podFdPathGet` would answer a path, without copying it.
+  if fd < 0 or fd >= fdPathCap:
+    return false
+  acquire(fdLockV)
+  result = fdPathLen[fd] > 0
+  release(fdLockV)
+
 proc podFdPathGet*(fd: cint): string {.raises: [].} =
   if fd < 0 or fd >= fdPathCap:
     return ""
@@ -457,6 +465,16 @@ proc podFileReadMarkIsNew*(fd: cint): bool {.raises: [].} =
   bitOp(fileReadSeenFdBits, fd):
     result = (fileReadSeenFdBits[w] and m) == 0
     fileReadSeenFdBits[w] = fileReadSeenFdBits[w] or m
+  release(fdSetLock)
+
+proc podFileReadMarkSeen*(fd: cint): bool {.raises: [].} =
+  ## Whether `podFileReadMarkIsNew` would answer false now, without setting
+  ## the mark. A descriptor above the table always records: false.
+  if fd < 0 or fd >= fdPathCap:
+    return false
+  acquire(fdSetLock)
+  bitOp(fileReadSeenFdBits, fd):
+    result = (fileReadSeenFdBits[w] and m) != 0
   release(fdSetLock)
 
 proc podFileReadExcl*(fd: cint) {.raises: [].} =

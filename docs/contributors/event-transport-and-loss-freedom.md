@@ -113,6 +113,55 @@ data had reached no one but the killed thread, or the element was already in the
 set. Otherwise it is an event loss, and LF-1 applies: the route detects the open
 window and the edge is `mcIncomplete`.
 
+**The in-flight word (Linux).** The route detects that window with one word per
+hooked thread, in consumer-owned memory.
+
+- **The table.** Before the spawn, the host creates a table in the run's
+  fragment directory: `io-mon-inflight.words`, allocated in full
+  (`src/io_mon/inflight_words.nim`). Every producer maps it at shim init.
+- **When the word is set.** It holds the thread's pid and tid from before the
+  real call until the call's records are published, and is clear otherwise.
+  This covers every hook dispatch, every observed interposer, and the
+  `syscall(2)` replacement ("THE IN-FLIGHT WORD" in
+  `src/io_mon/hooks/linux_preload_runtime.nim`).
+- **Calls that hold none.** An exec, `_exit` or `exit_group` holds no word:
+  nothing would clear it after a successful call, and the hook publishes the
+  record first. Nor does a `syscall(2)` call that may block and that the shim
+  records nothing for: `futex` or `io_uring_enter`. Rust's standard library,
+  for one, parks idle threads in `syscall(SYS_futex)`.
+- **Calls that drop it early.** The `read`, `pread`, `readv`, `preadv`,
+  `write`, `sendfile` and `splice` hooks drop the word before the real call
+  when the call cannot publish an element the set lacks: a repeat read of a
+  descriptor, or a write to a pipe or socket. A thread blocked on a pipe, or
+  killed by the `SIGPIPE` its write raised, therefore holds none.
+- **Fork children.** A fork child takes a slot of its own.
+- **The file transport (§4.2).** Each slot has a second word, which the writer
+  holds while the thread's batch has records its fragment lacks.
+- **The merge.** After the tree has settled, the merge turns each word a dead
+  producer left set into an `mrEventLoss` whose detail starts with
+  `monitored call in flight at producer death`, followed by the pid and tid.
+  The edge is then `mcIncomplete`. A producer that died with every word clear
+  had nothing in flight, so a death by a signal is not by itself a loss.
+- **Running out of slots.** A run with more threads than slots keeps a count
+  instead, which the merge also reads.
+- **A missing table.** A table the host could not create is a launcher loss.
+  A host that creates none gets no words, as before the table existed.
+
+What it does not cover:
+
+- The inline-trapped system calls. Their own armed-loss files cover them.
+- A `vfork` child, which shares its parent's thread state and so its word.
+- The creator's record of a raw `clone` that shares the caller's stack.
+
+It errs towards loss in two cases, each graded `mcIncomplete` though the call
+may have had no effect:
+
+- A thread blocked in a call that holds its word, when its process is killed
+  or another of its threads ends the process. Examples: the first read of an
+  inherited pipe, a blocking `connect`, a read through `syscall(2)`.
+- A thread that leaves a hooked call by a `longjmp` out of a signal handler.
+  Nothing clears its word after that, so the merge reports it.
+
 **The data is a set, not a stream.** The high-volume traffic is file
 reads/writes/probes; the deliverable is the _distinct_ input set (reduction — a
 path read _and_ written — is derived at the single-threaded final merge, §3
@@ -735,7 +784,10 @@ a new citation of a number not listed here is a defect.
   read-tail pending/committed markers and their netting in `mergeFragments`, and
   the exit-time flush — has nothing to do on that route. Idempotent inserts,
   not batching, are what keep it fast: a re-observed path is one
-  compare-and-swap that finds the element present.
+  compare-and-swap that finds the element present. What lies between the
+  call's effect and the publish is covered by the thread's in-flight word
+  (§2): a producer that dies there leaves the word set, and the merge grades
+  the edge `mcIncomplete` (`monitored call in flight at producer death`).
 - **No file producer on a platform whose set producer exists** (Linux today;
   macOS/Windows tracked per-OS in §5), except where no set is provided at all
   (§4.2).
