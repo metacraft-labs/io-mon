@@ -70,6 +70,7 @@ proc requestOf[T](c: T): ParsedFsSnoopCommand =
   result.request.eventStreamPath = c.eventStream
   result.request.inlineSiteTables = c.inlineSiteTables
   result.request.exemptImages = c.exemptImage
+  result.request.nestedLaunchers = c.nestedLauncher
   # Absent: the request's zero value `{}`, which `normalizeInterest` reads
   # as every category. Given empty: `parseInterestFlag("")`, every category
   # spelt out. Both mean the same to the child (`childEnv`).

@@ -3950,6 +3950,64 @@ proc foldObservationIdentity*(records: openArray[MonitorRecord]):
     # arrived.
     result.add (if ok: decoded else: firstSeen[key])
 
+proc settingsNotIssuedCount*(records: openArray[MonitorRecord];
+                             issued: string): int =
+  ## How many process-starts report capture settings that neither the
+  ## launcher (`issued`) nor a nested capture it accepts gave them
+  ## (io_mon/monitor_settings.nim). A process may use:
+  ##   * the launcher's digest;
+  ##   * its parent's digest, when the parent's is accepted (a tree inherits
+  ##     its root's settings);
+  ##   * a digest stamped on the spawn record that made it (`nested=`), when
+  ##     the parent is a verified launcher (`launcher=verified`) whose own
+  ##     settings are accepted: the parent announced that nested capture
+  ##     before spawning the child (the shim stamps a spawn with the spawning
+  ##     thread's most recent announcement, and only spawns made after it).
+  ## Anything else, including `none` and `invalid`, is not issued. A process
+  ## with no recorded spawn is accepted only on the launcher's digest.
+  var reported = initTable[uint64, seq[string]]()
+  var verified = initTable[uint64, seq[string]]()
+  var parentOf = initTable[uint64, tuple[parent: uint64; stamps: seq[string]]]()
+  for r in records:
+    if r.kind == mrProcessStart and r.osPid != 0:
+      let d = detailToken(r.detail, "settings")
+      reported.mgetOrPut(r.osPid, @[]).add d
+      if detailToken(r.detail, "launcher") == "verified":
+        verified.mgetOrPut(r.osPid, @[]).add d
+    elif r.kind == mrProcessSpawn and r.osPid != 0 and r.childOsPid != 0 and
+        r.childOsPid notin parentOf:
+      let stamp = detailToken(r.detail, "nested")
+      parentOf[r.childOsPid] = (r.osPid,
+        if stamp.len > 0: stamp.split(',') else: @[])
+  var memo = initTable[uint64, seq[string]]()
+  var visiting: seq[uint64]
+  proc allowed(pid: uint64): seq[string] =
+    ## The digests `pid` may use.
+    if pid in memo:
+      return memo[pid]
+    result = @[issued]
+    if pid in visiting or pid notin parentOf:
+      return
+    visiting.add pid
+    let (parent, stamps) = parentOf[pid]
+    let parentAllowed = allowed(parent)
+    for d in reported.getOrDefault(parent):
+      if d in parentAllowed and d notin result:
+        result.add d
+    for d in verified.getOrDefault(parent):
+      if d in parentAllowed:
+        for stamp in stamps:
+          if stamp notin result:
+            result.add stamp
+        break
+    discard visiting.pop()
+    memo[pid] = result
+  for pid, digests in reported:
+    let ok = allowed(pid)
+    for d in digests:
+      if d notin ok:
+        inc result
+
 proc mergeFragments*(fragmentDir, outputPath: string;
     breakawayReportDir = ""; expectedRootPid: uint64 = 0;
     currentRunId = "";
@@ -4137,11 +4195,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # The settings every process of this run used. After the stale-run drop:
   # records of another run are not this run's processes.
   if expectedSettingsDigest.len > 0:
-    var foreignSettings = 0
-    for r in records:
-      if r.kind == mrProcessStart and r.osPid != 0 and
-          detailToken(r.detail, "settings") != expectedSettingsDigest:
-        inc foreignSettings
+    let foreignSettings = settingsNotIssuedCount(records, expectedSettingsDigest)
     if foreignSettings > 0:
       records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
         detail: "process(es) ran on capture settings the launcher did not " &

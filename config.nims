@@ -111,3 +111,9 @@ block worktreeLocalNimcache:
 ## them and the library is then merely unused. Measured on rpi2, 2026-10-30.
 when defined(linux) and defined(arm):
   switch("passL", "-latomic")
+
+# Linux launchers (the `io-mon` CLI, and every test program that is one) carry
+# a GNU build-id, so a launcher's settings name them by it (see
+# src/io_mon/shim/linux_preload.nim.cfg, which does the same for the shim).
+when defined(linux):
+  switch("passL", "-Wl,--build-id")

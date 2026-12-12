@@ -72,6 +72,8 @@ proc runParams(visibility: string): NimNode {.compileTime.} =
       help = "Linux x86-64: a sealed table of inline syscall sites, produced by an unmonitored caller, that spares the monitored processes the scan of the images it covers"
     flag exemptImage is seq[string], repeated = true, visibility = `vis`,
       help = "Linux: a file of the build's declared toolchain whose raw system calls may go untrapped; listed by identity and build-id, repeatable"
+    flag nestedLauncher is seq[string], repeated = true, visibility = `vis`,
+      help = "Linux: another executable that may start a nested capture inside this run (its final image, not a wrapper script); listed by its content, repeatable"
     boolFlag captureStdio is bool, visibility = `vis`,
       help = "Capture the command's merged standard output and error instead of passing them through"
     flag captureStdioPath is Option[string], visibility = `vis`,
