@@ -2,7 +2,7 @@
 
 |             |                                                                                                   |
 | ----------- | ------------------------------------------------------------------------------------------------- |
-| Status      | open — needs raw-syscall owner ABI V3                                                             |
+| Status | in-progress (nixos-ci-bare-001:fix-linux-inline-loss-is-armed-after-the-cal) — needs raw-syscall owner ABI V3                                                             |
 | Recorded    | 2026-11-09                                                                                        |
 | Observed in | io-mon @ `343c419` with the change that arms the inline loss; x86_64 Linux, by reading            |
 | Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (`ct_linux_preload_raw_enqueue_v1`, "AN ARMED LOSS") |
