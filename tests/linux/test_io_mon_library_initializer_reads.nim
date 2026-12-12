@@ -33,6 +33,9 @@ const InputEnv = "IO_MON_TEST_INITIALIZER_INPUT"
 const NestedEnv = "IO_MON_TEST_INITIALIZER_NESTED"
 const NestedInputEnv = "IO_MON_TEST_INITIALIZER_NESTED_INPUT"
 const LookupName = "IO_MON_TEST_INITIALIZER_LOOKUP"
+const ViaSyscallEnv = "IO_MON_TEST_INITIALIZER_VIA_SYSCALL"
+const ExecEnv = "IO_MON_TEST_INITIALIZER_EXEC"
+const TargetEnv = "IO_MON_TEST_INITIALIZER_TARGET"
 
 # A constructor that reads the file `$IO_MON_TEST_INITIALIZER_INPUT` names
 # through the C runtime (interposed calls), and, when
@@ -101,6 +104,68 @@ __attribute__((constructor)) static void look_up_in_constructor(void) {
 const char *initializer_data(void) { return seen; }
 """)
 
+# A start-up constructor that reads through libc's syscall(2) when
+# `$IO_MON_TEST_INITIALIZER_VIA_SYSCALL` is set, else through the C runtime.
+# Then, by `$IO_MON_TEST_INITIALIZER_EXEC`, it ends the image before the shim
+# initialises: `execve`, `syscall` (syscall(2)) or `raw` (a `syscall`
+# instruction of its own) replace it with `$IO_MON_TEST_INITIALIZER_TARGET
+# read <file>`, passing a scrubbed environment (only what routes the monitor
+# and finds programs); `exit` ends the process.
+writeFile(work / "exec_reader.c", """
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+extern char **environ;
+static char data[64];
+static char *scrubbed[256];
+static long raw3(long nr, long a, long b, long c) {
+#if defined(__x86_64__)
+  long ret;
+  register long r10 __asm__("r10") = 0;
+  __asm__ volatile("syscall" : "=a"(ret)
+                   : "0"(nr), "D"(a), "S"(b), "d"(c), "r"(r10)
+                   : "rcx", "r11", "memory");
+  return ret;
+#else
+  return syscall(nr, a, b, c);
+#endif
+}
+__attribute__((constructor)) static void read_in_constructor(void) {
+  const char *path = getenv("""" & InputEnv & """");
+  if (path == NULL) return;
+  int via_syscall = getenv("""" & ViaSyscallEnv & """") != NULL;
+  long fd = via_syscall ? syscall(SYS_openat, AT_FDCWD, path, O_RDONLY)
+                        : open(path, O_RDONLY);
+  if (fd < 0) _exit(61);
+  long n = via_syscall ? syscall(SYS_read, fd, data, sizeof data - 1)
+                       : read((int)fd, data, sizeof data - 1);
+  if (n <= 0) _exit(62);
+  if (via_syscall) syscall(SYS_close, fd); else close((int)fd);
+  const char *mode = getenv("""" & ExecEnv & """");
+  if (mode == NULL) return;
+  if (strcmp(mode, "exit") == 0) _exit(0);
+  const char *target = getenv("""" & TargetEnv & """");
+  int k = 0;
+  for (char **e = environ; *e != NULL && k < 255; ++e)
+    if (strncmp(*e, "LD_PRELOAD=", 11) == 0 || strncmp(*e, "PATH=", 5) == 0 ||
+        strncmp(*e, "REPRO_MONITOR_", 14) == 0)
+      scrubbed[k++] = *e;
+  scrubbed[k] = NULL;
+  char *argv[] = {(char *)target, (char *)"read", (char *)path, NULL};
+  if (strcmp(mode, "syscall") == 0)
+    syscall(SYS_execve, target, argv, scrubbed);
+  else if (strcmp(mode, "raw") == 0)
+    raw3(SYS_execve, (long)target, (long)argv, (long)scrubbed);
+  else
+    execve(target, argv, scrubbed);
+  _exit(63);
+}
+const char *initializer_data(void) { return data; }
+""")
+
 # `dlopen <lib>`, `dlmopen <lib>`, `read <file>`, or nothing: then print
 # what the library's initializer read.
 writeFile(work / "loader.c", """
@@ -158,6 +223,12 @@ compile("-O1", work / "loader.c", "-o", loader, "-ldl")
 let startup = work / "startup"
 compile("-O1", work / "startup.c", "-o", startup, "-L" & work / "startupdir",
   "-lreader", "-Wl,-rpath," & work / "startupdir")
+let execLib = work / "execdir" / "libreader.so"
+createDir(work / "execdir")
+compile("-shared", "-fPIC", "-O1", work / "exec_reader.c", "-o", execLib)
+let startupExec = work / "startup-exec"
+compile("-O1", work / "startup.c", "-o", startupExec, "-L" & work / "execdir",
+  "-lreader", "-Wl,-rpath," & work / "execdir")
 let startupLookup = work / "startup-lookup"
 compile("-O1", work / "startup.c", "-o", startupLookup,
   "-L" & work / "lookupdir", "-llookup", "-Wl,-rpath," & work / "lookupdir")
@@ -211,6 +282,7 @@ proc losses(run: Run; needle: string): int =
   run.records.countIt(it.kind == mrEventLoss and needle in it.detail)
 
 const ArmLoss = "hooks were armed"
+const EndedLoss = "the image ended before its shim initialised"
 const LateSitesLoss = "patched after the library's initializers ran"
 
 suite "a library initializer's reads are recorded or graded incomplete":
@@ -257,6 +329,31 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.completeness == mcIncomplete
     check run.losses(ArmLoss) == 1
 
+  test "a start-up library's constructor reading through syscall(2) makes the capture incomplete":
+    let env = @[(InputEnv, input), (ViaSyscallEnv, "1")]
+    check "initializer-read=initializer input" in unmonitored(@[startupExec], env)
+    let run = monitored(@[startupExec], env)
+    check run.exitCode == 0
+    check run.mentions(input) or run.completeness == mcIncomplete
+    check run.completeness == mcIncomplete
+    check run.losses(ArmLoss) == 1
+
+  for mode in ["execve", "syscall", "raw", "exit"]:
+    when not defined(amd64):
+      if mode == "raw": continue
+    test "a start-up library's constructor that ends the image first (" &
+        mode & ") makes the capture incomplete":
+      # The image ends before its shim initialises; what it forwarded was
+      # written down before that and is read as a loss, whatever the next
+      # image's environment.
+      let env = @[(InputEnv, input), (ExecEnv, mode), (TargetEnv, loader)]
+      let expected = if mode == "exit": "" else: "main-read=initializer input"
+      check expected in unmonitored(@[startupExec], env)
+      let run = monitored(@[startupExec], env)
+      check run.exitCode == 0
+      check run.completeness == mcIncomplete
+      check run.losses(EndedLoss) == 1
+
   test "a start-up library's constructor lookup is recorded, not lost":
     # Its evidence is the name alone: kept before the hooks are armed and
     # recorded after, so nothing is missing and nothing is lost.
@@ -266,6 +363,7 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.exitCode == 0
     check run.records.anyIt(it.kind == mrEnvRead and it.path == LookupName)
     check run.losses(ArmLoss) == 0
+    check run.losses(EndedLoss) == 0
     check run.completeness == mcComplete
 
   when defined(amd64):
@@ -298,3 +396,4 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.exitCode == 0
     check run.completeness == mcComplete
     check run.losses(ArmLoss) == 0
+    check run.losses(EndedLoss) == 0

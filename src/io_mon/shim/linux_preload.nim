@@ -1543,9 +1543,145 @@ int ct_linux_preload_unarmed_program_call(void) {
   return !repro_linux_own_init_thread;
 }
 
+/* THE PRE-ARMING LOSS FILE: what was forwarded before arming survives the
+ * image ending first. The counted calls and the kept keys live in this
+ * image's memory until its initialisation reports or records them, and an
+ * image can end before that: an exec (by any route, the raw instruction
+ * included), an exit or a kill from a library initializer. So, as for an
+ * armed inline loss (linux_preload_runtime.nim, "AN ARMED LOSS"), the loss
+ * is written down BEFORE it can happen and retracted once it did not: the
+ * first program call this process forwards before arming creates an empty
+ * "repro-monitor-<pid>-p<nonce>-prearm-loss.iomon-frag" in the run's
+ * fragment directory, and the initialisation unlinks it after recording the
+ * kept keys and publishing the counted calls' loss in-band
+ * (`retractPrearmLoss`). The merge reads a file left behind as event loss
+ * (writer.nim, `PrearmLossSuffix`). Nothing the program passes to an exec
+ * reaches it.
+ *
+ * The nonce is the image's AT_RANDOM bytes, so an image never takes over or
+ * unlinks the file of an earlier image of the same pid (the process keeps
+ * its pid across exec). The directory is read from /proc/self/environ, the
+ * environment the kernel handed this image, not from `environ`, which a
+ * library initialised before the shim can change. Raw system calls and
+ * static buffers only: this runs inside a foreign constructor. */
+#include <sys/auxv.h>
+static long repro_linux_prearm_pid = 0;     /* the process that claimed it */
+static int repro_linux_prearm_created = 0;  /* that claim created the file */
+static char repro_linux_prearm_path[4096 + 96];
+
+/* The value of `name` (with its '=') in the kernel-provided environment,
+ * into `out`. 1 when found and it fits. */
+static int repro_linux_initial_env_value(const char *name, char *out,
+                                         size_t cap) {
+  static char chunk[4096];
+  long fd = repro_raw_syscall6(SYS_openat, AT_FDCWD,
+                               (long)"/proc/self/environ",
+                               O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  size_t matched = 0, len = 0;
+  int at_start = 1, in_value = 0, skipping = 0, found = 0, overflow = 0;
+  for (;;) {
+    long n = repro_raw_syscall6(SYS_read, fd, (long)chunk, (long)sizeof(chunk),
+                                0, 0, 0);
+    if (n <= 0) break;
+    for (long i = 0; i < n && !found; ++i) {
+      char c = chunk[i];
+      if (in_value) {
+        if (c == '\0') { found = 1; break; }
+        if (len + 1 < cap) out[len++] = c; else overflow = 1;
+        continue;
+      }
+      if (c == '\0') { matched = 0; at_start = 1; skipping = 0; continue; }
+      if (skipping) continue;
+      if (at_start || matched > 0) {
+        at_start = 0;
+        if (c == name[matched]) {
+          if (name[++matched] == '\0') in_value = 1;
+        } else {
+          skipping = 1;
+        }
+      }
+    }
+    if (found) break;
+  }
+  if (in_value) found = 1;
+  repro_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  out[len] = '\0';
+  return found && !overflow && len > 0;
+}
+
+static void repro_linux_prearm_append(char *out, size_t *at, size_t cap,
+                                      const char *text) {
+  while (*text != '\0' && *at + 1 < cap) out[(*at)++] = *text++;
+  out[*at] = '\0';
+}
+
+static void repro_linux_prearm_mark(void) {
+  long pid = repro_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long claimed = __atomic_load_n(&repro_linux_prearm_pid, __ATOMIC_ACQUIRE);
+  if (claimed == pid) return;
+  /* One thread per process creates it; a fork child (another pid) claims
+   * again for itself. */
+  if (!__atomic_compare_exchange_n(&repro_linux_prearm_pid, &claimed, pid, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return;
+  repro_linux_prearm_created = 0;
+  char *path = repro_linux_prearm_path;
+  const size_t cap = sizeof(repro_linux_prearm_path);
+  if (!repro_linux_initial_env_value("REPRO_MONITOR_FRAGMENT_DIR=", path,
+                                     cap - 96) || path[0] != '/')
+    return;
+  size_t at = 0;
+  while (path[at] != '\0') ++at;
+  char digits[24];
+  int n = 0;
+  unsigned long value = (unsigned long)pid;
+  do { digits[n++] = (char)('0' + value % 10); value /= 10; } while (value);
+  repro_linux_prearm_append(path, &at, cap, "/repro-monitor-");
+  while (n > 0 && at + 1 < cap) path[at++] = digits[--n];
+  path[at] = '\0';
+  repro_linux_prearm_append(path, &at, cap, "-p");
+  const unsigned char *random =
+      (const unsigned char *)getauxval(AT_RANDOM);
+  static const char hex[] = "0123456789abcdef";
+  for (int i = 0; i < 8 && at + 3 < cap; ++i) {
+    unsigned char b = random != NULL ? random[i] : 0;
+    path[at++] = hex[b >> 4];
+    path[at++] = hex[b & 15];
+  }
+  path[at] = '\0';
+  repro_linux_prearm_append(path, &at, cap, "-prearm-loss.iomon-frag");
+  long r = repro_raw_syscall6(SYS_mknodat, AT_FDCWD, (long)path,
+                              S_IFREG | 0600, 0, 0, 0);
+  __atomic_store_n(&repro_linux_prearm_created, r == 0, __ATOMIC_RELEASE);
+}
+
+/* Unlink this process's pre-arming loss file, once what it stood for has
+ * been recorded or reported in-band. Only the file this process created. */
+__attribute__((visibility("hidden")))
+void repro_linux_prearm_retract(void) {
+  long pid = repro_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&repro_linux_prearm_pid, __ATOMIC_ACQUIRE) != pid ||
+      !__atomic_load_n(&repro_linux_prearm_created, __ATOMIC_ACQUIRE))
+    return;
+  repro_raw_syscall6(SYS_unlinkat, AT_FDCWD, (long)repro_linux_prearm_path, 0,
+                     0, 0, 0);
+  __atomic_store_n(&repro_linux_prearm_created, 0, __ATOMIC_RELEASE);
+}
+
 __attribute__((visibility("hidden")))
 void ct_linux_preload_note_unarmed_call(void) {
-  __atomic_fetch_add(&repro_linux_unarmed_calls, 1, __ATOMIC_RELAXED);
+  repro_linux_prearm_mark();
+  /* Saturating, at the native word (lock-free on every supported CPU, 32-bit
+   * ARM included, so safe in a signal handler and in need of no libatomic): a
+   * count that wrapped to zero would read as no loss. */
+  unsigned long seen =
+      __atomic_load_n(&repro_linux_unarmed_calls, __ATOMIC_RELAXED);
+  while (seen != ~0UL &&
+         !__atomic_compare_exchange_n(&repro_linux_unarmed_calls, &seen,
+                                      seen + 1, 1, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+  }
 }
 
 /* No libc call: this runs inside a foreign constructor, before this image
@@ -1555,8 +1691,15 @@ void ct_linux_preload_note_unarmed_call(void) {
 __attribute__((visibility("hidden")))
 void ct_linux_preload_defer_unarmed_key(int kind, const char *name,
                                         long number) {
-  unsigned long slot = __atomic_fetch_add(&repro_linux_deferred_reserved, 1,
-                                          __ATOMIC_RELAXED);
+  repro_linux_prearm_mark();
+  /* Saturating at the native word: never wraps back onto a published slot. */
+  unsigned long slot =
+      __atomic_load_n(&repro_linux_deferred_reserved, __ATOMIC_RELAXED);
+  while (slot != ~0UL &&
+         !__atomic_compare_exchange_n(&repro_linux_deferred_reserved, &slot,
+                                      slot + 1, 1, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+  }
   if (slot >= REPRO_LINUX_DEFERRED_CAP) {
     ct_linux_preload_note_unarmed_call();
     return;
@@ -1597,6 +1740,8 @@ unsigned long repro_linux_deferred_call_count(void) {
   return reserved < REPRO_LINUX_DEFERRED_CAP ? reserved
                                              : REPRO_LINUX_DEFERRED_CAP;
 }
+
+extern int stackable_linux_preload_hooks_allowed(void);
 
 /* The deferred call in `slot`: its kind (0 when it holds nothing to record),
  * or -1 while the thread that reserved it has not published it yet. */
@@ -1717,6 +1862,8 @@ repro_linux_syscall_front_prepare(long *frame) {
  * than through the next definition of syscall(2), so a foreign interposer
  * later in the lookup order does not see it; the runtime's replacement,
  * where the patch is installed, issues it itself for the same reason. */
+static int repro_linux_syscall_before_arming(void);
+
 __attribute__((visibility("hidden"), used)) long
 repro_linux_syscall_front_finish(long result, const long *frame) {
   int saved_errno = errno;
@@ -1737,10 +1884,105 @@ repro_linux_syscall_front_finish(long result, const long *frame) {
     saved_errno = (int)-result;
     value = -1;
   }
+  /* A child made before the hooks are armed: as in the body below. */
+  if (value >= 0 && repro_linux_syscall_before_arming())
+    ct_linux_preload_note_unarmed_call();
   ct_linux_preload_after_raw_fork_syscall(program[0], program[1], value);
   if (from_slot) ct_linux_syscall_clone3_done(frame[1], value, 0);
   errno = saved_errno;
   return value;
+}
+
+#include <sys/mman.h>
+
+/* A system call that creates a process: before arming, its child is a
+ * process the shim records nothing of, counted once the call made one. */
+static int repro_linux_syscall_creates_process(long number) {
+  switch (number) {
+#ifdef SYS_fork
+  case SYS_fork:
+#endif
+#ifdef SYS_vfork
+  case SYS_vfork:
+#endif
+#ifdef SYS_clone
+  case SYS_clone:
+#endif
+#ifdef SYS_clone3
+  case SYS_clone3:
+#endif
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* A program call through syscall(2) made before the hooks are armed. */
+static int repro_linux_syscall_before_arming(void) {
+  return ct_linux_preload_image_active() &&
+         stackable_linux_preload_hooks_allowed() &&
+         ct_linux_preload_unarmed_program_call();
+}
+
+static int repro_linux_syscall_is_clock_read(long number) {
+#ifdef SYS_clock_gettime64
+  if (number == SYS_clock_gettime64) return 1;
+#endif
+#ifdef SYS_clock_gettime
+  if (number == SYS_clock_gettime) return 1;
+#endif
+  return 0;
+}
+
+/* System calls made through syscall(2) whose recording would carry no
+ * evidence: thread and memory bookkeeping, as allocators and runtimes make
+ * them while they initialise. A mapping counts unless it is anonymous and
+ * not executable. Everything else is counted. */
+static int repro_linux_syscall_is_evidence_free(long number, long prot,
+                                                long fd) {
+  switch (number) {
+#ifdef SYS_futex
+  case SYS_futex:
+#endif
+#ifdef SYS_gettid
+  case SYS_gettid:
+#endif
+#ifdef SYS_getpid
+  case SYS_getpid:
+#endif
+#ifdef SYS_sched_yield
+  case SYS_sched_yield:
+#endif
+#ifdef SYS_membarrier
+  case SYS_membarrier:
+#endif
+#ifdef SYS_rseq
+  case SYS_rseq:
+#endif
+#ifdef SYS_madvise
+  case SYS_madvise:
+#endif
+#ifdef SYS_munmap
+  case SYS_munmap:
+#endif
+#ifdef SYS_brk
+  case SYS_brk:
+#endif
+    return 1;
+#ifdef SYS_mmap
+  case SYS_mmap:
+#endif
+#ifdef SYS_mmap2
+  case SYS_mmap2:
+#endif
+    return (prot & PROT_EXEC) == 0 && (int)fd < 0;
+#ifdef SYS_mprotect
+  case SYS_mprotect:
+    return (prot & PROT_EXEC) == 0;
+#endif
+  default:
+    return 0;
+  }
 }
 
 __attribute__((visibility("hidden"), used)) long
@@ -1750,6 +1992,20 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
   /* A standing-down image records nothing and has nothing to flush: it only
    * forwards, still recognising its own raw-fork child below. */
   int active = ct_linux_preload_image_active();
+  /* Before the hooks are armed, libc's syscall(2) is not yet redirected to
+   * the recording replacement, so a program call through it is forwarded
+   * unrecorded: it is kept (a clock read) or counted like any other call made
+   * then (the note "HOOKS ARMED"). */
+  int prearm_child = 0;
+  if (active && repro_linux_syscall_before_arming()) {
+    if (repro_linux_syscall_creates_process(number))
+      prearm_child = 1;   /* counted below, once a child exists */
+    else if (repro_linux_syscall_is_clock_read(number))
+      ct_linux_preload_defer_unarmed_key(4 /* CT_UNARMED_CLOCK_GETTIME */,
+                                         NULL, a0);
+    else if (!repro_linux_syscall_is_evidence_free(number, a2, a4))
+      ct_linux_preload_note_unarmed_call();
+  }
 #ifdef SYS_exit_group
   if (active && number == SYS_exit_group) {
     /* Classify trapped inline syscalls first; when some cannot be (this
@@ -1835,6 +2091,7 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
      * libc). */
     result = repro_raw_syscall6(number, kernel[0], kernel[1], a2, a3, a4, a5);
   }
+  if (prearm_child && result >= 0) ct_linux_preload_note_unarmed_call();
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   /* An earlier image can own the libc patch while this entry point merely
    * forwards. It still must recognize its own raw-fork child before the
@@ -2982,6 +3239,8 @@ proc reproLinuxDeferredCallAt(slot: culong; number: ptr clong;
                               name: ptr cstring): cint
   {.importc: "repro_linux_deferred_call_at", cdecl, raises: [].}
 proc reproLinuxArmHooks() {.importc: "repro_linux_arm_hooks", cdecl, raises: [].}
+proc reproLinuxPrearmRetract()
+  {.importc: "repro_linux_prearm_retract", cdecl, raises: [].}
 
 var unarmedCallsReported: culong = 0
   ## `repro_linux_unarmed_call_count` as of the last loss record emitted.
@@ -3043,6 +3302,13 @@ proc reportCallsBeforeArming(source: string) {.raises: [].} =
   emitEventLoss("library initializer ran before the shim's hooks were " &
     "armed: " & $fresh & " interposed call(s) forwarded unrecorded (" &
     source & ")")
+
+proc retractPrearmLoss() {.raises: [].} =
+  ## Unlink this process's pre-arming loss file (the C note "THE PRE-ARMING
+  ## LOSS FILE") now that what it stood for is in the capture: the kept keys
+  ## recorded and the counted calls reported, both in-band, before this runs.
+  if initialized:
+    reproLinuxPrearmRetract()
 
 proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## Raw-syscall sites in a shared object that a scan patched only after the
@@ -3940,6 +4206,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   recordInlineSyscallCoverage(inlineStatus)
   reportLibrarySitesPatchedLate("startup")
   reportCallsBeforeArming("startup")
+  retractPrearmLoss()
   installLinuxVdsoPatches()
   if killDiagDeepIsOn() and inlineStatus.handlerInstalled:
     setKillDiagDeepShimState(
@@ -7141,3 +7408,4 @@ registerUninjectableExecRecorder(repro_linux_record_uninjectable_exec)
 # reported now if the shim already records, else by its initialisation.
 reproLinuxArmHooks()
 reportCallsBeforeArming("armed")
+retractPrearmLoss()

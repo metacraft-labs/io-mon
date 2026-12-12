@@ -9788,7 +9788,9 @@ int ct_ilp32_clock_gettime64(int clock_id, void *tp) {
   CT_OBSERVED_REAL(real_clock_gettime64_ptr, ct_ilp32_clock_gettime64_fn,
                    "__clock_gettime64", -1);
   int rc = real_clock_gettime64_ptr(clock_id, tp);
-  if (rc == 0)
+  if (rc == 0 && ct_preload_call_before_arming())
+    ct_preload_defer_before_arming(CT_UNARMED_CLOCK_GETTIME, NULL, clock_id);
+  else if (rc == 0)
     CT_OBSERVE(ct_time_read_observer, CT_TIME_READ_CLOCK_GETTIME, clock_id);
   return rc;
 }
@@ -9799,7 +9801,9 @@ int ct_ilp32_gettimeofday64(void *tv, void *tz) {
   CT_OBSERVED_REAL(real_gettimeofday64_ptr, ct_ilp32_gettimeofday64_fn,
                    "__gettimeofday64", -1);
   int rc = real_gettimeofday64_ptr(tv, tz);
-  if (rc == 0)
+  if (rc == 0 && ct_preload_call_before_arming())
+    ct_preload_defer_before_arming(CT_UNARMED_GETTIMEOFDAY, NULL, 0);
+  else if (rc == 0)
     CT_OBSERVE(ct_time_read_observer, CT_TIME_READ_GETTIMEOFDAY, 0);
   return rc;
 }
@@ -9809,7 +9813,10 @@ long long ct_ilp32_time64(void *) __asm__("__time64")
 long long ct_ilp32_time64(void *tloc) {
   CT_OBSERVED_REAL(real_time64_ptr, ct_ilp32_time64_fn, "__time64", -1);
   long long rc = real_time64_ptr(tloc);
-  if (rc != -1) CT_OBSERVE(ct_time_read_observer, CT_TIME_READ_TIME, 0);
+  if (rc != -1 && ct_preload_call_before_arming())
+    ct_preload_defer_before_arming(CT_UNARMED_TIME, NULL, 0);
+  else if (rc != -1)
+    CT_OBSERVE(ct_time_read_observer, CT_TIME_READ_TIME, 0);
   return rc;
 }
 #endif
