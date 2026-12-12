@@ -43,6 +43,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
+import monitor_image_list
 
 when defined(linux):
   import io_mon
@@ -259,6 +260,7 @@ when defined(linux):
     ## it open on descriptor 3 from a shell that is NOT monitored, so the
     ## program's only record of it is its inherited-descriptor read.
     createDir(frag)
+    let listed = imageListFor(frag)
     # What the monitor host does before it spawns the root: pin the root's
     # blessing in the fragment directory (io_mon/blessed_daemon).
     doAssert writeBlessedPin(frag, blessed)
@@ -291,6 +293,7 @@ when defined(linux):
     # As the Linux host merges: every record a blessing changed must carry
     # the stamp of the pin written above.
     mergeFragments(frag, frag & ".iomon", currentRunId = testRunId,
+      listedImages = listed,
       expectedPinStamp = pinStamp(pinDigestWords(blessedPinContent(blessed))))
 
   proc mentions(dep: MonitorDepFile; needle: string): bool =

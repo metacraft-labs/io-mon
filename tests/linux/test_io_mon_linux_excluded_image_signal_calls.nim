@@ -96,8 +96,21 @@ const
     repoRoot.parentDir() / "nim-stackable-hooks" / "src")
   snoopSrc = repoRoot / "cmd" / "io_mon_snoop.nim"
   excludedDir = "/usr/lib/io-mon-excluded-image-test"
-    ## Under one of the prefixes the program scan excludes
-    ## (`isSystemRuntimeMappingPath`).
+    ## Where the excluded library is mounted. No directory excludes an image
+    ## (SEC-747): it is excluded because the launcher lists it
+    ## (`--exempt-image`), by identity.
+
+proc cRuntimeObjects(): seq[string] =
+  ## This process's C runtime files: those mapped with a glibc soname as file
+  ## name, and the loader.
+  for line in lines("/proc/self/maps"):
+    let path = line.splitWhitespace()[^1]
+    if not path.startsWith("/"): continue
+    let name = path.extractFilename
+    if (name in ["libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0",
+                 "librt.so.1", "libresolv.so.2"] or
+        name.startsWith("ld-linux-")) and path notin result:
+      result.add path
 
 proc unshare(flags: cint): cint {.importc, header: "<sched.h>".}
 proc mount(source, target, fstype: cstring; flags: culong; data: cstring): cint
@@ -509,7 +522,8 @@ suite "a raw signal call in an excluded image keeps the trap signal the shim's":
     createDir(libDir)
     let excluded = libDir / "libexcl.so"
     writeFile(work / "libexcl.c", excludedSource)
-    compile(@[work / "libexcl.c", "-O1", "-shared", "-fPIC", "-o", excluded])
+    compile(@[work / "libexcl.c", "-O1", "-shared", "-fPIC",
+              "-Wl,--build-id", "-o", excluded])
     let prog = work / "libprog.so"
     writeFile(work / "libprog.c", progSource)
     compile(@[work / "libprog.c", "-O1", "-shared", "-fPIC", "-o", prog])
@@ -541,8 +555,19 @@ suite "a raw signal call in an excluded image keeps the trap signal the shim's":
     proc monitored(bin, mode: string; depfile: var string):
         tuple[output: string; code: int] =
       depfile = work / (bin.extractFilename & "-" & mode & ".iomon")
-      result = run(snoopBin, @["run", "--depfile", depfile, "--", bin, mode,
-                               tree, prog], monitoredEnv)
+      var args = @["run", "--depfile", depfile, "--exempt-image",
+                   excludedDir / "libexcl.so"]
+      # A list given must name the C runtime too (SEC-747): the objects of
+      # this process with a glibc soname as file name, and the loader (the
+      # host is built against the same C runtime).
+      for path in cRuntimeObjects():
+        args.add @["--exempt-image", path]
+      result = run(snoopBin, args & @["--", bin, mode, tree, prog],
+                   monitoredEnv)
+      if fileExists(depfile):
+        for r in readMonitorDepFile(depfile).records:
+          if r.kind == mrEventLoss:
+            checkpoint("  loss: " & r.detail)
       checkpoint("monitored " & bin.extractFilename & " " & mode & ": exit " &
                  $result.code & ": " & result.output)
 

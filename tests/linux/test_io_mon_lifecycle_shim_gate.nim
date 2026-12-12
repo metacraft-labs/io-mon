@@ -63,6 +63,7 @@ import std/[options, os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
 import build_test_shim
+import monitor_image_list
 import unmonitored_env
 
 const
@@ -119,6 +120,9 @@ suite "io-mon lifecycle records pass the Linux shim's interest gate":
       let fragmentDir = work / ("frag-" & tag)
       removeDir(fragmentDir)
       createDir(fragmentDir)
+      # The run's image list, as a launcher writes it (SEC-747): without one a
+      # recording shim grades the run incomplete.
+      let listed = imageListFor(fragmentDir)
       let outputPath = work / (tag & ".out")
       removeFile(outputPath)
 
@@ -154,7 +158,8 @@ suite "io-mon lifecycle records pass the Linux shim's interest gate":
       removeFile(depfile)
       # No interest argument and no host filter: what the result holds is what
       # the shim published.
-      discard mergeFragments(fragmentDir, depfile, expectedRootPid = rootPid)
+      discard mergeFragments(fragmentDir, depfile, expectedRootPid = rootPid,
+        listedImages = listed)
       result = (readMonitorDepFile(depfile), rootPid, output)
       echo "  ", tag, ": completeness=", result.dep.completeness,
         " records=", result.dep.records.len, lossSummary(result.dep)
