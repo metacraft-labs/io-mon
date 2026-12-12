@@ -23,3 +23,30 @@ suite "sha256":
       "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
     check hex(sha256(repeat('a', 1_000_000))) ==
       "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+
+  test "incremental updates in any split give the one-shot digest":
+    # A launcher image is hashed in fixed-size reads (io_mon/fs_snoop,
+    # `launcherIdentityEntry`; the shim, `exeIsListedLauncher`): every split,
+    # across and inside the 64-byte block, must hash as the whole.
+    var data = newString(1000)
+    for i in 0 ..< data.len: data[i] = char(i mod 251)
+    let whole = sha256(data)
+    for chunk in [1, 7, 63, 64, 65, 200, 1000]:
+      var st = initSha256()
+      var off = 0
+      while off < data.len:
+        let n = min(chunk, data.len - off)
+        st.update(data.toOpenArrayByte(off, off + n - 1))
+        off += n
+      check st.finish() == whole
+    check sha256Hex(whole) == hex(whole)
+    # The 1 000 000-'a' vector, in 4096-byte reads.
+    var st = initSha256()
+    let block4k = repeat('a', 4096)
+    var left = 1_000_000
+    while left > 0:
+      let n = min(4096, left)
+      st.update(block4k.toOpenArrayByte(0, n - 1))
+      left -= n
+    check hex(st.finish()) ==
+      "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"

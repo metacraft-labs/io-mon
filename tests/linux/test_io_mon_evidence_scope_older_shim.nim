@@ -65,6 +65,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
+import monitor_image_list
 
 import io_mon
 
@@ -209,6 +210,7 @@ suite "io-mon evidence-scope filter on the host (older shim)":
       let fragmentDir = work / ("frag-" & tag)
       removeDir(fragmentDir)
       createDir(fragmentDir)
+      let listed = imageListFor(fragmentDir)
       let outputPath = work / (tag & ".out")
       removeFile(outputPath)
 
@@ -233,7 +235,7 @@ suite "io-mon evidence-scope filter on the host (older shim)":
 
       let depfile = work / (tag & ".iomon")
       removeFile(depfile)
-      discard mergeFragments(fragmentDir, depfile)
+      discard mergeFragments(fragmentDir, depfile, listedImages = listed)
       (readMonitorDepFile(depfile), bytes)
 
     test "t_the_stand_in_shim_ignores_the_evidence_variable_which_is_what_makes_it_older":
