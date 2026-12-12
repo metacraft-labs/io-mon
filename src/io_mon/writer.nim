@@ -3800,6 +3800,44 @@ const
     ## hooks were armed, kept and recorded once they were (`linux_preload.nim`,
     ## "READS BEFORE ARMING").
 
+const
+  ListedImagesFileName* = "listed-images"
+    ## The launcher's list of objects exempt from raw-syscall coverage
+    ## (SEC-747), written mode 0400 into the run's fragment directory before
+    ## the tree starts: a `mnt-namespace <inode>` line, then one object per
+    ## line, `<dev major> <dev minor> <inode> <size> <mtime> <ctime> <maps
+    ## major>:<maps minor> <sha256> <path>` (io_mon/fs_snoop,
+    ## `writeListedImages`). The shim exempts a mapping only when it matches a
+    ## line (`linux_mapping_policy.nim`, `MappingExemption`), and reports each
+    ## exemption in-band (`ExemptImageKey`); the launcher keeps its own copy
+    ## and grades any exemption not on it as a loss.
+  ExemptImageKey* = "exempt-image"
+    ## The key of the in-band exemption report, in a capability-gap record's
+    ## detail: `exempt-image=<exemptImageToken>`.
+
+proc exemptImageToken*(major, minor: uint32; inode: uint64;
+                       identity: string): string =
+  ## A listed image as the launcher holds it and the shim reports it: its
+  ## stat device and inode, then `identity` (`exemptImageIdentity`).
+  $major & ":" & $minor & ":" & $inode & ":" & identity
+
+proc exemptImageIdentity*(sha256Hex: string; size: uint64; ctimeSec: int64;
+                          ctimeNsec: uint32; mapsMajor, mapsMinor: uint32;
+                          mountNamespace: uint64; path: string): string =
+  ## The rest of a listed image's identity in the token: the sha256 of its
+  ## bytes, its size and change time (so a file rewritten in place is another
+  ## entry), the device /proc/self/maps names for a mapping of it, and the
+  ## mount namespace and the path (hex) the list was recorded in and under.
+  ## The last two are what the shim relies on where a maps device and inode
+  ## do not name one file, so a list naming another namespace or path than
+  ## the launcher's does not pass the merge either.
+  result = sha256Hex & ":" & $size & ":" & $ctimeSec & "." & $ctimeNsec & ":" &
+    $mapsMajor & ":" & $mapsMinor & ":" & $mountNamespace & ":"
+  const digits = "0123456789abcdef"
+  for c in path:
+    result.add digits[ord(c) shr 4]
+    result.add digits[ord(c) and 15]
+
 proc prearmLossRecord*(fileName: string): MonitorRecord =
   ## The event-loss a pre-arming loss file stands for, scoped to the pid in
   ## its name exactly as `armedInlineLossRecord` scopes an armed file.
@@ -3945,7 +3983,14 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     observedInterest: set[EventCategory] = {};
     observedEvidenceScope: EvidenceScope = esFull;
     acceptedSiteTable = "";
-    expectedPinStamp = ""): MonitorDepFile =
+    expectedPinStamp = "";
+    listedImages: openArray[string] = @[]): MonitorDepFile =
+  ## `listedImages` is the launcher's own copy of the image list it wrote
+  ## (`ListedImagesFileName`), as `exemptImageToken`s. Every in-band report
+  ## of an object the shim exempted (`ExemptImageKey`) must name one of them;
+  ## any other is one loss (the list it was read from is not the one this
+  ## host wrote). With no list issued, every such report is a loss.
+  ##
   ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
   ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
   ## is graded as one loss (`blessingPinStampLossCount`). Empty checks
@@ -4108,6 +4153,27 @@ proc mergeFragments*(fragmentDir, outputPath: string;
           detailToken(r.detail, "table") == acceptedSiteTable):
         kept.add r
     records = move(kept)
+  # After the stale-run drop too: an exemption a previous run reported in a
+  # reused directory is not this run's.
+  var unlistedExemptions = 0
+  for r in records:
+    if r.kind == mrCapabilityGap:
+      for part in r.detail.split(';'):
+        if part.startsWith(ExemptImageKey & "=") and
+            part[ExemptImageKey.len + 1 .. ^1] notin listedImages:
+          inc unlistedExemptions
+  if unlistedExemptions > 0:
+    records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+      detail: "an object was exempted from raw-syscall coverage that the " &
+        "launcher did not list (" & $unlistedExemptions & " report(s))")
+  # The list this host wrote must still be there: the program runs as the
+  # same user and can remove it, and a process that then finds none reports
+  # its own loss, but one already past its start would not.
+  if listedImages.len > 0 and
+      not fileExists(fragmentDir / ListedImagesFileName):
+    records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+      detail: "launcher image list unavailable: " & ListedImagesFileName &
+        " was removed during the capture")
   # After the stale-run drop, so a previous run's stamps in a reused directory
   # are not this run's evidence.
   let forgedPinReads = blessingPinStampLossCount(records, expectedPinStamp)

@@ -67,6 +67,11 @@ proc finishNestedCapture*(capture: NestedCapture;
         # records still flow, so an incomplete inner run cannot become complete.
         if source.kind == mrBackendProfile:
           continue
+        # This run's own contingency is decided by the enclosing merge,
+        # which checks the exemptions themselves (`NestedContingentLoss`).
+        if source.kind == mrEventLoss and
+            source.detail.startsWith(NestedContingentLoss):
+          continue
         var record = source
         record.detail = parentDetail(source.detail, capture.parentRun, capture.sourceRun)
         file.writeRecord(record)

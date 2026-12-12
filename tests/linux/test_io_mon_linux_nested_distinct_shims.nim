@@ -27,17 +27,38 @@
 ##   fragments only: the set is created by a monitor host, and this host is
 ##   not one.
 ##
+## The outer monitor's shim in the inner run's processes is the monitor's own
+## machinery, but no file name says so (SEC-747): the nested launcher lists
+## it only because the enclosing run's list already names that identity, and
+## the enclosing merge checks every exemption the nested run reports against
+## the enclosing launcher's own copy. Two orders exercise that rule against a
+## library that only pretends to be a shim (it exports the shim's marker):
+##
+## - `fake-preload`: the nested launcher's own process also preloads it; it
+##   is not on the enclosing list, so the nested launcher does not list it
+##   and no capture exempts it.
+## - `forged-outer`: the program rewrites the enclosing run's list file to
+##   name it too. The nested launcher then lists it and the nested run
+##   exempts it, but the enclosing merge does not hold it: a loss there.
+##
+## The inner capture's own grade is never final (its list came partly from
+## the enclosing run's file): it carries `NestedContingentLoss` and is
+## incomplete when read alone; the enclosing capture is graded on its own
+## merge, which does not receive that loss.
+##
 ## No mocks: the production shim, real processes, real captures. Every launch
 ## is bounded by the 30-second wait below.
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, tempfiles,
             unittest]
+import monitor_image_list
 import io_mon
 import io_mon/nested_capture
 import build_test_shim
 
 const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
+const FakeShimEnv = "IO_MON_TEST_FAKE_SHIM"
 
 proc mappedShimImages(): seq[string] =
   ## The io-mon shim files mapped into this process, from /proc/self/maps.
@@ -76,7 +97,7 @@ if paramCount() == 3 and paramStr(1) == "--reader":
   let work = paramStr(2)
   let order = paramStr(3)
   let mapped = mappedShimImages()
-  if order == "inherited":
+  if order in ["inherited", "fake-preload", "forged-outer"]:
     # The child inherits shim A from its host's LD_PRELOAD and gets B in
     # front of it: it carries both images, or this order proves nothing
     # about their coexistence.
@@ -103,7 +124,14 @@ if paramCount() == 4 and paramStr(1) == "--host":
   let order = paramStr(3)
   let innerShim = paramStr(4)
   let reader = @["--reader", work, order]
-  if order == "inherited":
+  if order == "forged-outer":
+    # The program rewrites the enclosing run's list (it runs as the same
+    # user) to name its fake shim as well.
+    let list = getEnv("REPRO_MONITOR_FRAGMENT_DIR") / ListedImagesFileName
+    let text = readFile(list)
+    removeFile(list)
+    writeFile(list, text & listLineFor(getEnv(FakeShimEnv)) & "\n")
+  if order != "engine-route":
     putEnv("REPRO_MONITOR_SHIM_LIB", innerShim)
     let inner = runMonitored(FsSnoopRequest(
       command: @[getAppFilename()] & reader,
@@ -116,6 +144,7 @@ if paramCount() == 4 and paramStr(1) == "--host":
     let session = "engine-route-" & $getCurrentProcessId()
     let fragments = work / "inner-fragments"
     createDir(fragments)
+    let listed = imageListFor(fragments)
     let capture = startNestedCapture(getEnv("REPRO_MONITOR_FRAGMENT_DIR"),
       getEnv("REPRO_MONITOR_SESSION"), session)
     var env = newStringTable(modeCaseSensitive)
@@ -136,8 +165,13 @@ if paramCount() == 4 and paramStr(1) == "--host":
     let code = child.waitForExit()
     child.close()
     doAssert code == 0, "inner reader failed"
+    # A host inside an enclosing capture records that its grade is the
+    # enclosing capture's, as `startMonitor` does.
     let inner = mergeFragments(fragments, work / "inner.iomon",
-      expectedRootPid = uint64(childPid), currentRunId = session)
+      expectedRootPid = uint64(childPid), currentRunId = session,
+      setRecords = @[MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss, detail: NestedContingentLoss)],
+      listedImages = listed)
     finishNestedCapture(capture, inner.records)
   doAssert readFile(work / "outer-input") == "outer"
   quit(0)
@@ -145,6 +179,9 @@ if paramCount() == 4 and paramStr(1) == "--host":
 if paramCount() == 5 and paramStr(1) == "--outer":
   let work = paramStr(2)
   putEnv("REPRO_MONITOR_SHIM_LIB", paramStr(3))
+  if paramStr(4) in ["fake-preload", "forged-outer"]:
+    # The nested launcher's own process (the host) carries the fake shim.
+    putEnv("LD_PRELOAD", getEnv(FakeShimEnv))
   let outer = runMonitored(FsSnoopRequest(
     command: @[getAppFilename(), "--host", work, paramStr(4), paramStr(5)],
     depFilePath: work / "outer.iomon",
@@ -170,9 +207,29 @@ suite "Linux nested capture with two distinct shims":
   createDir(work / "inner-shim")
   let second = work / "inner-shim" / "librepro_monitor_shim.so"
   copyLinuxShimAsDistinctImage(shim, second)
+  # A library that is not a shim but exports the shim's image marker, and
+  # holds a raw syscall of its own.
+  let fake = work / "fake" / "libfake_monitor_shim.so"
+  createDir(work / "fake")
+  writeFile(work / "fake.c", """
+void repro_linux_monitor_shim_image_marker(void) {}
+long fake_raw_getpid(void) {
+  long ret;
+  __asm__ volatile("syscall" : "=a"(ret) : "0"(39L) : "rcx", "r11", "memory");
+  return ret;
+}
+""")
+  block:
+    let (output, code) = execCmdEx(quoteShellCommand([findExe("gcc"),
+      "-shared", "-fPIC", "-O1", work / "fake.c", "-o", fake]))
+    doAssert code == 0, output
+  putEnv(FakeShimEnv, fake)
+  let fakePrefix = exemptionPrefix(fake)
 
   for (order, transport) in [("inherited", "set"), ("inherited", "files"),
-                             ("engine-route", "files")]:
+                             ("engine-route", "files"),
+                             ("fake-preload", "files"),
+                             ("forged-outer", "files")]:
     test order & " preload order, " & transport &
         " transport: one active shim":
       let nested = work / (order & "-" & transport)
@@ -199,23 +256,46 @@ suite "Linux nested capture with two distinct shims":
       let inner = readMonitorDepFile(nested / "inner.iomon")
       checkpoint("inner losses=" &
         $inner.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
-      check inner.completeness == mcComplete
-      check inner.records.anyIt(it.kind == mrFileRead and
-        it.path == nested / "inner-input")
-      check inner.records.anyIt(it.kind == mrFileWrite and
-        it.path == nested / "inner-output")
-      # Two active shims in the reader would each record its start.
-      let starts = inner.records.filterIt(it.kind == mrProcessStart)
-      check starts.len == starts.mapIt(it.osPid).deduplicate.len
-      # The shims are the monitor's own machinery, not the child's inputs.
-      check not inner.records.anyIt(it.kind == mrLibraryLoad and
-        it.path in [shim, second, expandFilename(shim), expandFilename(second)])
+      if order == "forged-outer":
+        # The nested run trusted the rewritten list; the enclosing merge,
+        # which checks against its launcher's own copy, does not.
+        let outer = readMonitorDepFile(nested / "outer.iomon")
+        checkpoint("outer losses=" &
+          $outer.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
+        check inner.records.exemptionsOf(fakePrefix) >= 1
+        check outer.records.anyIt(it.kind == mrEventLoss and
+          "launcher did not list" in it.detail)
+        check outer.completeness == mcIncomplete
+      else:
+        if order == "fake-preload":
+          check inner.records.exemptionsOf(fakePrefix) == 0
+        # The inner capture's grade is the enclosing capture's: its one loss
+        # says so, and nothing reading it alone may take it as complete.
+        check inner.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail) ==
+          @[NestedContingentLoss]
+        check inner.completeness == mcIncomplete
+        check not inner.profile.evidenceComplete
+        check inner.records.anyIt(it.kind == mrFileRead and
+          it.path == nested / "inner-input")
+        check inner.records.anyIt(it.kind == mrFileWrite and
+          it.path == nested / "inner-output")
+        # Two active shims in the reader would each record its start.
+        let starts = inner.records.filterIt(it.kind == mrProcessStart)
+        check starts.len == starts.mapIt(it.osPid).deduplicate.len
+        # The shims are the monitor's own machinery, not the child's inputs.
+        check not inner.records.anyIt(it.kind == mrLibraryLoad and
+          it.path in [shim, second, expandFilename(shim), expandFilename(second)])
 
-      let outer = readMonitorDepFile(nested / "outer.iomon")
-      checkpoint("outer losses=" &
-        $outer.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
-      check outer.completeness == mcComplete
-      check outer.records.anyIt(it.kind == mrFileRead and
-        it.path == nested / "outer-input")
-      check outer.records.anyIt(it.kind == mrFileRead and
-        it.path == nested / "inner-input")
+        let outer = readMonitorDepFile(nested / "outer.iomon")
+        checkpoint("outer losses=" &
+          $outer.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
+        if order == "fake-preload":
+          check outer.records.exemptionsOf(fakePrefix) == 0
+        # The enclosing capture is graded on its own merge: the inner run's
+        # contingency is not forwarded to it.
+        check not outer.records.anyIt(it.detail == NestedContingentLoss)
+        check outer.completeness == mcComplete
+        check outer.records.anyIt(it.kind == mrFileRead and
+          it.path == nested / "outer-input")
+        check outer.records.anyIt(it.kind == mrFileRead and
+          it.path == nested / "inner-input")
