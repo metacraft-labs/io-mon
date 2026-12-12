@@ -2,7 +2,7 @@
 
 |             |                                                                                                   |
 | ----------- | ------------------------------------------------------------------------------------------------- |
-| Status | in-progress (m3:fix-process-start-image-names-the-interprete)                                                                                              |
+| Status | open                                                                                              |
 | Recorded    | 2026-11-09                                                                                        |
 | Observed in | io-mon `c8bc874` plus the change that added the process-start image; see each case for how        |
 | Area        | `src/io_mon/shim/linux_preload.nim`, `src/io_mon/shim/macos_interpose.nim` (`recordProcessStart`) |
