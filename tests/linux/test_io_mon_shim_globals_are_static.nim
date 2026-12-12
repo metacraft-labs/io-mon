@@ -46,7 +46,15 @@ const
     "unscannedImageKeys", "unscannedImageKeyCount",
     # The host's inline site table, mapped by the constructor and read by
     # every later scan.
-    "siteTableView"]
+    "siteTableView",
+    # The loader and the C runtime located by the constructor's first scan,
+    # and the launcher's image list read before it, both read by every later
+    # scan (SEC-747).
+    "runtimeImages", "runtimeImageCount", "cRuntimeState",
+    "cRuntimeUnidentifiableReported", "listedImages", "listedPaths",
+    "listedImageCount", "listPresent", "listedMountNamespace",
+    "exemptionsSeen", "exemptionsSeenCount", "exemptionsReported",
+    "procViewDistrusted", "procViewReported", "procViewReason"]
 
 proc siblingPath(envName, relative: string): string =
   let override = getEnv(envName)

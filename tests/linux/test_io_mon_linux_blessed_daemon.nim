@@ -35,6 +35,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
+import monitor_image_list
 
 when defined(linux):
   import io_mon
@@ -124,8 +125,10 @@ when defined(linux):
                     cmd: seq[string]): MonitorDepFile =
     createDir(frag)
     # What the monitor host does before it spawns the root: pin the root's
-    # blessing in the fragment directory (io_mon/blessed_daemon).
+    # blessing in the fragment directory (io_mon/blessed_daemon), and write
+    # the run's image list.
     doAssert writeBlessedPin(frag, blessed)
+    let listed = imageListFor(frag)
     let env = cleanEnv()
     env["LD_PRELOAD"] = shim
     env["REPRO_MONITOR_SHIM_LIB"] = shim
@@ -140,7 +143,8 @@ when defined(linux):
     p.close()
     checkpoint("under the shim: " & outText)
     doAssert code == 0, "the command under the shim should exit 0"
-    mergeFragments(frag, frag & ".iomon", currentRunId = testRunId)
+    mergeFragments(frag, frag & ".iomon", currentRunId = testRunId,
+      listedImages = listed)
 
   proc captureClient(shim, clientBin, sock, connectPath, input, frag: string;
                      blessed: string; daemonBin: string): MonitorDepFile =
