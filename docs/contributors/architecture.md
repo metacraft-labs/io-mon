@@ -226,7 +226,13 @@ three nesting levels, inner loss, interruption and real filesystem failures.
     event loss ("library initializer ran before the shim's hooks were
     armed"). The shim does not arm itself from the first such call: that
     would run its whole initialisation inside a foreign constructor,
-    possibly under that library's own locks. Measured with clang 21,
+    possibly under that library's own locks. The kept keys and the counted
+    calls live in the image's memory until then, so the first such call
+    also creates an empty file in the run's fragment directory, which the
+    shim deletes once it has recorded or reported them. An image that ends
+    before that, by an exec, an exit or a kill, leaves the file, and the
+    merge reads it as an event loss ("calls made before the shim's hooks
+    were armed were not recorded"). Measured with clang 21,
     rustc 1.94 and python 3.13: every call their start-up libraries make
     before arming is a key, so their captures stay complete.
   - _Raw `syscall` instructions_ (x86-64, 32-bit ARM): a library's sites are

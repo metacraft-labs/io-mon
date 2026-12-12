@@ -3784,6 +3784,24 @@ proc armedInlineLossRecord*(fileName: string): MonitorRecord =
       result.osPid = pid
       result.threadId = pid
 
+const
+  PrearmLossSuffix* = "-prearm-loss.iomon-frag"
+    ## Suffix of the Linux shim's pre-arming loss files,
+    ## `repro-monitor-<pid>-p<image nonce>-prearm-loss.iomon-frag`. A process
+    ## creates one, empty, on the first call its interposers forward before
+    ## the shim's hooks are armed (`linux_preload.nim`, "HOOKS ARMED"), and
+    ## deletes it once its initialisation has recorded those calls or
+    ## reported them in-band. One left behind means the image ended (an exec
+    ## by any route, an exit, a kill) before that, so the calls are unrecorded.
+  PrearmLossDetail* = "calls made before the shim's hooks were armed were " &
+    "not recorded: the image ended before its shim initialised"
+
+proc prearmLossRecord*(fileName: string): MonitorRecord =
+  ## The event-loss a pre-arming loss file stands for, scoped to the pid in
+  ## its name exactly as `armedInlineLossRecord` scopes an armed file.
+  result = armedInlineLossRecord(fileName)
+  result.detail = PrearmLossDetail & " (" & fileName & ")"
+
 proc foldObservationIdentity*(records: openArray[MonitorRecord]):
     seq[MonitorRecord] =
   ## THE IDENTITY FOLD ON THE FILE/MERGE PATH, so a backend that has no
@@ -4028,6 +4046,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
         let fragName = extractFilename(path)
         if fragName.endsWith(ArmedInlineLossSuffix):
           records.add armedInlineLossRecord(fragName)
+        elif fragName.endsWith(PrearmLossSuffix):
+          records.add prearmLossRecord(fragName)
         try:
           var cleanEof = true
           records.add readFragmentRecordsForMerge(path, cleanEof)
