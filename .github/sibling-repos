@@ -8,7 +8,7 @@
 # commit's own committed `repro.lock` (`lock-store: committed`, the default:
 # the lock's `deps` entry of that name, which must be a full commit id, and a
 # sibling the lock does not pin is refused rather than cloned at a branch
-# tip), which pins 88de09a6 — the same revision
+# tip), which pins af4cc49a — the same revision
 # `flake.nix` pins `stackable-hooks-src` to. Keep the two in step: a `nim c` in
 # the dev shell resolves `stackable_hooks/...` through the sibling checkout,
 # while `nix build .#default` resolves it through the flake input, and a build
@@ -36,14 +36,14 @@ nim-stackable-hooks
 #
 # Pinned to an explicit revision rather than resolved from the lock: the lock
 # CI reads, this commit's committed `repro.lock` (see above), pins only
-# io-mon, nim-stackable-hooks and nim-cli-spec — its `deps` are io-mon's
-# develop set, and nim-shm-gset is not in it — so a bare `nim-shm-gset` entry
-# would be a named refusal instead of a clone. (The workspace-lock records
-# CI read for io-mon before had the same gap.) The durable fix is to add
-# nim-shm-gset to io-mon's develop set (its `depends` edges in the workspace
-# manifest), so `repro lock refresh` pins it alongside its siblings; this pin
-# should be dropped then.
-# d0bef921 is the revision `flake.nix` pins `shm-gset-src` to, so the ordinary
+# io-mon, nim-stackable-hooks, nim-cli-spec and nim-exec-protocols — its
+# `deps` are io-mon's develop set, and nim-shm-gset is not in it — so a bare
+# `nim-shm-gset` entry would be a named refusal instead of a clone. (The
+# workspace-lock records CI read for io-mon before had the same gap.) The
+# durable fix is to add nim-shm-gset to io-mon's develop set (its `depends`
+# edges in the workspace manifest), so `repro lock refresh` pins it alongside
+# its siblings; this pin should be dropped then.
+# b87e0d78 is the revision `flake.nix` pins `shm-gset-src` to, so the ordinary
 # checkout and `nix build .#default` compile the same nim-shm-gset (keep the
 # two in step, as for nim-stackable-hooks above). It moved from 43a61120 to
 # 6333cc91 on 2026-10-30 (shard files are preallocated so a full tmpfs is
@@ -58,7 +58,10 @@ nim-stackable-hooks
 # blessed_pin_words.nim calls `readPolicyWord` on a producer, which 803a4faa
 # lacks, so a lane that cloned 803a4faa could not compile io-mon. It moved to
 # 693906d5 on 2026-12-07 (the chain byte budget the Linux capture budget
-# uses) and then to d0bef921 (a pool retires a chain that grew).
+# uses), then to d0bef921 (a pool retires a chain that grew), and on
+# 2026-12-11 to b87e0d78 (a shard opened by name is accepted only as a
+# regular file and never blocks on a FIFO, and a symlink to a real shard is
+# still followed).
 #
 # Spelled '!=' rather than '='. It was added when a record-store lock did pin
 # nim-shm-gset (at 8a9f2f13), which made a plain '=' an unacknowledged
@@ -72,12 +75,13 @@ nim-shm-gset!=b87e0d78fcf6682099bdb3fe03cbcfb36cddd7e1
 
 # nim-cli-spec (the clispec library) is required by `src/io_mon/cli.nim`, the
 # generated parser and help of the `io-mon` binary. It is pinned here
-# explicitly, to 4b25b3fd, the revision `flake.nix` pins `cli-spec-src` to and
+# explicitly, to 636f9375, the revision `flake.nix` pins `cli-spec-src` to and
 # the committed `repro.lock` pins too (`clone-siblings` reports the entry as
-# `explicit-agrees`); keep the three in step. 4b25b3fd (2026-12-05) is also
-# the revision reprobuild `agents` and repro 0.2.38 (3e219067) pin; that
-# engine extracts this repository's repro.nim against the ../nim-cli-spec
-# sibling and needs `CliCommandLocations`, which 6e0b4e78 lacks. Now that the
+# `explicit-agrees`); keep the three in step. It moved to 636f9375
+# (2026-12-10) from 4b25b3fd (2026-12-05), the revision reprobuild `agents`
+# and repro 0.2.38 (3e219067) pinned; that engine extracts this repository's
+# repro.nim against the ../nim-cli-spec sibling and needs
+# `CliCommandLocations`, which 6e0b4e78 lacks. Now that the
 # lock pins it, this entry can become the bare name once nothing else reads
 # the revision here.
 nim-cli-spec!=636f937563bda303983a6aa939ed63f546c7e9e7

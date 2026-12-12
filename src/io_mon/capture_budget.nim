@@ -90,11 +90,50 @@ proc captureBudgetUsage*(fragmentDir: string): CaptureBudgetUsage =
   CaptureBudgetUsage(present: true, exceeded: page.exceeded != 0,
     used: page.used, budget: page.budget)
 
+const
+  BudgetDirBufLen = 4096
+    ## Room for the remembered fragment directory. The writer refuses a
+    ## fragment directory of this length or longer before it maps the page
+    ## (`writer.FragmentDirBufLen`, the same bound), so only a direct caller
+    ## can pass one; it is then mapped without being remembered.
+
 var
   gBudgetPage: ptr BudgetPage
     ## This process's mapping of the run's page, or nil.
-  gBudgetDir: string
-    ## The fragment directory it belongs to.
+  gBudgetDirBuf: array[BudgetDirBufLen, char]
+  gBudgetDirLen: int
+    ## The fragment directory the mapping (or the remembered miss) belongs
+    ## to; `-1` means none is remembered. 0 is also never a match, because
+    ## `mapCaptureBudget` is only ever called with a non-empty directory.
+    ##
+    ## WHY A FIXED BUFFER AND NOT A `string`. The first fragment open of the
+    ## process maps the page, and that open runs on whichever thread writes
+    ## first; a `string` assigned there is a block of THAT thread's Nim heap.
+    ## The heap region that owns it is a threadvar of that thread, and it goes
+    ## away when the thread exits. Freeing the block afterwards, which the
+    ## main thread does when it destroys the module's globals at exit, writes
+    ## into the dead region (`alloc.nim`, `addToSharedFreeList` through
+    ## `c.owner`): it crashed the Windows suite with SIGSEGV after
+    ## `test_io_mon_cross_thread_sweep_sentinel`'s worker had exited, and
+    ## Valgrind shows the same invalid read on Linux under `--tlsEmulation:on`.
+    ## A fixed buffer in the data segment belongs to no thread and is never
+    ## freed.
+
+proc rememberBudgetDir(fragmentDir: string) {.raises: [].} =
+  if fragmentDir.len >= BudgetDirBufLen:
+    gBudgetDirLen = -1
+    return
+  for i in 0 ..< fragmentDir.len:
+    gBudgetDirBuf[i] = fragmentDir[i]
+  gBudgetDirLen = fragmentDir.len
+
+proc isRememberedBudgetDir(fragmentDir: string): bool {.raises: [].} =
+  if gBudgetDirLen <= 0 or gBudgetDirLen != fragmentDir.len:
+    return false
+  for i in 0 ..< fragmentDir.len:
+    if gBudgetDirBuf[i] != fragmentDir[i]:
+      return false
+  true
 
 when defined(posix):
   proc openatC(dirFd: cint; path: cstring; flags: cint): cint
@@ -183,7 +222,7 @@ when defined(posix) or defined(windows):
     if gBudgetPage != nil:
       unmapBudgetPage(gBudgetPage)
     gBudgetPage = nil
-    gBudgetDir.setLen(0)
+    gBudgetDirLen = -1
 
   proc mapCaptureBudget*(dirFd: cint; fragmentDir: string) {.raises: [].} =
     ## Producer side: map `fragmentDir`'s budget page, once per directory.
@@ -191,20 +230,20 @@ when defined(posix) or defined(windows):
     ## none, and always on Windows). A page that is missing, not a plain
     ## file, or has no valid header leaves the run without a budget, as
     ## before this existed.
-    if gBudgetPage != nil and gBudgetDir == fragmentDir:
+    if gBudgetPage != nil and isRememberedBudgetDir(fragmentDir):
       return
     closeCaptureBudget()
     let p = mapBudgetPage(dirFd, fragmentDir)
     if p == nil:
-      gBudgetDir = fragmentDir   # remember the miss: no retry per open
+      rememberBudgetDir(fragmentDir)   # remember the miss: no retry per open
       return
     let page = cast[ptr BudgetPage](p)
     if page.magic != BudgetMagic or page.budget <= 0:
       unmapBudgetPage(p)
-      gBudgetDir = fragmentDir
+      rememberBudgetDir(fragmentDir)
       return
     gBudgetPage = page
-    gBudgetDir = fragmentDir
+    rememberBudgetDir(fragmentDir)
 
   proc captureBudgetExceeded*(): bool {.raises: [].} =
     gBudgetPage != nil and
