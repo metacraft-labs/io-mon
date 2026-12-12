@@ -228,6 +228,45 @@ static int iomon_bra_pipe(int fds[2]) {
 static int iomon_bra_errno_again(void) {
   return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
 }
+
+/* The acknowledgement of breakaway-report-authentication.md §4, written once
+ * the sender's credentials are in hand. Returns 1 when it was written to a
+ * sender that had sent nothing and not closed; 0 when the sender had
+ * already written or closed (a look without waiting, just before the
+ * write), or the write failed. Never raises SIGPIPE: MSG_NOSIGNAL on Linux,
+ * SO_NOSIGPIPE on macOS. */
+static int iomon_bra_ack(int fd) {
+  char c;
+  ssize_t n = recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+  if (n >= 0) return 0;               /* data, or end of file, already */
+  if (errno != EAGAIN && errno != EWOULDBLOCK) return 0;
+  c = 'k';
+#if defined(__APPLE__)
+  int one = 1;
+  (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+  return send(fd, &c, 1, 0) == 1 ? 1 : 0;
+#else
+  return send(fd, &c, 1, MSG_NOSIGNAL | MSG_DONTWAIT) == 1 ? 1 : 0;
+#endif
+}
+
+/* A process's start time as the probe records it on macOS: proc_pidinfo's
+ * PROC_PIDTBSDINFO start, in microseconds. 0 when it cannot be read, and on
+ * every other platform. */
+static unsigned long long iomon_bra_start_time(long long pid) {
+#if defined(__APPLE__)
+  struct proc_bsdinfo info;
+  if (pid <= 0) return 0ull;
+  int n = proc_pidinfo((pid_t)pid, PROC_PIDTBSDINFO, 0, &info,
+                       (int)sizeof info);
+  if (n != (int)sizeof info) return 0ull;
+  return (unsigned long long)info.pbi_start_tvsec * 1000000ull +
+         (unsigned long long)info.pbi_start_tvusec;
+#else
+  (void)pid;
+  return 0ull;
+#endif
+}
 """.}
 
 proc c_peer(fd: cint; pid, uid: ptr clonglong; start: ptr culonglong): cint
@@ -237,6 +276,9 @@ proc c_connect(path: cstring; timeoutMs: cint): cint
 proc c_listen(path: cstring): cint {.importc: "iomon_bra_listen", nodecl.}
 proc c_accept(fd: cint): cint {.importc: "iomon_bra_accept", nodecl.}
 proc c_errno_again(): cint {.importc: "iomon_bra_errno_again", nodecl.}
+proc c_ack(fd: cint): cint {.importc: "iomon_bra_ack", nodecl.}
+proc c_start_time(pid: clonglong): culonglong
+  {.importc: "iomon_bra_start_time", nodecl.}
 proc c_pipe(fds: ptr cint): cint {.importc: "iomon_bra_pipe", nodecl.}
 
 const
@@ -266,8 +308,9 @@ proc startTimeOf*(pid: uint64): uint64 =
     except IOError, OSError:
       result = 0
   else:
-    discard pid
-    result = 0  # supplied by `iomon_bra_peer` itself
+    # macOS: proc_pidinfo(PROC_PIDTBSDINFO), the units `iomon_bra_peer`
+    # records, so a start-time pin compares like for like.
+    result = uint64(c_start_time(clonglong(pid)))
 
 proc peerCredentials(fd: cint; creds: var SenderCredentials): bool =
   var pid, uid: clonglong
@@ -365,7 +408,13 @@ type
     trusted: seq[DaemonIdentity]
     deliveries: seq[ReportDelivery]
     refusedSenders: int
-      ## Connections closed unread: the sender was not a trusted daemon.
+      ## Connections closed unread: the sender was identified and is not a
+      ## trusted daemon.
+    lostSenders: int
+      ## Connections refused because the sender could not be identified, sent
+      ## or closed before the acknowledgement, or closed with no report. Each
+      ## is a report that may have been lost, so the merge records them as an
+      ## event loss.
     discardedReports: int
       ## Reports from a trusted daemon that were cut off: too large, too
       ## slow, or past `MaxOpenReportConnections`.
@@ -410,14 +459,24 @@ proc serve(s: ptr ReportServerState) {.thread.} =
         let fd = c_accept(s.listenFd)
         if fd < 0:
           break
+        # Credentials first, before anything is read: on macOS a peer that
+        # has closed can no longer be identified.
         var creds: SenderCredentials
-        if not peerCredentials(fd, creds) or
-            matchTrustedDaemon(creds, s.trusted) < 0:
+        if not peerCredentials(fd, creds):
+          inc s.lostSenders
+          discard posix.close(fd)
+          continue
+        if matchTrustedDaemon(creds, s.trusted) < 0:
           inc s.refusedSenders
           discard posix.close(fd)
           continue
         if open.len >= MaxOpenReportConnections:
           inc s.discardedReports
+          discard posix.close(fd)
+          continue
+        # The acknowledgement: only now may the daemon send its report.
+        if c_ack(fd) != 1:
+          inc s.lostSenders
           discard posix.close(fd)
           continue
         open.add OpenReport(fd: fd, sender: creds,
@@ -454,7 +513,13 @@ proc serve(s: ptr ReportServerState) {.thread.} =
             break
       if not done and not discardIt and afterPoll >= o.deadline:
         discardIt = true
-      if done:
+      if done and o.bytes.len == 0:
+        # Closed with no report, before or right after the acknowledgement:
+        # a sender that did not wait, the same as one the look before the
+        # acknowledgement caught.
+        inc s.lostSenders
+        discard posix.close(o.fd)
+      elif done:
         s.deliveries.add ReportDelivery(sender: o.sender, bytes: move(o.bytes))
         discard posix.close(o.fd)
       elif discardIt:
@@ -516,7 +581,7 @@ proc active*(server: ReportServer): bool = server.state != nil
 
 proc stopReportServer*(server: var ReportServer):
     tuple[deliveries: seq[ReportDelivery]; refusedSenders,
-          discardedReports: int] =
+          discardedReports, lostSenders: int] =
   ## Stop accepting, drain what is pending, wait for the serving thread and
   ## release everything. Returns the reports trusted daemons delivered.
   ## Bounded: the backlog is drained once, and each open report has at most
@@ -531,6 +596,7 @@ proc stopReportServer*(server: var ReportServer):
   result.deliveries = move(s.deliveries)
   result.refusedSenders = s.refusedSenders
   result.discardedReports = s.discardedReports
+  result.lostSenders = s.lostSenders
   if s.listenFd >= 0:
     discard posix.close(s.listenFd)
   discard posix.close(s.stopRead)

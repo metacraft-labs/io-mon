@@ -72,6 +72,15 @@ static void deliver_report(const char *sock, const char *run, pid_t client,
                    "io-mon-breakaway-report v2\n"
                    "run %s\nclient %d\ndaemon %d\nnonce %s\nread %s\ncomplete\n",
                    run, (int)client, (int)getpid(), nonce, path);
+  /* The exchange of breakaway-report-authentication.md §4: wait for the
+   * host's one-byte acknowledgement (it has taken our credentials), then
+   * send the report and close. */
+  char ack;
+  if (read(s, &ack, 1) != 1) {
+    fprintf(stderr, "daemon: no acknowledgement from the report socket\n");
+    close(s);
+    return;
+  }
   if (write(s, body, (size_t)n) != n) perror("daemon: send report");
   close(s);
 }

@@ -3352,6 +3352,12 @@ const
     ## fully accounts for what the daemon did for the connection. A report
     ## without it (the round-2 forgery listed no reads and made no claim) is
     ## refused.
+  BreakawayLostSendersLossDetail* = BreakawayReportLossPrefix &
+    "senders refused before the acknowledgement (not identifiable, or sent " &
+    "or closed too early): "
+    ## Detail of the one event loss for report-socket senders the host could
+    ## not take credentials from, followed by how many
+    ## (breakaway-report-authentication.md §4).
   V1BreakawayReportLossDetail* = BreakawayReportLossPrefix &
     "file cannot be authenticated, folded nothing and exempted nothing: "
     ## Detail of the event loss each version 1 report file is graded as,
@@ -3757,7 +3763,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     monitoredInterest: set[EventCategory] = {};
     breakawayDeliveries: openArray[ReportDelivery] = [];
     trustedDaemons: openArray[DaemonIdentity] = [];
-    preexistingV1BreakawayReports: openArray[string] = []): MonitorDepFile =
+    preexistingV1BreakawayReports: openArray[string] = [];
+    breakawayLostSenders = 0): MonitorDepFile =
   ## `breakawayDeliveries` are the reports the host's breakaway report socket
   ## read from senders whose kernel credentials matched one of
   ## `trustedDaemons`, the identities the host took for the daemons named in
@@ -3769,6 +3776,9 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## where version 1 report files would be; each one there is an event loss,
   ## except one listed unchanged in `preexistingV1BreakawayReports`
   ## (`snapshotV1BreakawayReports`, taken by the host before the run).
+  ## `breakawayLostSenders` counts report-socket senders the host refused
+  ## before the acknowledgement (unidentifiable, or sent or closed too early);
+  ## when above 0 it is one event loss (`BreakawayLostSendersLossDetail`).
   ##
   ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
   ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
@@ -4081,6 +4091,9 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   let reportDir =
     if breakawayReportDir.len > 0: breakawayReportDir
     else: getEnv(IoMonBreakawayReportDirEnv)
+  if breakawayLostSenders > 0:
+    records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+      detail: BreakawayLostSendersLossDetail & $breakawayLostSenders)
   # Only files that appeared or changed during the run: one an earlier run
   # left, still unchanged, says nothing about this one.
   let preexisting = toHashSet(preexistingV1BreakawayReports)

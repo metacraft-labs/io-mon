@@ -1910,6 +1910,10 @@ type
       reportServer: ReportServer
         ## The run's breakaway report socket (§4); inactive when no daemon
         ## was named.
+      breakawayLostSenders: int
+        ## Report-socket senders refused before the acknowledgement
+        ## (`ReportServer`): each is a report that may have been lost, so the
+        ## merge records them as an event loss.
       v1ReportsAtStart: seq[string]
         ## The version 1 report files present before the spawn
         ## (`snapshotV1BreakawayReports`): only files that appear or change
@@ -2193,7 +2197,9 @@ proc stopBreakawayReporting(h: var MonitorHandle): seq[ReportDelivery] =
   ## Bounded (`stopReportServer`). Idempotent.
   when defined(linux) or defined(macosx):
     if h.reportServer.active:
-      result = stopReportServer(h.reportServer).deliveries
+      let stopped = stopReportServer(h.reportServer)
+      h.breakawayLostSenders = stopped.lostSenders
+      result = stopped.deliveries
 
 proc releaseMonitor(h: var MonitorHandle) =
   ## Release everything the monitor owns: mark the consumer gone and unmap it,
@@ -2809,7 +2815,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       monitoredInterest = monitoredInterestOf(h),
       breakawayDeliveries = breakawayDeliveries,
       trustedDaemons = h.trustedDaemons,
-      preexistingV1BreakawayReports = h.v1ReportsAtStart)
+      preexistingV1BreakawayReports = h.v1ReportsAtStart,
+      breakawayLostSenders = h.breakawayLostSenders)
   elif defined(linux):
     # SINGLE-THREADED final merge over
     # the SET's DISTINCT elements. The DEP-FLUSH shutdown guarantees every producer
@@ -2875,7 +2882,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)),
       breakawayDeliveries = breakawayDeliveries,
       trustedDaemons = h.trustedDaemons,
-      preexistingV1BreakawayReports = h.v1ReportsAtStart)
+      preexistingV1BreakawayReports = h.v1ReportsAtStart,
+      breakawayLostSenders = h.breakawayLostSenders)
   elif defined(windows):
     var launcherRecords: seq[MonitorRecord] = @[]
     if h.injection.monitoringSkipped:

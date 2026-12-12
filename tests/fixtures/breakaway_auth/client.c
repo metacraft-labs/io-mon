@@ -210,7 +210,12 @@ int main(int argc, char **argv) {
                              argv[3], 2);
       int r = connect_unix(rsock);
       if (r >= 0) {
-        if (write(r, report, (size_t)rn) != rn) perror("helper: send");
+        /* The helper follows the protocol (waits for the acknowledgement),
+         * so only the identity check can refuse it. */
+        char ack;
+        if (read(r, &ack, 1) == 1) {
+          if (write(r, report, (size_t)rn) != rn) perror("helper: send");
+        }
         close(r);
       } else {
         perror("helper: connect report socket");

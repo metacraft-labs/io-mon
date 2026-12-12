@@ -454,6 +454,26 @@ suite "breakaway fold through mergeFragments":
       ).completeness == mcIncomplete
     removeDir(work)
 
+  test "report-socket senders refused before the acknowledgement are one event loss":
+    # A sender the host could not take credentials from (on macOS, one that
+    # closed before the acknowledgement) may have carried a report; the loss
+    # says how many there were.
+    let work = getTempDir() / ("io-mon-bra-lost-" & $getCurrentProcessId())
+    removeDir(work); createDir(work)
+    let frag = fragWith(work, [startAt(4242, "7000", runId)])
+    check mergeFragments(frag, work / "a.iomon",
+      currentRunId = runId).completeness == mcComplete
+    let dep = mergeFragments(frag, work / "b.iomon", currentRunId = runId,
+      breakawayLostSenders = 2)
+    check dep.completeness == mcIncomplete
+    var named = 0
+    for r in dep.records:
+      if r.kind == mrEventLoss and
+          r.detail == BreakawayLostSendersLossDetail & "2":
+        inc named
+    check named == 1
+    removeDir(work)
+
   test "every version 1 report file is an event loss naming it":
     let work = getTempDir() / ("io-mon-bra-v1-" & $getCurrentProcessId())
     removeDir(work); createDir(work)

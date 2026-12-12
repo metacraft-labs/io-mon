@@ -115,7 +115,10 @@ If the daemon is trusted and cooperates with `io-mon`:
   can deliver a report for this run, and only when its pid is the pin.
 - The daemon delivers each report over the socket `io-mon` serves for the run,
   whose path the build step finds in `IO_MON_BREAKAWAY_REPORT_SOCKET` and hands
-  on with its request.
+  on with its request. It connects, waits for the one-byte acknowledgement
+  `io-mon` writes once it has identified the sender, then writes the report and
+  closes. A daemon that writes or closes before the acknowledgement is refused
+  (on macOS a closed connection can no longer be identified).
 - `io-mon` merges the daemon's recorded reads into the main depfile and exempts
   the connection the report accounts for from downgrading completeness.
 

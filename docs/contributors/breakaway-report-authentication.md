@@ -79,7 +79,8 @@ credentials are set at `listen(2)` for the listening socket (and at
 `connect(2)` for the connecting one), so it reports the process that made the
 socket listen; and the
 peer's audit token (`LOCAL_PEERTOKEN`) on macOS. It records the pid, the uid and
-the process's start time. If the endpoint is busy (its backlog is full), the
+the process's start time (macOS: `proc_pidinfo(PROC_PIDTBSDINFO)`'s
+`pbi_start_tvsec` and `pbi_start_tvusec`, as microseconds). If the endpoint is busy (its backlog is full), the
 probe retries for up to one second. The probe closes its connection without
 sending anything; a daemon sees an empty connection and must tolerate it.
 
@@ -221,11 +222,32 @@ way it passes the nonce. Knowing the path grants nothing (BRA-2): any process
 may connect, and a connection from anything but a trusted daemon is closed
 unread.
 
-For each accepted connection the host takes the sender's credentials at
-accept time (`SO_PEERCRED`, set at `connect(2)` for the connecting socket,
-so it reports the process that connected; on macOS the audit token,
-`LOCAL_PEERTOKEN`) and the start time
-of that pid, then reads one report of at most 1 MiB. The connection is
+Each delivery follows one exchange, in this order:
+
+1. the daemon connects to the report socket and sends nothing yet;
+2. the host accepts the connection and, before it reads anything, takes the
+   sender's credentials (`SO_PEERCRED`, set at `connect(2)` for the
+   connecting socket, so it reports the process that connected; on macOS the
+   audit token, `LOCAL_PEERTOKEN`) and the start time of that pid;
+3. if the sender is a trusted daemon (below), the host writes one byte, the
+   acknowledgement;
+4. the daemon reads that byte, then writes its report (at most 1 MiB) and
+   closes the connection.
+
+The acknowledgement is what lets the host take the credentials while the
+connection is still open: on macOS a peer that has closed its end can no
+longer be identified (`LOCAL_PEERTOKEN` and `LOCAL_PEERPID` then fail with
+`ENOTCONN`), while Linux's `SO_PEERCRED` survives the close. So the rule is
+the same on both: a sender whose credentials cannot be read, that sent
+anything or closed before the acknowledgement (the host looks once, without
+waiting, just before it writes it), or that closed without sending a report,
+is refused, and the host records an event loss saying how many senders it
+refused that way. A daemon that waits for the
+byte never meets either case. None of this can hang the host: the
+acknowledgement goes to a fresh socket buffer without waiting, and the read
+is bounded by the deadline below.
+
+The connection is
 authenticated only when the pid, uid and start time equal one recorded in §3.
 A sender that exits before its start time is read is not authenticated. The
 daemon therefore sends from the process that listens on its endpoint, not
@@ -253,9 +275,9 @@ connection authenticated as.
 
 The socket is served from before the command starts until the command and
 every process it started have exited; reports still unread then are drained
-before the depfile is merged. A daemon delivers its report before it answers
-the client's request, so the report is on the socket by the time the client
-can exit. The host serves the socket only when `IO_MON_BREAKAWAY_DAEMONS`
+before the depfile is merged. A daemon delivers its report (the whole
+exchange above, acknowledgement included) before it answers the client's
+request, so the report is on the socket by the time the client can exit. The host serves the socket only when `IO_MON_BREAKAWAY_DAEMONS`
 names at least one endpoint, since without one no report could count.
 
 No monitored process needs to connect to the report socket (the daemon
