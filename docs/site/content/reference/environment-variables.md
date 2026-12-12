@@ -44,7 +44,7 @@ These variables are automatically configured by the `io-mon` driver when launchi
 
 ## Debug Diagnostic Variables
 
-These options are active **only** when running a debug-compiled shim (`IO_MON_BUILD_MODE=debug`). In release builds, they are compiled out as no-ops:
+These options are active **only** in a macOS shim built with the explicit `-d:ioMonDebugEnvSwitches` define. Every other shim, debug or release, compiles them out, because the monitored program sets its children's environment and could otherwise switch their monitoring off:
 
 | Variable                         | Description                                                                             |
 | :------------------------------- | :-------------------------------------------------------------------------------------- |

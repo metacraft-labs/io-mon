@@ -26,7 +26,8 @@
 ##   * the default version of the exported `dlsym` is `GLIBC_2.34` (the map
 ##     was applied);
 ##   * the private heap's `__wrap_malloc` is defined (the heap was compiled
-##     in).
+##     in). It is a local symbol, so both runs keep the static symbol table
+##     (`IO_MON_SHIM_KEEP_SYMBOLS=1`; the published shim is stripped).
 ## Anti-vacuity: `getconf` is NOT found under the test PATH, so a script that
 ## probed it would take its no-map branch on exactly this run (measured: the
 ## probing script failed here with the `version node not found` error above),
@@ -70,6 +71,9 @@ proc buildEnv(work: string; path = ""): StringTableRef =
   for key, value in envPairs(): result[key] = value
   result["IO_MON_SHIM_OUT_DIR"] = work / "lib"
   result["IO_MON_SHIM_NIMCACHE_DIR"] = work / "nimcache"
+  # Keep the static symbol table, which the script otherwise strips: the
+  # private heap's `__wrap_malloc` is a local symbol, found only there.
+  result["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
   if path.len > 0:
     result["PATH"] = path
 

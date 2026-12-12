@@ -70,7 +70,8 @@ proc buildC(work, name, source: string; extraArgs: seq[string] = @[]): string =
   result = work / name
   let sourcePath = work / (name & ".c")
   writeFile(sourcePath, source)
-  let built = run(getEnv("CC", "cc"), @[sourcePath, "-o", result] & extraArgs)
+  let built = run(getEnv("CC", "cc"), @["-I" & (repoRoot / "tests" /
+    "helpers"), sourcePath, "-o", result] & extraArgs)
   checkpoint(name & " cc: " & built.output)
   check built.code == 0
 
@@ -80,8 +81,17 @@ proc baseEnv(): StringTableRef =
   ## `unmonitored_env`). Monitored arms set `REPRO_MONITOR_SHIM_LIB` themselves.
   unmonitoredEnv()
 
+proc symbolsEnv(): StringTableRef =
+  ## This process's environment, with the shim's symbol table kept: the
+  ## hosts locate a private-heap function that is not exported
+  ## (`tests/helpers/shim_local_symbol.h`).
+  result = newStringTable(modeCaseSensitive)
+  for key, value in envPairs(): result[key] = value
+  result["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
+
 proc ensureShim(): string =
-  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"])
+  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"],
+    symbolsEnv())
   checkpoint(built.output)
   check built.code == 0
   findShimLibrary()
@@ -89,6 +99,7 @@ proc ensureShim(): string =
 proc ensureReleaseShim(work: string): string =
   var env = baseEnv()
   env["IO_MON_BUILD_MODE"] = "release"
+  env["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
   env["IO_MON_SHIM_OUT_DIR"] = work / "release-lib"
   env["IO_MON_SHIM_NIMCACHE_DIR"] = work / "release-nimcache"
   let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"], env)
@@ -110,9 +121,13 @@ const selftestHostSource = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
+/* The selftest is not exported (the shim keeps its internals out of the
+ * dynamic symbol table); it is found in the shim's .symtab. */
+#include "shim_local_symbol.h"
 int main(void) {
   int (*selftest)(void) =
-      (int (*)(void))dlsym(RTLD_DEFAULT, "repro_linux_private_heap_selftest");
+      (int (*)(void))shim_local_symbol(NULL,
+                                       "repro_linux_private_heap_selftest");
   if (selftest == NULL) { printf("selftest missing\n"); return 2; }
   int failed = selftest();
   printf("selftest result=%d\n", failed);

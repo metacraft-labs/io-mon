@@ -79,7 +79,7 @@ wants a wider bar still calls `evaluateMonitorEvidence` with its own required-se
 - **Body-Patching**: Overwrites entry points of libsystem syscall wrappers (e.g., via `mach_vm_remap` overwrites). The constructor installs this automatically to catch all callers and close the interpose blind spot.
 - **SIP Bypass**: System Integrity Protection (SIP) automatically strips `DYLD_INSERT_LIBRARIES` for binaries in `/bin`, `/usr/bin`, etc. `io-mon` handles this by mapping system calls to GNU drop-in equivalents (sandbox-tools) that are not protected by SIP.
 - **Tree-lifetime guard (kernel census)**: after the root is reaped, the capture is complete only once one sweep finds no live process carrying this run's injection needles and no young process it could not classify. A sweep is one `sysctl(KERN_PROC_ALL)` snapshot, then `KERN_PROCARGS2` (the live argument/environment area) for each process no older than the root by monotonic start time, and a liveness check of every entry in the run's tree ledger (`src/io_mon/tree_ledger.nim`) against the same snapshot, which finds a descendant that overwrote its needles in place (`src/io_mon/macos_tree_guard.nim`, decided in `fs_snoop.settleMonitorDescendants`). Platform binaries hide their environment from the census. They are graded by the unmonitored-subtree accounting instead, whose creating record survives a creator that is SIGKILLed right after the spawn. Normative contract: `docs/usage.md`, "The macOS tree-lifetime guard (normative)".
-- **Diagnostics (Debug builds only)**: Toggles such as `IO_MON_DEBUG_DISABLE_BODYPATCH`, `IO_MON_DEBUG_DISABLE_INTERPOSE`, and `IO_MON_DEBUG_SKIP` allow isolating mechanisms for A/B testing.
+- **Diagnostics (`-d:ioMonDebugEnvSwitches` builds only)**: Toggles such as `IO_MON_DEBUG_DISABLE_BODYPATCH`, `IO_MON_DEBUG_DISABLE_INTERPOSE`, and `IO_MON_DEBUG_SKIP` allow isolating mechanisms for A/B testing. They are read only by a shim built with that define, never by a debug or release shim as a consumer builds it: the monitored program writes its children's environment, and could otherwise switch their monitoring off (`tests/macos/test_io_mon_macos_debug_switches_need_a_define.nim`).
 
 #### Cooperating nested macOS monitors
 
@@ -175,6 +175,103 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   enclosing run sees that child through the nested handoff
   (`src/io_mon/nested_capture.nim`). Test:
   `tests/linux/test_io_mon_linux_nested_distinct_shims.nim`.
+- **The program cannot change what is recorded through an exported symbol.**
+  Anything in the shim's dynamic symbol table can be found with `dlsym` and
+  called by the monitored program. The shim used to export
+  `repro_monitor_shim_disable_current_thread` (it recorded nothing more for
+  the calling thread and reported no loss) and about 450 internals, several
+  of which let a program hide its own reads the same way: the hook-depth
+  guard, `ct_linux_inline_syscall_reset` with
+  `ct_linux_retract_inline_loss_if_drained` (forget trapped raw-syscall reads
+  and withdraw their loss), the `ct_linux_preload_real_*` entry points (the
+  real libc call, unrecorded), the hook-registration and code-patching
+  functions, and the raw-syscall owner protocol of nested shims
+  (`ct_linux_preload_raw_owner_subscribe_v2` let a program attach its own
+  callbacks, which the shim runs inside its hooks, unrecorded). The switch is
+  removed, the two inline-syscall functions are hidden in the source, and the
+  version script (`src/io_mon/hooks/linux_preload_versions.map`) keeps every
+  internal name local by pattern. What stays exported is the interposed libc
+  entry points, the control ABI
+  `repro_monitor_shim_{init,version,flush,shutdown,connection_nonce}` and the
+  image queries `repro_linux_monitor_shim_*` that the host and other shim
+  images read. `tests/linux/test_io_mon_shim_exports_only_reviewed_symbols.nim`
+  compares the built shim's whole dynamic symbol table with a reviewed list
+  per CPU (x86-64 and AArch64; 32-bit ARM has no reviewed list and fails
+  there until one is recorded) and calls each non-libc export, as its API
+  allows, between two reads that must be recorded. The script cannot list
+  the exports and make everything else local (`local: *`): a name listed in
+  a version node is bound to that version, and the interposers must stay
+  unversioned so a reference to any glibc version of `open` or `stat` binds
+  to them. Since the owner protocol is hidden, a second shim image cannot
+  join the owner of the patched `syscall(2)`; it reports the raw-syscall
+  patch unavailable, a loss. A subscriber that attaches anyway has found the
+  protocol by address, and its attachment is reported as a loss.
+
+  The published shim carries no static symbol table (`scripts/build_shim.sh`
+  links it with `--strip-all`; the macOS dylib is linked with `-x`), and the
+  functions that change what the shim records (hook and observer
+  registration, arming or withdrawing a loss, the raw-syscall queue reset)
+  check that their caller lies in the shim image: a call from anywhere else
+  does nothing and is an event loss (`CT_SHIM_CALLER_ONLY` in
+  `src/io_mon/hooks/linux_preload_runtime.nim`). Code that calls shim
+  internals by address, or writes shim memory directly, is outside the
+  threat model. Tests
+  that need a thread in the "inside a hook, cannot record" state build a
+  private shim with the test-only define `-d:ioMonShimMuteTest`, which adds
+  `repro_test_shim_mute_current_thread`, and a few tests locate a shim
+  function they drive on purpose (`tests/helpers/shim_local_symbol.h`). The macOS dylib
+  exports only `repro_monitor_shim_*` and `repro_macos_shim_is_constructed`
+  (a flag a second shim image reads by name), and `repro_test_*` in
+  test-only builds (`-exported_symbol` in `src/io_mon/shim/macos_interpose.nim.cfg`,
+  checked by
+  `tests/macos/test_io_mon_macos_shim_exports_only_reviewed_symbols.nim`).
+  An image is taken for an io-mon shim on macOS (its load is not an input,
+  and its constructor is waited for) only when the route placed it: the file
+  it was mapped from is the launcher's `REPRO_MONITOR_SHIM_LIB`, or is one
+  listed in `REPRO_MONITOR_SHIM_CHAIN`. The parent's exec and spawn hooks
+  write that list, and the shim entries of `DYLD_INSERT_LIBRARIES`, from
+  the canonical path and file identity (device, inode) they resolved, never
+  from the caller's string, and the child compares the identity of the file
+  it mapped, so a path that names another file by then does not match. Two different builds of the shim recognise each
+  other this way (`tests/macos/test_io_mon_macos_nested_capture.nim` nests
+  two builds); a library that defines the same names is an input like any
+  other (`tests/macos/test_io_mon_macos_lookalike_library_is_an_input.nim`).
+  The Windows DLL exports its control ABI, the injector's
+  `repro_runtime_init`, the hook-install audit and the `repro_hook_*`
+  parity stubs, and not the Nim runtime's `NimMain` or `NimDestroyGlobals`
+  (`tests/windows/test_io_mon_windows_shim_exports_only_reviewed_symbols.nim`).
+
+  The shim keeps the capture settings as one record, taken from its
+  environment when its init runs, which is before the executable's own
+  constructors and `main` (`ct_route_settings`, filled only by
+  `ct_route_settings_load`, which `repro_monitor_shim_init` calls first, in
+  `linux_preload_runtime.nim`). The exec and spawn hooks read the record,
+  never the live environment. A child
+  environment that stays in the route (it names the parent's own fragment
+  directory and session, or names no route at all, as a clean environment
+  does) but differs in a capture setting (`REPRO_MONITOR_INTEREST`,
+  `REPRO_MONITOR_EVIDENCE`, the dependency set and its app id, the shim,
+  the collection scope, the output, the site tables, the settings file
+  `REPRO_MONITOR_SETTINGS`) would make the child's shim record less than
+  the launcher asked for. A differing setting is a different value, one the launcher did not
+  set, or a repeated name; the hooks keep at most one entry per setting,
+  the route's value, or none when the launcher set none, and add the
+  settings the child lacks. The attempt is an event loss ("linux child
+  capture route invalid", code 7 for a child that names the route, 6 for one
+  that names none, 1 for a repeated name). The shell that `system(3)`,
+  `popen(3)` and `wordexp(3)` start is spawned by libc with the program's own
+  `environ`, so for the length of those calls `environ` points at the
+  corrected array when it differs (`ct_shell_env_pin`), with the same loss.
+  A new nested capture has its own session and is left to the nested
+  handoff. The macOS
+  shim does the same (`repro_macos_env_with_preload`,
+  `tests/macos/test_io_mon_macos_child_cannot_narrow_the_route.nim`).
+
+  Program code that leaves a hook of the shim without returning, through
+  the shim's `longjmp`-family interposers (x86-64 and 32-bit ARM) or its
+  `fork(3)`, is reported as event-loss ("program code left a hook of the
+  shim without returning"); `tests/linux/test_io_mon_program_leaves_a_hook.nim`.
+
 - **A `syscall(2)` child that shares the caller's stack runs no shim C.** libc's `syscall(2)` reaches the shim's `syscall` interposer (`src/io_mon/shim/linux_preload.nim`), and on x86-64 and 32-bit ARM the runtime then patches that entry with an absolute jump to its replacement, `ct_linux_preload_syscall_replacement` (`src/io_mon/hooks/linux_preload_runtime.nim`). Both used to issue the call and then do their bookkeeping in C. `syscall(SYS_vfork)`, and a `clone` or `clone3` with `CLONE_VM` and no child stack, return twice on one stack: the parent is suspended inside `syscall(2)` while the child runs on the caller's stack, and the return address the parent will use lies just below the caller's stack pointer. The child ran the C bookkeeping too, its calls pushed frames over that slot, and the parent returned through the overwritten slot (SIGSEGV, or the parent resuming as the child), where glibc's `syscall(2)`, a leaf that touches nothing after the system call but its `ret`, lets a child that leaves at once (a raw exit or `execve`) run safely. Both entries are therefore an assembly front (`src/io_mon/hooks/linux_syscall_front.h`, instantiated in `linux_syscall_replacement_front.c` and `src/io_mon/shim/linux_syscall_interposer_front.c`, for x86-64, 32-bit ARM in ARM or Thumb-2 state, and AArch64). The front calls a C `prepare` with the arguments; an ordinary call gets its registers and stack back exactly and goes on to the C entry as before. For a shared-stack call `prepare` does the pre-call work (the trap-signal record of a `CLONE_SETTLS` child's creator), the front pops its frame and issues the call itself, and the child returns to the caller with 0 without touching memory, as from glibc. Only the parent, which a `CLONE_VFORK` parent resumes after the child exec'd or exited, calls a C `finish`, which does the creator's work the C entry did after the call (the raw-syscall hook and subscribers, which record the call and write a CLONE_VM process's tree-ledger entry; errno). The arguments survive the system call in the registers the kernel preserves, and on x86-64 each call has its own `syscall` instruction so the parent's path knows the number. This mirrors the inline route's rule for the same children (the resume stub below): the parent does all the bookkeeping, and the child touches nothing. The interposer's front issues such a call itself instead of forwarding it to the next `syscall(2)` definition, as the runtime's replacement does. A `clone3` call's `clone_args` is read to classify it before the kernel has accepted it, so it is copied through `process_vm_readv` (`ct_clone_args_read`): an unreadable one fails in the kernel with `EFAULT`, as it does unmonitored, instead of faulting in the shim. Tests: `tests/linux/test_io_mon_linux_syscall_vfork_on_callers_stack.nim` (vfork, clone and clone3 through both routes, and a clone3 with an unreadable `clone_args`, under `io-mon run` and bare) and `tests/linux/test_io_mon_linux_syscall_front_probe.nim` (the front's registers and stack natively on x86-64 and under `qemu-arm`/`qemu-aarch64`; the armhf compiler, zig and both emulators are provided by the flake and required on x86_64-linux).
 - **A child made through `syscall(2)` or a trapped site is recorded, not lost.** `fork`, `vfork`, `clone` and `clone3` reached through libc's `syscall(2)` or a trapped inline `syscall` are classified by the class of child the call made (`classifyRawChildCreation` in `src/io_mon/shim/linux_preload.nim`; "THE CLASS OF CHILD" in `linux_preload_runtime.nim`). Until io-mon df61531 each was the event loss `... unsupported nr=<n>`, which graded the capture incomplete although the shim does the child's bookkeeping. A failed call made no child and records nothing; the child's own return records nothing. In the parent: a fork-like child (no `CLONE_VM`) gets an `mrProcessSpawn` naming it, as the libc `fork` hook writes, and the child of a single-threaded parent records its own process-start, under its own identity and into its own fragment (`repro_linux_raw_fork_child`); a vfork child (`vfork`, or `CLONE_VM | CLONE_VFORK` without `CLONE_SETTLS`) gets the same record marked `vfork=1`, because it records a process-start only if it execs, so the merge's unmonitored-subtree check expects none from it, and holds its pid to the vfork form of the exec check instead: every monitored image it execs adds one start to one exec, so more successful execs than starts means its last exec ran unmonitored (`VforkSpawnToken` in `src/io_mon/writer.nim`; the child of glibc's unhooked `vfork(3)` has no spawn record and gets no exec check at all); a CLONE_VM process records nothing more than the tree-ledger entry and the CLONE_VM-process loss its creator already writes; a thread (`CLONE_THREAD`) made outside `pthread_create`, and a vfork child with `CLONE_SETTLS` (a sandbox helper on a minimal TLS block), stay a loss naming both flags, because each runs on thread-local state the shim did not set up for it, so a hook it runs cannot record soundly. On the `syscall(2)` route the parent also writes the child's tree-ledger entry before the call returns, as the `fork` hook does; a trapped call is classified only when the process drains its events, so it writes none (the child's own entry, or its exec'd image's, is the one the guard reads). A `clone3`'s class is decided before the call where the route runs code before it (the replacement's body and front, and the resume stub, whose index names it), and otherwise right after it in the creator, and a trapped call's class is stored with its event, so the deferred classification reads no `clone_args` that a child sharing the memory, or the program, may have changed or freed since. Tests: `tests/linux/test_io_mon_linux_syscall_vfork_on_callers_stack.nim`, `tests/linux/test_io_mon_shim_inline_clone_child_stack.nim` and `tests/linux/test_io_mon_shim_fork_child_evidence.nim`.
 - **Raw Syscall Hooking**: Uses a raw-syscall SIGTRAP substrate to intercept inline `0f 05` assembly instructions inside main executable pages and custom dynamic libraries. Only the image's executable sections (`SHF_EXECINSTR`, read from its ELF section table through `linux_image_code_ranges`) are scanned: an `R E` segment can also carry `.rodata`/`.eh_frame` (BOLT output, `-z noseparate-code`), and decoding that data once INT3-patched a jump-table entry of rustc 1.94.0. An image whose section table cannot be read is left unscanned and reported as event loss (`skipped image without a readable executable-section table`). The program scan skips the C runtime, the loader and the shim, and every image under `/lib`, `/usr/lib` and `/nix/store` (`linux_mapping_policy.nim`). Once a process has a patched site, though, a runtime in those directories could take the trap signal away from it with its own raw `rt_sigaction` or `rt_sigprocmask` (see the next bullet), so from then on every raw `syscall` of such an image is patched too, by the pass over excluded images (`shouldTrapExcludedImageMapping`, "THE TRAP SIGNAL'S GUARD" in `linux_preload_runtime.nim`). Only glibc's libraries, the loader and the shim stay unpatched: the shim's own interposers reach the kernel through them. The pass does not decode such an image whole (a 200 MB libLLVM took 1.1 s to decode): it searches for the byte pair `0f 05` and decodes from the start of the function that holds each one, read from the image's `.eh_frame_hdr` (`linux_function_starts.c`, `linux_excluded_image_scan.nim`), so it reaches each pair on an instruction boundary. A process with no patched site is left alone, which keeps the cost off every compiler process. Before the process's first site the other threads' real masks are read from `/proc`, then the pass runs, then whatever an excluded image changed meanwhile is taken into the virtual view (`ct_trapsig_resync`), and then the masks are read again: a thread that blocks the trap signal for real dies at any site it reaches, so when the first read finds one nothing is patched in that scan, the excluded images included, and when only the second does no site of the program is; either is reported as event loss (`sites left unpatched: the trap signal is blocked for real on another thread`). Tests: `tests/linux/test_io_mon_linux_excluded_image_signal_calls.nim` and `tests/linux/test_io_mon_linux_excluded_image_scan.nim`.

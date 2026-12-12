@@ -1,8 +1,12 @@
 ## Distinct real Linux shim images must not recurse through preempted helpers.
 ## Build the production library, copy it to two paths with the production
 ## basename, and launch a C host through a real shell in both preload orders.
-## The host proves both images are resident, resolves each image's own exported
-## helper, and checks environment lookup and real file I/O. The parent bounds
+## The host proves both images are resident, resolves each image's own
+## helper, and checks environment lookup and real file I/O. The helper
+## (`ct_linux_preload_real_getenv`) is not exported: the shim keeps its
+## internals out of the dynamic symbol table, so the host finds it in each
+## image's `.symtab` (`tests/helpers/shim_local_symbol.h`) instead of with
+## `dlsym`, and still checks that the address lies in that image. The parent bounds
 ## startup, including constructors that run before main. No mocks. This covers
 ## loader forwarding; the propagation suite checks complete capture separately.
 import foreign_preload_isolation
@@ -19,6 +23,7 @@ const probeSource = """
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "shim_local_symbol.h"
 int main(int argc, char **argv) {
   if (argc != 4) return 10;
   char *value = getenv("IO_MON_PRELOAD_PROBE");
@@ -30,7 +35,8 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 2; ++i) {
     void *image = dlopen(argv[i + 1], RTLD_NOW | RTLD_NOLOAD);
     if (!image) return 20 + i;
-    functions[i] = dlsym(image, "ct_linux_preload_real_getenv");
+    functions[i] = shim_local_symbol(argv[i + 1],
+                                     "ct_linux_preload_real_getenv");
     Dl_info owner;
     if (!functions[i] || !dladdr(functions[i], &owner) ||
         strcmp(owner.dli_fname, argv[i + 1])) return 22 + i;
@@ -55,7 +61,8 @@ suite "Linux distinct preload image ownership":
   test "both preload orders preserve initialization, lookup and host I/O":
     let work = createTempDir("io-mon-distinct-preloads-", "")
     defer: removeDir(work)
-    let original = buildPrivateLinuxShim(repoRoot)
+    # With its symbol table: the host locates an internal helper in it.
+    let original = buildPrivateLinuxShimWithSymbols(repoRoot)
     var shims: array[2, string]
     for i in 0 .. 1:
       let dir = work / $i
@@ -67,8 +74,8 @@ suite "Linux distinct preload image ownership":
     let input = work / "input"
     writeFile(source, probeSource)
     writeFile(input, "distinct-preload-input\n")
-    let built = execCmdEx(quoteShellCommand([getEnv("CC", "cc"), source,
-      "-o", probe, "-ldl"]))
+    let built = execCmdEx(quoteShellCommand([getEnv("CC", "cc"),
+      "-I" & (repoRoot / "tests" / "helpers"), source, "-o", probe, "-ldl"]))
     checkpoint(built.output)
     require built.exitCode == 0
     for first in 0 .. 1:

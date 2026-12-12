@@ -569,7 +569,8 @@ var hookHoldBase {.threadvar.}: int
   ## belong to that hook and end with it.
 var internalMuteDepth {.threadvar.}: int
   ## The part of `disabled` this thread's own muted regions hold
-  ## (`muteBegin`), as opposed to `repro_monitor_shim_disable_current_thread`.
+  ## (`muteBegin`). Nothing else raises `disabled` today: the shim exports no
+  ## entry that turns recording off ("NO ENTRY POINT TURNS RECORDING OFF").
 var pendingForwards {.threadvar.}: int
   ## Forwarded calls on this thread that have taken effect (or may have)
   ## and whose record is still to be made. Above zero only while a hook is
@@ -1006,6 +1007,22 @@ proc bypassEvidence(): bool {.raises: [].} =
     markReentrySkipped()
     return true
   false
+
+proc reproMacosSnapshotRouteSeeds()
+  {.importc: "repro_macos_snapshot_route_seeds", cdecl, raises: [].}
+
+const RouteNarrowedLossDetail =
+  "macos child capture route invalid (the child's environment changed a " &
+  "capture setting of this route, such as REPRO_MONITOR_INTEREST or " &
+  "REPRO_MONITOR_EVIDENCE; the child was given this route's own values)"
+
+proc repro_macos_note_route_narrowed() {.exportc, cdecl, raises: [].} =
+  ## Called by `repro_macos_env_with_preload` when a child environment that
+  ## names this route changed one of its capture settings: the child is
+  ## given the route's values back, and the attempt is an event loss.
+  var loss = baseRecord(mrEventLoss, moEventLoss)
+  loss.detail = RouteNarrowedLossDetail
+  emitRecord(loss)
 
 proc reportReentrySkippedEvidence() {.raises: [].} =
   ## One event-loss for the hooks that re-entered this thread under a shim
@@ -2381,6 +2398,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
   if initialized:
     return 0
   withShimMuted:
+    # This route's capture settings as the launcher left them, before program
+    # code can change the environment; exec and spawn hooks hand them to
+    # children (`repro_macos_env_with_preload`).
+    reproMacosSnapshotRouteSeeds()
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     # `shimInterestFromEnv`, not `parseInterestTokens`: a value naming nothing
     # this build knows is read as "capture everything" rather than "capture
@@ -2485,10 +2506,32 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib.} =
   withShimMuted:
     closeFragmentSlot()
   result = 0
-proc repro_monitor_shim_disable_current_thread*() {.exportc, dynlib.} = inc disabled
-proc repro_monitor_shim_enable_current_thread*() {.exportc, dynlib.} =
-  if disabled > 0:
-    dec disabled
+when defined(ioMonPrivateHeapSelftest):
+  # Test-only: export the private heap's self-test, which takes and reclaims
+  # the heap's locks the way a fork child would, and so must never be callable
+  # in a shipped shim (it is not in the export list of macos_interpose.nim.cfg).
+  {.passL: "-Wl,-exported_symbol,_repro_macos_private_heap_selftest".}
+
+when defined(ioMonShimMuteTest):
+  # Test-only (`-d:ioMonShimMuteTest`), never in a shipped shim: leave the
+  # calling thread in the state of one inside the shim's own muted region, so
+  # a test can make a write the capture does not see (the breakaway report
+  # forgery fixture). Exported only because the build's `repro_test_*`
+  # export pattern matches it.
+  proc repro_test_shim_mute_current_thread() {.exportc, cdecl, dynlib.} =
+    inc disabled
+  proc repro_test_shim_unmute_current_thread() {.exportc, cdecl, dynlib.} =
+    if disabled > 0:
+      dec disabled
+
+# NO ENTRY POINT TURNS RECORDING OFF. The shim used to export
+# `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`;
+# any monitored program could look them up and call them, and the shim then
+# recorded nothing for that thread and reported no loss, so the capture was
+# graded complete without those records. They are removed: only the shim's
+# own muted regions (`muteBegin`) raise `disabled`. The Linux shim
+# made the same change; its live test is
+# `tests/linux/test_io_mon_program_cannot_disable_recording.nim`.
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib.} =
   "repro_monitor_shim_m11"
 
@@ -5278,11 +5321,14 @@ proc reproRuntimeInit(envp: ptr cstring) {.exportc, raises: [].} =
 #   * interpose disabled              — body-patch only.
 #   * both disabled                   — monitoring effectively off.
 #
-# RELEASE-vs-DEBUG GATING: every `IO_MON_DEBUG_*` env read is wrapped in
-# `when not defined(release)`. In a RELEASE build the reads are not compiled in,
-# the toggles are hard-wired off, and BOTH mechanisms are always on — so the
-# diagnostic knobs can never weaken a production capture. Adding a future
-# mechanism's toggle is a one-liner via `debugToggleEnabled` below.
+# DEFINE GATING: every `IO_MON_DEBUG_*` disable read is wrapped in
+# `when defined(ioMonDebugEnvSwitches)`. In every other build, debug or
+# release, the reads are not compiled in, the toggles are hard-wired off, and
+# BOTH mechanisms are always on. Release-vs-debug is not the gate: a debug
+# shim is shipped too (the flake package builds one), and the monitored
+# program writes its children's environment, so a toggle it could set would
+# let it switch monitoring off for them. Adding a future mechanism's toggle
+# is a one-liner via `debugToggleEnabled` below.
 
 type BodypatchHookSpec = object
   names: seq[string]   ## libsystem symbol variants that share this ABI
@@ -5334,10 +5380,15 @@ proc debugToggleEnabled(name: string): bool {.raises: [].} =
   ## its env var is exactly "1". Single source of truth for every `IO_MON_DEBUG_*`
   ## switch so adding a future mechanism's toggle is one call.
   ##
-  ## RELEASE GATING: in a `-d:release` build the env read is NOT compiled in and
-  ## this ALWAYS returns false — both mechanisms stay on, the diagnostic knobs
-  ## have no effect, and a typo can never weaken a production capture.
-  when not defined(release):
+  ## DEFINE GATING: the env read is compiled in ONLY with the explicit
+  ## `-d:ioMonDebugEnvSwitches`; every other build, debug or release, ALWAYS
+  ## returns false, so both mechanisms stay on. It must not follow
+  ## release-vs-debug: a debug shim is a shipped shim too (the flake package
+  ## builds one), and the monitored program sets its children's environment,
+  ## so a toggle read there would let the program turn monitoring off for its
+  ## children. Tests that need the toggles build a private shim with the
+  ## define (`buildPrivateMacosShimWithDebugSwitches`).
+  when defined(ioMonDebugEnvSwitches):
     var value = ""
     withShimMuted:
       value = getEnv(name)
@@ -5592,12 +5643,13 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
   # target names to SKIP installing (e.g. "posix_spawn,posix_spawnp,fork"). It
   # exists for root-causing host-specific body-patch faults; an empty/unset value
   # installs everything. Like the other IO_MON_DEBUG_* knobs it is honoured ONLY
-  # in NON-release builds (the read is compiled out under -d:release), so it can
-  # never relax a production capture. Even in debug it never relaxes safety
+  # in a build with `-d:ioMonDebugEnvSwitches` (the read is compiled out of
+  # every other build, debug or release), so it can never relax a shipped
+  # capture. Even in debug it never relaxes safety
   # (skipping only REDUCES capture, which degrades to a fail-safe re-run, never a
   # false skip).
   var debugSkip = ""
-  when not defined(release):
+  when defined(ioMonDebugEnvSwitches):
     withShimMuted:
       debugSkip = getEnv("IO_MON_DEBUG_SKIP", "")
   proc skipped(name: string): bool =
@@ -5638,14 +5690,14 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
       cast[pointer](repro_hook_posix_spawnp), cstring(BodypatchExcludeImage),
       addr bodypatchPosixSpawnpTramp, addr installed, addr failed, addr absent)
 
-  # In NON-release builds, if interpose has been disabled for diagnosis
+  # In a `-d:ioMonDebugEnvSwitches` build, if interpose has been disabled for diagnosis
   # (IO_MON_DEBUG_DISABLE_INTERPOSE), append a clear note so the A/B state is
   # visible in the banner. The static `__interpose` section stays linked; the
   # note means its `repro_wrap_*` thunks forward to the named entry WITHOUT
-  # recording (body-patch records instead). In release builds the toggle is a
-  # no-op and this note never appears.
+  # recording (body-patch records instead). In every other build the toggle is
+  # a no-op and this note never appears.
   var interposeNote = ""
-  when not defined(release):
+  when defined(ioMonDebugEnvSwitches):
     if debugToggleEnabled("IO_MON_DEBUG_DISABLE_INTERPOSE"):
       interposeNote = " [debug] interpose disabled"
 
@@ -5672,6 +5724,10 @@ int repro_macos_shim_is_constructed(void) {
   return repro_macos_this_shim_constructed;
 }
 
+/* Defined in macos_interpose_runtime.nim: whether the route placed image
+ * `mh` (the file it was mapped from) as an io-mon shim. */
+extern int repro_macos_image_is_route_shim(const struct mach_header *mh);
+
 static int repro_macos_later_shim_is_pending(void) {
   Dl_info self_di;
   const struct mach_header *self_mh = NULL;
@@ -5686,6 +5742,7 @@ static int repro_macos_later_shim_is_pending(void) {
       NSLOOKUPSYMBOLINIMAGE_OPTION_BIND |
       NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
     if (!sym) continue;
+    if (!repro_macos_image_is_route_shim(mh)) continue;
     int (*fn)(void) = (int (*)(void))NSAddressOfSymbol(sym);
     if (fn && fn != &repro_macos_shim_is_constructed && !fn()) return 1;
   }
@@ -5781,7 +5838,16 @@ extern int repro_macos_real_ccrandom_call(void *bytes, size_t count);
 static int repro_interpose_disabled = 0;
 static __thread int repro_wrap_reentry = 0;
 
+/* Hidden: setting the flag makes every `repro_wrap_*` thunk forward without
+ * recording, so it must not be in the dylib's export table, where the
+ * monitored program could look it up and call it. Only the constructor sets
+ * it, from the `-d:ioMonDebugEnvSwitches` toggle. */
+__attribute__((visibility("hidden")))
 void repro_macos_set_interpose_disabled(int value) {
+  /* Set once, by the constructor; any later call changes nothing. */
+  static int repro_interpose_disabled_set = 0;
+  if (__atomic_exchange_n(&repro_interpose_disabled_set, 1, __ATOMIC_ACQ_REL))
+    return;
   repro_interpose_disabled = value ? 1 : 0;
 }
 

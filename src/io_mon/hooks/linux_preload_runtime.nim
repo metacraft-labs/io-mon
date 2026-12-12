@@ -1351,8 +1351,14 @@ extern void ct_trapsig_before_sigreturn(unsigned long sp)
  * read-tail sentinel so mergeFragments does not inject a synthetic
  * kill-before-flush event-loss (the SIGTRAP-flush wiring). No-op when the slot
  * is not open (e.g. shim not initialised) so the handler stays safe on
- * every code path. */
-extern void repro_linux_sig_safe_flush(void);
+ * every code path. Weak: the shim keeps it local to its image, so a
+ * program that links this runtime beside the published shim (some tests do)
+ * finds no definition; there the flush is skipped (ct_sig_safe_flush), as
+ * there is no fragment slot of this runtime's to flush. */
+extern void repro_linux_sig_safe_flush(void) __attribute__((weak));
+static void ct_sig_safe_flush(void) {
+  if (repro_linux_sig_safe_flush != NULL) repro_linux_sig_safe_flush();
+}
 /* Provided by shim/linux_preload.nim beside it: the same flush for an image
  * a signal is about to terminate. It first reports trapped inline events
  * still queued (ct_linux_report_inline_events_at_signal_death) and writes
@@ -1399,8 +1405,68 @@ static long ct_raw_syscall6(long nr, long a1, long a2, long a3, long a4,
                             long a5, long a6);
 static int ct_raw_fork_reset_pid = 0;
 static int ct_raw_subscriber_fork_pid = 0;
-void ct_linux_preload_register_raw_fork(ct_raw_fork_sample_fn sample,
-                                        ct_raw_fork_child_fn child) {
+/* SHIM-INTERNAL FUNCTIONS REFUSE CALLERS FROM OUTSIDE THE SHIM. The
+ * functions that register hooks and observers, arm or withdraw a loss, or
+ * reset the raw-syscall event queue are not exported, but they are code in
+ * the monitored process. Each one checks that its caller lies in the shim
+ * image's own executable segments (found when the image is loaded), and a
+ * call from anywhere else does nothing and is reported as an event loss.
+ * The check reads the return address, so the shim is built without sibling
+ * calls (linux_preload.nim.cfg) and the checked functions are never
+ * inlined. */
+static uintptr_t ct_shim_text_lo = 0, ct_shim_text_hi = 0;
+static int ct_shim_text_known = 0;
+static int ct_shim_text_cb(struct dl_phdr_info *info, size_t size,
+                           void *data) {
+  (void)size;
+  uintptr_t self = (uintptr_t)data;
+  int mine = 0;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD) continue;
+    uintptr_t lo = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
+    if (self >= lo && self < lo + ph->p_memsz) mine = 1;
+  }
+  if (!mine) return 0;
+  uintptr_t lo_all = UINTPTR_MAX, hi_all = 0;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+    uintptr_t lo = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
+    if (lo < lo_all) lo_all = lo;
+    if (lo + ph->p_memsz > hi_all) hi_all = lo + ph->p_memsz;
+  }
+  if (hi_all > lo_all) {
+    ct_shim_text_lo = lo_all;
+    ct_shim_text_hi = hi_all;
+    __atomic_store_n(&ct_shim_text_known, 1, __ATOMIC_RELEASE);
+  }
+  return 1;
+}
+static void ct_shim_text_find(void) {
+  if (__atomic_load_n(&ct_shim_text_known, __ATOMIC_ACQUIRE)) return;
+  dl_iterate_phdr(ct_shim_text_cb, (void *)(uintptr_t)&ct_shim_text_find);
+}
+__attribute__((constructor(101))) static void ct_shim_text_ctor(void) {
+  ct_shim_text_find();
+}
+static void ct_report_foreign_internal_call(void);
+__attribute__((noinline)) static int ct_called_from_shim(const void *ra) {
+  if (!__atomic_load_n(&ct_shim_text_known, __ATOMIC_ACQUIRE))
+    ct_shim_text_find();
+  if (!__atomic_load_n(&ct_shim_text_known, __ATOMIC_ACQUIRE)) return 1;
+  uintptr_t a = (uintptr_t)ra;
+  return a >= ct_shim_text_lo && a < ct_shim_text_hi;
+}
+#define CT_SHIM_CALLER_ONLY(...) do { \
+  if (!ct_called_from_shim(__builtin_return_address(0))) { \
+    ct_report_foreign_internal_call(); \
+    return __VA_ARGS__; \
+  } \
+} while (0)
+
+__attribute__((noinline)) void ct_linux_preload_register_raw_fork(ct_raw_fork_sample_fn sample,
+                                        ct_raw_fork_child_fn child) { CT_SHIM_CALLER_ONLY();
   ct_raw_fork_sample = sample;
   ct_raw_fork_child = child;
 }
@@ -1424,7 +1490,7 @@ void ct_linux_preload_register_raw_fork(ct_raw_fork_sample_fn sample,
  * hook (a V2 subscriber's report, ct_linux_preload_raw_enqueue_v1). */
 typedef void (*ct_vm_process_parent_fn)(long child_pid);
 static ct_vm_process_parent_fn ct_vm_process_parent = NULL;
-void ct_linux_preload_register_vm_process(ct_vm_process_parent_fn fn) {
+__attribute__((noinline)) void ct_linux_preload_register_vm_process(ct_vm_process_parent_fn fn) { CT_SHIM_CALLER_ONLY();
   ct_vm_process_parent = fn;
 }
 
@@ -2031,10 +2097,10 @@ int ct_linux_preload_arm_inline_loss_report(const char *dir,
                                             long frame_len, long pid_offset,
                                             long tid_offset)
     __attribute__((visibility("default")));
-int ct_linux_preload_arm_inline_loss_report(const char *dir,
+__attribute__((noinline)) int ct_linux_preload_arm_inline_loss_report(const char *dir,
                                             const unsigned char *frame,
                                             long frame_len, long pid_offset,
-                                            long tid_offset) {
+                                            long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   __atomic_store_n(&ct_inline_loss_frame_len, 0, __ATOMIC_RELEASE);
   if (dir == NULL || dir[0] != '/' || frame == NULL || frame_len <= 0 ||
       frame_len > CT_INLINE_LOSS_FRAME_CAP)
@@ -2253,16 +2319,16 @@ static int ct_arm_loss_frame(ct_fork_loss_frame *slot,
   __atomic_store_n(&slot->len, frame_len, __ATOMIC_RELEASE);
   return 1;
 }
-int ct_linux_preload_arm_fork_skip_loss_report(const unsigned char *frame,
-    long frame_len, long pid_offset, long tid_offset) {
+__attribute__((noinline)) int ct_linux_preload_arm_fork_skip_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_fork_skip_loss[0], frame, frame_len, pid_offset,
                            tid_offset);
 }
 int ct_linux_preload_arm_subscriber_fork_skip_loss_report(const unsigned char *frame,
     long frame_len, long pid_offset, long tid_offset)
     __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_subscriber_fork_skip_loss_report(const unsigned char *frame,
-    long frame_len, long pid_offset, long tid_offset) {
+__attribute__((noinline)) int ct_linux_preload_arm_subscriber_fork_skip_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_fork_skip_loss[1], frame, frame_len, pid_offset,
                            tid_offset);
 }
@@ -2359,7 +2425,7 @@ typedef int (*ct_uninjectable_exec_fn)(const char *entry, const char *detail);
 static ct_uninjectable_exec_fn ct_uninjectable_exec_observer = NULL;
 void ct_linux_preload_register_uninjectable_exec(ct_uninjectable_exec_fn fn)
     __attribute__((visibility("hidden")));
-void ct_linux_preload_register_uninjectable_exec(ct_uninjectable_exec_fn fn) {
+__attribute__((noinline)) void ct_linux_preload_register_uninjectable_exec(ct_uninjectable_exec_fn fn) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_uninjectable_exec_observer, fn, __ATOMIC_RELEASE);
 }
 
@@ -2386,9 +2452,9 @@ static int ct_vm_process_reported_pid = 0;
 int ct_linux_preload_arm_vm_process_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
     long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_vm_process_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_vm_process_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
-    long tid_offset) {
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_vm_process_loss, frame, frame_len, pid_offset,
                            tid_offset);
 }
@@ -2424,9 +2490,9 @@ static int ct_vm_process_ledger_reported_pid[2] = {0, 0};
 int ct_linux_preload_arm_vm_process_ledger_loss_report(
     int ns_unknown, const unsigned char *frame, long frame_len,
     long pid_offset, long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_vm_process_ledger_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_vm_process_ledger_loss_report(
     int ns_unknown, const unsigned char *frame, long frame_len,
-    long pid_offset, long tid_offset) {
+    long pid_offset, long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_vm_process_ledger_loss[ns_unknown != 0], frame,
                            frame_len, pid_offset, tid_offset);
 }
@@ -2453,9 +2519,9 @@ static ct_fork_loss_frame ct_uninjectable_exec_loss;
 int ct_linux_preload_arm_uninjectable_exec_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
     long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_uninjectable_exec_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_uninjectable_exec_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
-    long tid_offset) {
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_uninjectable_exec_loss, frame, frame_len,
                            pid_offset, tid_offset);
 }
@@ -2477,6 +2543,191 @@ void ct_linux_report_uninjectable_exec_frame(void) {
   errno = saved_errno;
 }
 
+/* PROGRAM CODE THAT LEAVES A HOOK WITHOUT RETURNING IS EVENT-LOSS.
+ *
+ * While a hook runs, the thread's hook depth is above zero (and, inside the
+ * shim's own muted regions, so is the shim's mute depth). Program code that
+ * leaves a hook with longjmp / siglongjmp, or forks inside one, leaves that
+ * depth raised in the thread or the fork child. The shim cannot safely
+ * lower the depth again: the abandoned hook may hold one of its locks, and
+ * the next record on this thread would then wait on itself for ever. So the
+ * escape is reported, once per process, through a pre-encoded loss frame
+ * written with raw system calls (async-signal-safe, no lock), and the
+ * capture is graded incomplete. */
+static ct_fork_loss_frame ct_hook_escape_loss;
+static int ct_hook_escape_reported_pid = 0;
+int ct_linux_preload_arm_hook_escape_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+__attribute__((noinline)) int ct_linux_preload_arm_hook_escape_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
+  return ct_arm_loss_frame(&ct_hook_escape_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+
+/* The shim's mute depth (`disabled` in linux_preload.nim). Weak, as every
+ * symbol the runtime reaches only when the shim is present: a hook library
+ * built on the runtime alone must still load
+ * (tests/linux/test_io_mon_linux_preload_runtime_without_shim.nim). A rename
+ * on the shim's side would leave it NULL and skip the mute half of the
+ * checks below; the "muted" cases of
+ * tests/linux/test_io_mon_program_leaves_a_hook.nim fail if that happens. */
+extern int repro_linux_shim_mute_depth(void) __attribute__((weak));
+static int ct_shim_mute_depth(void) {
+  return repro_linux_shim_mute_depth != NULL ? repro_linux_shim_mute_depth() : 0;
+}
+
+static void ct_report_hook_escape(void) {
+  long frame_len = __atomic_load_n(&ct_hook_escape_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_hook_escape_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_hook_escape_loss.bytes, frame_len,
+                            ct_hook_escape_loss.pid_offset,
+                            ct_hook_escape_loss.tid_offset,
+                            "-hook-escape-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_hook_escape_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
+/* A RAW-SYSCALL SUBSCRIBER THAT ATTACHES IS EVENT-LOSS. The owner protocol
+ * of nested shims (`ct_linux_preload_raw_owner_subscribe_v2`) runs each
+ * subscriber's callbacks inside the owner's hooks, where every call they make
+ * is forwarded unrecorded. Its functions are not exported, so no image can
+ * find them by name; one that attaches anyway located them by address, and
+ * nothing it does inside a hook can be trusted to be recorded. Reported once
+ * per process, through a pre-encoded frame (raw system calls, no lock). */
+static ct_fork_loss_frame ct_subscriber_loss;
+static int ct_subscriber_reported_pid = 0;
+int ct_linux_preload_arm_subscriber_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+__attribute__((noinline)) int ct_linux_preload_arm_subscriber_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
+  return ct_arm_loss_frame(&ct_subscriber_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static void ct_report_subscriber_attached(void) {
+  long frame_len = __atomic_load_n(&ct_subscriber_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_subscriber_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_subscriber_loss.bytes, frame_len,
+                            ct_subscriber_loss.pid_offset,
+                            ct_subscriber_loss.tid_offset,
+                            "-subscriber-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_subscriber_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
+/* The loss for a shell (system, popen, wordexp) started while this
+ * process's own environment differs from the route's capture settings
+ * (ct_shell_env_pin), once per process, through a pre-encoded frame. */
+static ct_fork_loss_frame ct_shell_route_loss;
+static int ct_shell_route_reported_pid = 0;
+int ct_linux_preload_arm_shell_route_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+__attribute__((noinline)) int ct_linux_preload_arm_shell_route_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
+  return ct_arm_loss_frame(&ct_shell_route_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static void ct_report_shell_route_changed(void) {
+  long frame_len = __atomic_load_n(&ct_shell_route_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_shell_route_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_shell_route_loss.bytes, frame_len,
+                            ct_shell_route_loss.pid_offset,
+                            ct_shell_route_loss.tid_offset,
+                            "-shell-route-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_shell_route_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
+/* The loss for a call to a shim-internal function from outside the shim
+ * (CT_SHIM_CALLER_ONLY), once per process, through a pre-encoded frame. */
+static ct_fork_loss_frame ct_foreign_call_loss;
+static int ct_foreign_call_reported_pid = 0;
+int ct_linux_preload_arm_foreign_call_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+__attribute__((noinline)) int ct_linux_preload_arm_foreign_call_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
+  return ct_arm_loss_frame(&ct_foreign_call_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static void ct_report_foreign_internal_call(void) {
+  long frame_len = __atomic_load_n(&ct_foreign_call_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_foreign_call_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_foreign_call_loss.bytes, frame_len,
+                            ct_foreign_call_loss.pid_offset,
+                            ct_foreign_call_loss.tid_offset,
+                            "-foreign-call-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_foreign_call_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
+/* nim-stackable-hooks' own-image check (its hook-depth guard and patch
+ * bookkeeping) reports a refused foreign call here, as the same loss. */
+void stackable_linux_on_foreign_call(void) __attribute__((visibility("hidden")));
+void stackable_linux_on_foreign_call(void) {
+  ct_report_foreign_internal_call();
+}
+
+/* Called by every longjmp-family interposer (linux_trap_signal.c) before it
+ * jumps. The shim itself never jumps, so a jump made while the hook or mute
+ * depth is raised is program code leaving a hook. A program that jumps
+ * within code that itself runs inside a hook (both its setjmp and its
+ * longjmp there) is graded incomplete too: conservative, never a false
+ * complete. Async-signal-safe. */
+void ct_linux_note_jump(void) __attribute__((visibility("hidden")));
+void ct_linux_note_jump(void) {
+  int muted = ct_shim_mute_depth();
+  if (stackable_linux_preload_current_depth() > 0 || muted > 0)
+    ct_report_hook_escape();
+}
+
+/* The hook depth at the entry of the `fork` interposer on this thread, or
+ * -1 outside it; read by the fork-child handler (`ct_linux_note_fork_child`). */
+static __thread int ct_fork_entry_depth = -1;
+
+/* Called first thing in the fork child (the atfork child handler). A fork
+ * made while this thread was inside a hook or a muted region leaves the
+ * child with that raised depth until it execs. */
+void ct_linux_note_fork_child(void) __attribute__((visibility("hidden")));
+void ct_linux_note_fork_child(void) {
+  int muted = ct_shim_mute_depth();
+  if (ct_fork_entry_depth > 0 || muted > 0) ct_report_hook_escape();
+}
+
 /* Record that `entry` is about to start the uninjectable image `detail`
  * describes: through the shim when this thread is not inside a hook (the
  * recorder takes the shim's locks), else through the frame. */
@@ -2492,7 +2743,7 @@ static void ct_report_uninjectable_exec(const char *entry,
     if (recorded) {
       /* The exec discards this image: make a batched record durable first
        * (the shared-memory set needs no flush; the file fallback does). */
-      repro_linux_sig_safe_flush();
+      ct_sig_safe_flush();
       errno = saved_errno;
       return;
     }
@@ -2897,7 +3148,7 @@ static void ct_inline_exec_disarm(long pid, unsigned long long starttime) {
  * does not touch. */
 void ct_linux_inline_exec_arm_retire(void)
     __attribute__((visibility("default")));
-void ct_linux_inline_exec_arm_retire(void) {
+__attribute__((noinline)) void ct_linux_inline_exec_arm_retire(void) { CT_SHIM_CALLER_ONLY();
   if (__atomic_load_n(&ct_inline_loss_frame_len, __ATOMIC_ACQUIRE) <= 0)
     return;
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
@@ -2910,12 +3161,12 @@ void ct_linux_inline_exec_arm_retire(void) {
  * queue empty cannot retract while a claimed event has no record yet. */
 void ct_linux_inline_classify_begin(void)
     __attribute__((visibility("default")));
-void ct_linux_inline_classify_begin(void) {
+__attribute__((noinline)) void ct_linux_inline_classify_begin(void) { CT_SHIM_CALLER_ONLY();
   __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
 }
 void ct_linux_inline_classify_end(void)
     __attribute__((visibility("default")));
-void ct_linux_inline_classify_end(void) {
+__attribute__((noinline)) void ct_linux_inline_classify_end(void) { CT_SHIM_CALLER_ONLY();
   __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
 }
 
@@ -2988,10 +3239,10 @@ static int ct_linux_inline_events_unclassified(int pid);
 /* Retract this process's armed loss when a drain left nothing pending and no
  * trapped call or drain is in flight. Called after every drain.
  * Async-signal-safe; see "AN ARMED LOSS" for why it cannot strand a
- * concurrent trap. */
+ * concurrent trap. Hidden: only the shim's drain may retract a loss. */
 void ct_linux_retract_inline_loss_if_drained(void)
-    __attribute__((visibility("default")));
-void ct_linux_retract_inline_loss_if_drained(void) {
+    __attribute__((visibility("hidden")));
+__attribute__((noinline)) void ct_linux_retract_inline_loss_if_drained(void) { CT_SHIM_CALLER_ONLY();
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   unsigned long word = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
   unsigned long epoch = word & CT_INLINE_ARMED_EPOCH_MASK;
@@ -3121,7 +3372,7 @@ static int ct_linux_raw_syscall_events_pending(int pid);
 int ct_linux_raw_current_pid(void);
 typedef void (*ct_inline_drain_fn)(void);
 static ct_inline_drain_fn ct_inline_drain_observer = NULL;
-void ct_linux_preload_register_inline_drain(ct_inline_drain_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_inline_drain(ct_inline_drain_fn observer) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_inline_drain_observer, observer, __ATOMIC_RELEASE);
 }
 
@@ -3231,7 +3482,7 @@ int ct_linux_drain_inline_events_before_image_end(void) {
 }
 
 static void ct_raw_flush_observers(void) {
-  repro_linux_sig_safe_flush();
+  ct_sig_safe_flush();
   for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
     if (__atomic_load_n(&ct_raw_subscribers[i], __ATOMIC_ACQUIRE) != NULL)
       ct_raw_subscriber_flush[i]();
@@ -3348,7 +3599,11 @@ static int ct_inline_syscall_site_index(unsigned long address) {
   return -1;
 }
 
-void ct_linux_inline_syscall_reset(void) {
+/* Hidden: it forgets every queued trapped event and every count that would
+ * grade them, so only the shim's own initialisation may call it. A program
+ * that could call it would drop its own trapped reads without a loss. */
+void ct_linux_inline_syscall_reset(void) __attribute__((visibility("hidden")));
+__attribute__((noinline)) void ct_linux_inline_syscall_reset(void) { CT_SHIM_CALLER_ONLY();
   ct_inline_syscall_site_count_value = 0;
   ct_inline_syscall_trap_count_value = 0;
   ct_inline_syscall_failure_count_value = 0;
@@ -4189,7 +4444,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
         repro_linux_sig_safe_flush_at_signal_death();
       } else {
         (void)ct_linux_report_inline_events_at_signal_death();
-        repro_linux_sig_safe_flush();
+        ct_sig_safe_flush();
       }
       /* The real default and a re-raise, never through the interposed
        * signal(3), which would only change the virtual disposition. */
@@ -4550,14 +4805,14 @@ static int ct_env_contains_shim(const char *entry, const char *shim) {
   return strstr(value, shim) != NULL;
 }
 
-void ct_linux_preload_set_shim_env_name(const char *name) {
+__attribute__((noinline)) void ct_linux_preload_set_shim_env_name(const char *name) { CT_SHIM_CALLER_ONLY();
   ct_linux_preload_shim_env_name = name;
 }
 
 /* Only arrays returned as different from the supplied envp are owned.
  * Entry strings borrowed from envp/environ are never freed. */
 typedef struct ct_owned_env {
-  char *owned[8];
+  char *owned[12]; /* LD_PRELOAD and one per route setting */
   size_t ownedCount;
   char **parent;
   char *entries[];
@@ -4582,13 +4837,23 @@ void ct_linux_preload_free_owned_env(char **entries, char *const original[]) {
   free(owner);
 }
 
-/* Explicit child routes are never combined with a parent's capture route. */
-static const char *ct_capture_seed_names[] = {
+/* Explicit child routes are never combined with a parent's capture route.
+ * The route's settings, in 'ct_route_settings' field order: the first two
+ * name the route, the rest are what the launcher chose for it. */
+#define CT_ROUTE_SETTING_COUNT 11
+static const char *ct_capture_seed_names[CT_ROUTE_SETTING_COUNT] = {
   "REPRO_MONITOR_FRAGMENT_DIR", "REPRO_MONITOR_SESSION",
   "REPRO_MONITOR_SHIM_LIB", "REPRO_MONITOR_INTEREST",
   "REPRO_MONITOR_EVIDENCE", "REPRO_MONITOR_DEP_SHM",
-  "REPRO_MONITOR_COLLECTION_EVIDENCE"
+  "REPRO_MONITOR_COLLECTION_EVIDENCE", "REPRO_MONITOR_OUTPUT",
+  "REPRO_MONITOR_APP_ID", "REPRO_MONITOR_SITE_TABLES",
+  "REPRO_MONITOR_SETTINGS"
 };
+_Static_assert(CT_ROUTE_SETTING_COUNT + 1 <=
+               sizeof(((ct_owned_env *)0)->owned) / sizeof(char *),
+               "an owned env holds LD_PRELOAD and every route setting");
+/* This route's setting 'i' as the launcher chose it (the snapshot below). */
+static const char *ct_route_seed(size_t i);
 
 static int ct_child_env_has(char *const source[], const char *name) {
   size_t n = strlen(name);
@@ -4619,7 +4884,11 @@ static const char *ct_child_env_value(char *const source[], const char *name) {
 static const char *ct_linux_preload_injected_shim(char *const source[]) {
   if (ct_linux_preload_shim_env_name == NULL ||
       ct_linux_preload_shim_env_name[0] == '\0') return NULL;
-  const char *own = getenv(ct_linux_preload_shim_env_name);
+  /* The monitor's own shim comes from the route's snapshot: the program can
+   * change REPRO_MONITOR_SHIM_LIB in its own environment. */
+  const char *own =
+    strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") == 0
+      ? ct_route_seed(2) : getenv(ct_linux_preload_shim_env_name);
   if (own == NULL || own[0] == '\0') return NULL;
   if (source == NULL ||
       strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0)
@@ -4627,7 +4896,7 @@ static const char *ct_linux_preload_injected_shim(char *const source[]) {
   const char *fragment = ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR");
   const char *session = ct_child_env_value(source, "REPRO_MONITOR_SESSION");
   const char *requested = ct_child_env_value(source, "REPRO_MONITOR_SHIM_LIB");
-  const char *own_session = getenv("REPRO_MONITOR_SESSION");
+  const char *own_session = ct_route_seed(1);
   if (fragment != NULL && fragment[0] != '\0' &&
       session != NULL && session[0] != '\0' &&
       (own_session == NULL || strcmp(session, own_session) != 0) &&
@@ -4636,6 +4905,9 @@ static const char *ct_linux_preload_injected_shim(char *const source[]) {
   return own;
 }
 
+static int ct_child_names_this_route(const char *fragment,
+                                     const char *session);
+
 /* Report malformed routing to the active parent; application syscalls still
  * execute. Complete child routes are left to the existing nested handoff. */
 int ct_linux_preload_child_capture_route_status(char *const envp[]) {
@@ -4643,10 +4915,10 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
       strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0) return 0;
   char *const *source = envp != NULL ? envp : environ;
   if (source == NULL) return 0;
-  unsigned counts[7] = {0};
-  const char *values[7] = {0};
+  unsigned counts[CT_ROUTE_SETTING_COUNT] = {0};
+  const char *values[CT_ROUTE_SETTING_COUNT] = {0};
   for (char *const *it = source; *it != NULL; ++it) {
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
       size_t n = strlen(ct_capture_seed_names[i]);
       if (strncmp(*it, ct_capture_seed_names[i], n) == 0 && (*it)[n] == '=') {
         if (++counts[i] > 1) return 1;
@@ -4658,15 +4930,31 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
   if (counts[0] != 0) {
     if (values[0][0] == '\0' || values[1][0] == '\0') return 3;
     if (strpbrk(values[1], " \t\r\n") != NULL) return 4;
+    /* The child names THIS process's route (its own fragment directory and
+     * session, as an inherited environment does): it is not a new capture,
+     * so its capture settings are this route's, which the launcher chose.
+     * A child environment that changes one (REPRO_MONITOR_INTEREST=proc,
+     * another evidence scope, another set or shim) would make the child's
+     * shim record less than the launcher asked for. The exec hooks put this
+     * route's values back ('ct_route_entry_replaced'), and this status
+     * makes the attempt an event loss. A new nested capture has its own
+     * session and is left to the nested handoff. */
+    if (ct_child_names_this_route(values[0], values[1])) {
+      for (size_t i = 2; i < CT_ROUTE_SETTING_COUNT; ++i) {
+        const char *parent = ct_route_seed(i);
+        if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0))
+          return 7;
+      }
+    }
   } else {
-    const char *fragment = getenv("REPRO_MONITOR_FRAGMENT_DIR");
-    const char *session = getenv("REPRO_MONITOR_SESSION");
+    const char *fragment = ct_route_seed(0);
+    const char *session = ct_route_seed(1);
     int hasFragment = fragment != NULL && fragment[0] != '\0';
     int hasSession = session != NULL && session[0] != '\0';
     if (hasFragment != hasSession) return 5;
     if (hasFragment && hasSession) {
-      for (size_t i = 2; i < 7; ++i) {
-        const char *parent = getenv(ct_capture_seed_names[i]);
+      for (size_t i = 2; i < CT_ROUTE_SETTING_COUNT; ++i) {
+        const char *parent = ct_route_seed(i);
         if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0)) return 6;
       }
     }
@@ -4674,10 +4962,178 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
   return 0;
 }
 
-char **ct_linux_preload_env_with_preload(char *const envp[]) {
+/* THIS PROCESS'S ROUTE, AS IT STARTED. The capture settings as this
+ * image's environment held them when the shim's init ran, before the
+ * executable's own constructors and 'main': the program can change its
+ * environment afterwards (setenv), so the live 'getenv' is not the route's
+ * value; this record is.
+ * A copy survives fork, and an exec takes a fresh one. NULL fields: the
+ * launcher set none. The field names follow the monitor's settings record,
+ * so the source can be swapped without touching the users. */
+typedef struct ct_route_settings {
+  char *fragmentDir;        /* REPRO_MONITOR_FRAGMENT_DIR */
+  char *runId;              /* REPRO_MONITOR_SESSION */
+  char *shimLib;            /* REPRO_MONITOR_SHIM_LIB */
+  char *interest;           /* REPRO_MONITOR_INTEREST */
+  char *evidence;           /* REPRO_MONITOR_EVIDENCE */
+  char *depShm;             /* REPRO_MONITOR_DEP_SHM */
+  char *collectionEvidence; /* REPRO_MONITOR_COLLECTION_EVIDENCE */
+  char *output;             /* REPRO_MONITOR_OUTPUT */
+  char *appId;              /* REPRO_MONITOR_APP_ID */
+  char *siteTables;         /* REPRO_MONITOR_SITE_TABLES */
+  char *settings;           /* REPRO_MONITOR_SETTINGS */
+} ct_route_settings;
+static ct_route_settings ct_route_settings_record;
+static int ct_route_settings_taken = 0;
+
+static char *ct_route_settings_copy(const char *v) {
+  if (v == NULL) return NULL;
+  size_t n = strlen(v) + 1;
+  char *copy = (char *)malloc(n); /* the shim's own heap (--wrap=malloc) */
+  if (copy != NULL) memcpy(copy, v, n);
+  return copy;
+}
+
+/* THE ONE SOURCE OF THE ROUTE'S SETTINGS. Today: this image's environment
+ * at the shim's init. This is the only function to change if the settings
+ * come from elsewhere (a launcher-written settings record). */
+static void ct_route_settings_load(ct_route_settings *out) {
+  out->fragmentDir = ct_route_settings_copy(getenv("REPRO_MONITOR_FRAGMENT_DIR"));
+  out->runId = ct_route_settings_copy(getenv("REPRO_MONITOR_SESSION"));
+  out->shimLib = ct_route_settings_copy(getenv("REPRO_MONITOR_SHIM_LIB"));
+  out->interest = ct_route_settings_copy(getenv("REPRO_MONITOR_INTEREST"));
+  out->evidence = ct_route_settings_copy(getenv("REPRO_MONITOR_EVIDENCE"));
+  out->depShm = ct_route_settings_copy(getenv("REPRO_MONITOR_DEP_SHM"));
+  out->collectionEvidence =
+    ct_route_settings_copy(getenv("REPRO_MONITOR_COLLECTION_EVIDENCE"));
+  out->output = ct_route_settings_copy(getenv("REPRO_MONITOR_OUTPUT"));
+  out->appId = ct_route_settings_copy(getenv("REPRO_MONITOR_APP_ID"));
+  out->siteTables = ct_route_settings_copy(getenv("REPRO_MONITOR_SITE_TABLES"));
+  out->settings = ct_route_settings_copy(getenv("REPRO_MONITOR_SETTINGS"));
+}
+
+/* Called once, first thing in the shim's init (repro_monitor_shim_init):
+ * the record the rest of the process uses. A record taken earlier by a
+ * hook that ran before init is replaced (its copies are leaked once), so
+ * whatever init does before this call is what the record holds. */
+static int ct_route_settings_from_init = 0;
+void ct_linux_preload_snapshot_route_seeds(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_preload_snapshot_route_seeds(void) {
+  if (ct_route_settings_from_init) return;
+  ct_route_settings_load(&ct_route_settings_record);
+  ct_route_settings_from_init = 1;
+  ct_route_settings_taken = 1;
+}
+
+/* The route's settings: the record taken at the shim's init (a hook that
+ * runs before init, or a hook library built without the shim, takes one at
+ * its first use). */
+static const ct_route_settings *ct_route_settings_snapshot(void) {
+  if (!ct_route_settings_taken) {
+    ct_route_settings_load(&ct_route_settings_record);
+    ct_route_settings_taken = 1;
+  }
+  return &ct_route_settings_record;
+}
+
+/* Setting 'i' in 'ct_capture_seed_names' order. */
+static const char *ct_route_seed(size_t i) {
+  const ct_route_settings *r = ct_route_settings_snapshot();
+  switch (i) {
+  case 0: return r->fragmentDir;
+  case 1: return r->runId;
+  case 2: return r->shimLib;
+  case 3: return r->interest;
+  case 4: return r->evidence;
+  case 5: return r->depShm;
+  case 6: return r->collectionEvidence;
+  case 7: return r->output;
+  case 8: return r->appId;
+  case 9: return r->siteTables;
+  case 10: return r->settings;
+  default: return NULL;
+  }
+}
+
+/* Whether a child route (`fragment`, `session`) is this process's own. */
+static int ct_child_names_this_route(const char *fragment,
+                                     const char *session) {
+  const char *own_fragment = ct_route_seed(0);
+  const char *own_session = ct_route_seed(1);
+  return own_fragment != NULL && own_session != NULL && own_session[0] != '\0' &&
+         fragment != NULL && session != NULL &&
+         strcmp(fragment, own_fragment) == 0 && strcmp(session, own_session) == 0;
+}
+
+/* Whether this process has a route of its own (its launcher named a
+ * fragment directory and a session). */
+static int ct_have_route(void) {
+  const char *f = ct_route_seed(0), *s = ct_route_seed(1);
+  return f != NULL && f[0] != '\0' && s != NULL && s[0] != '\0';
+}
+
+/* Whether a child environment stays in this process's route, so that its
+ * capture settings must be this route's: it names this route (the
+ * inherited fragment directory and session), or it names no route at all
+ * (a clean or partial environment, which the exec hooks complete from this
+ * route). A child that names another session is a new capture (an inner
+ * host's) and keeps its own settings. */
+static int ct_child_stays_in_route(char *const source[]) {
+  if (!ct_have_route()) return 0;
+  const char *f = ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR");
+  const char *s = ct_child_env_value(source, "REPRO_MONITOR_SESSION");
+  if (f == NULL && s == NULL) return 1;
+  return ct_child_names_this_route(f, s);
+}
+
+/* Whether the child environment's entries for setting 'i' differ from this
+ * route's value: one entry with exactly that value, or none when the route
+ * has none, is the only match; a different value, a value the route never
+ * set, or more than one entry differ. */
+static int ct_route_seed_differs(char *const source[], size_t i) {
+  const char *name = ct_capture_seed_names[i];
+  size_t n = strlen(name);
+  const char *mine = ct_route_seed(i);
+  unsigned count = 0;
+  int equal = 0;
+  for (char *const *it = source; *it != NULL; ++it) {
+    if (strncmp(*it, name, n) == 0 && (*it)[n] == '=') {
+      ++count;
+      equal = mine != NULL && strcmp(*it + n + 1, mine) == 0;
+    }
+  }
+  if (count == 0) return 0; /* absent: completed from the route, or none */
+  return count > 1 || !equal;
+}
+
+/* Whether entry 'e' is a capture setting the exec hooks replace with this
+ * route's value ('pinned': the child stays in this route): every entry of a
+ * setting whose entries differ from the route's is dropped, and the route's
+ * value, if it has one, is added once. */
+static int ct_route_entry_replaced(char *const source[], const char *e,
+                                   int pinned) {
+  if (!pinned) return 0;
+  for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
+    size_t n = strlen(ct_capture_seed_names[i]);
+    if (strncmp(e, ct_capture_seed_names[i], n) == 0 && e[n] == '=')
+      return ct_route_seed_differs(source, i);
+  }
+  return 0;
+}
+
+/* An environment with no entries, for a program that cleared its own
+ * (clearenv leaves 'environ' NULL). */
+static char *ct_empty_env[] = {NULL};
+
+/* The child environment: 'ct_linux_preload_env_with_preload', or, with
+ * 'force_pin', one held to this route whatever route it names (the shells
+ * of ct_shell_env_pin). */
+static char **ct_env_build(char *const envp[], int force_pin) {
   char *const *source = envp != NULL ? envp : environ;
-  if (source == NULL) return (char **)envp;
-  const char *shim = ct_linux_preload_injected_shim(source);
+  if (source == NULL) source = ct_empty_env;
+  const char *shim =
+    ct_linux_preload_injected_shim(force_pin ? NULL : source);
   if (shim == NULL) return (char **)envp;
 
   const char *existing = NULL;
@@ -4687,25 +5143,30 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
     else ++count;
   }
   /* This helper also serves other shim families; only the monitor's declared
-   * constructor may propagate its capture controls. An explicit route, even
-   * partial, stays untouched and must pass the actual capture protocol. */
-  int inherit = strcmp(ct_linux_preload_shim_env_name,
-                       "REPRO_MONITOR_SHIM_LIB") == 0 &&
-    !ct_child_env_has(source, "REPRO_MONITOR_FRAGMENT_DIR") &&
-    !ct_child_env_has(source, "REPRO_MONITOR_SESSION");
-  char *seeds[7] = {0};
+   * constructor propagates its capture controls. A child environment that
+   * stays in this route (it names this route, or none) gets this route's
+   * settings: each setting whose entries differ from the route's (a
+   * different value, one the route never set, or a repeated name) is
+   * replaced by the route's value or dropped when the route has none, and a
+   * setting the child lacks is added from the route. The exec record reports
+   * a changed setting as a loss ('ct_linux_preload_child_capture_route_status').
+   * The values come from the route's snapshot, never from this process's
+   * live environment, which the program can change. A child that names
+   * another session is a new capture and keeps its own settings. At most one
+   * seed per setting, so 'seeds' (CT_ROUTE_SETTING_COUNT) and the owner's
+   * 'owned' (one more, for LD_PRELOAD) never overflow. */
+  int pinned = strcmp(ct_linux_preload_shim_env_name,
+                      "REPRO_MONITOR_SHIM_LIB") == 0 &&
+    (force_pin ? ct_have_route() : ct_child_stays_in_route(source));
+  char *seeds[CT_ROUTE_SETTING_COUNT] = {0};
   size_t seedCount = 0;
-  if (inherit) {
-    const char *fragment = getenv("REPRO_MONITOR_FRAGMENT_DIR");
-    const char *session = getenv("REPRO_MONITOR_SESSION");
-    inherit = fragment != NULL && fragment[0] != '\0' &&
-              session != NULL && session[0] != '\0';
-  }
-  if (inherit) {
-    for (size_t i = 0; i < 7; ++i) {
+  if (pinned) {
+    for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
       const char *name = ct_capture_seed_names[i];
-      const char *value = getenv(name);
-      if (ct_child_env_has(source, name) || value == NULL) continue;
+      const char *value = ct_route_seed(i);
+      if (value == NULL) continue;
+      if (ct_child_env_has(source, name) && !ct_route_seed_differs(source, i))
+        continue; /* the child already carries exactly the route's value */
       size_t size = strlen(name) + strlen(value) + 2;
       seeds[seedCount] = (char *)malloc(size);
       if (seeds[seedCount] == NULL) goto seed_failure;
@@ -4713,8 +5174,12 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
       ++seedCount;
     }
   }
+  int dropped = 0;
+  if (pinned)
+    for (char *const *it = source; *it != NULL; ++it)
+      if (ct_route_entry_replaced(source, *it, 1)) { dropped = 1; break; }
   if (existing != NULL && ct_env_contains_shim(existing, shim) &&
-      seedCount == 0) return (char **)envp;
+      seedCount == 0 && !dropped) return (char **)envp;
   const char *existingValue = existing != NULL ? existing + 11 : "";
   int already = existing != NULL && ct_env_contains_shim(existing, shim);
   size_t size = already ? strlen(existing) + 1 :
@@ -4732,7 +5197,9 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
   for (size_t i = 0; i < seedCount; ++i) owner->owned[owner->ownedCount++] = seeds[i];
   size_t index = 0;
   for (char *const *it = source; *it != NULL; ++it)
-    if (!ct_starts_with(*it, "LD_PRELOAD=")) result[index++] = *it;
+    if (!ct_starts_with(*it, "LD_PRELOAD=") &&
+        !ct_route_entry_replaced(source, *it, pinned))
+      result[index++] = *it;
   result[index++] = entry;
   for (size_t i = 0; i < seedCount; ++i) result[index++] = seeds[i];
   result[index] = NULL;
@@ -4740,6 +5207,61 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
 seed_failure:
   for (size_t i = 0; i < seedCount; ++i) free(seeds[i]);
   return (char **)envp;
+}
+
+char **ct_linux_preload_env_with_preload(char *const envp[]) {
+  return ct_env_build(envp, 0);
+}
+
+/* A SHELL STARTED BY system(3), popen(3) OR wordexp(3) GETS THE ROUTE'S
+ * SETTINGS TOO. libc starts that shell through an internal posix_spawn with
+ * this process's own `environ` (see "SYSTEM(3) AND POPEN(3) START A SHELL NO
+ * OTHER HOOK SEES"), which the program can change. The shell is this
+ * route's child whatever 'environ' says, so when 'environ' is not this
+ * route's (a setting differs or is missing, it names another route or
+ * session, LD_PRELOAD no longer names the shim, or the program cleared it),
+ * 'environ' points at an array held to this route (ct_env_build) for the
+ * length of the call. A changed setting or route is a loss; a missing one
+ * is only put back. Returns the array in force, or NULL when 'environ' was
+ * left alone. The array is never freed: another thread may hold a string of
+ * it (getenv), or have copied it into its own 'environ' (setenv), so it is
+ * leaked once per such call. */
+static char **ct_shell_env_pin(void) {
+  if (strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0 ||
+      !ct_have_route())
+    return NULL;
+  char **current = environ;
+  char *const *source = current != NULL ? current : ct_empty_env;
+  const char *fragment = ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR");
+  const char *session = ct_child_env_value(source, "REPRO_MONITOR_SESSION");
+  int changed = (fragment != NULL || session != NULL) &&
+    !ct_child_names_this_route(fragment, session);
+  int missing = current == NULL;
+  for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
+    if (ct_route_seed_differs(source, i)) changed = 1;
+    else if (ct_route_seed(i) != NULL &&
+             !ct_child_env_has(source, ct_capture_seed_names[i]))
+      missing = 1;
+  }
+  const char *shim = ct_route_seed(2);
+  if (shim != NULL && shim[0] != '\0') {
+    const char *preload = NULL;
+    for (char *const *it = source; *it != NULL; ++it)
+      if (ct_starts_with(*it, "LD_PRELOAD=")) preload = *it;
+    if (preload == NULL || !ct_env_contains_shim(preload, shim)) missing = 1;
+  }
+  if (!changed && !missing) return NULL;
+  char **pinned = ct_env_build(current, 1);
+  if (pinned == NULL || pinned == current) return NULL;
+  if (changed) ct_report_shell_route_changed();
+  environ = pinned;
+  return pinned;
+}
+
+/* Put back the program's `environ` after the shell started, unless the
+ * program replaced it meanwhile (a setenv on another thread). */
+static void ct_shell_env_unpin(char **pinned, char **prior) {
+  if (pinned != NULL && environ == pinned) environ = prior;
 }
 
 /* Exec-generation identity — build the
@@ -4782,7 +5304,7 @@ char **ct_linux_preload_env_with_exec_gen(char *const envp[], long nextGen) {
       child_generation = *it + strlen("REPRO_MONITOR_EXEC_GEN="); ++generation_count;
     }
   }
-  const char *parent_session = getenv("REPRO_MONITOR_SESSION");
+  const char *parent_session = ct_route_seed(1);
   if (ct_linux_preload_shim_env_name != NULL &&
       strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") == 0 &&
       fragment_count == 1 && child_fragment[0] != '\0' &&
@@ -4896,64 +5418,64 @@ char **ct_linux_preload_exec_env_prepare(char *const envp[], long nextGen) {
   return prepared;
 }
 
-void ct_linux_preload_register_open_hook(ct_open_hook_fn hook) { ct_open_hook = hook; }
-void ct_linux_preload_register_open64_hook(ct_open_hook_fn hook) { ct_open64_hook = hook; }
-void ct_linux_preload_register_openat_hook(ct_openat_hook_fn hook) { ct_openat_hook = hook; }
-void ct_linux_preload_register_openat64_hook(ct_openat_hook_fn hook) { ct_openat64_hook = hook; }
-void ct_linux_preload_register_close_hook(ct_close_hook_fn hook) { ct_close_hook = hook; }
-void ct_linux_preload_register_read_hook(ct_read_hook_fn hook) { ct_read_hook = hook; }
-void ct_linux_preload_register_pread_hook(ct_pread_hook_fn hook) { ct_pread_hook = hook; }
-void ct_linux_preload_register_readv_hook(ct_readv_hook_fn hook) { ct_readv_hook = hook; }
-void ct_linux_preload_register_preadv_hook(ct_preadv_hook_fn hook) { ct_preadv_hook = hook; }
-void ct_linux_preload_register_write_hook(ct_write_hook_fn hook) { ct_write_hook = hook; }
-void ct_linux_preload_register_stat_hook(ct_stat_hook_fn hook) { ct_stat_hook = hook; }
-void ct_linux_preload_register_lstat_hook(ct_stat_hook_fn hook) { ct_lstat_hook = hook; }
-void ct_linux_preload_register_opendir_hook(ct_opendir_hook_fn hook) { ct_opendir_hook = hook; }
-void ct_linux_preload_register_readdir_hook(ct_readdir_hook_fn hook) { ct_readdir_hook = hook; }
-void ct_linux_preload_register_closedir_hook(ct_closedir_hook_fn hook) { ct_closedir_hook = hook; }
-void ct_linux_preload_register_fopen_hook(ct_fopen_hook_fn hook) { ct_fopen_hook = hook; }
-void ct_linux_preload_register_fopen64_hook(ct_fopen_hook_fn hook) { ct_fopen64_hook = hook; }
-void ct_linux_preload_register_fread_hook(ct_fread_hook_fn hook) { ct_fread_hook = hook; }
-void ct_linux_preload_register_fclose_hook(ct_fclose_hook_fn hook) { ct_fclose_hook = hook; }
-void ct_linux_preload_register_connect_hook(ct_connect_hook_fn hook) { ct_connect_hook = hook; }
-void ct_linux_preload_register_pipe_hook(ct_pipe_hook_fn hook) { ct_pipe_hook = hook; }
-void ct_linux_preload_register_pipe2_hook(ct_pipe2_hook_fn hook) { ct_pipe2_hook = hook; }
-void ct_linux_preload_register_socketpair_hook(ct_socketpair_hook_fn hook) { ct_socketpair_hook = hook; }
-void ct_linux_preload_register_sendfile_hook(ct_sendfile_hook_fn hook) { ct_sendfile_hook = hook; }
-void ct_linux_preload_register_copy_file_range_hook(ct_copy_file_range_hook_fn hook) { ct_copy_file_range_hook = hook; }
-void ct_linux_preload_register_splice_hook(ct_splice_hook_fn hook) { ct_splice_hook = hook; }
-void ct_linux_preload_register_link_hook(ct_link_hook_fn hook) { ct_link_hook = hook; }
-void ct_linux_preload_register_linkat_hook(ct_linkat_hook_fn hook) { ct_linkat_hook = hook; }
-void ct_linux_preload_register_rename_hook(ct_rename_hook_fn hook) { ct_rename_hook = hook; }
-void ct_linux_preload_register_renameat_hook(ct_renameat_hook_fn hook) { ct_renameat_hook = hook; }
-void ct_linux_preload_register_renameat2_hook(ct_renameat2_hook_fn hook) { ct_renameat2_hook = hook; }
-void ct_linux_preload_register_dlopen_hook(ct_dlopen_hook_fn hook) { ct_dlopen_hook = hook; }
-void ct_linux_preload_register_dlmopen_hook(ct_dlmopen_hook_fn hook) { ct_dlmopen_hook = hook; }
-void ct_linux_preload_register_dlsym_hook(ct_dlsym_hook_fn hook) { ct_dlsym_hook = hook; }
-void ct_linux_preload_register_mmap_hook(ct_mmap_hook_fn hook) { ct_mmap_hook = hook; }
-void ct_linux_preload_register_mprotect_hook(ct_mprotect_hook_fn hook) { ct_mprotect_hook = hook; }
-void ct_linux_preload_register_munmap_hook(ct_munmap_hook_fn hook) { ct_munmap_hook = hook; }
-void ct_linux_preload_register_mremap_hook(ct_mremap_hook_fn hook) { ct_mremap_hook = hook; }
-void ct_linux_preload_register_getenv_hook(ct_getenv_hook_fn hook) { ct_getenv_hook = hook; }
-void ct_linux_preload_register_uname_hook(ct_uname_hook_fn hook) { ct_uname_hook = hook; }
-void ct_linux_preload_register_sysconf_hook(ct_sysconf_hook_fn hook) { ct_sysconf_hook = hook; }
-void ct_linux_preload_register_clock_gettime_hook(ct_clock_gettime_hook_fn hook) { ct_clock_gettime_hook = hook; }
-void ct_linux_preload_register_gettimeofday_hook(ct_gettimeofday_hook_fn hook) { ct_gettimeofday_hook = hook; }
-void ct_linux_preload_register_time_hook(ct_time_hook_fn hook) { ct_time_hook = hook; }
-void ct_linux_preload_register_getrandom_hook(ct_getrandom_hook_fn hook) { ct_getrandom_hook = hook; }
-void ct_linux_preload_register_getentropy_hook(ct_getentropy_hook_fn hook) { ct_getentropy_hook = hook; }
-void ct_linux_preload_register_arc4random_hook(ct_arc4random_hook_fn hook) { ct_arc4random_hook = hook; }
-void ct_linux_preload_register_arc4random_buf_hook(ct_arc4random_buf_hook_fn hook) { ct_arc4random_buf_hook = hook; }
-void ct_linux_preload_register_arc4random_uniform_hook(ct_arc4random_uniform_hook_fn hook) { ct_arc4random_uniform_hook = hook; }
-void ct_linux_preload_register_fork_hook(ct_fork_hook_fn hook) { ct_fork_hook = hook; }
-void ct_linux_preload_register_execve_hook(ct_execve_hook_fn hook) { ct_execve_hook = hook; }
-void ct_linux_preload_register_posix_spawn_hook(ct_posix_spawn_hook_fn hook) { ct_posix_spawn_hook = hook; }
-void ct_linux_preload_register_posix_spawnp_hook(ct_posix_spawn_hook_fn hook) { ct_posix_spawnp_hook = hook; }
-void ct_linux_preload_register_pidfd_spawn_hook(ct_posix_spawn_hook_fn hook) { ct_pidfd_spawn_hook = hook; }
-void ct_linux_preload_register_pidfd_spawnp_hook(ct_posix_spawn_hook_fn hook) { ct_pidfd_spawnp_hook = hook; }
-void ct_linux_preload_register_wordexp_hook(ct_wordexp_hook_fn hook) { ct_wordexp_hook = hook; }
-void ct_linux_preload_register_exit_hook(ct_exit_hook_fn hook) { ct_exit_hook = hook; }
-void ct_linux_preload_register_raw_syscall_hook(ct_raw_syscall_hook_fn hook) {
+__attribute__((noinline)) void ct_linux_preload_register_open_hook(ct_open_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_open_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_open64_hook(ct_open_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_open64_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_openat_hook(ct_openat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_openat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_openat64_hook(ct_openat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_openat64_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_close_hook(ct_close_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_close_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_read_hook(ct_read_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_read_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pread_hook(ct_pread_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pread_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_readv_hook(ct_readv_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_readv_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_preadv_hook(ct_preadv_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_preadv_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_write_hook(ct_write_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_write_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_stat_hook(ct_stat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_stat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_lstat_hook(ct_stat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_lstat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_opendir_hook(ct_opendir_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_opendir_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_readdir_hook(ct_readdir_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_readdir_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_closedir_hook(ct_closedir_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_closedir_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fopen_hook(ct_fopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fopen_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fopen64_hook(ct_fopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fopen64_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fread_hook(ct_fread_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fread_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fclose_hook(ct_fclose_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fclose_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_connect_hook(ct_connect_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_connect_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pipe_hook(ct_pipe_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pipe_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pipe2_hook(ct_pipe2_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pipe2_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_socketpair_hook(ct_socketpair_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_socketpair_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_sendfile_hook(ct_sendfile_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_sendfile_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_copy_file_range_hook(ct_copy_file_range_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_copy_file_range_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_splice_hook(ct_splice_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_splice_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_link_hook(ct_link_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_link_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_linkat_hook(ct_linkat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_linkat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_rename_hook(ct_rename_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_rename_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_renameat_hook(ct_renameat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_renameat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_renameat2_hook(ct_renameat2_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_renameat2_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_dlopen_hook(ct_dlopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_dlopen_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_dlmopen_hook(ct_dlmopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_dlmopen_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_dlsym_hook(ct_dlsym_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_dlsym_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_mmap_hook(ct_mmap_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_mmap_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_mprotect_hook(ct_mprotect_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_mprotect_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_munmap_hook(ct_munmap_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_munmap_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_mremap_hook(ct_mremap_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_mremap_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_getenv_hook(ct_getenv_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_getenv_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_uname_hook(ct_uname_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_uname_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_sysconf_hook(ct_sysconf_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_sysconf_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_clock_gettime_hook(ct_clock_gettime_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_clock_gettime_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_gettimeofday_hook(ct_gettimeofday_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_gettimeofday_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_time_hook(ct_time_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_time_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_getrandom_hook(ct_getrandom_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_getrandom_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_getentropy_hook(ct_getentropy_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_getentropy_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_arc4random_hook(ct_arc4random_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_arc4random_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_arc4random_buf_hook(ct_arc4random_buf_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_arc4random_buf_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_arc4random_uniform_hook(ct_arc4random_uniform_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_arc4random_uniform_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fork_hook(ct_fork_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fork_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_execve_hook(ct_execve_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_execve_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_posix_spawn_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_posix_spawn_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_posix_spawnp_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_posix_spawnp_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pidfd_spawn_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pidfd_spawn_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pidfd_spawnp_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pidfd_spawnp_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_wordexp_hook(ct_wordexp_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_wordexp_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_exit_hook(ct_exit_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_exit_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_raw_syscall_hook(ct_raw_syscall_hook_fn hook) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_raw_user_hook, hook, __ATOMIC_RELEASE);
   __atomic_store_n(&ct_raw_syscall_hook, hook != NULL ? ct_raw_dispatch : NULL,
                     __ATOMIC_RELEASE);
@@ -5111,7 +5633,7 @@ static void ct_raw_subscribers_unlock(void) {
                         FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
 }
 
-int ct_linux_preload_raw_owner_prepare(void) {
+__attribute__((noinline)) int ct_linux_preload_raw_owner_prepare(void) { CT_SHIM_CALLER_ONLY(0);
   if (__atomic_load_n(&ct_raw_self_handle, __ATOMIC_ACQUIRE) != NULL) return 1;
   Dl_info self;
   if (!dladdr((void *)ct_linux_preload_syscall_replacement, &self)) return 0;
@@ -5129,7 +5651,7 @@ int ct_linux_preload_raw_owner_prepare(void) {
   return 1;
 }
 
-void ct_linux_preload_raw_owner_commit(void *target) {
+__attribute__((noinline)) void ct_linux_preload_raw_owner_commit(void *target) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_raw_owner_target, target, __ATOMIC_RELEASE);
 }
 
@@ -5192,6 +5714,7 @@ int ct_linux_preload_raw_owner_subscribe_v2(unsigned long long abi,
   }
   ct_raw_subscribers_unlock();
   if (!published) dlclose(pin);
+  if (published) ct_report_subscriber_attached();
   return attached;
 }
 
@@ -5209,7 +5732,7 @@ void ct_linux_preload_library_scan_owner(const char *reason) {
   }
   errno = saved_errno;
 }
-void ct_linux_preload_library_scan_register(ct_library_scan_fn scan) {
+__attribute__((noinline)) void ct_linux_preload_library_scan_register(ct_library_scan_fn scan) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_library_scan, scan, __ATOMIC_RELEASE);
 }
 void ct_linux_preload_library_scan_all(const char *reason) {
@@ -5250,7 +5773,7 @@ int ct_linux_preload_raw_owner_join(void *target) {
   ct_raw_owner_join_reason = "owner-rejected-subscription";
   int joined = ((ct_raw_owner_subscribe_fn)api)(CT_RAW_OWNER_ABI_V2, target,
           replacement, __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE),
-          ct_linux_preload_raw_enqueue_v1, repro_linux_sig_safe_flush,
+          ct_linux_preload_raw_enqueue_v1, ct_sig_safe_flush,
           __atomic_load_n(&ct_library_scan, __ATOMIC_ACQUIRE));
   if (joined != 1) {
     snprintf(ct_raw_owner_refusal, sizeof(ct_raw_owner_refusal),
@@ -7802,8 +8325,8 @@ static ct_mprotect_observer_fn ct_mprotect_observer = NULL;
 typedef void (*ct_resolution_observer_fn)(int dirfd, const char *path,
                                           int follow_final);
 static ct_resolution_observer_fn ct_resolution_observer = NULL;
-void ct_linux_preload_register_resolution_observer(
-    ct_resolution_observer_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_resolution_observer(
+    ct_resolution_observer_fn observer) { CT_SHIM_CALLER_ONLY();
   ct_resolution_observer = observer;
 }
 
@@ -7823,11 +8346,11 @@ long ct_linux_preload_real_readlink(const char *path, char *buf, size_t size) {
   return (long)real_readlink_ptr(path, buf, size);
 }
 
-void ct_linux_preload_register_observers(ct_probe_observer_fn probe,
+__attribute__((noinline)) void ct_linux_preload_register_observers(ct_probe_observer_fn probe,
                                          ct_enumerate_observer_fn enumerate,
                                          ct_fdopendir_observer_fn fdopendir_fn,
                                          ct_mprotect_observer_fn mprotect_fn,
-                                         ct_localfd_create_observer_fn create_fn) {
+                                         ct_localfd_create_observer_fn create_fn) { CT_SHIM_CALLER_ONLY();
   ct_localfd_create_observer = create_fn;
   ct_probe_observer = probe;
   ct_enumerate_observer = enumerate;
@@ -8016,8 +8539,8 @@ int ct_scandir64_impl(const char *dir, void *namelist, void *filter,
 typedef void (*ct_glob_scan_observer_fn)(const char *path,
                                          const char *pattern);
 static ct_glob_scan_observer_fn ct_glob_scan_observer = NULL;
-void ct_linux_preload_register_glob_scan_observer(
-    ct_glob_scan_observer_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_glob_scan_observer(
+    ct_glob_scan_observer_fn observer) { CT_SHIM_CALLER_ONLY();
   ct_glob_scan_observer = observer;
 }
 
@@ -8358,8 +8881,8 @@ int ct_fstatat64_impl(int dirfd, const char *path, void *buf, int flags) {
 typedef void (*ct_mutation_observer_fn)(int op, int dirfd, const char *path,
                                         const char *target, long arg, int rc);
 static ct_mutation_observer_fn ct_mutation_observer = NULL;
-void ct_linux_preload_register_mutation_observer(
-    ct_mutation_observer_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_mutation_observer(
+    ct_mutation_observer_fn observer) { CT_SHIM_CALLER_ONLY();
   ct_mutation_observer = observer;
 }
 
@@ -8573,9 +9096,9 @@ static ct_readdir_observer_fn ct_readdir_observer = NULL;
 static ct_mmap_observer_fn ct_mmap_observer = NULL;
 static ct_fd_io_observer_fn ct_fd_io_observer = NULL;
 static ct_time_read_observer_fn ct_time_read_observer = NULL;
-void ct_linux_preload_register_ilp32_observers(
+__attribute__((noinline)) void ct_linux_preload_register_ilp32_observers(
     ct_readdir_observer_fn readdir_fn, ct_mmap_observer_fn mmap_fn,
-    ct_fd_io_observer_fn fd_io_fn, ct_time_read_observer_fn time_read_fn) {
+    ct_fd_io_observer_fn fd_io_fn, ct_time_read_observer_fn time_read_fn) { CT_SHIM_CALLER_ONLY();
   ct_readdir_observer = readdir_fn;
   ct_mmap_observer = mmap_fn;
   ct_fd_io_observer = fd_io_fn;
@@ -8903,9 +9426,15 @@ unsigned int arc4random_uniform(unsigned int upper) {
 
 pid_t fork(void) __attribute__((visibility("default")));
 pid_t fork(void) {
+  int outer_entry_depth = ct_fork_entry_depth;
+  ct_fork_entry_depth = stackable_linux_preload_current_depth();
+  pid_t pid;
   if (CT_BYPASS() || ct_fork_hook == NULL)
-    return ct_linux_preload_real_fork();
-  return CT_CALL_HOOK(ct_fork_hook());
+    pid = ct_linux_preload_real_fork();
+  else
+    pid = CT_CALL_HOOK(ct_fork_hook());
+  ct_fork_entry_depth = outer_entry_depth;
+  return pid;
 }
 
 static int ct_linux_preload_dispatch_execve(const char *path,
@@ -9009,8 +9538,8 @@ typedef char **(*ct_exec_env_for_fn)(char *const envp[]);
 typedef void (*ct_exec_env_release_fn)(char **prepared, char *const envp[]);
 static ct_exec_env_for_fn ct_exec_env_for = NULL;
 static ct_exec_env_release_fn ct_exec_env_release = NULL;
-void ct_linux_preload_register_exec_env(ct_exec_env_for_fn prepare,
-                                        ct_exec_env_release_fn release) {
+__attribute__((noinline)) void ct_linux_preload_register_exec_env(ct_exec_env_for_fn prepare,
+                                        ct_exec_env_release_fn release) { CT_SHIM_CALLER_ONLY();
   ct_exec_env_for = prepare;
   ct_exec_env_release = release;
 }
@@ -9283,7 +9812,13 @@ int wordexp(const char *words, void *pwordexp, int flags)
 int wordexp(const char *words, void *pwordexp, int flags) {
   if (CT_BYPASS() || ct_wordexp_hook == NULL)
     return ct_linux_preload_real_wordexp((char *)words, pwordexp, flags);
-  return CT_CALL_HOOK(ct_wordexp_hook((char *)words, pwordexp, flags));
+  char **prior = environ;
+  char **pinned = ct_shell_env_pin();
+  int result = CT_CALL_HOOK(ct_wordexp_hook((char *)words, pwordexp, flags));
+  int saved_errno = errno;
+  ct_shell_env_unpin(pinned, prior);
+  errno = saved_errno;
+  return result;
 }
 
 /* system(3) and popen(3): see "SYSTEM(3) AND POPEN(3) START A SHELL NO OTHER
@@ -9306,11 +9841,14 @@ int system(const char *command) {
   /* The shell gets the program's virtual block of the trap signal: see
    * ct_trapsig_shell_prepare. */
   int trap_blocked = ct_trapsig_shell_prepare();
+  char **prior = environ;
+  char **pinned = ct_shell_env_pin();
   int status;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
   status = real_system_ptr(command);
   pthread_cleanup_pop(0);
   int saved_errno = errno;
+  ct_shell_env_unpin(pinned, prior);
   ct_trapsig_shell_done(trap_blocked);
   errno = saved_errno;
   return status;
@@ -9324,12 +9862,15 @@ FILE *popen(const char *command, const char *mode) {
   if (real_popen_ptr == NULL) { errno = ENOSYS; return NULL; }
   int reportable = ct_shell_entry_reportable();
   int trap_blocked = ct_trapsig_shell_prepare();
+  char **prior = environ;
+  char **pinned = ct_shell_env_pin();
   FILE *stream;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
   stream = real_popen_ptr(command, mode);
   pthread_cleanup_pop(0);
   {
     int saved_errno = errno;
+    ct_shell_env_unpin(pinned, prior);
     ct_trapsig_shell_done(trap_blocked);
     errno = saved_errno;
   }
@@ -9791,6 +10332,16 @@ proc cArmUninjectableExecLossReport(frame: pointer; frameLen: clong;
                                     pidOffset, tidOffset: clong): cint
   {.importc: "ct_linux_preload_arm_uninjectable_exec_loss_report", nodecl,
     raises: [].}
+proc cArmHookEscapeLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_hook_escape_loss_report", nodecl,
+    raises: [].}
+proc cArmSubscriberLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_subscriber_loss_report", nodecl,
+    raises: [].}
+proc cNoteForkChild()
+  {.importc: "ct_linux_note_fork_child", nodecl, raises: [].}
 proc cRegisterUninjectableExec(observer: pointer)
   {.importc: "ct_linux_preload_register_uninjectable_exec", nodecl,
     raises: [].}
@@ -10564,6 +11115,71 @@ proc reportVmProcessLedgerWriteFailed*(nsUnknown: bool) {.raises: [].} =
   ## `armVmProcessLedgerLossReport`). Raw syscalls only; touches no
   ## thread-local state, errno included.
   cReportVmProcessLedgerWriteFailed(cint(nsUnknown))
+
+proc armHookEscapeLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes, with raw
+  ## syscalls, when program code leaves a hook without returning (a longjmp
+  ## out of it, or a fork child made inside it; `ct_report_hook_escape`).
+  ## Call after `armInlineLossReport`, whose fragment directory it shares.
+  if frame.len == 0:
+    return false
+  cArmHookEscapeLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc armSubscriberLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes when a
+  ## raw-syscall subscriber attaches (`ct_report_subscriber_attached`).
+  if frame.len == 0:
+    return false
+  cArmSubscriberLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc cArmShellRouteLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_shell_route_loss_report", nodecl,
+    raises: [].}
+
+proc armShellRouteLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes when a shell
+  ## (system, popen, wordexp) starts while this process's environment
+  ## differs from the route's capture settings (`ct_shell_env_pin`).
+  if frame.len == 0:
+    return false
+  cArmShellRouteLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc snapshotRouteSeeds*() {.
+    importc: "ct_linux_preload_snapshot_route_seeds", cdecl, raises: [].}
+  ## Take this image's capture settings as its environment held them at init
+  ## (`ct_route_seed`), before the executable's own constructors and `main`
+  ## run.
+
+proc cArmForeignCallLossReport(frame: pointer; frameLen: clong;
+                               pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_foreign_call_loss_report", nodecl,
+    raises: [].}
+
+proc armForeignCallLossReport*(frame: openArray[byte];
+                               pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes when a
+  ## shim-internal function is called from outside the shim
+  ## (`CT_SHIM_CALLER_ONLY`).
+  if frame.len == 0:
+    return false
+  cArmForeignCallLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc noteForkChild*() {.raises: [].} =
+  ## The fork-child check of `ct_linux_note_fork_child`: call first in the
+  ## child handler, before anything raises the mute depth.
+  cNoteForkChild()
 
 proc armUninjectableExecLossReport*(frame: openArray[byte];
                                     pidOffset, tidOffset: int): bool

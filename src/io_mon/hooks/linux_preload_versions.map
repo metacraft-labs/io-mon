@@ -16,12 +16,45 @@
 # whole script whichever node it is written in; no hooked libc function
 # starts with `Nim` or `nim`.
 # `tests/linux/test_io_mon_shim_keeps_its_nim_runtime_private.nim` checks it.
+#
+# The other `local:` patterns keep the shim's internals out of the dynamic
+# symbol table too. Anything exported can be found with `dlsym` and called by
+# the monitored program, and several internals would let it hide its own
+# reads: the hook-depth guard, the raw-syscall event reset and loss
+# retraction, the `*_real_*`
+# entry points (the real libc call, unrecorded), the hook registration and
+# code-patching functions, and the raw-syscall owner protocol of nested shims,
+# whose subscriber callbacks run inside the shim's hooks. The shim calls all
+# of them directly, inside its own image, so none needs a dynamic symbol. (A
+# second shim image can therefore not join the owner of the patched
+# `syscall(2)`; it then reports the raw-syscall patch unavailable, which
+# grades its capture incomplete.)
+#   repro_monitor_shim_connection_nonce               reads a connection's
+#                                                     nonce for a breakaway
+#                                                     daemon
+#
+# The patterns are written so that they do NOT match the few non-libc names
+# that must stay exported, so no exact name is needed (an exact name the
+# build does not define is an error under lld's `--no-undefined-version`):
+#   repro_monitor_shim_{init,version,flush,shutdown,connection_nonce}
+#                                                     the control ABI
+#   repro_linux_monitor_shim_*                        image queries other
+#                                                     images and the host read
+#   repro_test_*                                      test-only builds
+# `tests/linux/test_io_mon_shim_exports_only_reviewed_symbols.nim` compares
+# the built shim's whole dynamic symbol table with a reviewed list, and says
+# for each kept name why the program cannot use it to drop a record.
 GLIBC_2.2.5 {
   global:
     dlsym;
   local:
     Nim*;
     nim*;
+    stackable_*;
+    repro_vdso_*;
+    repro_linux_[!m]*;
+    repro_linux_m[!o]*;
+    ct_*;
 };
 
 GLIBC_2.4 {
