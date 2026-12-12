@@ -740,6 +740,9 @@ var
 
 var
   disabled {.threadvar.}: int
+    ## Above zero while this thread is inside one of the shim's own muted
+    ## regions; nothing outside the shim can raise it ("NO ENTRY POINT TURNS
+    ## RECORDING OFF", above `repro_monitor_shim_version`).
   inDeferredDrain {.threadvar.}: bool
     ## This thread is classifying deferred inline raw-syscall events
     ## (`drainInlineRawSyscallEvents`). Those events were made by whatever
@@ -3735,11 +3738,25 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
     try: flushAllRegisteredSlots()
     except CatchableError: discard
   result = 0
-proc repro_monitor_shim_disable_current_thread*() {.exportc, dynlib, raises: [].} =
-  inc disabled
-proc repro_monitor_shim_enable_current_thread*() {.exportc, dynlib, raises: [].} =
-  if disabled > 0:
-    dec disabled
+# NO ENTRY POINT TURNS RECORDING OFF. The shim used to export
+# `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`,
+# which raised and lowered this thread's `disabled` count. Any monitored
+# program could find them with `dlsym` and call them: the shim then recorded
+# nothing for that thread, file reads included, and reported no loss, so the
+# capture was graded complete without them. Nothing outside the shim needs
+# to mute it, so the entry points are gone, not hidden: a hidden function
+# can still be found in the shim's `.symtab` and called. `disabled` is raised
+# only by the shim's own muted regions (`withShimMuted`, the fork-child
+# ledger write), each of which lowers it again before it returns. Tests:
+# `tests/linux/test_io_mon_program_cannot_disable_recording.nim`.
+when defined(ioMonShimMuteTest):
+  proc repro_test_shim_mute_current_thread()
+      {.exportc, cdecl, dynlib, raises: [].} =
+    ## Test-only (`-d:ioMonShimMuteTest`), never in a shipped shim: leave
+    ## the calling thread in the state of a thread inside one of the shim's
+    ## own muted regions, where a host signal handler can run, so a test can
+    ## drive the shim's "cannot record here" paths deterministically.
+    inc disabled
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib, raises: [].} =
   "repro_monitor_shim_m11"
 

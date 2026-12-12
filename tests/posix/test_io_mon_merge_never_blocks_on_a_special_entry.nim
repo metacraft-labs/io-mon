@@ -299,6 +299,16 @@ when defined(linux):
         # Measured with io-mon `cff8eb7` plus the merge fix above: killed by
         # a timeout on both transports. Control: the same program with no
         # FIFO exits 0 with the loss written.
+        #
+        # The thread is muted through `repro_test_shim_mute_current_thread`,
+        # which only a shim built with the test-only define
+        # `-d:ioMonShimMuteTest` exports. It used to use
+        # `repro_monitor_shim_disable_current_thread`, which every shim
+        # exported to every program until that was removed as a way for a
+        # program to hide its own reads. Without the entry the program exits
+        # 7 and the case fails.
+        let muteShim = buildPrivateLinuxShimWithFlags(repoRoot,
+          ["-d:ioMonShimMuteTest"])
         let work = createTempDir("io-mon-run-loss-fifo-", "")
         defer: removeDir(work)
         let cc = getEnv("CC", "cc")
@@ -326,7 +336,7 @@ int main(int argc, char **argv) {
            dir, pid, tid);
   if (argc > 2 && mkfifo(p, 0644) != 0) return 8;
   void (*disable)(void) = (void (*)(void))dlsym(
-      RTLD_DEFAULT, "repro_monitor_shim_disable_current_thread");
+      RTLD_DEFAULT, "repro_test_shim_mute_current_thread");
   if (!disable) return 7;
   disable();
   char *a[] = {argv[1], NULL};
@@ -346,7 +356,7 @@ int main(int argc, char **argv) {
           for k, v in envPairs():
             if not k.startsWith("REPRO_MONITOR_") and k != "LD_PRELOAD":
               env[k] = v
-          env["REPRO_MONITOR_SHIM_LIB"] = shim
+          env["REPRO_MONITOR_SHIM_LIB"] = muteShim
           if shmDisabled:
             env["REPRO_MONITOR_DEP_SHM_DISABLE"] = "1"
           let ctlDep = work / ("ctl-" & $shmDisabled & ".iomon")

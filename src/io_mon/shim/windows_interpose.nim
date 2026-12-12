@@ -7148,12 +7148,14 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, cdecl.} =
     discard
   result = 0
 
-proc repro_monitor_shim_disable_current_thread*() {.exportc, dynlib, cdecl.} =
-  inc disabled
-
-proc repro_monitor_shim_enable_current_thread*() {.exportc, dynlib, cdecl.} =
-  if disabled > 0:
-    dec disabled
+# NO ENTRY POINT TURNS RECORDING OFF. The shim used to export
+# `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`;
+# any monitored program could find them with `GetProcAddress` and call them,
+# and the shim then recorded nothing for that thread and reported no loss,
+# so the capture was graded complete without those records. They are
+# removed: only the shim's own muted regions raise `disabled`. The Linux
+# shim made the same change; its live test is
+# `tests/linux/test_io_mon_program_cannot_disable_recording.nim`.
 
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib, cdecl.} =
   "repro_monitor_shim_m26"

@@ -415,6 +415,10 @@ package io_mon:
           # unnamed-loss fallback. An outer shim keeps recording by name and
           # changes that experiment, so execution must own its monitor too.
           "test_io_mon_uninjectable_image_entry.nim",
+          # Its probe finds the shim under test by name among the loaded
+          # objects and reads that shim's symbol tables; an outer shim of
+          # the same name would be loaded beside it and could be found first.
+          "test_io_mon_program_cannot_disable_recording.nim",
           "test_io_mon_linux_fragment_fd_reuse.nim",
           # This suite builds and selects a private current shim. The same
           # fixture exits 139 with an enclosing shim and passes all 39 cases
