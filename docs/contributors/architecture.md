@@ -226,10 +226,13 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   checked by
   `tests/macos/test_io_mon_macos_shim_exports_only_reviewed_symbols.nim`).
   An image is taken for an io-mon shim on macOS (its load is not an input,
-  and its constructor is waited for) only when the route placed it: its path
-  is the launcher's `REPRO_MONITOR_SHIM_LIB` or is listed in
-  `REPRO_MONITOR_SHIM_CHAIN`, which the parent's exec and spawn hooks write
-  for the shims they insert. Two different builds of the shim recognise each
+  and its constructor is waited for) only when the route placed it: the file
+  it was mapped from is the launcher's `REPRO_MONITOR_SHIM_LIB`, or is one
+  listed in `REPRO_MONITOR_SHIM_CHAIN`. The parent's exec and spawn hooks
+  write that list, and the shim entries of `DYLD_INSERT_LIBRARIES`, from
+  the canonical path and file identity (device, inode) they resolved, never
+  from the caller's string, and the child compares the identity of the file
+  it mapped, so a path that names another file by then does not match. Two different builds of the shim recognise each
   other this way (`tests/macos/test_io_mon_macos_nested_capture.nim` nests
   two builds); a library that defines the same names is an input like any
   other (`tests/macos/test_io_mon_macos_lookalike_library_is_an_input.nim`).
@@ -238,13 +241,12 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   parity stubs, and not the Nim runtime's `NimMain` or `NimDestroyGlobals`
   (`tests/windows/test_io_mon_windows_shim_exports_only_reviewed_symbols.nim`).
 
-  The capture settings come from the launcher. The shim keeps them as one
-  record taken from its environment when its init runs, before the
-  program's own code (its `main` and the constructors of the executable)
-  starts (`ct_route_settings` and its single source,
-  `ct_route_settings_load`, in `linux_preload_runtime.nim`, called first
-  thing in `repro_monitor_shim_init`); the exec and
-  spawn hooks read the record, never the live environment. A child
+  The shim keeps the capture settings as one record, taken from its
+  environment when its init runs, which is before the executable's own
+  constructors and `main` (`ct_route_settings`, filled only by
+  `ct_route_settings_load`, which `repro_monitor_shim_init` calls first, in
+  `linux_preload_runtime.nim`). The exec and spawn hooks read the record,
+  never the live environment. A child
   environment that stays in the route (it names the parent's own fragment
   directory and session, or names no route at all, as a clean environment
   does) but differs in a capture setting (`REPRO_MONITOR_INTEREST`,

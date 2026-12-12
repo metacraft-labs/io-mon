@@ -5724,9 +5724,9 @@ int repro_macos_shim_is_constructed(void) {
   return repro_macos_this_shim_constructed;
 }
 
-/* Defined in macos_interpose_runtime.nim: whether the route placed the
- * image at `path` as an io-mon shim. */
-extern int repro_macos_path_is_route_shim(const char *path);
+/* Defined in macos_interpose_runtime.nim: whether the route placed image
+ * `mh` (the file it was mapped from) as an io-mon shim. */
+extern int repro_macos_image_is_route_shim(const struct mach_header *mh);
 
 static int repro_macos_later_shim_is_pending(void) {
   Dl_info self_di;
@@ -5742,7 +5742,7 @@ static int repro_macos_later_shim_is_pending(void) {
       NSLOOKUPSYMBOLINIMAGE_OPTION_BIND |
       NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
     if (!sym) continue;
-    if (!repro_macos_path_is_route_shim(_dyld_get_image_name(i))) continue;
+    if (!repro_macos_image_is_route_shim(mh)) continue;
     int (*fn)(void) = (int (*)(void))NSAddressOfSymbol(sym);
     if (fn && fn != &repro_macos_shim_is_constructed && !fn()) return 1;
   }
