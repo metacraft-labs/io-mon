@@ -3625,15 +3625,26 @@ static void ct_ts_before_longjmp(struct __jmp_buf_tag *env) {
   if (t == &ct_ts_tls) ct_ts_note_blocked_tid(t->tid, next);
 }
 
+/* linux_preload_runtime.nim: report a jump made while the thread is inside
+ * a hook or a muted region of the shim (program code leaving the hook; see
+ * "PROGRAM CODE THAT LEAVES A HOOK WITHOUT RETURNING"). Weak, so this file
+ * still links on its own. */
+extern void ct_linux_note_jump(void) __attribute__((weak));
+static void ct_ts_note_jump(void) {
+  if (ct_linux_note_jump != NULL) ct_linux_note_jump();
+}
+
 CT_TS_EXPORT __attribute__((noreturn)) void siglongjmp(sigjmp_buf env,
                                                         int value) {
   if (real_siglongjmp == NULL) ct_trapsig_prime();
+  ct_ts_note_jump();
   ct_ts_before_longjmp(env);
   real_siglongjmp(env, value);
   __builtin_unreachable();
 }
 CT_TS_EXPORT __attribute__((noreturn)) void longjmp(jmp_buf env, int value) {
   if (real_longjmp == NULL) ct_trapsig_prime();
+  ct_ts_note_jump();
   ct_ts_before_longjmp(env);
   real_longjmp(env, value);
   __builtin_unreachable();
@@ -3643,6 +3654,7 @@ CT_TS_EXPORT __attribute__((noreturn)) void longjmp(jmp_buf env, int value) {
  * mask too. */
 CT_TS_EXPORT __attribute__((noreturn)) void _longjmp(jmp_buf env, int value) {
   if (real__longjmp == NULL) ct_trapsig_prime();
+  ct_ts_note_jump();
   ct_ts_before_longjmp(env);
   if (real__longjmp != NULL) real__longjmp(env, value);
   real_siglongjmp(env, value);
@@ -3654,6 +3666,7 @@ CT_TS_EXPORT __attribute__((noreturn)) void _longjmp(jmp_buf env, int value) {
 CT_TS_EXPORT __attribute__((noreturn)) void __longjmp_chk(jmp_buf env,
                                                           int value) {
   if (real_longjmp_chk == NULL) ct_trapsig_prime();
+  ct_ts_note_jump();
   ct_ts_before_longjmp(env);
   if (real_longjmp_chk != NULL) real_longjmp_chk(env, value);
   real_siglongjmp(env, value);

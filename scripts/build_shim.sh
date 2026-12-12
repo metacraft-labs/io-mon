@@ -248,6 +248,17 @@ case "${io_mon_host_platform_name}" in
       "-d:ioMonGlibcPrivateHeap"
       "--passL:-Wl,--version-script=${here}/src/io_mon/hooks/linux_preload_versions.map"
     )
+    # The shim is published without a static symbol table (`.symtab`): it is
+    # loaded into every monitored program, and that table names every
+    # internal function by address. The dynamic symbol table, which the
+    # loader needs, is kept. A test that has to locate an internal function
+    # builds a private shim with IO_MON_SHIM_KEEP_SYMBOLS=1
+    # (`buildPrivateLinuxShimWithSymbols` in tests/helpers/build_test_shim.nim);
+    # nothing ships that way. Checked by
+    # tests/linux/test_io_mon_program_cannot_disable_recording.nim.
+    if [ "${IO_MON_SHIM_KEEP_SYMBOLS:-0}" != 1 ]; then
+      linux_shim_link_flags+=("--passL:-Wl,--strip-all")
+    fi
     # Each concurrent constructor owns its compiler cache and publishes only
     # a complete canonical image. Readers of the prior inode remain valid.
     linux_cache_parent="${nimcache_dir}/io-mon-shim-so"

@@ -82,6 +82,16 @@ proc buildPrivateLinuxShimInEnv*(repoRoot: string;
   ## inherits are the experiment.
   buildPrivateShimInEnv(repoRoot, "librepro_monitor_shim.so", "", [], env)
 
+proc buildPrivateLinuxShimWithSymbols*(repoRoot: string;
+    flags: openArray[string] = []): string =
+  ## The production Linux shim built with its static symbol table kept
+  ## (`IO_MON_SHIM_KEEP_SYMBOLS=1`; `scripts/build_shim.sh` strips it
+  ## otherwise), for a test that locates a shim function that is not
+  ## exported (`tests/helpers/shim_local_symbol.h`). Otherwise the same image.
+  var env = currentEnv()
+  env["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
+  buildPrivateShimInEnv(repoRoot, "librepro_monitor_shim.so", "", flags, env)
+
 proc buildPrivateLinuxShimWithFlags*(repoRoot: string;
                                      flags: openArray[string]): string =
   ## The production Linux shim built with extra compiler flags; see
@@ -95,6 +105,17 @@ proc buildPrivateMacosShimWithFlags*(repoRoot: string;
   ## `buildPrivateShimWithFlags`.
   buildPrivateShimWithFlags(repoRoot, "librepro_monitor_shim.dylib",
     builtToolsDir, flags)
+
+proc buildPrivateMacosShimWithDebugSwitches*(repoRoot: string;
+    flags: openArray[string] = [];
+    builtToolsDir = getEnv("STACKABLE_HOOKS_BUILT_TOOLS_DIR")): string =
+  ## The macOS shim built with `-d:ioMonDebugEnvSwitches` (plus `flags`): the
+  ## only build that reads the `IO_MON_DEBUG_DISABLE_*` / `IO_MON_DEBUG_SKIP`
+  ## diagnostic toggles (`tests/helpers/macos_backend_toggle.nim`). A shipped
+  ## shim, debug or release, ignores them, so a test that sets one needs this
+  ## build. Without a toggle set it records exactly as the shipped shim does.
+  buildPrivateShimWithFlags(repoRoot, "librepro_monitor_shim.dylib",
+    builtToolsDir, @flags & @["-d:ioMonDebugEnvSwitches"])
 
 proc copyMacosShimAsDistinctImage*(shim, dest: string) =
   ## Copy `shim` to `dest` as a second, separately identified shim image, the

@@ -21,10 +21,16 @@
 ##
 ##   * v1raw         the client forges a version 1 report file in
 ##                   `IO_MON_BREAKAWAY_REPORT_DIR` that no write record names:
-##                   it switches the shim's recording off for its thread
-##                   (`repro_monitor_shim_disable_current_thread`, which the
-##                   shim exports to every process it is loaded into), creates
-##                   the file and writes it with a raw `syscall(SYS_write)`.
+##                   it switches the shim's recording off for its thread,
+##                   creates the file and writes it with a raw
+##                   `syscall(SYS_write)`. The shim exported such a switch
+##                   (`repro_monitor_shim_disable_current_thread`) to every
+##                   process when this row was written; it is removed, so the
+##                   row now runs a private shim built with the test-only
+##                   define `-d:ioMonShimMuteTest`, whose
+##                   `repro_test_shim_mute_current_thread` stands for any
+##                   write the capture does not see. Its checks are
+##                   unchanged.
 ##                   The old check (refusing a report file a monitored process
 ##                   was recorded writing, ROUND-3 S3a) cannot see that author,
 ##                   and accepted the report: at the parent of the commit that
@@ -89,7 +95,9 @@ const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
 
 suite "io-mon breakaway report authentication (live)":
   when defined(linux):
-    breakawayAuthLiveSuite(repoRoot, buildPrivateLinuxShim(repoRoot), @["-ldl"])
+    breakawayAuthLiveSuite(repoRoot, buildPrivateLinuxShim(repoRoot),
+      buildPrivateLinuxShimWithFlags(repoRoot, ["-d:ioMonShimMuteTest"]),
+      @["-ldl"])
   else:
     test "breakaway report authentication rows are Linux-only here":
       check true
