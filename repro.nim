@@ -382,6 +382,10 @@ package io_mon:
           "test_io_mon_cli_interest_stamp.nim",
           "test_io_mon_cli_evidence_scope.nim",
           "test_io_mon_host_session_scope.nim",
+          # Runs the CLI at a narrowed interest with this checkout's shim; an
+          # outer monitor would make every capture a nested one told every
+          # category, and the narrowed case could not fail.
+          "test_io_mon_grade_is_invariant_under_interest.nim",
           # Sets REPRO_MONITOR_SHIM_LIB to a missing file for its io-mon
           # child. An enclosing macOS shim injects that value into the child
           # too, so dyld kills io-mon before it can refuse the override
@@ -399,6 +403,8 @@ package io_mon:
           # Runs the CLI at narrowed interests with a private shim; an outer
           # monitor would make every capture a nested one told every category.
           "test_io_mon_breakaway_report_under_interest.nim",
+          # The same, for the posix grade-invariance test's CLI captures.
+          "test_io_mon_grade_is_invariant_under_interest.nim",
           "test_io_mon_fortified_open.nim",
           "test_io_mon_library_load_closure.nim",
           # This oracle disables recording in its private shim to require the

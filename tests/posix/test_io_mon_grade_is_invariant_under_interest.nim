@@ -40,6 +40,12 @@
 ## gated the kinds, grade the same. That shows a failure of the main case is
 ## the gating of `proc`, not the fixture or the narrowing as such.
 ##
+## ISOLATED: the CLI runs with `unmonitoredEnv()`, and this file is in both
+## of `repro.nim`'s `isolatesMonitor` lists (Linux and macOS). Under an outer
+## monitor an inherited `REPRO_MONITOR_FRAGMENT_DIR` and `REPRO_MONITOR_SESSION`
+## would make every capture a nested one, whose children are told every
+## category whatever `--interest` says, and the narrowed case could not fail.
+##
 ## NOT COVERED: the macOS exec-into-an-uninjectable-image count check, which
 ## needs a SIP or hardened image on a macOS host.
 ##
@@ -55,6 +61,7 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import unmonitored_env
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -111,8 +118,7 @@ suite "io-mon grade is invariant under the event interest (live)":
     let outputPath = work / (tag & ".out")
     removeFile(depfile)
     removeFile(outputPath)
-    var childEnv = newStringTable(modeCaseSensitive)
-    for k, v in envPairs(): childEnv[k] = v
+    var childEnv = unmonitoredEnv()
     childEnv["REPRO_MONITOR_SHIM_LIB"] = shimLib
     let cap = run(snoopBin,
       @["run"] & interestFlag & @["--depfile", depfile, "--",
