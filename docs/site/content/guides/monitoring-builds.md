@@ -170,7 +170,18 @@ cannot start processes as another user. A listener of your own user could have
 been put there by an earlier build step, or started on demand by the build
 itself; and when `io-mon` runs as root, or with `CAP_SETUID` or `CAP_SETGID`
 (common in CI and containers), a build step could leave a listener of any
-user. In those cases only a pin is trusted.
+user. In those cases only a pin with a start time (`<path>@<pid>+<start>`) is
+trusted; a pid-only pin is refused.
+
+The same holds on any host where a build can reach another user without
+`io-mon`'s own privileges: subordinate uids (`newuidmap`, as rootless podman
+uses), passwordless `sudo` or `doas` (common on CI runners), or membership of
+the `docker` group. `io-mon` cannot see those, so on such a host pin **every**
+daemon with its start time yourself.
+
+An unpinned endpoint is also refused when its path is a symbolic link or its
+directory is writable by your user or by group or others: something of yours
+could have swapped the socket.
 
 Pin the process that listens on the endpoint and sends the reports. On Linux
 the kernel names the process that created the listening socket, so a

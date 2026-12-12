@@ -51,7 +51,10 @@ when defined(linux) or defined(macosx):
     ## a socket it listens on itself (another report server's).
     var probeServer = startReportServer(@[])
     result = @[probeDaemonEndpoint(
-      DaemonEndpoint(path: probeServer.path, pin: uint64(getpid())),
+      # With the start time where it can be read (Linux), so a host that can
+      # switch uids (a CI runner as root) still takes the pin.
+      DaemonEndpoint(path: probeServer.path, pin: uint64(getpid()),
+        pinStartTime: startTimeOf(uint64(getpid()))),
       hostUid = int64(geteuid()), hostCanSwitchUid = hostCanSwitchUid())]
     discard stopReportServer(probeServer)
 

@@ -136,33 +136,66 @@ proc parseDaemonEndpoints*(value: string): seq[DaemonEndpoint] =
     if part.len > 0:
       result.add parseDaemonEndpoint(part)
 
-proc parseProcStatusUidCaps*(status: string): uint64 =
-  ## The union of `CapEff` and `CapPrm` from `/proc/self/status` (hex masks):
-  ## what the process may use now, or make usable, to start a process as
-  ## another uid. 0 when neither line is there.
+proc parseProcStatusUidCaps*(status: string): tuple[known: bool; caps: uint64] =
+  ## The union of the `CapEff`, `CapPrm`, `CapInh` and (when present) `CapAmb`
+  ## masks of `/proc/self/status`: what the process may use now, make usable,
+  ## or pass on to a program it runs, to start a process as another uid.
+  ## `known` is false, and the caller must then assume the worst, when
+  ## `CapEff`, `CapPrm` or `CapInh` is missing, or any of the four lines is
+  ## not a hex mask.
+  var seen: set[0 .. 2]
+  result.known = true
   for line in status.splitLines():
-    for key in ["CapEff:", "CapPrm:"]:
+    for i, key in ["CapEff:", "CapPrm:", "CapInh:", "CapAmb:"]:
       if line.startsWith(key):
+        let text = line[key.len .. ^1].strip()
+        if text.len == 0 or text.len > 16 or
+            not allCharsInSet(text, HexDigits):
+          result.known = false
+          continue
         try:
-          result = result or uint64(parseHexInt(line[key.len .. ^1].strip()))
+          result.caps = result.caps or uint64(parseHexInt(text))
         except ValueError:
-          discard
+          result.known = false
+          continue
+        if i < 3: seen.incl i
+  if seen != {0, 1, 2}:
+    result.known = false
 
 const
   CapSetgidBit* = 6'u64   ## CAP_SETGID
   CapSetuidBit* = 7'u64   ## CAP_SETUID
 
-func hostCanStartOtherUid*(euid: int64; uidCaps: uint64): bool =
+func hostCanStartOtherUid*(uids: openArray[int64]; uidCaps: uint64;
+                           capsKnown = true): bool =
   ## Can the host (or a process it starts) run something as another uid? True
-  ## as root, or with `CAP_SETUID` or `CAP_SETGID` in `uidCaps`
-  ## (`parseProcStatusUidCaps`). Such a host trusts no unpinned endpoint
+  ## when any of `uids` (real, effective, saved) is 0, when `uidCaps`
+  ## (`parseProcStatusUidCaps`) holds `CAP_SETUID` or `CAP_SETGID`, and when
+  ## the capabilities could not be read (`capsKnown` false: fail closed).
+  ## Such a host trusts no unpinned endpoint and no pid-only pin
   ## (breakaway-report-authentication.md §3).
-  euid == 0 or (uidCaps and (1'u64 shl CapSetuidBit)) != 0 or
+  if not capsKnown:
+    return true
+  for uid in uids:
+    if uid == 0:
+      return true
+  (uidCaps and (1'u64 shl CapSetuidBit)) != 0 or
     (uidCaps and (1'u64 shl CapSetgidBit)) != 0
+
+func endpointPathTamperable*(known, isSymlink: bool; dirUid: int64;
+                             dirMode: int; hostUid: int64): bool =
+  ## Could a process of the host's uid have swapped the socket at an
+  ## endpoint's path? True when the path is a symbolic link, when its
+  ## directory belongs to the host's uid (its owner can always make it
+  ## writable), or is writable by group or others, and when any of that
+  ## could not be read (`known` false). An unpinned endpoint with such a path
+  ## is not trusted (breakaway-report-authentication.md §3).
+  not known or isSymlink or dirUid == hostUid or (dirMode and 0o022) != 0
 
 proc decideDaemonTrust*(endpoint: DaemonEndpoint; listener: SenderCredentials;
                         hostUid: int64;
-                        hostCanSwitchUid: bool): DaemonIdentity =
+                        hostCanSwitchUid: bool;
+                        endpointTamperable: bool): DaemonIdentity =
   ## breakaway-report-authentication.md §3: may the host trust `listener`,
   ## the process the kernel named for `endpoint` before the command started?
   ## A listener of pid 0 is one the probe could not identify, and a start time
@@ -196,6 +229,10 @@ proc decideDaemonTrust*(endpoint: DaemonEndpoint; listener: SenderCredentials;
       result.failure = "the listener started at " & $listener.startTime &
         ", not at the pinned start time " & $endpoint.pinStartTime
       return
+    if endpoint.pinStartTime == 0 and hostCanSwitchUid:
+      result.failure = "the host can start processes as another uid, so " &
+        "a pin must carry the daemon's start time (<path>@<pid>+<start>)"
+      return
   elif hostCanSwitchUid:
     result.failure = "the host can start processes as another uid, so " &
       "only a pinned endpoint is trusted"
@@ -203,6 +240,10 @@ proc decideDaemonTrust*(endpoint: DaemonEndpoint; listener: SenderCredentials;
   elif listener.uid == hostUid:
     result.failure = "the listener runs as the host's own uid " & $hostUid &
       " and the endpoint is not pinned to a pid"
+    return
+  elif endpointTamperable:
+    result.failure = "the endpoint is not pinned and its path is a symbolic " &
+      "link or in a directory the host's uid, group or others can change"
     return
   result.trusted = true
 

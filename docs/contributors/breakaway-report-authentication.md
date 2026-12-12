@@ -74,8 +74,10 @@ The host reads the variable from its own environment (or the request's) and
 removes it from the monitored command's.
 
 Before it starts the monitored command, the host connects to each endpoint
-and asks the kernel who is listening: `SO_PEERCRED` on Linux, which reports
-the credentials of the process that created the listening socket, and the
+and asks the kernel who is listening: `SO_PEERCRED` on Linux, whose
+credentials are set at `listen(2)` for the listening socket (and at
+`connect(2)` for the connecting one), so it reports the process that made the
+socket listen; and the
 peer's audit token (`LOCAL_PEERTOKEN`) on macOS. It records the pid, the uid and
 the process's start time. If the endpoint is busy (its backlog is full), the
 probe retries for up to one second. The probe closes its connection without
@@ -85,15 +87,25 @@ The listener it finds is trusted only when one of these holds:
 
 - **the entry is pinned and the listener's pid is the pin**, and, when the
   pin carries a start time, the listener's start time is that one. A
-  listener with any other pid (or start time) is not trusted, whoever it is;
+  listener with any other pid (or start time) is not trusted, whoever it is.
+  On a host that can start processes as another uid (below) the pin must
+  carry a start time: a pid-only pin is refused there, because a build step
+  could start a process as any uid and wait for the daemon's pid to be
+  reused;
 - **the entry is not pinned, the listener runs as a different uid from the
-  host** (a system daemon, say), **and the host cannot start processes as
-  another uid.** A process of the host's own uid could have put a listener of
-  the host's uid there; and a host that runs as root, or holds `CAP_SETUID` or
-  `CAP_SETGID` (in its effective or permitted set; Linux reads them from
-  `/proc/self/status`), could have a build step leave a listener of any uid,
-  so on such a host only a pin decides. On macOS that host is one whose
-  effective uid is 0.
+  host** (a system daemon, say), **the host cannot start processes as
+  another uid, and the endpoint's path cannot have been swapped**: it is not
+  a symbolic link, and its directory is writable neither by the host's uid
+  nor by group or others. A process of the host's own uid could have put a
+  listener of the host's uid there, or pointed the path at another socket.
+
+The host **can start processes as another uid** when any of its real,
+effective or saved uids is 0, or (Linux) when `CAP_SETUID` or `CAP_SETGID`
+is in its effective, permitted or inheritable capability set, read from
+`/proc/self/status`; if those lines are missing or cannot be parsed, it
+counts as able to, so the check fails closed. On macOS it is a host with a
+real or effective uid of 0 (the saved uid cannot be read there). Such a host
+trusts only pins with a start time.
 
 An unpinned endpoint whose listener runs as the host's uid is not trusted:
 any earlier build step of the same user could have left a detached helper
@@ -170,16 +182,27 @@ The guarantee of BRA-1 rests on these, and holds only where they do:
 - **The identity is the process, not its program.** `exec` keeps the pid and
   the start time, so a daemon that execs another program stays trusted; the
   executable image is not checked.
-- **On Linux, `SO_PEERCRED` records the credentials at `listen(2)` (for the
-  probe) and `connect(2)` (for a report), not at the time of the read.** A
-  process that changes its uid afterwards is still identified by the uid it
-  had then.
+- **On Linux, `SO_PEERCRED`'s credentials are set at `listen(2)` for the
+  listening socket (what the probe reads) and at `connect(2)` for the
+  connecting one (what the report server reads), not at the time of the
+  read.** A process that changes its uid afterwards is still identified by
+  the uid it had then.
 - **The pin is right** (above): io-mon trusts the pid (and start time) it is
   given, so it comes from the program that started the daemon, not from a
   file a build step can write.
 - **An unpinned other-uid listener is trusted only where the host cannot
   start processes as another uid.** A host running as root, or holding
-  `CAP_SETUID` or `CAP_SETGID`, refuses every unpinned entry.
+  `CAP_SETUID` or `CAP_SETGID`, refuses every unpinned entry and every
+  pid-only pin.
+- **The build cannot reach another uid by other means either.** io-mon sees
+  only its own privileges. A host where the build's user can run processes
+  as another uid without them (subordinate uids through `newuidmap`, as
+  rootless containers use; passwordless `sudo` or `doas`, common on CI
+  runners; membership of the `docker` group) is one where a build step can
+  leave a listener of any uid and wait for a pid to be reused. On such a
+  host **every entry must be pinned with a start time**
+  (`<path>@<pid>+<start>`); io-mon cannot detect the condition and does not
+  enforce it.
 - **The daemon never writes on a socket a client gave it.** A client can pass
   its own descriptors to the daemon (`SCM_RIGHTS`). On macOS the identity
   read at accept is the audit token where the SDK has `LOCAL_PEERTOKEN`, but
@@ -199,8 +222,9 @@ may connect, and a connection from anything but a trusted daemon is closed
 unread.
 
 For each accepted connection the host takes the sender's credentials at
-accept time (`SO_PEERCRED`, which reports the process that called
-`connect(2)`; on macOS the audit token, `LOCAL_PEERTOKEN`) and the start time
+accept time (`SO_PEERCRED`, set at `connect(2)` for the connecting socket,
+so it reports the process that connected; on macOS the audit token,
+`LOCAL_PEERTOKEN`) and the start time
 of that pid, then reads one report of at most 1 MiB. The connection is
 authenticated only when the pid, uid and start time equal one recorded in §3.
 A sender that exits before its start time is read is not authenticated. The

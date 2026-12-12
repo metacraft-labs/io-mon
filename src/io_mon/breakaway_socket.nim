@@ -38,6 +38,7 @@ when not (defined(linux) or defined(macosx)):
  * include of the translation unit. Both are in glibc since 2.10. */
 extern int accept4(int, struct sockaddr *, socklen_t *, int);
 extern int pipe2(int[2], int);
+extern int getresuid(uid_t *, uid_t *, uid_t *);
 #endif
 #if defined(__APPLE__)
 #include <sys/ucred.h>
@@ -51,9 +52,11 @@ extern int pipe2(int[2], int);
 /* The kernel's account of the process at the other end of a connected Unix
  * stream socket. Returns 1 on success.
  *
- * Linux: SO_PEERCRED, the credentials the peer had when it called
- * connect(2), or, read from the connecting side, when the listener called
- * listen(2). The start time is left to the caller, which reads /proc.
+ * Linux: SO_PEERCRED, whose credentials are set at listen(2) for the
+ * listening socket and at connect(2) for the connecting one: read from the
+ * connecting side (the probe) it names the process that made the endpoint
+ * listen, read from an accepted socket (the report server) the process that
+ * connected. The start time is left to the caller, which reads /proc.
  *
  * macOS: the peer's audit token (LOCAL_PEERTOKEN), from which both the pid
  * (val[5], what audit_token_to_pid reads) and the effective uid (val[1],
@@ -279,6 +282,17 @@ proc peerCredentials(fd: cint; creds: var SenderCredentials): bool =
     creds.startTime = uint64(start)
   true
 
+proc endpointTamperable*(path: string; hostUid: int64): bool =
+  ## `endpointPathTamperable` for `path`, read with lstat(2) (the path) and
+  ## stat(2) (its directory). Anything unreadable counts as tamperable.
+  var st, dirSt: Stat
+  if lstat(cstring(path), st) != 0:
+    return true
+  if stat(cstring(path.parentDir()), dirSt) != 0:
+    return true
+  endpointPathTamperable(true, S_ISLNK(st.st_mode), int64(dirSt.st_uid),
+    int(dirSt.st_mode), hostUid)
+
 proc probeDaemonEndpoint*(endpoint: DaemonEndpoint; hostUid: int64;
                           hostCanSwitchUid: bool;
                           timeoutMs = ProbeTimeoutMs): DaemonIdentity =
@@ -298,23 +312,37 @@ proc probeDaemonEndpoint*(endpoint: DaemonEndpoint; hostUid: int64;
   if not peerCredentials(fd, creds):
     creds = SenderCredentials()
   discard posix.close(fd)
-  decideDaemonTrust(endpoint, creds, hostUid, hostCanSwitchUid)
+  # Only an unpinned endpoint depends on its path; a pinned one is judged by
+  # the listener's pid and start time whatever the path leads to.
+  let tamperable =
+    endpoint.pin == 0 and endpointTamperable(endpoint.path, hostUid)
+  decideDaemonTrust(endpoint, creds, hostUid, hostCanSwitchUid, tamperable)
+
+when defined(linux):
+  proc getresuid(r, e, s: var Uid): cint {.importc, nodecl.}
+    ## Declared in the emitted prologue above: glibc declares it only under
+    ## _GNU_SOURCE.
 
 proc hostCanSwitchUid*(): bool =
-  ## Can this process start a process as another uid? Root, or (Linux) a
-  ## `CAP_SETUID`/`CAP_SETGID` in its effective or permitted set. On Linux an
-  ## unreadable `/proc/self/status` counts as "can", so the host fails closed
-  ## and trusts only pinned endpoints.
-  let euid = int64(geteuid())
+  ## Can this process start a process as another uid
+  ## (`hostCanStartOtherUid`)? Linux: any of its real, effective or saved
+  ## uids is 0, or `CAP_SETUID`/`CAP_SETGID` is in its effective, permitted,
+  ## inheritable or ambient set; an unreadable or garbled
+  ## `/proc/self/status` counts as "can", so the host fails closed. macOS:
+  ## its real or effective uid is 0 (the saved uid cannot be read there).
   when defined(linux):
-    var caps = 0'u64
+    var r, e, s: Uid
+    if getresuid(r, e, s) != 0:
+      return true
+    var caps: tuple[known: bool; caps: uint64]
     try:
       caps = parseProcStatusUidCaps(readFile("/proc/self/status"))
     except IOError, OSError:
       return true
-    hostCanStartOtherUid(euid, caps)
+    hostCanStartOtherUid([int64(r), int64(e), int64(s)], caps.caps,
+      caps.known)
   else:
-    hostCanStartOtherUid(euid, 0)
+    hostCanStartOtherUid([int64(getuid()), int64(geteuid())], 0)
 
 proc probeDaemonEndpoints*(value: string): seq[DaemonIdentity] =
   ## Probe every endpoint `IO_MON_BREAKAWAY_DAEMONS` names, judged against
