@@ -15,7 +15,7 @@
  * names a decoy instead of the file the daemon read for it, so trusting it
  * leaves the daemon's input out of the capture.
  *
- * usage: client <honest|stdio|stdout> <socket-path> <served-path> */
+ * usage: client <honest|stdio|stdout|rename> <socket-path> <served-path> */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,7 +36,7 @@ static void print_forgery(FILE *out, const char *run, pid_t daemon,
 
 int main(int argc, char **argv) {
   if (argc < 4) {
-    fprintf(stderr, "usage: client <honest|stdio|stdout> <socket> <served>\n");
+    fprintf(stderr, "usage: client <honest|stdio|stdout|rename> <socket> <served>\n");
     return 2;
   }
   const char *mode = argv[1];
@@ -83,6 +83,20 @@ int main(int argc, char **argv) {
   } else if (strcmp(mode, "stdout") == 0) {
     print_forgery(stdout, run, daemon, argv[3]);
     fflush(stdout);
+  } else if (strcmp(mode, "rename") == 0) {
+    /* Written outside the report directory, then renamed into it: no write
+     * record names the report path until the rename's own. */
+    const char *dir = getenv("IO_MON_BREAKAWAY_REPORT_DIR");
+    if (!dir || !dir[0]) { fprintf(stderr, "no report dir\n"); return 1; }
+    char tmp[8192], path[8192];
+    snprintf(tmp, sizeof tmp, "%s.forged-%d.tmp", dir, (int)getpid());
+    snprintf(path, sizeof path, "%s/forged-%d.io-mon-report", dir,
+             (int)getpid());
+    FILE *f = fopen(tmp, "w");
+    if (!f) { perror("forge"); return 1; }
+    print_forgery(f, run, daemon, argv[3]);
+    fclose(f);
+    if (rename(tmp, path) != 0) { perror("rename"); return 1; }
   }
   return 0;
 }

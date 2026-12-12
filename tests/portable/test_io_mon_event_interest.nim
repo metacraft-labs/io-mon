@@ -488,22 +488,28 @@ suite "event-interest env channel (the value a SHIM is told)":
     # process wrote, and it tells who wrote one from the write observations.
     # On Linux those are carried by an `mrFileOpen` for writing (`file-reads`)
     # and by an `mrFileWrite` (`file-writes`), so the SHIM's gate passes a write
-    # observation of either kind whatever the interest, the merge's fold guard
-    # (`authorshipEvidenceMonitored`) therefore holds for every set, and the
-    # HOST filter still removes the records exactly when their category was not
-    # asked for. A read is still gated by category, so a narrowing still skips
-    # the reads it was asked to skip.
+    # observation of either kind whatever the interest, and the HOST filter
+    # still removes the records exactly when their category was not asked for.
+    # A read is still gated by category, so a narrowing still skips the reads
+    # it was asked to skip. The merge's fold guard
+    # (`authorshipEvidenceMonitored`) reads what the producers were TOLD, not
+    # this gate: it holds exactly when both categories were asked for, so a
+    # shim built before this gate, which gates by category, was asked for the
+    # records too.
     check AuthorshipObservations == {moFileWrite}
     check AuthorshipKinds == Authorship
     check expectedCategory(mrFileOpen) == some(ecFileReads)
     check expectedCategory(mrFileWrite) == some(ecFileWrites)
-    var hostRemoved, readsGated = 0
+    check authorshipCategories() == {ecFileReads, ecFileWrites}
+    var hostRemoved, readsGated, guardHolds = 0
     for bits in 0'u16 ..< 256'u16:
       var s: set[EventCategory] = {}
       for cat in EventCategory:
         if (bits and (1'u16 shl uint16(ord(cat)))) != 0: s.incl(cat)
       checkpoint($s)
-      check authorshipEvidenceMonitored(s)
+      check authorshipEvidenceMonitored(s) ==
+        ({ecFileReads, ecFileWrites} <= normalizeInterest(s))
+      if authorshipEvidenceMonitored(s): inc guardHolds
       for kind in MonitorRecordKind:
         check shimRecordWanted(s, kind, moFileWrite)
       for kind in Authorship:
@@ -517,6 +523,9 @@ suite "event-interest env channel (the value a SHIM is told)":
     # a read-open is gated under each of the 127 without `file-reads`.
     check hostRemoved == 127 * Authorship.card
     check readsGated == 127
+    # The guard holds for the 64 sets holding both categories and for `{}`,
+    # which reads as every category, and refuses the other 191.
+    check guardHolds == 65
 
   test "t_the_shim_value_names_every_legacy_category_holding_a_wanted_kind":
     # THE RULE, over all 256 interest sets. `interestToShimTokens` emits a legacy

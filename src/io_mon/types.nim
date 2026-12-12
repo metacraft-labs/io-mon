@@ -1255,22 +1255,26 @@ func shimRecordWanted*(interest: set[EventCategory];
   kind in LifecycleKinds or kind in AuthorshipKinds or
     recordWanted(interest, kind)
 
-func authorshipEvidenceMonitored*(interest: set[EventCategory]): bool =
-  ## Did producers told `interest` publish every record the breakaway report
-  ## authorship check reads? The merge folds a report only when this holds
-  ## (`mergeFragments`); otherwise the report is not trusted and the peer it
-  ## names stays a loss. Derived from the shim's gate over every kind that can
-  ## carry a write observation, so it covers `file-reads` (a write-open) as well
-  ## as `file-writes`. The gate publishes those records under every interest,
-  ## so this holds for every interest set and the fold, like the grade, does
-  ## not depend on `--interest` (event-interest-filter.md §6). A gate that
-  ## stopped publishing them under some interest would make this false there,
-  ## and the merge would refuse the report rather than trust it unchecked.
+func authorshipCategories*(): set[EventCategory] =
+  ## The categories of the kinds that carry an AUTHORSHIP observation —
+  ## `{ecFileReads, ecFileWrites}` today. Derived from `categoryOf`, so it
+  ## follows those kinds wherever they are filed.
   for kind in AuthorshipKinds:
-    for observation in AuthorshipObservations:
-      if not shimRecordWanted(interest, kind, observation):
-        return false
-  true
+    let c = categoryOf(kind)
+    if c.isSome: result.incl(c.get)
+
+func authorshipEvidenceMonitored*(interest: set[EventCategory]): bool =
+  ## Were producers told `interest` asked for every record the breakaway report
+  ## authorship check reads? True when `interest` holds every category of the
+  ## AUTHORSHIP kinds (`authorshipCategories`): a shim told those categories
+  ## publishes the write records whatever its build, including one built
+  ## before its gate exempted them (`shimRecordWanted`). The merge folds a
+  ## report only when this holds (`mergeFragments`). A host with a report
+  ## directory adds these categories to what it tells its shims (fs_snoop's
+  ## `toldInterest`), so a capture through the CLI folds at every `--interest`
+  ## (event-interest-filter.md §6); a caller that told its shims less folds
+  ## nothing, and the peer it talked to stays a loss.
+  authorshipCategories() <= normalizeInterest(interest)
 
 func lifecycleCategories(): set[EventCategory] =
   ## The categories of the LIFECYCLE kinds — `{ecProcessTree}` today. Derived

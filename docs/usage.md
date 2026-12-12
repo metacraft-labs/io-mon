@@ -281,9 +281,11 @@ Variables a user or consumer cares about:
 | `IO_MON_BREAKAWAY_REPORT_DIR`  | Directory where a cooperating "trusted daemon" drops breakaway reports; `mergeFragments` folds the daemon-read files into the depfile and exempts the one connection each report accounts for (`docs/site/content/guides/monitoring-builds.md`, "Compiler Daemons & Breakaway Processes"; BuildXL Trusted-Tools prior art).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
 A report that a process inside the monitored tree wrote is refused, at every
-`--interest`: the shim records every file write under every interest, and the
-host leaves those records out of a depfile that did not ask for them only after
-the merge has checked who wrote each report.
+`--interest`: the shim records every file write under every interest, and while
+`IO_MON_BREAKAWAY_REPORT_DIR` is set the host also asks the shim for
+`file-reads` and `file-writes`, so a shim from an earlier io-mon records them
+too. The host leaves those records out of a depfile that did not ask for them
+only after the merge has checked who wrote each report.
 
 Variables the **driver sets for the shim** (you normally do not set these by
 hand): `REPRO_MONITOR_FRAGMENT_DIR` (per-capture fragment-log dir),

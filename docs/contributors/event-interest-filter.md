@@ -118,10 +118,14 @@ kinds can carry it, and the producer never gates a record that does:
   never records) and graded `mcComplete` under `--interest file-writes` while
   the full capture graded `mcIncomplete`; one written through stdio leaves only
   an `mrFileWrite` and did the same under `--interest file-reads`. A read
-  record of the same kinds is still gated by category. The merge folds a
+  record of the same kinds is still gated by category. A shim built before
+  this exemption gates the write records by category, so while a report
+  directory is set the host also tells its shims both `file-reads` and
+  `file-writes` (`toldInterest` in `fs_snoop.nim`), and the merge folds a
   report only when `authorshipEvidenceMonitored` holds for the interest the
-  producers were told; it is derived from the gate and holds for every
-  interest set, so no `--interest` refuses an honest report either.
+  producers were told: both categories in it. A capture through the CLI
+  therefore folds at every `--interest`, and a caller that told its shims less
+  folds no report.
 
 Gating a loss marker is forbidden by construction: `categoryOf` answers `none`,
 and the gate only ever suppresses kinds whose category is _present and
@@ -537,7 +541,9 @@ marker or a process's grade from, and every write record it checks a breakaway
 report's author against, is passed by the shim's gate under every interest
 (§1.2), so the merge grades the same records whatever the consumer asked for,
 and the rule above holds for every category. A breakaway report is folded or
-refused the same way at every interest. §7 keeps the
+refused the same way at every interest: while a report directory is set, the
+host also tells its shims the categories of those write records, so a shim
+that gates them by category publishes them too. §7 keeps the
 measurement of what gating a completeness-bearing kind does.
 
 ## 7. Non-goals

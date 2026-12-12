@@ -25,6 +25,10 @@
 ##                it in the report directory. Its only write record is the
 ##                shell's `mrFileOpen` for writing: the client writes to
 ##                descriptor 1, which the shim never records.
+##   * rename   — the client writes the forged report beside the report
+##                directory and renames it into place. The report path is
+##                named only by the rename's destination record, an
+##                `mrFileWrite`.
 ##
 ## A forged report names a decoy instead of the file the daemon read, and
 ## passes every check its own lines can be held to (run id, a monitored client,
@@ -48,6 +52,10 @@
 ## interest asked for (`recordWanted`): the shims publish the write records under
 ## every interest, and the host filter still removes them after the merge.
 ##
+## ISOLATED: the CLI runs with `unmonitoredEnv()`, and the file is in
+## `repro.nim`'s `isolatesMonitor` list, so no outer monitor turns the capture
+## into a nested one whose shims are told every category.
+##
 ## LINUX-ONLY: the record each writer leaves is the Linux shim's.
 ##
 ## NO MOCKS. A freshly compiled CLI, the real preload shim built from source,
@@ -63,6 +71,7 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
 import build_test_shim
+import unmonitored_env
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -75,6 +84,7 @@ type
     wHonest = "honest"
     wStdio = "stdio"
     wRedirect = "redirect"
+    wRename = "rename"
 
   Row = object
     completeness: MonitorCompleteness
@@ -151,8 +161,11 @@ suite "io-mon breakaway report under every event interest (live)":
         if kind == pcFile: removeFile(p)
       let depfile = work / (tag & ".iomon")
       removeFile(depfile)
-      var env = newStringTable(modeCaseSensitive)
-      for k, v in envPairs(): env[k] = v
+      # No outer monitor's settings: under `repro test` they would make the
+      # CLI host a nested capture whose shims are told every category,
+      # whatever `--interest` says (`unmonitoredEnv`; this file is in
+      # `repro.nim`'s `isolatesMonitor` list).
+      var env = unmonitoredEnv()
       env["REPRO_MONITOR_SHIM_LIB"] = shimLib
       if withReportDir:
         env["IO_MON_BREAKAWAY_REPORT_DIR"] = reportDir
@@ -162,6 +175,7 @@ suite "io-mon breakaway report under every event interest (live)":
         case writer
         of wHonest: @[clientBin, "honest", sock, served]
         of wStdio: @[clientBin, "stdio", sock, served]
+        of wRename: @[clientBin, "rename", sock, served]
         of wRedirect:
           # `; exit $?` keeps the shell from replacing itself with the client:
           # the redirect's open is the shell's, in a child it forked.
@@ -233,6 +247,16 @@ suite "io-mon breakaway report under every event interest (live)":
       for interest in Interests:
         let row = capture("redirect-" & label(interest), wRedirect, interest)
         checkpoint("redirect forgery at " & label(interest))
+        check row.reports == 1
+        check row.outside == 0
+        check row.ipcLoss
+        check not row.decoy
+        check row.completeness == mcIncomplete
+
+    test "a report forged by a rename into the report directory is refused at every interest":
+      for interest in Interests:
+        let row = capture("rename-" & label(interest), wRename, interest)
+        checkpoint("rename forgery at " & label(interest))
         check row.reports == 1
         check row.outside == 0
         check row.ipcLoss

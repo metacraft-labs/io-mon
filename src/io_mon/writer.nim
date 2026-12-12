@@ -3987,11 +3987,11 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## where that differs: a nested capture's inner shims are told every
   ## category while its depfile is narrowed to its request. `{}` means the same
   ## as `observedInterest`. Breakaway reports are folded only when the
-  ## producers published every write record the authorship check reads
-  ## (`authorshipEvidenceMonitored` of that interest, see the fold below). This
-  ## build's shims publish them under every interest, so the fold does not
-  ## depend on either interest; a caller that narrows the shim's interest
-  ## still passes it, so a gate that ever did gate them is refused here.
+  ## producers were told every category whose records the authorship check
+  ## reads (`authorshipEvidenceMonitored` of that interest, see the fold
+  ## below). The CLI host adds those categories to what it tells its shims
+  ## whenever a report directory is set, so its captures fold at every
+  ## `--interest`; a caller that narrows the shims' interest must pass it.
   #
   # Close the calling thread's cached fragment
   # handle before merging so any post-SIGKILL or pre-close buffered
@@ -4226,16 +4226,18 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # Breakaway reports are folded only when the producers published every record
   # the authorship check (ROUND-3 S3a, `breakawayAuthContext`) reads: the write
   # observations (`AuthorshipObservations`), carried by an `mrFileOpen` for
-  # writing (`file-reads`) as well as by an `mrFileWrite` (`file-writes`). The
-  # shims publish those under every interest (`shimRecordWanted`), so
-  # `authorshipEvidenceMonitored` holds for every interest set and the fold,
-  # like the grade, is the same whatever `--interest` asked for. Were the gate
-  # ever to drop them under some interest, the guard would refuse every report
-  # there: a peer the tree talked to would stay unaccounted for and the capture
-  # would grade `mcIncomplete`, as it would with no report directory, rather
-  # than trust a report whose author nothing recorded. The test is on the
-  # interest the HOST told the producers, never on anything a producer reports,
-  # and `{}` (none stated) reads as every category.
+  # writing (`file-reads`) as well as by an `mrFileWrite` (`file-writes`). A
+  # current shim publishes those under every interest (`shimRecordWanted`), but
+  # one built before that gates them by category, so the fold also requires
+  # that the producers were TOLD both categories (`authorshipEvidenceMonitored`).
+  # The CLI host adds them whenever a report directory is set (fs_snoop's
+  # `toldInterest`), so the fold, like the grade, is the same whatever
+  # `--interest` asked for. A capture whose producers were told less folds no
+  # report: a peer the tree talked to stays unaccounted for and the capture
+  # grades `mcIncomplete`, as with no report directory, rather than trust a
+  # report whose author may have gone unrecorded. The test is on the interest
+  # the HOST told the producers, never on anything a producer reports, and `{}`
+  # (none stated) reads as every category.
   let foldInterest =
     if monitoredInterest != {}: monitoredInterest else: observedInterest
   if reportDir.len > 0 and

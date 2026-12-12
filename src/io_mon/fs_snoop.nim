@@ -1583,6 +1583,23 @@ proc unsetEnvHas(names: openArray[string]; key: string;
       return true
   false
 
+proc toldInterest(request: FsSnoopRequest): set[EventCategory] =
+  ## The interest this host tells its shims for `request` (a nested capture
+  ## aside, see `monitoredInterestOf`): the request, plus the categories of the
+  ## AUTHORSHIP kinds (`authorshipCategories`) while a breakaway report
+  ## directory is set. The merge folds a report only when the producers were
+  ## told those categories (`authorshipEvidenceMonitored`): a current shim
+  ## publishes the write records under every interest anyway, but one built
+  ## before its gate exempted them only publishes what it is told, and the
+  ## authorship check needs them. The host filter still narrows the depfile to
+  ## the request. `mergeFragments` reads the directory from
+  ## `IoMonBreakawayReportDirEnv`, the variable read here at launch and again
+  ## by `monitoredInterestOf` at the merge.
+  if getEnv(IoMonBreakawayReportDirEnv).len > 0:
+    normalizeInterest(request.interest) + authorshipCategories()
+  else:
+    request.interest
+
 proc childEnv(request: FsSnoopRequest;
               injected: openArray[(string, string)];
               mode: StringTableMode = ChildEnvMode): StringTableRef =
@@ -1646,7 +1663,7 @@ proc childEnv(request: FsSnoopRequest;
   # and the filter below narrows it, instead of recognising two of eight tokens
   # and gating away every file read under a stamp claiming full scope. The two
   # channels want opposite answers; one encoder cannot give both.
-  result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(request.interest)
+  result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(toldInterest(request))
   # The evidence scope, on the same io-mon injection channel and for the
   # same reason: it is the SHIM's to read at init, not the caller's to set in
   # this process's environment, so the injection deliberately wins over any
@@ -2682,12 +2699,13 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
 proc monitoredInterestOf(h: MonitorHandle): set[EventCategory] =
   ## The interest this host told its shims: every category when it hosts a
   ## nested capture (both spawn sites hand the child `FullInterest` then), else
-  ## its request. The merge folds breakaway reports only when this includes
-  ## `ecFileWrites` (`mergeFragments`'s `monitoredInterest`).
+  ## `toldInterest` of its request. The merge folds breakaway reports only when
+  ## this includes the AUTHORSHIP categories (`mergeFragments`'s
+  ## `monitoredInterest`, `authorshipEvidenceMonitored`).
   when defined(linux) or defined(macosx):
     if h.nestedCapture.active:
       return FullInterest
-  normalizeInterest(h.request.interest)
+  normalizeInterest(toldInterest(h.request))
 
 proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   ## **The single funnel every `MonitorResult`'s evidence comes out of.**

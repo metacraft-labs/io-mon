@@ -906,44 +906,60 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
       if (bits and (1'u16 shl uint16(ord(cat)))) != 0: result.incl(cat)
 
   test "a breakaway report is folded under every interest set":
-    # The shims publish the write records the authorship check reads under
-    # every interest (`AuthorshipObservations`), so the fold guard
-    # (`authorshipEvidenceMonitored`) holds for every set, and an out-of-tree
-    # daemon's report is honoured whatever the capture asked for: the grade
-    # is the full capture's (event-interest-filter.md §6). Over all 256 sets,
-    # as the depfile's interest and as the producers'.
+    # A host with a report directory tells its shims the AUTHORSHIP categories
+    # whatever the request (fs_snoop's `toldInterest`), so the fold guard
+    # (`authorshipEvidenceMonitored`) holds and an out-of-tree daemon's report
+    # is honoured whatever the capture asked for: the grade is the full
+    # capture's (event-interest-filter.md §6). Over all 256 depfile interests.
     var folded = 0
     for bits in 0'u16 ..< 256'u16:
-      let interest = interestSet(bits)
-      for (observed, monitored) in [(interest, default(set[EventCategory])),
-                                    (FullInterest, interest)]:
-        let got = mergeWithReport(observed, monitored)
-        checkpoint($observed & " / " & $monitored & " -> " &
-          $got.completeness & " served=" & $got.served)
-        check got.completeness == mcComplete
-        check got.served
-        if got.served: inc folded
-    check folded == 512
+      let observed = interestSet(bits)
+      let monitored = normalizeInterest(observed) + authorshipCategories()
+      let got = mergeWithReport(observed, monitored)
+      checkpoint($observed & " / " & $monitored & " -> " &
+        $got.completeness & " served=" & $got.served)
+      check got.completeness == mcComplete
+      check got.served
+      if got.served: inc folded
+    check folded == 256
+
+  test "producers told less than the authorship categories fold no report":
+    # The guard's refusing side. Producers that were not told both `file-reads`
+    # and `file-writes` may include a shim that gated a write record away by
+    # its category, so the merge does not trust a report from such a capture:
+    # the peer stays a loss and the served read is not folded in.
+    var refused = 0
+    for bits in 1'u16 ..< 256'u16:
+      let monitored = interestSet(bits)
+      if authorshipCategories() <= monitored: continue
+      let got = mergeWithReport(FullInterest, monitored)
+      checkpoint($monitored & " -> " & $got.completeness &
+        " served=" & $got.served)
+      check got.completeness == mcIncomplete
+      check not got.served
+      if got.completeness == mcIncomplete and not got.served: inc refused
+    check refused == 255 - 64
 
   test "a self-authored report is refused under every interest set":
     # Whichever record carries the client's write of its own report — the
     # `mrFileOpen` a shell redirect leaves (`file-reads`) or the `mrFileWrite`
     # a stdio write leaves (`file-writes`) — the merge has it under every
     # interest and refuses the forgery: the peer stays a loss and the decoy is
-    # not folded in.
+    # not folded in. The producers are told what a host with a report
+    # directory tells them, so the fold guard passes and the author check is
+    # what refuses.
     var refused = 0
     for kind in [mrFileOpen, mrFileWrite]:
       for bits in 0'u16 ..< 256'u16:
-        let interest = interestSet(bits)
-        for (observed, monitored) in [(interest, default(set[EventCategory])),
-                                      (FullInterest, interest)]:
-          let got = mergeWithReport(observed, monitored, some(kind))
-          checkpoint($kind & " " & $observed & " / " & $monitored & " -> " &
-            $got.completeness & " decoy=" & $got.decoy)
-          check got.completeness == mcIncomplete
-          check not got.decoy
-          if got.completeness == mcIncomplete and not got.decoy: inc refused
-    check refused == 2 * 512
+        let observed = interestSet(bits)
+        let monitored = normalizeInterest(observed) + authorshipCategories()
+        let got = mergeWithReport(observed, monitored, some(kind))
+        checkpoint($kind & " " & $observed & " / " & $monitored & " -> " &
+          $got.completeness & " decoy=" & $got.decoy)
+        check got.completeness == mcIncomplete
+        check not got.decoy
+        if got.completeness == mcIncomplete and not got.decoy: inc refused
+    check refused == 2 * 256
 
 suite "io-mon S3c warm-restart stale-fragment guard (mergeFragments run-id)":
   # ROUND-3 S3c — mergeFragments consumes the kill-sentinels but does NOT delete the

@@ -396,6 +396,9 @@ package io_mon:
           "test_io_mon_evidence_scope_older_shim.nim",
           "test_io_mon_evidence_scope_shim_gate.nim",
           "test_io_mon_lifecycle_shim_gate.nim",
+          # Runs the CLI at narrowed interests with a private shim; an outer
+          # monitor would make every capture a nested one told every category.
+          "test_io_mon_breakaway_report_under_interest.nim",
           "test_io_mon_fortified_open.nim",
           "test_io_mon_library_load_closure.nim",
           # This oracle disables recording in its private shim to require the
