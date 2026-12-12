@@ -3863,7 +3863,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     observedInterest: set[EventCategory] = {};
     observedEvidenceScope: EvidenceScope = esFull;
     acceptedSiteTable = "";
-    expectedPinStamp = ""): MonitorDepFile =
+    expectedPinStamp = "";
+    monitoredInterest: set[EventCategory] = {}): MonitorDepFile =
   ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
   ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
   ## is graded as one loss (`blessingPinStampLossCount`). Empty checks
@@ -3918,6 +3919,16 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## does). Passing 0 (the default) preserves the legacy behaviour for callers that
   ## merge fragment dirs without having spawned a single known root (e.g. tests
   ## merging hand-built fragments).
+  ##
+  ## `observedInterest` is the interest the HOST asked this capture for; `{}`
+  ## means none was stated and reads as every category. It is stamped into the
+  ## depfile. `monitoredInterest` is the interest the host told the producers,
+  ## where that differs: a nested capture's inner shims are told every
+  ## category while its depfile is narrowed to its request. `{}` means the same
+  ## as `observedInterest`. Breakaway reports are folded only when the
+  ## producers monitored file writes (`ecFileWrites` in that interest), because
+  ## the authorship check is made from the capture's file-write records (see
+  ## the fold below). A caller that narrows the shim's interest must pass it.
   #
   # Close the calling thread's cached fragment
   # handle before merging so any post-SIGKILL or pre-close buffered
@@ -4127,7 +4138,18 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     if breakawayReportDir.len > 0: breakawayReportDir
     else: getEnv(IoMonBreakawayReportDirEnv)
   var trustedPeerPids = initHashSet[uint64]()
-  if reportDir.len > 0:
+  # Breakaway reports are folded only when file writes were monitored. The
+  # authorship check (ROUND-3 S3a, `breakawayAuthContext`) is made from the
+  # capture's file-write records, which a capture whose producers were told to
+  # leave out `file-writes` does not have. Such a capture folds no report: a
+  # peer the tree talked to stays unaccounted for, and the capture grades
+  # `mcIncomplete`, exactly as it would with no report directory. The test is
+  # on the interest the HOST told the producers, never on anything a producer
+  # reports, and `{}` (none stated) reads as every category, so a full capture
+  # and a caller that passes neither interest fold as before.
+  let foldInterest =
+    if monitoredInterest != {}: monitoredInterest else: observedInterest
+  if reportDir.len > 0 and ecFileWrites in normalizeInterest(foldInterest):
     # ROUND-2 R8 — authenticate reports against what the shim actually observed
     # (run id, connected peers, recorded nonces) so a forged / partial / stale
     # report can no longer suppress the downgrade. See loadBreakawayReports.

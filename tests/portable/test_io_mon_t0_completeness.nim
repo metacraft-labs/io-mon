@@ -811,6 +811,78 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
     check sawServed
     removeDir(work)
 
+  proc mergeWithReport(observed, monitored: set[EventCategory]):
+      tuple[completeness: MonitorCompleteness, served: bool] =
+    ## The records and the report of the honoured case above, merged under the
+    ## given interests. Returns the grade and whether the report's read was
+    ## folded; the caller checks them (a `check` in a proc fails nothing).
+    const served = "/some/served/header.h"
+    let work = getTempDir() / ("io-mon-s3a-interest-" & $getCurrentProcessId())
+    removeDir(work); createDir(work)
+    let reportDir = work / "reports"
+    createDir(reportDir)
+    let frag = work / "frags"
+    createDir(frag)
+    appendFragmentRecord(frag, startAt(4242'u64, "7000", runId))
+    appendFragmentRecord(frag, ipcPeerAt(4242'u64, 9999'u64, "8000",
+      "/tmp/sccache.sock", runId, "noncedeadbeef"))
+    writeFile(reportDir / "report-4242-9999-0.io-mon-report",
+      "io-mon-breakaway-report v1\nrun " & runId & "\nclient 4242\ndaemon 9999\n" &
+        "read " & served & "\ncomplete\n")
+    let dep = mergeFragments(frag, work / "out.iomon", reportDir,
+      currentRunId = runId, observedInterest = observed,
+      monitoredInterest = monitored)
+    result.completeness = dep.completeness
+    for r in dep.records:
+      if r.path == served: result.served = true
+    removeDir(work)
+
+  test "breakaway reports are folded only when file writes were monitored":
+    # The authorship check is made from the capture's file-write records, so a
+    # capture whose interest leaves out `file-writes` folds no report: a peer
+    # the tree talked to stays unaccounted for and the capture grades
+    # `mcIncomplete`, as it would with no report directory. Over all 256
+    # interest sets, a report is folded exactly when `file-writes` is in the
+    # normalised set, so the full interest, and `{}`, which states none, keep
+    # the behaviour of the honoured case above.
+    var folded, notFolded = 0
+    for bits in 0'u16 ..< 256'u16:
+      var interest: set[EventCategory] = {}
+      for cat in EventCategory:
+        if (bits and (1'u16 shl uint16(ord(cat)))) != 0: interest.incl(cat)
+      let got = mergeWithReport(interest, {})
+      checkpoint($interest & " -> " & $got.completeness &
+        " served=" & $got.served)
+      if ecFileWrites in normalizeInterest(interest):
+        check got.completeness == mcComplete
+        check got.served
+        inc folded
+      else:
+        check got.completeness == mcIncomplete
+        check not got.served
+        inc notFolded
+    # 128 sets name `file-writes`, and `{}` reads as all of them.
+    check folded == 129
+    check notFolded == 127
+
+  test "the interest the producers were told decides the fold":
+    # `monitoredInterest` is what the host told the producers, where that
+    # differs from the depfile's interest: a nested capture's inner shims are
+    # told every category while its depfile is narrowed to its request, so
+    # file writes were monitored and its reports fold.
+    let nested = mergeWithReport({ecFileReads}, FullInterest)
+    check nested.completeness == mcComplete
+    check nested.served
+    let writesMonitored = mergeWithReport({ecFileReads},
+      {ecFileReads, ecFileWrites})
+    check writesMonitored.completeness == mcComplete
+    check writesMonitored.served
+    # And the other way round: producers told to leave out file writes fold
+    # nothing, whatever the depfile asked for.
+    let notMonitored = mergeWithReport(FullInterest, {ecFileReads})
+    check notMonitored.completeness == mcIncomplete
+    check not notMonitored.served
+
 suite "io-mon S3c warm-restart stale-fragment guard (mergeFragments run-id)":
   # ROUND-3 S3c — mergeFragments consumes the kill-sentinels but does NOT delete the
   # `.iomon-frag` files, so a library caller that RE-MERGES a reused fragment dir
