@@ -4806,7 +4806,7 @@ __attribute__((noinline)) void ct_linux_preload_set_shim_env_name(const char *na
 /* Only arrays returned as different from the supplied envp are owned.
  * Entry strings borrowed from envp/environ are never freed. */
 typedef struct ct_owned_env {
-  char *owned[8];
+  char *owned[12]; /* LD_PRELOAD and one per route setting */
   size_t ownedCount;
   char **parent;
   char *entries[];
@@ -4831,13 +4831,21 @@ void ct_linux_preload_free_owned_env(char **entries, char *const original[]) {
   free(owner);
 }
 
-/* Explicit child routes are never combined with a parent's capture route. */
-static const char *ct_capture_seed_names[] = {
+/* Explicit child routes are never combined with a parent's capture route.
+ * The route's settings, in 'ct_route_settings' field order: the first two
+ * name the route, the rest are what the launcher chose for it. */
+#define CT_ROUTE_SETTING_COUNT 11
+static const char *ct_capture_seed_names[CT_ROUTE_SETTING_COUNT] = {
   "REPRO_MONITOR_FRAGMENT_DIR", "REPRO_MONITOR_SESSION",
   "REPRO_MONITOR_SHIM_LIB", "REPRO_MONITOR_INTEREST",
   "REPRO_MONITOR_EVIDENCE", "REPRO_MONITOR_DEP_SHM",
-  "REPRO_MONITOR_COLLECTION_EVIDENCE"
+  "REPRO_MONITOR_COLLECTION_EVIDENCE", "REPRO_MONITOR_OUTPUT",
+  "REPRO_MONITOR_APP_ID", "REPRO_MONITOR_SITE_TABLES",
+  "REPRO_MONITOR_SETTINGS"
 };
+_Static_assert(CT_ROUTE_SETTING_COUNT + 1 <=
+               sizeof(((ct_owned_env *)0)->owned) / sizeof(char *),
+               "an owned env holds LD_PRELOAD and every route setting");
 /* This route's setting 'i' as the launcher chose it (the snapshot below). */
 static const char *ct_route_seed(size_t i);
 
@@ -4901,10 +4909,10 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
       strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0) return 0;
   char *const *source = envp != NULL ? envp : environ;
   if (source == NULL) return 0;
-  unsigned counts[7] = {0};
-  const char *values[7] = {0};
+  unsigned counts[CT_ROUTE_SETTING_COUNT] = {0};
+  const char *values[CT_ROUTE_SETTING_COUNT] = {0};
   for (char *const *it = source; *it != NULL; ++it) {
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
       size_t n = strlen(ct_capture_seed_names[i]);
       if (strncmp(*it, ct_capture_seed_names[i], n) == 0 && (*it)[n] == '=') {
         if (++counts[i] > 1) return 1;
@@ -4926,7 +4934,7 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
      * makes the attempt an event loss. A new nested capture has its own
      * session and is left to the nested handoff. */
     if (ct_child_names_this_route(values[0], values[1])) {
-      for (size_t i = 2; i < 7; ++i) {
+      for (size_t i = 2; i < CT_ROUTE_SETTING_COUNT; ++i) {
         const char *parent = ct_route_seed(i);
         if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0))
           return 7;
@@ -4939,7 +4947,7 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
     int hasSession = session != NULL && session[0] != '\0';
     if (hasFragment != hasSession) return 5;
     if (hasFragment && hasSession) {
-      for (size_t i = 2; i < 7; ++i) {
+      for (size_t i = 2; i < CT_ROUTE_SETTING_COUNT; ++i) {
         const char *parent = ct_route_seed(i);
         if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0)) return 6;
       }
@@ -4963,6 +4971,10 @@ typedef struct ct_route_settings {
   char *evidence;           /* REPRO_MONITOR_EVIDENCE */
   char *depShm;             /* REPRO_MONITOR_DEP_SHM */
   char *collectionEvidence; /* REPRO_MONITOR_COLLECTION_EVIDENCE */
+  char *output;             /* REPRO_MONITOR_OUTPUT */
+  char *appId;              /* REPRO_MONITOR_APP_ID */
+  char *siteTables;         /* REPRO_MONITOR_SITE_TABLES */
+  char *settings;           /* REPRO_MONITOR_SETTINGS */
 } ct_route_settings;
 static ct_route_settings ct_route_settings_record;
 static int ct_route_settings_taken = 0;
@@ -4987,20 +4999,34 @@ static void ct_route_settings_load(ct_route_settings *out) {
   out->depShm = ct_route_settings_copy(getenv("REPRO_MONITOR_DEP_SHM"));
   out->collectionEvidence =
     ct_route_settings_copy(getenv("REPRO_MONITOR_COLLECTION_EVIDENCE"));
+  out->output = ct_route_settings_copy(getenv("REPRO_MONITOR_OUTPUT"));
+  out->appId = ct_route_settings_copy(getenv("REPRO_MONITOR_APP_ID"));
+  out->siteTables = ct_route_settings_copy(getenv("REPRO_MONITOR_SITE_TABLES"));
+  out->settings = ct_route_settings_copy(getenv("REPRO_MONITOR_SETTINGS"));
 }
 
+/* Called once, first thing in the shim's init (repro_monitor_shim_init):
+ * the record the rest of the process uses. A record taken earlier by a
+ * hook that ran before init is replaced (its copies are leaked once), so
+ * whatever init does before this call is what the record holds. */
+static int ct_route_settings_from_init = 0;
 void ct_linux_preload_snapshot_route_seeds(void)
     __attribute__((visibility("hidden")));
 void ct_linux_preload_snapshot_route_seeds(void) {
-  if (ct_route_settings_taken) return;
+  if (ct_route_settings_from_init) return;
   ct_route_settings_load(&ct_route_settings_record);
+  ct_route_settings_from_init = 1;
   ct_route_settings_taken = 1;
 }
 
-/* The route's settings: the record taken at the shim's init (a hook
- * library built without the shim takes it at its first use). */
+/* The route's settings: the record taken at the shim's init (a hook that
+ * runs before init, or a hook library built without the shim, takes one at
+ * its first use). */
 static const ct_route_settings *ct_route_settings_snapshot(void) {
-  if (!ct_route_settings_taken) ct_linux_preload_snapshot_route_seeds();
+  if (!ct_route_settings_taken) {
+    ct_route_settings_load(&ct_route_settings_record);
+    ct_route_settings_taken = 1;
+  }
   return &ct_route_settings_record;
 }
 
@@ -5015,6 +5041,10 @@ static const char *ct_route_seed(size_t i) {
   case 4: return r->evidence;
   case 5: return r->depShm;
   case 6: return r->collectionEvidence;
+  case 7: return r->output;
+  case 8: return r->appId;
+  case 9: return r->siteTables;
+  case 10: return r->settings;
   default: return NULL;
   }
 }
@@ -5077,7 +5107,7 @@ static int ct_route_seed_differs(char *const source[], size_t i) {
 static int ct_route_entry_replaced(char *const source[], const char *e,
                                    int pinned) {
   if (!pinned) return 0;
-  for (size_t i = 0; i < 7; ++i) {
+  for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
     size_t n = strlen(ct_capture_seed_names[i]);
     if (strncmp(e, ct_capture_seed_names[i], n) == 0 && e[n] == '=')
       return ct_route_seed_differs(source, i);
@@ -5108,15 +5138,15 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
    * The values come from the route's snapshot, never from this process's
    * live environment, which the program can change. A child that names
    * another session is a new capture and keeps its own settings. At most one
-   * seed per setting, so 'seeds' (7) and the owner's 'owned' (8, with
-   * LD_PRELOAD) never overflow. */
+   * seed per setting, so 'seeds' (CT_ROUTE_SETTING_COUNT) and the owner's
+   * 'owned' (one more, for LD_PRELOAD) never overflow. */
   int pinned = strcmp(ct_linux_preload_shim_env_name,
                       "REPRO_MONITOR_SHIM_LIB") == 0 &&
     ct_child_stays_in_route(source);
-  char *seeds[7] = {0};
+  char *seeds[CT_ROUTE_SETTING_COUNT] = {0};
   size_t seedCount = 0;
   if (pinned) {
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
       const char *name = ct_capture_seed_names[i];
       const char *value = ct_route_seed(i);
       if (value == NULL) continue;
@@ -5181,7 +5211,7 @@ static char **ct_shell_env_pin(void) {
   char **current = environ;
   if (current == NULL || !ct_child_stays_in_route(current)) return NULL;
   int changed = 0, missing = 0;
-  for (size_t i = 0; i < 7; ++i) {
+  for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
     if (ct_route_seed_differs(current, i)) changed = 1;
     else if (ct_route_seed(i) != NULL &&
              !ct_child_env_has(current, ct_capture_seed_names[i]))

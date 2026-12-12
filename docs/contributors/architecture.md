@@ -237,14 +237,16 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   The capture settings come from the launcher. The shim keeps them as one
   record taken at init, before any program code could change its
   environment (`ct_route_settings` and its single source,
-  `ct_route_settings_load`, in `linux_preload_runtime.nim`); the exec and
+  `ct_route_settings_load`, in `linux_preload_runtime.nim`, called first
+  thing in `repro_monitor_shim_init`); the exec and
   spawn hooks read the record, never the live environment. A child
   environment that stays in the route (it names the parent's own fragment
   directory and session, or names no route at all, as a clean environment
   does) but differs in a capture setting (`REPRO_MONITOR_INTEREST`,
-  `REPRO_MONITOR_EVIDENCE`, the dependency set, the shim, the collection
-  scope) would make the child's shim record less than the launcher asked
-  for. A differing setting is a different value, one the launcher did not
+  `REPRO_MONITOR_EVIDENCE`, the dependency set and its app id, the shim,
+  the collection scope, the output, the site tables, the settings file
+  `REPRO_MONITOR_SETTINGS`) would make the child's shim record less than
+  the launcher asked for. A differing setting is a different value, one the launcher did not
   set, or a repeated name; the hooks keep at most one entry per setting,
   the route's value, or none when the launcher set none, and add the
   settings the child lacks. The attempt is an event loss ("linux child

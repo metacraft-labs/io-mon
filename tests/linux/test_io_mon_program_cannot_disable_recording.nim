@@ -57,7 +57,10 @@
 ##   the launcher set none (unset), and through system(3) and popen(3) after
 ##   a setenv of `REPRO_MONITOR_INTEREST=proc` (libc starts their shell with
 ##   the program's own environ). The child must record the read and the
-##   probe, and every case but the control is a loss. At the parent of the
+##   probe, and every case but the control is a loss. "carry" and
+##   "settings" do the same for `REPRO_MONITOR_SETTINGS`: a clean child
+##   environment still gets the launcher's, and one the launcher did not set
+##   is dropped. At the parent of the
 ##   commit that added these cases clean, repeat, unset, system and popen
 ##   failed.
 ##
@@ -359,8 +362,23 @@ extern char **environ;
  *           did not set
  *   system, popen
  *           setenv REPRO_MONITOR_INTEREST=proc, then start the child through
- *           system(3) or popen(3), whose shell libc starts with environ */
+ *           system(3) or popen(3), whose shell libc starts with environ
+ *   carry   only REPRO_MONITOR_INTEREST=proc; the child checks that it got
+ *           the launcher's REPRO_MONITOR_SETTINGS
+ *   settings
+ *           this environment plus REPRO_MONITOR_SETTINGS, which the launcher
+ *           did not set; the child checks that it has none
+ * A "child-settings" child exits 7 when REPRO_MONITOR_SETTINGS is not
+ * EXPECTED ("-": absent). */
 int main(int argc, char **argv) {
+  if (argc == 5 && strcmp(argv[1], "child-settings") == 0) {
+    const char *got = getenv("REPRO_MONITOR_SETTINGS");
+    if (strcmp(argv[4], "-") == 0 ? got != NULL
+                                  : (got == NULL || strcmp(got, argv[4]) != 0))
+      return 7;
+    argv[1] = "child";
+    argc = 4;
+  }
   if (argc == 4 && strcmp(argv[1], "child") == 0) {
     char buf[16];
     int fd = open(argv[2], O_RDONLY);
@@ -372,6 +390,26 @@ int main(int argc, char **argv) {
   }
   if (argc != 4) return 2;
   char *child[] = {argv[0], "child", argv[2], argv[3], NULL};
+  if (strcmp(argv[1], "carry") == 0 || strcmp(argv[1], "settings") == 0) {
+    const char *launcher = getenv("REPRO_MONITOR_SETTINGS");
+    char *checked[] = {argv[0], "child-settings", argv[2], argv[3],
+                       (char *)(launcher != NULL ? launcher : "-"), NULL};
+    static char interest2[] = "REPRO_MONITOR_INTEREST=proc";
+    static char settings[] = "REPRO_MONITOR_SETTINGS=/nonexistent/program-settings";
+    if (argv[1][0] == 'c') {
+      char *env[] = {interest2, NULL};
+      execve("/proc/self/exe", checked, env);
+      return 4;
+    }
+    size_t n = 0;
+    while (environ[n] != NULL) ++n;
+    char **env = calloc(n + 2, sizeof(char *));
+    if (env == NULL) return 3;
+    for (size_t i = 0; i < n; ++i) env[i] = environ[i];
+    env[n] = settings;
+    execve("/proc/self/exe", checked, env);
+    return 4;
+  }
   static char interest[] = "REPRO_MONITOR_INTEREST=proc";
   static char depShm[] = "REPRO_MONITOR_DEP_SHM=/nonexistent/io-mon-set.shard0";
   if (strcmp(argv[1], "system") == 0 || strcmp(argv[1], "popen") == 0) {
@@ -598,12 +636,16 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
   # not set. Each child must record its read and probe; a changed setting is
   # a loss.
   let envProbe = build("envprobe", envSource)
-  for mode in ["clean", "empty", "repeat", "unset", "system", "popen"]:
+  for mode in ["clean", "empty", "repeat", "unset", "system", "popen",
+               "carry", "settings"]:
     test "a child started with a " & mode & " environment keeps the route's settings":
       # "unset": no dependency set, so the launcher leaves
-      # REPRO_MONITOR_DEP_SHM unset.
+      # REPRO_MONITOR_DEP_SHM unset. "carry": the launcher names a settings
+      # file, which a clean child environment must still carry.
       let extra =
         if mode == "unset": @[("REPRO_MONITOR_DEP_SHM_DISABLE", "1")]
+        elif mode == "carry":
+          @[("REPRO_MONITOR_SETTINGS", work / "launcher-settings")]
         else: newSeq[(string, string)]()
       let r = run(@[envProbe, mode, marker, missing], "env-" & mode,
         extra = extra)
