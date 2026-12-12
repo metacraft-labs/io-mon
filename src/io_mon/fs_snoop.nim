@@ -1586,20 +1586,14 @@ proc unsetEnvHas(names: openArray[string]; key: string;
 
 proc toldInterest(request: FsSnoopRequest): set[EventCategory] =
   ## The interest this host tells its shims for `request` (a nested capture
-  ## aside, see `monitoredInterestOf`): the request, plus the categories of the
-  ## AUTHORSHIP kinds (`authorshipCategories`) while a breakaway report
-  ## directory is set. The merge folds a report only when the producers were
-  ## told those categories (`authorshipEvidenceMonitored`): a current shim
-  ## publishes the write records under every interest anyway, but one built
-  ## before its gate exempted them only publishes what it is told, and the
-  ## authorship check needs them. The host filter still narrows the depfile to
-  ## the request. `mergeFragments` reads the directory from
-  ## `IoMonBreakawayReportDirEnv`, the variable read here at launch and again
-  ## by `monitoredInterestOf` at the merge.
-  if getEnv(IoMonBreakawayReportDirEnv).len > 0:
-    normalizeInterest(request.interest) + authorshipCategories()
-  else:
-    request.interest
+  ## aside, see `monitoredInterestOf`): the request. It used to add the
+  ## AUTHORSHIP categories while a breakaway report directory was set, because
+  ## the merge then judged a report FILE by the write records of whoever wrote
+  ## it. A report is now judged by its sender's kernel credentials, and a
+  ## report file counts for nothing whatever the records say
+  ## (docs/contributors/breakaway-report-authentication.md), so nothing reads
+  ## those records for a grade and the widening is gone.
+  request.interest
 
 proc childEnv(request: FsSnoopRequest;
               injected: openArray[(string, string)];
@@ -1916,6 +1910,10 @@ type
       reportServer: ReportServer
         ## The run's breakaway report socket (§4); inactive when no daemon
         ## was named.
+      v1ReportsAtStart: seq[string]
+        ## The version 1 report files present before the spawn
+        ## (`snapshotV1BreakawayReports`): only files that appear or change
+        ## during the run are graded (breakaway-report-authentication.md §5).
     pinContent: string
       ## The pin the host wrote for the root (`hostPinContent`): the file in
       ## the fragment directory on every platform, and on Linux the set's
@@ -2284,12 +2282,15 @@ proc startBreakawayReporting(h: var MonitorHandle; request: FsSnoopRequest;
   ## a warning, not a failed run: no report counts then either, so every
   ## connection to a daemon stays a loss.
   when defined(linux) or defined(macosx):
+    # The merge reads the report directory from this host's environment.
+    h.v1ReportsAtStart = snapshotV1BreakawayReports(
+      getEnv(IoMonBreakawayReportDirEnv))
     let named = requestEnvValue(request, IoMonBreakawayDaemonsEnv)
     if parseDaemonEndpoints(named).len == 0:
       return
     h.trustedDaemons = probeDaemonEndpoints(named)
     for daemon in h.trustedDaemons:
-      if not daemon.identified:
+      if not daemon.trusted:
         stderr.writeLine("io-mon: breakaway daemon endpoint " &
           daemon.endpoint & " is not trusted for this run: " & daemon.failure)
     try:
@@ -2744,9 +2745,7 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
 proc monitoredInterestOf(h: MonitorHandle): set[EventCategory] =
   ## The interest this host told its shims: every category when it hosts a
   ## nested capture (both spawn sites hand the child `FullInterest` then), else
-  ## `toldInterest` of its request. The merge folds breakaway reports only when
-  ## this includes the AUTHORSHIP categories (`mergeFragments`'s
-  ## `monitoredInterest`, `authorshipEvidenceMonitored`).
+  ## `toldInterest` of its request (`mergeFragments`'s `monitoredInterest`).
   when defined(linux) or defined(macosx):
     if h.nestedCapture.active:
       return FullInterest
@@ -2810,8 +2809,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       monitoredInterest = monitoredInterestOf(h),
       breakawayDeliveries = breakawayDeliveries,
       trustedDaemons = h.trustedDaemons,
-      breakawayReportSocket = h.reportServer.path,
-      breakawayReportSocketHostPid = uint64(getCurrentProcessId()))
+      preexistingV1BreakawayReports = h.v1ReportsAtStart)
   elif defined(linux):
     # SINGLE-THREADED final merge over
     # the SET's DISTINCT elements. The DEP-FLUSH shutdown guarantees every producer
@@ -2877,8 +2875,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)),
       breakawayDeliveries = breakawayDeliveries,
       trustedDaemons = h.trustedDaemons,
-      breakawayReportSocket = h.reportServer.path,
-      breakawayReportSocketHostPid = uint64(getCurrentProcessId()))
+      preexistingV1BreakawayReports = h.v1ReportsAtStart)
   elif defined(windows):
     var launcherRecords: seq[MonitorRecord] = @[]
     if h.injection.monitoringSkipped:

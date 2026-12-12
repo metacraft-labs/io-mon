@@ -108,10 +108,11 @@ Some build environments use long-running daemon processes (such as Gradle daemon
 
 If the daemon is trusted and cooperates with `io-mon`:
 
-- Name the daemon's Unix-socket endpoint in `IO_MON_BREAKAWAY_DAEMONS` (several
-  endpoints are separated by colons). Before the build step starts, `io-mon`
-  connects to each endpoint and asks the kernel which process is listening; only
-  that process, with that start time, can deliver a report for this run.
+- Name the daemon's Unix-socket endpoint in `IO_MON_BREAKAWAY_DAEMONS`, pinned to
+  the daemon's pid as `<path>@<pid>` (several entries are separated by colons).
+  Before the build step starts, `io-mon` connects to each endpoint and asks the
+  kernel which process is listening; only that process, with that start time,
+  can deliver a report for this run, and only when its pid is the pin.
 - The daemon delivers each report over the socket `io-mon` serves for the run,
   whose path the build step finds in `IO_MON_BREAKAWAY_REPORT_SOCKET` and hands
   on with its request.
@@ -135,4 +136,41 @@ and the nonce all pass through it. What decides is the kernel's account of which
 process sent the report. Report files dropped in `IO_MON_BREAKAWAY_REPORT_DIR`, the
 earlier way of delivering a report, cannot be checked that way, so they exempt
 nothing: a run that relies on one is `mcIncomplete`, and the file is named in an
-event loss. See `docs/contributors/breakaway-report-authentication.md`.
+event loss. Only files that appeared or changed during the run are named; a file
+left from an earlier run counts for nothing and is not graded again. See
+`docs/contributors/breakaway-report-authentication.md`.
+
+### Pinning the daemon
+
+Whatever starts the daemon, outside any monitored build step, records its pid
+and exports the pinned endpoint. From a shell wrapper:
+
+```sh
+cc-daemon --listen "$XDG_RUNTIME_DIR/cc.sock" &
+export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$!"
+io-mon run -- make
+```
+
+For a daemon that writes a pidfile:
+
+```sh
+export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$(cat "$XDG_RUNTIME_DIR/cc.pid")"
+```
+
+An endpoint without a pin is trusted only when its listener runs as a
+different user from `io-mon` (a system daemon). A listener of your own user
+could have been put there by an earlier build step, or started on demand by
+the build itself, so without a pin its reports exempt nothing.
+
+Pin the process that listens on the endpoint and sends the reports. On Linux
+the kernel names the process that created the listening socket, so a
+**socket-activated** daemon (its socket created by systemd or launchd and
+handed to it) is seen as the service manager and cannot be trusted by any pin.
+Such a daemon works only if it also binds an endpoint of its own for `io-mon`,
+named with the daemon's pid.
+
+A pin is only as good as whatever supplied it. A daemon running as your own
+user can be taken over by another process of that user where the system lets
+one process trace another (Linux `ptrace_scope` 0, for example). Run the
+daemon as a separate user, or on a host that restricts tracing, when that
+matters.

@@ -3887,6 +3887,33 @@ proc repro_hook_write*(ctx: var WriteContext) {.raises: [].} =
   recordFdWrite(ctx.fd, ctx.result)
   c_set_errno(savedErrno)
 
+const ConnectionNonceFds = 4096
+  ## Descriptors below this keep the nonce of their last connect for
+  ## `repro_monitor_shim_connection_nonce`. A connection on a higher
+  ## descriptor is still recorded with its nonce; only the lookup misses.
+
+var
+  connectionNonces: array[ConnectionNonceFds, array[16, uint8]]
+    ## POD, zero-filled at load: nothing for Nim's module init to assign.
+    ## An exec starts a fresh image of the shim, so no entry outlives one.
+  connectionNonceKnown: array[ConnectionNonceFds, bool]
+  connectionNonceInode: array[ConnectionNonceFds, uint64]
+    ## The socket's inode when the nonce was drawn. The lookup answers only
+    ## while `fd` still names that socket, so a descriptor number reused
+    ## after a close, or replaced by `dup2`, never hands out a stale nonce.
+
+proc socketInode(fd: cint): uint64 {.raises: [].} =
+  var dev, ino: uint64
+  var kind: cint
+  if c_fd_identity_kind(fd, addr dev, addr ino, addr kind) != 0:
+    ino
+  else:
+    0
+
+proc forgetConnectionNonce(fd: cint) {.inline, raises: [].} =
+  if fd >= 0 and fd < ConnectionNonceFds:
+    connectionNonceKnown[fd] = false
+
 proc repro_hook_close*(ctx: var CloseContext) {.raises: [].} =
   if shouldBypass():
     callNext(ctx)
@@ -3911,10 +3938,12 @@ proc repro_hook_close*(ctx: var CloseContext) {.raises: [].} =
       closed = true
     ctx.result = (if closed: 0.cint else: (-1).cint)
     removeFdPath(ctx.fd)
+    forgetConnectionNonce(ctx.fd)
     return
   callNext(ctx)
   let savedErrno = c_get_errno()
   removeFdPath(ctx.fd)
+  forgetConnectionNonce(ctx.fd)
   c_set_errno(savedErrno)
 
 proc emitProbe(path: cstring; callResult: cint;
@@ -5094,16 +5123,6 @@ proc blessedConnectToken(path: string; peerUid: clong): string
   " " & BlessedToken & "=" & (if ok: "1" & gBlessedPinStamp else: "refused") &
     busyToken
 
-const ConnectionNonceFds = 4096
-  ## Descriptors below this keep the nonce of their last connect for
-  ## `repro_monitor_shim_connection_nonce`. A connection on a higher
-  ## descriptor is still recorded with its nonce; only the lookup misses.
-
-var
-  connectionNonces: array[ConnectionNonceFds, array[16, uint8]]
-    ## POD, zero-filled at load: nothing for Nim's module init to assign.
-  connectionNonceKnown: array[ConnectionNonceFds, bool]
-
 proc hexNonce(bytes: array[16, uint8]): string {.raises: [].} =
   const digits = "0123456789abcdef"
   result = newString(32)
@@ -5137,7 +5156,8 @@ proc freshConnectionNonce(fd: cint): string {.raises: [].} =
       got += int(n)
     if fd >= 0 and fd < ConnectionNonceFds:
       connectionNonces[fd] = bytes
-      connectionNonceKnown[fd] = true
+      connectionNonceInode[fd] = socketInode(fd)
+      connectionNonceKnown[fd] = connectionNonceInode[fd] != 0
     hexNonce(bytes)
 
 proc repro_monitor_shim_connection_nonce*(fd: cint; buf: ptr char;
@@ -5149,7 +5169,8 @@ proc repro_monitor_shim_connection_nonce*(fd: cint; buf: ptr char;
   ## connect on `fd` was recorded with a nonce. Knowing a nonce authenticates
   ## nothing: a report counts only when a trusted daemon sends it.
   if buf == nil or cap < 33 or fd < 0 or fd >= ConnectionNonceFds or
-      not connectionNonceKnown[fd]:
+      not connectionNonceKnown[fd] or
+      socketInode(fd) != connectionNonceInode[fd]:
     return 0
   let text = hexNonce(connectionNonces[fd])
   copyMem(buf, unsafeAddr text[0], 32)

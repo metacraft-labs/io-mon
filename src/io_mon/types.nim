@@ -893,13 +893,10 @@ type
     # publish records of the categories NOT in this set (the record is built
     # first, then gated at the one emit funnel; no hook install is gated),
     # except the process lifecycle records (`LifecycleKinds`) and the file
-    # write records the breakaway report authorship check reads
-    # (`AuthorshipObservations`): those are always published, and the host
+    # write records (`AuthorshipObservations`, which a breakaway report
+    # authorship check used to read): those are always published, and the host
     # filter leaves them out of the depfile afterwards when their category is
-    # not in the set. While a breakaway report directory is set, the host also
-    # tells its shims `ecFileReads` and `ecFileWrites` (fs_snoop's
-    # `toldInterest`), so breakaway reports are judged the same at every
-    # interest. See docs/contributors/event-interest-filter.md.
+    # not in the set. See docs/contributors/event-interest-filter.md.
     # The empty set is normalised to `FullInterest` on ingest, so an unset field
     # captures everything (the safe, back-compatible default) rather than
     # silently disabling all observation. META/loss records are never gated.
@@ -1209,7 +1206,7 @@ const LifecycleKinds* = {mrProcessStart, mrProcessExec, mrProcessSpawn}
 
 const AuthorshipObservations* = {moFileWrite}
   ## The AUTHORSHIP class (docs/contributors/event-interest-filter.md §1.2): the
-  ## observations the merge reads to tell who WROTE a file — a record whose
+  ## observations that tell who WROTE a file — a record whose
   ## `observationKind` is in this set, whatever its kind. No producer gates
   ## them, and only the host filter removes them, by their kind's category.
   ##
@@ -1277,12 +1274,11 @@ func authorshipEvidenceMonitored*(interest: set[EventCategory]): bool =
   ## authorship check reads? True when `interest` holds every category of the
   ## AUTHORSHIP kinds (`authorshipCategories`): a shim told those categories
   ## publishes the write records whatever its build, including one built
-  ## before its gate exempted them (`shimRecordWanted`). The merge folds a
-  ## report only when this holds (`mergeFragments`). A host with a report
-  ## directory adds these categories to what it tells its shims (fs_snoop's
-  ## `toldInterest`), so a capture through the CLI folds at every `--interest`
-  ## (event-interest-filter.md §6); a caller that told its shims less folds
-  ## nothing, and the peer it talked to stays a loss.
+  ## before its gate exempted them (`shimRecordWanted`). The merge used this
+  ## to decide whether to fold a breakaway report file; reports are now
+  ## authenticated by their sender instead
+  ## (docs/contributors/breakaway-report-authentication.md) and no merge
+  ## decision reads it. Kept for callers that ask the question themselves.
   authorshipCategories() <= normalizeInterest(interest)
 
 func lifecycleCategories(): set[EventCategory] =

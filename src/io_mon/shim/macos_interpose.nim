@@ -1938,17 +1938,21 @@ proc hexNonce(words: array[2, uint64]): string {.raises: [].} =
 
 proc freshConnectionNonce(fd: cint): string {.raises: [].} =
   ## The per-connection nonce of breakaway-report-authentication.md §6: 128
-  ## bits (two `ct_macos_random_u64` draws, each a raw getentropy(2)), as 32
-  ## hex digits, remembered for `fd` when `fd >= 0`.
+  ## bits from a raw getentropy(2) (`ct_macos_random_bytes`), as 32 hex
+  ## digits, remembered for `fd` when `fd >= 0`. "" when the draw fails: the
+  ## connection then carries no nonce, never a guessable one.
   ##
   ## ROUND-2 R-D — the shim's OWN nonce randomness must NEVER be recorded as
   ## the program's non-determinism (it would self-downgrade this capture — the
-  ## cardinal sin). `repro_macos_random_u64` issues the raw syscall, bypassing
-  ## the interposed entropy entry points; muting is the belt-and-suspenders
-  ## guard.
+  ## cardinal sin). `repro_macos_random_bytes` issues the raw syscall,
+  ## bypassing the interposed entropy entry points; muting is the
+  ## belt-and-suspenders guard.
+  var words: array[2, uint64]
   muteBegin()
-  let words = [ct_macos_random_u64(), ct_macos_random_u64()]
+  let drawn = ct_macos_random_bytes(addr words[0], sizeof(words))
   muteEnd()
+  if not drawn:
+    return ""
   if fd >= 0 and fd < ConnectionNonceFds:
     connectionNonces[fd] = words
     connectionNonceKnown[fd] = true
@@ -2026,7 +2030,9 @@ proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     d.add blessedConnectToken(fd, record.path)
   # The shim's own randomness, never recorded as the program's (ROUND-2 R-D):
   # see freshConnectionNonce.
-  d.add " nonce=" & freshConnectionNonce(fd)
+  let nonce = freshConnectionNonce(fd)
+  if nonce.len > 0:
+    d.add " nonce=" & nonce
   record.detail = d
   emitRecord(record)
 
@@ -2226,7 +2232,9 @@ proc emitMachBreakaway(serviceName: cstring; callResult: cint;
   d.add runIdToken()
   # ROUND-2 R-D — the shim's own nonce randomness (see freshConnectionNonce).
   # A mach lookup has no descriptor, so there is nothing to remember it for.
-  d.add " nonce=" & freshConnectionNonce(-1)
+  let nonce = freshConnectionNonce(-1)
+  if nonce.len > 0:
+    d.add " nonce=" & nonce
   record.detail = d
   emitRecord(record)
 
@@ -4745,8 +4753,8 @@ proc repro_hook_arc4random*(caller: pointer): cuint {.exportc, cdecl, dynlib.} =
 proc repro_hook_arc4random_buf*(buf: pointer; n: csize_t; caller: pointer)
     {.exportc, cdecl, dynlib.} =
   ## NON-DETERMINISM (entropy) evidence for the program's own use only. The
-  ## shim's OWN nonce randomness bypasses this wrapper (repro_macos_random_u64
-  ## resolves the genuine entry); the libsystem/libobjc/libswift startup baseline is
+  ## shim's OWN nonce randomness bypasses this wrapper (repro_macos_random_bytes
+  ## issues a raw getentropy); the libsystem/libobjc/libswift startup baseline is
   ## excluded by the caller-image check (its caller is in /usr/lib).
   if not initialized or bypassEvidence():
     ct_macos_real_arc4random_buf(buf, n)

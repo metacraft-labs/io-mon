@@ -2910,8 +2910,7 @@ proc childIsMonitored(childPid: uint64; childStart: string;
 
 proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
     trustedPeerPids: HashSet[uint64] = initHashSet[uint64]();
-    exemptConnections: HashSet[string] = initHashSet[string]();
-    reportSocket = ""; reportSocketHostPid: uint64 = 0): seq[string] =
+    exemptConnections: HashSet[string] = initHashSet[string]()): seq[string] =
   ## T0 — EARN mcComplete. A successful child exit MUST NOT hide a monitor
   ## failure: a capture is complete only when the evidence shows it is.
   ##
@@ -2948,12 +2947,10 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ##     `mergeFragments` + `foldBreakawayDeliveries`): another connection to
   ##     the same daemon stays a loss. `trustedPeerPids` exempts every
   ##     connection to the pids it names; the merge passes none, and it is kept
-  ##     for callers that grade records themselves. A connection to the run's
-  ##     own breakaway report socket (`reportSocket`) whose kernel peer is the
-  ##     host that serves it (`reportSocketHostPid`) is not a loss either: the
-  ##     host only reads on that socket and never answers, so nothing can come
-  ##     into the tree through it. A different peer on that path (something in
-  ##     the tree replaced the socket) is judged like any other.
+  ##     for callers that grade records themselves. A monitored process's
+  ##     connection to the run's breakaway report socket is a loss like any
+  ##     other: nothing in the tree needs to make one, and exempting it would
+  ##     let a build step replace the socket with a link to another socket.
   ##
   ## (a) SPAWN with no child process-start. Every INJECTED process emits an
   ##     `mrProcessStart` with its own osPid. A recorded `mrProcessSpawn`
@@ -3161,9 +3158,6 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
       if peer != 0 and not duplicatePeerStart and
           (childIsMonitored(peer, peerStart, startIdents, startPids) or
            peer in trustedPeerPids):
-        continue
-      if peer != 0 and reportSocketHostPid != 0 and reportSocket.len > 0 and
-          peer == reportSocketHostPid and r.path == reportSocket:
         continue
       # The one connection an authenticated breakaway report accounted for
       # (`foldBreakawayDeliveries`): named by its client, its peer and the
@@ -3417,6 +3411,28 @@ proc v1BreakawayReportFiles*(reportDir: string): seq[string] =
     if kind != pcDir and path.endsWith(BreakawayReportExt):
       result.add path
   result.sort()
+
+proc v1BreakawayReportKey(path: string): string =
+  ## What identifies one version 1 report file across a run: its name, inode,
+  ## size and modification time, read without following a link. "" when it
+  ## cannot be read (it then counts as new).
+  try:
+    let info = getFileInfo(extendedPath(path), followSymlink = false)
+    extractFilename(path) & "|" & $cast[uint64](info.id.file) & "|" &
+      $info.size & "|" & $info.lastWriteTime.toUnix & "." &
+      $info.lastWriteTime.nanosecond
+  except OSError, IOError:
+    ""
+
+proc snapshotV1BreakawayReports*(reportDir: string): seq[string] =
+  ## The version 1 report files in `reportDir` before a run, as the keys
+  ## `mergeFragments`' `preexistingV1BreakawayReports` takes: a file still
+  ## there unchanged after the run is not named again
+  ## (breakaway-report-authentication.md §5).
+  for path in v1BreakawayReportFiles(reportDir):
+    let key = v1BreakawayReportKey(path)
+    if key.len > 0:
+      result.add key
 
 proc foldBreakawayDeliveries*(deliveries: openArray[ReportDelivery];
     trusted: openArray[DaemonIdentity]; monitored: HashSet[uint64];
@@ -3741,8 +3757,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     monitoredInterest: set[EventCategory] = {};
     breakawayDeliveries: openArray[ReportDelivery] = [];
     trustedDaemons: openArray[DaemonIdentity] = [];
-    breakawayReportSocket = "";
-    breakawayReportSocketHostPid: uint64 = 0): MonitorDepFile =
+    preexistingV1BreakawayReports: openArray[string] = []): MonitorDepFile =
   ## `breakawayDeliveries` are the reports the host's breakaway report socket
   ## read from senders whose kernel credentials matched one of
   ## `trustedDaemons`, the identities the host took for the daemons named in
@@ -3751,11 +3766,9 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## each again against `trustedDaemons` and the recorded connections before
   ## it folds anything (`foldBreakawayDeliveries`). Both empty: no report
   ## counts. `breakawayReportDir` (else `IO_MON_BREAKAWAY_REPORT_DIR`) names
-  ## where version 1 report files would be; each one there is an event loss.
-  ## `breakawayReportSocket` and `breakawayReportSocketHostPid` name the run's
-  ## report socket and the host serving it, so a monitored process's
-  ## connection to it is not graded as an out-of-tree peer
-  ## (`unmonitoredSubtreeLossDetails`).
+  ## where version 1 report files would be; each one there is an event loss,
+  ## except one listed unchanged in `preexistingV1BreakawayReports`
+  ## (`snapshotV1BreakawayReports`, taken by the host before the run).
   ##
   ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
   ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
@@ -4068,7 +4081,13 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   let reportDir =
     if breakawayReportDir.len > 0: breakawayReportDir
     else: getEnv(IoMonBreakawayReportDirEnv)
+  # Only files that appeared or changed during the run: one an earlier run
+  # left, still unchanged, says nothing about this one.
+  let preexisting = toHashSet(preexistingV1BreakawayReports)
   for path in v1BreakawayReportFiles(reportDir):
+    let key = v1BreakawayReportKey(path)
+    if key.len > 0 and key in preexisting:
+      continue
     records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
       detail: V1BreakawayReportLossDetail & path)
   # The merge exempts connections, never pids: no peer pid is trusted
@@ -4084,7 +4103,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # consumer. See
   # unmonitoredSubtreeLossCount.
   let subtreeLosses = unmonitoredSubtreeLossDetails(records, trustedPeerPids,
-    exemptConnections, breakawayReportSocket, breakawayReportSocketHostPid)
+    exemptConnections)
   for loss in subtreeLosses:
     records.add MonitorRecord(kind: mrEventLoss,
       observationKind: moEventLoss,

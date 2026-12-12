@@ -112,7 +112,7 @@ kinds can carry it, and the producer never gates a record that does:
   wrote is a forgery. (A report is now authenticated by its sender's kernel
   credentials and a report file counts for nothing,
   `breakaway-report-authentication.md`, so no grade reads these records any
-  more; the exemption and the widening below are kept, and cost nothing.)
+  more; the exemption is kept, and costs nothing.)
   That check was derived from these records, and they sit in two
   categories, so gating them deleted its input under a narrowing. Measured on
   Linux through the CLI, with an out-of-tree daemon and a client that forged
@@ -123,11 +123,10 @@ kinds can carry it, and the producer never gates a record that does:
   an `mrFileWrite` and did the same under `--interest file-reads`. A read
   record of the same kinds is still gated by category. A shim built before
   this exemption gates the write records by category, so while a report
-  directory is set the host also tells its shims both `file-reads` and
-  `file-writes` (`toldInterest` in `fs_snoop.nim`). The merge used to fold a
-  report only when `authorshipEvidenceMonitored` held for the interest the
-  producers were told; it no longer needs to, because the authenticated fold
-  reads no write record.
+  directory was set the host also told its shims both `file-reads` and
+  `file-writes`, and the merge folded a report only when
+  `authorshipEvidenceMonitored` held for the interest the producers were
+  told. Both are gone: the authenticated fold reads no write record.
 
 Gating a loss marker is forbidden by construction: `categoryOf` answers `none`,
 and the gate only ever suppresses kinds whose category is _present and

@@ -624,18 +624,18 @@ int repro_macos_self_image_path(void *out_buf, int cap) {
  * it (docs/contributors/breakaway-report-authentication.md). getentropy(2) is
  * CSPRNG-grade and unguessable.
  *
- * ROUND-2 R-D — the shim now INTERPOSES arc4random_buf (entropy observation).
- * The shim's OWN nonce randomness here MUST NOT be recorded as the monitored
- * program's non-determinism — that would self-downgrade EVERY capture with an IPC
- * connect (the cardinal sin). We forward to the GENUINE libsystem arc4random_buf
- * resolved via dlsym(RTLD_NEXT) (RTLD_NEXT searches images loaded AFTER the shim,
- * so it skips the shim's own __interpose wrapper and reaches libsystem directly).
- * The direct-call fallback runs only if the (never-observed) resolution fails.
+ * ROUND-2 R-D — the shim INTERPOSES the entropy entry points (arc4random*,
+ * getentropy) to observe the program's own use. The shim's OWN nonce
+ * randomness MUST NOT be recorded as the monitored program's non-determinism
+ * — that would self-downgrade EVERY capture with an IPC connect (the cardinal
+ * sin). So it is drawn with the raw getentropy(2) system call, which no
+ * interposed entry sees. Returns 1 when `n` bytes (at most 256) were filled,
+ * 0 when the call failed: the caller then records no nonce, never a nonce of
+ * zeros a forger could guess.
  */
-unsigned long long repro_macos_random_u64(void) {
-  unsigned long long v = 0ull;
-  (void)REPRO_RAW_SYSCALL2(SYS_getentropy, &v, sizeof v);
-  return v;
+int repro_macos_random_bytes(void *buf, size_t n) {
+  if (buf == NULL || n == 0 || n > 256) return 0;
+  return REPRO_RAW_SYSCALL2(SYS_getentropy, buf, n) == 0 ? 1 : 0;
 }
 
 /*
@@ -3103,12 +3103,13 @@ proc ct_macos_self_image_path*(): string =
     result = newString(int(n))
     copyMem(addr result[0], addr buf[0], int(n))
 
-proc ct_macos_random_u64*(): uint64 =
-  ## ROUND-2 R8 — an unguessable per-connection nonce (arc4random_buf) stamped on
-  ## each IPC-connect record so a trusted-daemon breakaway report must echo a nonce
-  ## the shim actually recorded for an observed connection.
-  proc impl(): uint64 {.importc: "repro_macos_random_u64", cdecl.}
-  impl()
+proc ct_macos_random_bytes*(buf: pointer; n: int): bool =
+  ## ROUND-2 R8 — the randomness of the per-connection nonce stamped on each
+  ## IPC-connect record (raw getentropy(2), see `repro_macos_random_bytes`).
+  ## False when it could not be drawn.
+  proc impl(buf: pointer; n: csize_t): cint
+    {.importc: "repro_macos_random_bytes", cdecl.}
+  impl(buf, csize_t(n)) == 1
 
 proc ct_macos_real_copyfile*(src, dst: cstring; state: pointer;
     flags: uint32): cint =

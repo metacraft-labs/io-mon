@@ -53,24 +53,102 @@ command started.
 ## 3. The daemon's identity
 
 The invoker names the trusted daemons in `IO_MON_BREAKAWAY_DAEMONS`: a
-colon-separated list of the Unix-socket endpoints the daemons listen on. The
-host reads it from its own environment and removes it from the monitored
+colon-separated list of entries, each the path of a Unix-socket endpoint a
+daemon listens on, optionally followed by `@<pid>`, the daemon's pid as the
+program that started it knows it (a **pin**): `/run/user/1000/cc.sock@4711`.
+A path that itself contains `@` is written with a pin, so the last `@`
+followed by digits always separates the two. The host reads the variable from
+its own environment (or the request's) and removes it from the monitored
 command's.
 
 Before it starts the monitored command, the host connects to each endpoint
 and asks the kernel who is listening: `SO_PEERCRED` on Linux, which reports
-the credentials the listening socket was created with, and `LOCAL_PEERPID`
-with `getpeereid` on macOS. It records the pid, the uid and the process's
-start time (Linux: field 22 of `/proc/<pid>/stat`; macOS:
-`proc_pidinfo(PROC_PIDTBSDINFO)`). An endpoint that cannot be reached, or whose
-peer cannot be identified, is recorded as such and no report from it is ever
-accepted. The probe closes its connection without sending anything; a daemon
-sees an empty connection and must tolerate it.
+the credentials of the process that created the listening socket, and the
+peer's audit token (`LOCAL_PEERTOKEN`) on macOS. It records the pid, the uid and
+the process's start time (Linux: field 22 of `/proc/<pid>/stat`; macOS:
+`proc_pidinfo(PROC_PIDTBSDINFO)`). If the endpoint is busy (its backlog is
+full), the probe retries for up to one second. The probe closes its
+connection without sending anything; a daemon sees an empty connection and
+must tolerate it.
+
+The listener it finds is trusted only when one of these holds:
+
+- **the entry is pinned and the listener's pid is the pin.** A listener with
+  any other pid is not trusted, whoever it is;
+- **the entry is not pinned and the listener runs as a different uid from the
+  host** (a system daemon, say). A process of the host's own uid could have
+  put it there.
+
+An unpinned endpoint whose listener runs as the host's uid is not trusted:
+any earlier build step of the same user could have left a detached helper
+that took the endpoint over, and the first step that talks to a daemon it
+starts on demand chooses which program that daemon runs. Neither is
+something io-mon can tell apart from the real daemon after the fact, so only
+the pin, supplied from outside every monitored step, decides. An endpoint
+that cannot be reached, whose peer cannot be identified, or whose listener is
+not trusted is recorded as such and no report from it is ever accepted.
 
 The identity is taken once, before the command exists, so nothing the command
 does afterwards (unlinking or replacing an endpoint, spawning a listener of
 its own) changes which process io-mon trusts. A daemon restarted during the
 run has a new start time and is not trusted for that run.
+
+**How to pin a daemon.** Whatever starts the daemon, outside any monitored
+build step, records its pid and passes it on. A shell wrapper:
+
+```sh
+cc-daemon --listen "$XDG_RUNTIME_DIR/cc.sock" &
+export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$!"
+io-mon run -- make
+```
+
+A daemon that writes a pidfile:
+
+```sh
+export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$(cat "$XDG_RUNTIME_DIR/cc.pid")"
+```
+
+The pid must be that of the process that listens on the endpoint and sends
+the reports (§4): on Linux the probe reports the process that created the
+listening socket. A **socket-activated** daemon, whose listening socket is
+created by the service manager (systemd, launchd) and handed over, is
+therefore identified as the service manager, not as itself, and cannot be
+trusted by any pin; such a daemon is supported only when it creates its own
+listening socket for io-mon (for example a second endpoint it binds itself,
+named in `IO_MON_BREAKAWAY_DAEMONS` with the daemon's pid).
+
+**What a pin does not cover.** A pin is only as good as the program that
+supplied it: io-mon trusts the pid it is given. A daemon running as the
+same user as the build can be taken over by any process of that user where
+the host allows one process to trace another (`ptrace`; Linux Yama
+`ptrace_scope` 0, or a debugger entitlement on macOS), and then sends reports
+as itself. Run the daemon as another user, or on a host that restricts
+tracing, when that matters.
+
+### 3.1 Assumptions
+
+The guarantee of BRA-1 rests on these, and holds only where they do:
+
+- **The monitored command cannot act inside the daemon.** It cannot trace it
+  (`ptrace`), take its descriptors (`pidfd_getfd`) or write its memory
+  (`process_vm_writev`, a debugger on macOS). On Linux that means Yama
+  `ptrace_scope` 1 or higher, or a daemon that runs as another uid than the
+  build; on macOS, a daemon the build's user cannot debug.
+- **The daemon runs no code the client supplies.** A daemon that loads a
+  plugin or runs a script named in a request lets the client send reports as
+  the daemon.
+- **A process the daemon forks inherits its connections and credentials.**
+  A child keeps the listener's identity as long as it holds the daemon's
+  sockets, so a daemon must not hand its report connection, or its process,
+  to untrusted children.
+- **The identity is the process, not its program.** `exec` keeps the pid and
+  the start time, so a daemon that execs another program stays trusted; the
+  executable image is not checked.
+- **On Linux, `SO_PEERCRED` records the credentials at `listen(2)` (for the
+  probe) and `connect(2)` (for a report), not at the time of the read.** A
+  process that changes its uid afterwards is still identified by the uid it
+  had then.
+- **The pin is right** (above): io-mon trusts the pid it is given.
 
 ## 4. Delivery
 
@@ -78,19 +156,32 @@ The host serves one Unix stream socket for the run, in a directory it creates
 for the run with mode 0700, and hands its path to the monitored command in
 `IO_MON_BREAKAWAY_REPORT_SOCKET`, for the client to pass to the daemon the
 way it passes the nonce. Knowing the path grants nothing (BRA-2): any process
-may connect, and a connection from anything but a trusted daemon is read and
-discarded.
+may connect, and a connection from anything but a trusted daemon is closed
+unread.
 
 For each accepted connection the host takes the sender's credentials at
-accept time (`SO_PEERCRED`; `LOCAL_PEERPID` and `getpeereid`) and the start
-time of that pid, then reads one report of at most 1 MiB. The connection is
+accept time (`SO_PEERCRED`, which reports the process that called
+`connect(2)`; on macOS the audit token, `LOCAL_PEERTOKEN`) and the start time
+of that pid, then reads one report of at most 1 MiB. The connection is
 authenticated only when the pid, uid and start time equal one recorded in §3.
 A sender that exits before its start time is read is not authenticated. The
 daemon therefore sends from the process that listens on its endpoint, not
 from a worker it forked. A connection that is not authenticated is closed
 unread. An authenticated one has 5 seconds from its accept to reach
 end-of-file; a slower or larger report is discarded, so no sender can hold
-the host's merge.
+the host's merge. The host accepts at most 32 connections per wake-up, and
+when it stops it accepts what is in the listen backlog (at most 128) once and
+closes the socket, so a flood of connections cannot keep it serving.
+
+On macOS the pid and the uid are both read from the one audit token, so they
+describe one process. `LOCAL_PEERPID` is not used for the pid: it names the
+process that last did I/O on the peer socket, while `getpeereid` reports the
+uid from connect time, so the two could describe different processes. Where
+the build's SDK has no `LOCAL_PEERTOKEN` the pair is the fallback; read at
+accept, before any report byte has moved, it names the connecting process
+unless that process handed its socket to another that wrote on it first,
+which would need the trusted daemon itself to write on a socket a forger
+connected.
 
 A report delivered this way has the header `io-mon-breakaway-report v2`. Its
 body is the v1 body (`run`, `client`, `daemon`, `nonce`, `read` lines and the
@@ -104,11 +195,11 @@ the client's request, so the report is on the socket by the time the client
 can exit. The host serves the socket only when `IO_MON_BREAKAWAY_DAEMONS`
 names at least one endpoint, since without one no report could count.
 
-A monitored process's connection to the run's report socket, whose kernel
-peer is the host itself, is not graded as a connection to a process outside
-the tree: the host only reads on that socket and never answers, so nothing
-can reach the tree through it. A connection to that path whose peer is any
-other process is judged like every other connection.
+No monitored process needs to connect to the report socket (the daemon
+does), so a monitored process's connection to it is graded like any other
+connection to a process outside the tree: a loss. Exempting it would let a
+build step replace the socket with a link to some other socket the host
+serves.
 
 ## 5. Acceptance
 
@@ -135,7 +226,13 @@ records each such file it found as an event loss naming the file, so the
 cause of the downgrade is visible. This is a deliberate choice, made by the
 maintainers on 2026-12-12 over keeping version 1 behind an opt-in: until a
 daemon speaks version 2, relying on it costs a rebuild, and a rebuild is the
-failure io-mon may make; a forged exemption is not.
+failure io-mon may make; a forged exemption is not. Only the files that
+appeared or changed during the run are named: before it starts the command,
+the host lists the directory (each file's name, inode, size and modification
+time), and the merge names only files that are not in that list. A file left
+from an earlier run is not graded again, unless something rewrites it; it
+still counts for nothing. A caller of `mergeFragments` that did not take the
+list names every file it finds.
 
 ## 6. Every connection carries a nonce
 
@@ -143,23 +240,31 @@ The shim gives every IPC connection a monitored process makes a nonce, on
 Linux as on macOS: 128 bits from `getrandom(2)` on Linux and `getentropy(2)`
 on macOS, recorded on the connection's `mrIpcConnect` record. The shim draws
 it with its own raw system call, so it is never recorded as the program's
-entropy use. A connection record with no nonce cannot be named by a report,
-so a connection to a trusted daemon made by a shim that records none keeps
-its downgrade.
+entropy use. When the draw fails the connection is recorded with no nonce,
+never with a guessable one. A connection record with no nonce cannot be
+named by a report, so a connection to a trusted daemon made by a shim that
+records none keeps its downgrade.
 
 The client learns the nonce from the shim and passes it to the daemon with
 its request, the way it passes the socket path. The shim exports
 `int repro_monitor_shim_connection_nonce(int fd, char *buf, size_t cap)`,
 found with `dlsym(RTLD_DEFAULT, ...)`: it writes the 32 hex digits of the
 nonce recorded for the last connect on `fd`, and a NUL, and returns 32, or
-returns 0 when there is none (or `cap` is under 33). Knowing the nonce
-authenticates nothing (BRA-2); it only lets a trusted daemon name the
-connection its report accounts for.
+returns 0 when there is none (or `cap` is under 33). On Linux the answer is
+bound to the socket the nonce was drawn for: after `close(2)`, or once
+`dup2(2)` puts another file on the number, the number has no nonce until a
+new connection gets one. Knowing the nonce authenticates nothing (BRA-2); it
+only lets a trusted daemon name the connection its report accounts for.
 
 ## 7. Platforms
 
 Linux and macOS, the platforms with a breakaway exemption. Windows has none,
-and this page changes nothing there.
+and this page changes nothing there. Both are implemented. The Linux side is
+verified by `tests/linux/test_io_mon_breakaway_report_authentication.nim`;
+the macOS side is verified only by
+`tests/macos/test_io_mon_macos_breakaway_report_authentication.nim` and the
+version 2 case of `tests/macos/test_io_mon_macos_ipc_breakaway.nim`, which
+must be run on a macOS host.
 
 ## 8. Tests
 
@@ -171,5 +276,12 @@ and this page changes nothing there.
 - A daemon named in `IO_MON_BREAKAWAY_DAEMONS` that delivers a v2 report for
   a recorded connection gets that connection exempted and its reads folded:
   the control.
+- An endpoint taken over by another listener before the run is not trusted:
+  unpinned (the listener runs as the host's uid) or pinned to the original
+  daemon's pid.
 - A falsifying mutation that skips the credential comparison of §4 turns the
   forgery case red.
+- A flood of connections to the report socket does not keep the host from
+  stopping it.
+- A descriptor number reused after a close, or replaced by `dup2`, never hands
+  out a stale nonce.

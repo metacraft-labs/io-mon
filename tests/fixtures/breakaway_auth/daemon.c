@@ -11,9 +11,9 @@
  * mode "report": before answering, it delivers a version 2 breakaway report
  * over <report-socket> (the run's IO_MON_BREAKAWAY_REPORT_SOCKET, passed on
  * by the client) naming this run, the client the kernel reports for the
- * connection (SO_PEERCRED), itself, the nonce and the file it read. It sends
- * from the process that listens, so its credentials are the ones the monitor
- * took before the run.
+ * connection (SO_PEERCRED; LOCAL_PEERPID on macOS), itself, the nonce and the
+ * file it read. It sends from the process that listens, so its credentials
+ * are the ones the monitor took before the run.
  * mode "quiet": it answers and reports nothing.
  *
  * usage: daemon <socket-path> <ready-file>
@@ -27,6 +27,22 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+
+/* The pid of the process at the other end of a connected Unix socket:
+ * SO_PEERCRED on Linux, LOCAL_PEERPID on macOS. 0 when unknown. */
+static pid_t peer_pid(int fd) {
+#if defined(__linux__)
+  struct ucred cred;
+  socklen_t len = sizeof cred;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
+    return cred.pid;
+#elif defined(__APPLE__)
+  pid_t pid = 0;
+  socklen_t len = sizeof pid;
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0) return pid;
+#endif
+  return 0;
+}
 
 static int read_line(int fd, char *buf, size_t cap) {
   size_t n = 0;
@@ -90,11 +106,7 @@ int main(int argc, char **argv) {
       close(c);
       continue;
     }
-    struct ucred cred;
-    socklen_t len = sizeof cred;
-    pid_t client = 0;
-    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
-      client = cred.pid;
+    pid_t client = peer_pid(c);
     /* The daemon's own input: read here, outside the monitored tree. */
     FILE *in = fopen(path, "rb");
     char body[8192];

@@ -32,6 +32,7 @@ when not (defined(linux) or defined(macosx)):
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
+#include <time.h>
 #if defined(__linux__)
 /* Declared by glibc only under _GNU_SOURCE, which would have to precede every
  * include of the translation unit. Both are in glibc since 2.10. */
@@ -40,6 +41,7 @@ extern int pipe2(int[2], int);
 #endif
 #if defined(__APPLE__)
 #include <sys/ucred.h>
+#include <mach/message.h> /* audit_token_t */
 #include <libproc.h>
 #include <sys/proc_info.h>
 #endif
@@ -47,11 +49,21 @@ extern int pipe2(int[2], int);
 
 {.emit: """
 /* The kernel's account of the process at the other end of a connected Unix
- * stream socket. Linux: SO_PEERCRED, the credentials the peer had when it
- * called connect(2), or, read from the connecting side, when the listener
- * called listen(2). macOS: LOCAL_PEERPID and getpeereid(3), with the start
- * time from proc_pidinfo(PROC_PIDTBSDINFO) in microseconds. Linux leaves the
- * start time to the caller, which reads /proc. Returns 1 on success. */
+ * stream socket. Returns 1 on success.
+ *
+ * Linux: SO_PEERCRED, the credentials the peer had when it called
+ * connect(2), or, read from the connecting side, when the listener called
+ * listen(2). The start time is left to the caller, which reads /proc.
+ *
+ * macOS: the peer's audit token (LOCAL_PEERTOKEN), from which both the pid
+ * (val[5], what audit_token_to_pid reads) and the effective uid (val[1],
+ * audit_token_to_euid) are taken, so the two always describe one process;
+ * the start time is proc_pidinfo(PROC_PIDTBSDINFO)'s, in microseconds, for
+ * that pid. LOCAL_PEERPID is not used for the pid: on XNU it is the pid that
+ * last did I/O on the peer socket, while getpeereid's uid is the one from
+ * connect time, so the pair could name two processes. Where the SDK lacks
+ * LOCAL_PEERTOKEN, LOCAL_PEERPID and getpeereid are the fallback
+ * (docs/contributors/breakaway-report-authentication.md §4). */
 static int iomon_bra_peer(int fd, long long *pid, long long *uid,
                           unsigned long long *start) {
 #if defined(__linux__)
@@ -68,11 +80,22 @@ static int iomon_bra_peer(int fd, long long *pid, long long *uid,
   return 1;
 #elif defined(__APPLE__)
   pid_t p = 0;
+  uid_t u = 0;
+#if defined(LOCAL_PEERTOKEN)
+  audit_token_t tok;
+  socklen_t len = sizeof tok;
+  memset(&tok, 0, sizeof tok);
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERTOKEN, &tok, &len) != 0 ||
+      len != sizeof tok)
+    return 0;
+  p = (pid_t)((unsigned int *)&tok)[5];   /* audit_token_to_pid */
+  u = (uid_t)((unsigned int *)&tok)[1];   /* audit_token_to_euid */
+#else
   socklen_t len = sizeof p;
   if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &p, &len) != 0) return 0;
-  uid_t u;
   gid_t g;
   if (getpeereid(fd, &u, &g) != 0) return 0;
+#endif
   struct proc_bsdinfo info;
   int n = proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &info, (int)sizeof info);
   *pid = p;
@@ -112,34 +135,48 @@ static int iomon_bra_socket(void) {
 }
 
 /* Connect to `path` without blocking for longer than `timeout_ms`. Returns
- * the connected descriptor, or -1. */
+ * the connected descriptor, or -1. A Linux Unix socket whose backlog is full
+ * refuses a non-blocking connect at once with EAGAIN instead of letting it
+ * wait, so that case is retried every 20 ms until the time is up. */
 static int iomon_bra_connect(const char *path, int timeout_ms) {
   struct sockaddr_un a;
   int alen = iomon_bra_sockaddr(path, &a);
   if (alen == 0) return -1;
-  int fd = iomon_bra_socket();
-  if (fd < 0) return -1;
-  (void)fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-  if (connect(fd, (struct sockaddr *)&a, (socklen_t)alen) == 0) return fd;
-  if (errno != EINPROGRESS && errno != EAGAIN && errno != EINTR) {
-    close(fd);
-    return -1;
+  int waited_ms = 0;
+  for (;;) {
+    int fd = iomon_bra_socket();
+    if (fd < 0) return -1;
+    (void)fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    if (connect(fd, (struct sockaddr *)&a, (socklen_t)alen) == 0) return fd;
+    int e = errno;
+    if (e == EAGAIN && waited_ms < timeout_ms) {
+      close(fd);
+      struct timespec ts = {0, 20 * 1000 * 1000};
+      nanosleep(&ts, NULL);
+      waited_ms += 20;
+      continue;
+    }
+    if (e != EINPROGRESS && e != EINTR) {
+      close(fd);
+      return -1;
+    }
+    struct pollfd p;
+    p.fd = fd;
+    p.events = POLLOUT;
+    p.revents = 0;
+    int left = timeout_ms - waited_ms;
+    if (poll(&p, 1, left > 0 ? left : 0) != 1) {
+      close(fd);
+      return -1;
+    }
+    int err = 0;
+    socklen_t elen = sizeof err;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+      close(fd);
+      return -1;
+    }
+    return fd;
   }
-  struct pollfd p;
-  p.fd = fd;
-  p.events = POLLOUT;
-  p.revents = 0;
-  if (poll(&p, 1, timeout_ms) != 1) {
-    close(fd);
-    return -1;
-  }
-  int err = 0;
-  socklen_t elen = sizeof err;
-  if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
-    close(fd);
-    return -1;
-  }
-  return fd;
 }
 
 /* Bind and listen on `path`. Returns the listening descriptor, non-blocking
@@ -210,6 +247,12 @@ const
     ## Authenticated connections read at once. Beyond it a connection is
     ## closed unread (and counted): only trusted daemons get this far.
   ServerTickMs = 200
+  AcceptsPerWakeup = 32
+    ## Connections accepted per wake-up of the serving thread, so a flood
+    ## of connections cannot starve the reads of open reports.
+  ListenBacklog = 128
+    ## The backlog `iomon_bra_listen` asks for. After a stop the host accepts
+    ## at most this many once and closes the socket.
 
 proc startTimeOf*(pid: uint64): uint64 =
   ## The start time `DaemonIdentity.startTime` is compared in, or 0 when the
@@ -236,36 +279,32 @@ proc peerCredentials(fd: cint; creds: var SenderCredentials): bool =
     creds.startTime = uint64(start)
   true
 
-proc probeDaemonEndpoint*(endpoint: string;
+proc probeDaemonEndpoint*(endpoint: DaemonEndpoint; hostUid: int64;
                           timeoutMs = ProbeTimeoutMs): DaemonIdentity =
   ## breakaway-report-authentication.md §3: who listens on `endpoint`,
-  ## according to the kernel. Connects, reads the listener's credentials and
-  ## closes without sending anything. An
-  ## endpoint that cannot be reached or identified comes back with
-  ## `identified = false` and a reason, and never matches a sender.
-  result.endpoint = endpoint
-  let fd = c_connect(cstring(endpoint), cint(timeoutMs))
+  ## according to the kernel, and may the host trust it
+  ## (`decideDaemonTrust`). Connects, reads the listener's credentials and
+  ## closes without sending anything. An endpoint that cannot be reached,
+  ## identified or trusted comes back with `trusted = false` and a reason, and
+  ## never matches a sender.
+  let fd = c_connect(cstring(endpoint.path), cint(timeoutMs))
   if fd < 0:
+    result.endpoint = endpoint.path
+    result.pin = endpoint.pin
     result.failure = "cannot connect"
     return
   var creds: SenderCredentials
-  let ok = peerCredentials(fd, creds)
+  if not peerCredentials(fd, creds):
+    creds = SenderCredentials()
   discard posix.close(fd)
-  if not ok:
-    result.failure = "the kernel named no listener"
-    return
-  if creds.startTime == 0:
-    result.failure = "the listener's start time cannot be read"
-    return
-  result.pid = creds.pid
-  result.uid = creds.uid
-  result.startTime = creds.startTime
-  result.identified = true
+  decideDaemonTrust(endpoint, creds, hostUid)
 
 proc probeDaemonEndpoints*(value: string): seq[DaemonIdentity] =
-  ## Probe every endpoint `IO_MON_BREAKAWAY_DAEMONS` names.
+  ## Probe every endpoint `IO_MON_BREAKAWAY_DAEMONS` names, judged against
+  ## this process's effective uid.
+  let hostUid = int64(geteuid())
   for endpoint in parseDaemonEndpoints(value):
-    result.add probeDaemonEndpoint(endpoint)
+    result.add probeDaemonEndpoint(endpoint, hostUid)
 
 type
   OpenReport = object
@@ -300,7 +339,10 @@ proc serve(s: ptr ReportServerState) {.thread.} =
   var listening = true
   while true:
     var fds: seq[TPollfd]
-    fds.add TPollfd(fd: s.stopRead, events: POLLIN)
+    # The stop pipe stays readable once written, so it leaves the poll set as
+    # soon as the stop is seen; otherwise every poll would return at once.
+    if not stopping:
+      fds.add TPollfd(fd: s.stopRead, events: POLLIN)
     if listening:
       fds.add TPollfd(fd: s.listenFd, events: POLLIN)
     let firstConn = fds.len
@@ -311,13 +353,14 @@ proc serve(s: ptr ReportServerState) {.thread.} =
     for o in open:
       timeout = min(timeout, max(0, int((o.deadline - now).inMilliseconds)))
     discard poll(addr fds[0], Tnfds(fds.len), cint(timeout))
-    if (fds[0].revents and POLLIN) != 0:
+    if not stopping and (fds[0].revents and POLLIN) != 0:
       stopping = true
-    # Accept everything pending. After a stop, the backlog is drained once
-    # and the socket is closed, so a sender that keeps connecting cannot keep
-    # the host here.
+    # Accept what is pending, at most `AcceptsPerWakeup` at a time. After a
+    # stop, at most the listen backlog is accepted once and the socket is
+    # closed, so a sender that keeps connecting cannot keep the host here.
     if listening:
-      while true:
+      let budget = if stopping: ListenBacklog else: AcceptsPerWakeup
+      for _ in 0 ..< budget:
         let fd = c_accept(s.listenFd)
         if fd < 0:
           break
@@ -395,13 +438,15 @@ proc startReportServer*(trusted: seq[DaemonIdentity]): ReportServer =
   let lfd = c_listen(cstring(result.path))
   if lfd < 0:
     let err = osLastError()
-    try: removeDir(result.dir) except OSError: discard
+    discard posix.unlink(cstring(result.path))
+    discard posix.rmdir(cstring(result.dir))
     raiseOSError(err, "breakaway report socket " & result.path)
   var pipeFds: array[0..1, cint]
   if c_pipe(addr pipeFds[0]) != 0:
     let err = osLastError()
     discard posix.close(lfd)
-    try: removeDir(result.dir) except OSError: discard
+    discard posix.unlink(cstring(result.path))
+    discard posix.rmdir(cstring(result.dir))
     raiseOSError(err, "breakaway report server pipe")
   let s = createShared(ReportServerState)
   s.listenFd = lfd
@@ -416,8 +461,8 @@ proc startReportServer*(trusted: seq[DaemonIdentity]): ReportServer =
     discard posix.close(pipeFds[1])
     reset(s.trusted)
     deallocShared(s)
-    try: removeFile(result.path) except OSError: discard
-    try: removeDir(result.dir) except OSError: discard
+    discard posix.unlink(cstring(result.path))
+    discard posix.rmdir(cstring(result.dir))
     raise newException(OSError, "breakaway report server thread: " & err.msg)
   result.state = s
 
@@ -447,5 +492,7 @@ proc stopReportServer*(server: var ReportServer):
   reset(s.trusted)
   reset(s.deliveries)
   deallocShared(s)
-  try: removeFile(server.path) except OSError: discard
-  try: removeDir(server.dir) except OSError: discard
+  # The socket, then the directory, which holds nothing else; never a
+  # recursive removal of a directory a same-uid process could have filled.
+  discard posix.unlink(cstring(server.path))
+  discard posix.rmdir(cstring(server.dir))

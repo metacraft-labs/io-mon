@@ -19,7 +19,8 @@ import std/[sets, strutils]
 
 const
   IoMonBreakawayDaemonsEnv* = "IO_MON_BREAKAWAY_DAEMONS"
-    ## The trusted daemons' Unix-socket endpoints, colon-separated. Read by the
+    ## The trusted daemons' Unix-socket endpoints, colon-separated, each
+    ## optionally pinned to the daemon's pid as `<path>@<pid>`. Read by the
     ## host from its own environment and removed from the monitored command's.
   IoMonBreakawayReportSocketEnv* = "IO_MON_BREAKAWAY_REPORT_SOCKET"
     ## Set by the host for the monitored command: the socket it serves for the
@@ -34,20 +35,28 @@ const
     ## can classify them together.
 
 type
+  DaemonEndpoint* = object
+    ## One entry of `IO_MON_BREAKAWAY_DAEMONS`.
+    path*: string
+    pin*: uint64
+      ## The daemon's pid as whatever started it knows it; 0 when unpinned.
+
   DaemonIdentity* = object
     ## What the host recorded for one endpoint named in
     ## `IO_MON_BREAKAWAY_DAEMONS`, before the monitored command existed.
     endpoint*: string
-    identified*: bool
-      ## False when the endpoint could not be reached or its listener could
-      ## not be identified; such an entry never matches a sender.
+    pin*: uint64
+    trusted*: bool
+      ## False when the endpoint could not be reached, its listener could not
+      ## be identified, or the listener is not one the host may trust
+      ## (`decideDaemonTrust`); such an entry never matches a sender.
     pid*: uint64
     uid*: int64
     startTime*: uint64
       ## Linux: field 22 of `/proc/<pid>/stat` (clock ticks since boot).
       ## macOS: `proc_pidinfo(PROC_PIDTBSDINFO)` start, in microseconds.
     failure*: string
-      ## Why the endpoint is not identified, for the diagnostics.
+      ## Why the endpoint is not trusted, for the diagnostics.
 
   SenderCredentials* = object
     ## The kernel's account of who sent a report: taken from the accepted
@@ -82,13 +91,61 @@ type
     daemon*: DaemonIdentity
     report*: BreakawayReportV2
 
-proc parseDaemonEndpoints*(value: string): seq[string] =
+proc parseDaemonEndpoint*(entry: string): DaemonEndpoint =
+  ## One entry: `<path>` or `<path>@<pid>`. The pin is what follows the LAST
+  ## '@' when that is all digits and names a pid above 0; otherwise the whole
+  ## entry is the path (a path containing '@' is written with a pin).
+  let at = entry.rfind('@')
+  if at > 0 and at < entry.high and
+      allCharsInSet(entry[at + 1 .. ^1], {'0' .. '9'}):
+    try:
+      let pin = uint64(parseBiggestUInt(entry[at + 1 .. ^1]))
+      if pin > 0:
+        return DaemonEndpoint(path: entry[0 ..< at], pin: pin)
+    except ValueError:
+      discard
+  DaemonEndpoint(path: entry)
+
+proc parseDaemonEndpoints*(value: string): seq[DaemonEndpoint] =
   ## `IO_MON_BREAKAWAY_DAEMONS` split on ':'. Empty entries are dropped; the
   ## order and any repeats are kept (a repeat is probed twice and matches the
   ## same listener).
   for part in value.split(':'):
     if part.len > 0:
-      result.add part
+      result.add parseDaemonEndpoint(part)
+
+proc decideDaemonTrust*(endpoint: DaemonEndpoint; listener: SenderCredentials;
+                        hostUid: int64): DaemonIdentity =
+  ## breakaway-report-authentication.md §3: may the host trust `listener`,
+  ## the process the kernel named for `endpoint` before the command started?
+  ## A listener of pid 0 is one the probe could not identify, and a start time
+  ## of 0 one whose start time it could not read.
+  ##
+  ## Pinned: only when the listener's pid is the pin. Unpinned: only when the
+  ## listener runs as another uid than the host, because a process of the
+  ## host's own uid (an earlier build step's detached helper, or a daemon the
+  ## build itself started on demand) could have put it there.
+  result.endpoint = endpoint.path
+  result.pin = endpoint.pin
+  if listener.pid == 0:
+    result.failure = "the kernel named no listener"
+    return
+  if listener.startTime == 0:
+    result.failure = "the listener's start time cannot be read"
+    return
+  result.pid = listener.pid
+  result.uid = listener.uid
+  result.startTime = listener.startTime
+  if endpoint.pin != 0:
+    if listener.pid != endpoint.pin:
+      result.failure = "the listener is pid " & $listener.pid &
+        ", not the pinned pid " & $endpoint.pin
+      return
+  elif listener.uid == hostUid:
+    result.failure = "the listener runs as the host's own uid " & $hostUid &
+      " and the endpoint is not pinned to a pid"
+    return
+  result.trusted = true
 
 proc parseProcStatStartTime*(stat: string): uint64 =
   ## Field 22 (`starttime`) of one `/proc/<pid>/stat` line, or 0 when it
@@ -110,8 +167,8 @@ proc identitiesEqual*(sender: SenderCredentials;
                       daemon: DaemonIdentity): bool =
   ## Is `sender` the process the host identified as `daemon`? All three of
   ## pid, uid and start time must be known and equal: a pid alone could be a
-  ## recycled one, and an unidentified endpoint matches nothing.
-  daemon.identified and daemon.pid != 0 and daemon.startTime != 0 and
+  ## recycled one, and an untrusted endpoint matches nothing.
+  daemon.trusted and daemon.pid != 0 and daemon.startTime != 0 and
     sender.pid == daemon.pid and sender.uid == daemon.uid and
     sender.startTime == daemon.startTime
 

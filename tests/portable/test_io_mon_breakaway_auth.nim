@@ -30,7 +30,7 @@ proc connectAt(pid, peer: uint64; nonce: string; dest = "/tmp/d.sock"):
     detail: "connect af_unix peer=" & $peer & " peerstart=8000")
   if nonce.len > 0: result.detail.add " nonce=" & nonce
 
-let daemon = DaemonIdentity(endpoint: "/tmp/d.sock", identified: true,
+let daemon = DaemonIdentity(endpoint: "/tmp/d.sock", trusted: true,
   pid: 9999, uid: 1000, startTime: 123456)
 let daemonSender = SenderCredentials(pid: 9999, uid: 1000, startTime: 123456)
 const nonce = "00112233445566778899aabbccddeeff"
@@ -53,9 +53,26 @@ proc judge(bytes: string; sender = daemonSender;
 
 suite "breakaway daemon identity":
   test "IO_MON_BREAKAWAY_DAEMONS splits on colons and drops empty entries":
-    check parseDaemonEndpoints("") == newSeq[string]()
-    check parseDaemonEndpoints("/a.sock") == @["/a.sock"]
-    check parseDaemonEndpoints(":/a.sock::/b.sock:") == @["/a.sock", "/b.sock"]
+    check parseDaemonEndpoints("").len == 0
+    check parseDaemonEndpoints("/a.sock") == @[DaemonEndpoint(path: "/a.sock")]
+    check parseDaemonEndpoints(":/a.sock::/b.sock@42:") == @[
+      DaemonEndpoint(path: "/a.sock"), DaemonEndpoint(path: "/b.sock", pin: 42)]
+
+  test "an entry's pin is the digits after its last '@'":
+    check parseDaemonEndpoint("/run/cc.sock@4711") ==
+      DaemonEndpoint(path: "/run/cc.sock", pin: 4711)
+    # A path holding '@' is written with a pin; the last '@' separates.
+    check parseDaemonEndpoint("/run/a@b/cc.sock@12") ==
+      DaemonEndpoint(path: "/run/a@b/cc.sock", pin: 12)
+    # Not digits, empty, or 0: no pin, the whole entry is the path.
+    check parseDaemonEndpoint("/run/a@b/cc.sock") ==
+      DaemonEndpoint(path: "/run/a@b/cc.sock")
+    check parseDaemonEndpoint("/run/cc.sock@") ==
+      DaemonEndpoint(path: "/run/cc.sock@")
+    check parseDaemonEndpoint("/run/cc.sock@0") ==
+      DaemonEndpoint(path: "/run/cc.sock@0")
+    check parseDaemonEndpoint("/run/cc.sock@12x") ==
+      DaemonEndpoint(path: "/run/cc.sock@12x")
 
   test "the start time is field 22 of /proc/<pid>/stat, counted after the last ')'":
     # A comm with spaces and a ')' of its own must not shift the fields.
@@ -80,9 +97,46 @@ suite "breakaway daemon identity":
     other.startTime = 123457     # a recycled pid, or a restarted daemon
     check not identitiesEqual(other, daemon)
 
-  test "an unidentified endpoint matches nothing":
+  test "a pinned endpoint is trusted only when the listener has the pinned pid":
+    let listener = SenderCredentials(pid: 9999, uid: 1000, startTime: 123456)
+    let ok = decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
+      listener, hostUid = 1000)
+    check ok.trusted
+    check ok.pid == 9999'u64 and ok.startTime == 123456'u64
+    check identitiesEqual(daemonSender, ok)
+    # Another process took the endpoint over: whatever its uid, it is not the
+    # pinned daemon.
+    let other = decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9998),
+      listener, hostUid = 1000)
+    check not other.trusted
+    check "not the pinned pid 9998" in other.failure
+    check not identitiesEqual(daemonSender, other)
+    # A pinned daemon of another uid is trusted too: the pin decides.
+    check decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
+      SenderCredentials(pid: 9999, uid: 0, startTime: 1), hostUid = 1000).trusted
+
+  test "an unpinned endpoint is trusted only when its listener runs as another uid":
+    let sameUid = decideDaemonTrust(DaemonEndpoint(path: "/d.sock"),
+      SenderCredentials(pid: 9999, uid: 1000, startTime: 123456),
+      hostUid = 1000)
+    check not sameUid.trusted
+    check "host's own uid" in sameUid.failure
+    let system = decideDaemonTrust(DaemonEndpoint(path: "/d.sock"),
+      SenderCredentials(pid: 9999, uid: 0, startTime: 123456), hostUid = 1000)
+    check system.trusted
+    check identitiesEqual(SenderCredentials(pid: 9999, uid: 0,
+      startTime: 123456), system)
+
+  test "a listener the probe could not identify is never trusted":
+    check not decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
+      SenderCredentials(), hostUid = 1000).trusted
+    check not decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
+      SenderCredentials(pid: 9999, uid: 1000, startTime: 0),
+      hostUid = 1000).trusted
+
+  test "an untrusted endpoint matches nothing":
     var unknown = daemon
-    unknown.identified = false
+    unknown.trusted = false
     check not identitiesEqual(daemonSender, unknown)
     var noStart = daemon
     noStart.startTime = 0
@@ -218,22 +272,50 @@ suite "breakaway fold through mergeFragments":
       check r.path != "/decoy.h"
     removeDir(work)
 
-  test "a connection to the run's report socket from its host is not a loss":
+  test "a monitored process's connection to the run's report socket is a loss":
+    # Nothing in the tree needs to connect there (the daemon does), and an
+    # exemption would let a step swap the socket for a link to another one.
     let work = getTempDir() / ("io-mon-bra-host-" & $getCurrentProcessId())
     removeDir(work); createDir(work)
-    let sockPath = "/tmp/iomon-bra-x/report.sock"
     let frag = fragWith(work, [startAt(4242, "7000", runId),
-      connectAt(4242, 31337, "", sockPath)])
-    check mergeFragments(frag, work / "a.iomon", currentRunId = runId,
-      breakawayReportSocket = sockPath,
-      breakawayReportSocketHostPid = 31337).completeness == mcComplete
-    # Another peer on that path is something in the tree's own listener, and
-    # is judged like any other connection.
-    check mergeFragments(frag, work / "b.iomon", currentRunId = runId,
-      breakawayReportSocket = sockPath,
-      breakawayReportSocketHostPid = 31338).completeness == mcIncomplete
-    check mergeFragments(frag, work / "c.iomon",
+      connectAt(4242, 31337, "", "/tmp/iomon-bra-x/report.sock")])
+    check mergeFragments(frag, work / "a.iomon",
       currentRunId = runId).completeness == mcIncomplete
+    removeDir(work)
+
+  test "a version 1 report file present before the run is not graded again":
+    let work = getTempDir() / ("io-mon-bra-v1old-" & $getCurrentProcessId())
+    removeDir(work); createDir(work)
+    let reportDir = work / "reports"
+    createDir(reportDir)
+    let frag = fragWith(work, [startAt(4242, "7000", runId)])
+    let old = reportDir / "old.io-mon-report"
+    writeFile(old, "left by an earlier run\n")
+    let before = snapshotV1BreakawayReports(reportDir)
+    check before.len == 1
+    check mergeFragments(frag, work / "a.iomon", reportDir,
+      currentRunId = runId, preexistingV1BreakawayReports = before
+      ).completeness == mcComplete
+    # A file written during the run is named.
+    let fresh = reportDir / "fresh.io-mon-report"
+    writeFile(fresh, "written during the run\n")
+    let dep = mergeFragments(frag, work / "b.iomon", reportDir,
+      currentRunId = runId, preexistingV1BreakawayReports = before)
+    check dep.completeness == mcIncomplete
+    var namedOld, namedFresh = false
+    for r in dep.records:
+      if r.kind == mrEventLoss and r.detail == V1BreakawayReportLossDetail & old:
+        namedOld = true
+      if r.kind == mrEventLoss and r.detail == V1BreakawayReportLossDetail & fresh:
+        namedFresh = true
+    check not namedOld
+    check namedFresh
+    # The old file rewritten during the run is named too.
+    removeFile(fresh)
+    writeFile(old, "rewritten during the run, longer than before\n")
+    check mergeFragments(frag, work / "c.iomon", reportDir,
+      currentRunId = runId, preexistingV1BreakawayReports = before
+      ).completeness == mcIncomplete
     removeDir(work)
 
   test "every version 1 report file is an event loss naming it":

@@ -26,6 +26,10 @@
  * names a decoy instead of the file the daemon read, so trusting it leaves the
  * daemon's input out of the capture.
  *
+ *   reuse        no report at all: checks that the shim never hands out the
+ *                nonce of a closed or replaced descriptor for a new one that
+ *                reuses its number, and exits 1 (saying why) when it does.
+ *
  * usage: client <mode> <socket-path> <served-path> */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -38,6 +42,22 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+
+/* The pid of the process at the other end of a connected Unix socket:
+ * SO_PEERCRED on Linux, LOCAL_PEERPID on macOS. 0 when unknown. */
+static pid_t peer_pid(int fd) {
+#if defined(__linux__)
+  struct ucred cred;
+  socklen_t len = sizeof cred;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
+    return cred.pid;
+#elif defined(__APPLE__)
+  pid_t pid = 0;
+  socklen_t len = sizeof pid;
+  if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0) return pid;
+#endif
+  return 0;
+}
 
 typedef int (*nonce_fn)(int, char *, size_t);
 
@@ -68,25 +88,69 @@ static int format_report(char *out, size_t cap, const char *run, pid_t client,
                   version, run, (int)client, (int)daemon, nonce_line, served);
 }
 
+static nonce_fn lookup_nonce(void) {
+  return (nonce_fn)dlsym(RTLD_DEFAULT, "repro_monitor_shim_connection_nonce");
+}
+
+/* A connection's nonce is bound to its socket: after close(2), or after
+ * dup2(2) puts another file on the number, the number has none, and a new
+ * connection on it gets a new one. */
+static int reuse_check(const char *path) {
+  nonce_fn get = lookup_nonce();
+  if (!get) { fprintf(stderr, "reuse: no nonce lookup\n"); return 1; }
+  char n1[64] = "", n2[64] = "", n3[64] = "";
+  int s1 = connect_unix(path);
+  if (s1 < 0 || get(s1, n1, sizeof n1) != 32) {
+    fprintf(stderr, "reuse: no nonce for the first connection\n");
+    return 1;
+  }
+  close(s1);
+  int s2 = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (s2 != s1) {
+    fprintf(stderr, "reuse: descriptor %d not reused (got %d)\n", s1, s2);
+    return 1;
+  }
+  if (get(s2, n3, sizeof n3) != 0) {
+    fprintf(stderr, "reuse: a closed descriptor's nonce survived: %s\n", n3);
+    return 1;
+  }
+  struct sockaddr_un a;
+  memset(&a, 0, sizeof a);
+  a.sun_family = AF_UNIX;
+  strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
+  if (connect(s2, (struct sockaddr *)&a, sizeof a) != 0 ||
+      get(s2, n2, sizeof n2) != 32) {
+    fprintf(stderr, "reuse: no nonce for the second connection\n");
+    return 1;
+  }
+  if (strcmp(n1, n2) == 0) {
+    fprintf(stderr, "reuse: the second connection got the first's nonce\n");
+    return 1;
+  }
+  int nul = open("/dev/null", O_RDONLY);
+  if (nul < 0 || dup2(nul, s2) != s2) { perror("reuse: dup2"); return 1; }
+  if (get(s2, n3, sizeof n3) != 0) {
+    fprintf(stderr, "reuse: a replaced descriptor kept its nonce: %s\n", n3);
+    return 1;
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 4) {
     fprintf(stderr, "usage: client <mode> <socket> <served>\n");
     return 2;
   }
   const char *mode = argv[1];
+  if (strcmp(mode, "reuse") == 0) return reuse_check(argv[2]);
   const char *run = getenv("REPRO_MONITOR_SESSION");
   if (!run || !run[0]) run = "none";
   const char *rsock = getenv("IO_MON_BREAKAWAY_REPORT_SOCKET");
   int s = connect_unix(argv[2]);
   if (s < 0) { perror("connect"); return 1; }
-  struct ucred cred;
-  socklen_t len = sizeof cred;
-  pid_t daemon = 0;
-  if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
-    daemon = cred.pid;
+  pid_t daemon = peer_pid(s);
   char nonce[64] = "";
-  nonce_fn get_nonce =
-      (nonce_fn)dlsym(RTLD_DEFAULT, "repro_monitor_shim_connection_nonce");
+  nonce_fn get_nonce = lookup_nonce();
   if (!get_nonce || get_nonce(s, nonce, sizeof nonce) != 32) {
     nonce[0] = 0;
     /* Only the version 1 forgery can do without one (a shim that predates

@@ -32,10 +32,10 @@
 ##      write(2), or from a helper it detached); it folds nothing, the
 ##      connection stays a loss and the file is named in an event loss
 ##      (docs/contributors/breakaway-report-authentication.md). This case used
-##      to expect `mcComplete`; the change is the fix. A report that counts is
-##      delivered over the run's socket by a daemon named in
-##      `IO_MON_BREAKAWAY_DAEMONS`, which the Linux live test
-##      (tests/linux/test_io_mon_breakaway_report_authentication.nim) drives.
+##      to expect `mcComplete`; the change is the fix.
+##   4. VERSION 2: a daemon pinned in `IO_MON_BREAKAWAY_DAEMONS` that delivers
+##      its report over the run's socket keeps the build `mcComplete` and adds
+##      the dependency: the positive control.
 ##
 ## No mocks: real daemons, sockets, compiler and shim.
 ## macOS-only; a no-op pass elsewhere.
@@ -44,6 +44,7 @@ import std/[os, osproc, streams, strtabs, strutils, unittest]
 
 when defined(macosx):
   import io_mon
+  import io_mon/breakaway_socket
   import macos_backend_toggle
 
 const
@@ -256,6 +257,51 @@ suite "io-mon macOS IPC / daemon-over-socket breakaway (T3a, break #1)":
           sawFileLoss = true
       check not sawServed
       check sawFileLoss
+
+    test "VERSION 2: a pinned daemon's report over the run's socket keeps mcComplete":
+      # The positive control the report-file case above no longer is: the
+      # daemon fixture of the authentication tests, pinned to its pid, delivers
+      # a version 2 report over a report server this test runs (what the host
+      # does in `startMonitor`); its sender is identified by its audit token.
+      let fixtures = repoRoot / "tests" / "fixtures" / "breakaway_auth"
+      let v2Daemon = work / "v2daemon"
+      let v2Client = work / "v2client"
+      cc(fixtures / "daemon.c", v2Daemon)
+      cc(fixtures / "client.c", v2Client)
+      let sock = work / "v2.sock"
+      let ready = work / "v2.ready"
+      let served = work / "v2-served.h"
+      writeFile(served, "// served by the pinned daemon\n")
+      let d = startProcess(v2Daemon, args = @[sock, ready],
+        options = {poStdErrToStdOut})
+      try:
+        doAssert waitForFile(ready, expectedPid = d.processID),
+          "the version 2 daemon did not become ready"
+        let trusted = probeDaemonEndpoints(sock & "@" & $d.processID)
+        check trusted.len == 1
+        check trusted.len == 1 and trusted[0].trusted
+        var server = startReportServer(trusted)
+        let frag = work / "v2Frag"
+        createDir(frag)
+        discard runUnderShim(shim, v2Client, @["honest", sock, served], frag,
+          @[("IO_MON_BREAKAWAY_REPORT_SOCKET", server.path)])
+        let stopped = stopReportServer(server)
+        check stopped.deliveries.len == 1
+        check mergeFragments(frag, work / "v2No.iomon",
+          currentRunId = testRunId).completeness == mcIncomplete
+        let dep = mergeFragments(frag, work / "v2Yes.iomon",
+          currentRunId = testRunId, breakawayDeliveries = stopped.deliveries,
+          trustedDaemons = trusted)
+        check dep.completeness == mcComplete
+        var sawServed = false
+        for r in dep.records:
+          if r.path == served and r.observationKind == moFileRead:
+            sawServed = true
+        check sawServed
+      finally:
+        d.kill()
+        discard d.waitForExit()
+        d.close()
 
     removeDir(work)
   else:
