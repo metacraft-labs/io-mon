@@ -1,6 +1,17 @@
 ## test_io_mon_breakaway_report_under_interest — a breakaway report is judged
 ## the same way whatever the event interest, through the real CLI and shim.
 ##
+## SINCE SENDER AUTHENTICATION. A version 1 report FILE is no longer trusted
+## at all, whoever wrote it: the write-provenance check described below could
+## not see a report written with a raw write(2) or by a detached helper, so a
+## report now counts only when a trusted daemon's kernel credentials sent it
+## over the run's socket (docs/contributors/breakaway-report-authentication.md,
+## tests/linux/test_io_mon_breakaway_report_authentication.nim). The honest
+## row below therefore grades `mcIncomplete` at every interest where it used
+## to grade `mcComplete`; that change is the fix, and the property this file
+## pins (no interest moves the grade) still holds. The forgery rows are
+## unchanged. The original description follows.
+##
 ## THE PROPERTY. `docs/contributors/event-interest-filter.md` §6: no interest
 ## set can move the grade. A breakaway report that a monitored process wrote is
 ## a forgery (`writer.nim`, `reportAuthoredInTree`), and the merge tells who
@@ -220,18 +231,18 @@ suite "io-mon breakaway report under every event interest (live)":
       check row.ipcLoss
       check row.completeness == mcIncomplete
 
-    test "an honest report is trusted at every interest":
+    test "an honest daemon's version 1 report file is refused at every interest":
       for interest in Interests:
         let row = capture("honest-" & label(interest), wHonest, interest)
         checkpoint("honest at " & label(interest))
-        # Anti-vacuity: the daemon did write a report for this connection, and
-        # where reads were asked for, its input is in the capture.
+        # Anti-vacuity: the daemon did write a report for this connection. A
+        # file cannot be attributed to its writer, so it counts for nothing:
+        # the connection stays a loss and the daemon's input is not folded.
         check row.reports == 1
         check row.outside == 0
-        if interest.len == 0 or "file-reads" in interest:
-          check row.served
-        check not row.ipcLoss
-        check row.completeness == mcComplete
+        check not row.served
+        check row.ipcLoss
+        check row.completeness == mcIncomplete
 
     test "a report forged through stdio is refused at every interest":
       for interest in Interests:

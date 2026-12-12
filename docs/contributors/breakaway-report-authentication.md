@@ -85,7 +85,12 @@ For each accepted connection the host takes the sender's credentials at
 accept time (`SO_PEERCRED`; `LOCAL_PEERPID` and `getpeereid`) and the start
 time of that pid, then reads one report of at most 1 MiB. The connection is
 authenticated only when the pid, uid and start time equal one recorded in §3.
-A sender that exits before its start time is read is not authenticated.
+A sender that exits before its start time is read is not authenticated. The
+daemon therefore sends from the process that listens on its endpoint, not
+from a worker it forked. A connection that is not authenticated is closed
+unread. An authenticated one has 5 seconds from its accept to reach
+end-of-file; a slower or larger report is discarded, so no sender can hold
+the host's merge.
 
 A report delivered this way has the header `io-mon-breakaway-report v2`. Its
 body is the v1 body (`run`, `client`, `daemon`, `nonce`, `read` lines and the
@@ -94,7 +99,16 @@ connection authenticated as.
 
 The socket is served from before the command starts until the command and
 every process it started have exited; reports still unread then are drained
-before the depfile is merged.
+before the depfile is merged. A daemon delivers its report before it answers
+the client's request, so the report is on the socket by the time the client
+can exit. The host serves the socket only when `IO_MON_BREAKAWAY_DAEMONS`
+names at least one endpoint, since without one no report could count.
+
+A monitored process's connection to the run's report socket, whose kernel
+peer is the host itself, is not graded as a connection to a process outside
+the tree: the host only reads on that socket and never answers, so nothing
+can reach the tree through it. A connection to that path whose peer is any
+other process is judged like every other connection.
 
 ## 5. Acceptance
 
@@ -126,10 +140,21 @@ failure io-mon may make; a forged exemption is not.
 ## 6. Every connection carries a nonce
 
 The shim gives every IPC connection a monitored process makes a nonce, on
-Linux as on macOS: 128 bits from `getrandom(2)` / `arc4random_buf`, recorded on
-the connection's `mrIpcConnect` record. A connection record with no nonce
-cannot be named by a report, so a connection to a trusted daemon made by a
-shim that records none keeps its downgrade.
+Linux as on macOS: 128 bits from `getrandom(2)` on Linux and `getentropy(2)`
+on macOS, recorded on the connection's `mrIpcConnect` record. The shim draws
+it with its own raw system call, so it is never recorded as the program's
+entropy use. A connection record with no nonce cannot be named by a report,
+so a connection to a trusted daemon made by a shim that records none keeps
+its downgrade.
+
+The client learns the nonce from the shim and passes it to the daemon with
+its request, the way it passes the socket path. The shim exports
+`int repro_monitor_shim_connection_nonce(int fd, char *buf, size_t cap)`,
+found with `dlsym(RTLD_DEFAULT, ...)`: it writes the 32 hex digits of the
+nonce recorded for the last connect on `fd`, and a NUL, and returns 32, or
+returns 0 when there is none (or `cap` is under 33). Knowing the nonce
+authenticates nothing (BRA-2); it only lets a trusted daemon name the
+connection its report accounts for.
 
 ## 7. Platforms
 

@@ -26,8 +26,16 @@
 ##      complete — the false cache hit is closed.
 ##   2. CARDINAL SIN: a build where a monitored parent talks to a monitored child
 ##      over a socket STAYS `mcComplete` (no false downgrade on intra-tree IPC).
-##   3. TRUSTED DAEMON: a cooperating daemon that reports its reads keeps the
-##      build `mcComplete` AND the daemon-read file appears in the depfile.
+##   3. REPORT FILE: a cooperating daemon that writes a version 1 report FILE
+##      no longer keeps the build `mcComplete`. A file cannot be attributed to
+##      its writer, so a monitored command could forge one (with a raw
+##      write(2), or from a helper it detached); it folds nothing, the
+##      connection stays a loss and the file is named in an event loss
+##      (docs/contributors/breakaway-report-authentication.md). This case used
+##      to expect `mcComplete`; the change is the fix. A report that counts is
+##      delivered over the run's socket by a daemon named in
+##      `IO_MON_BREAKAWAY_DAEMONS`, which the Linux live test
+##      (tests/linux/test_io_mon_breakaway_report_authentication.nim) drives.
 ##
 ## No mocks: real daemons, sockets, compiler and shim.
 ## macOS-only; a no-op pass elsewhere.
@@ -204,7 +212,7 @@ suite "io-mon macOS IPC / daemon-over-socket breakaway (T3a, break #1)":
       # …but it must NOT downgrade — the whole point of the peer-set guard.
       check dep.completeness == mcComplete
 
-    test "TRUSTED DAEMON: reported reads keep mcComplete + add the dependency":
+    test "REPORT FILE: a daemon's version 1 report file exempts nothing":
       let sock = work / "trusted.sock"
       let ready = work / "trusted.ready"
       let reportDir = work / "reports"
@@ -235,15 +243,19 @@ suite "io-mon macOS IPC / daemon-over-socket breakaway (T3a, break #1)":
 
       # WITHOUT the report dir the out-of-tree daemon would downgrade…
       check mergeFragments(frag, work / "tNo.iomon", currentRunId = testRunId).completeness == mcIncomplete
-      # …but WITH the report folded in, the daemon accounted for its read, so the
-      # build stays mcComplete and the served file is a recorded dependency.
+      # …and WITH it: the file cannot be attributed to the daemon, so nothing
+      # is folded, the connection keeps its downgrade, and the file is named.
       let dep = mergeFragments(frag, work / "tYes.iomon", reportDir, currentRunId = testRunId)
-      check dep.completeness == mcComplete
-      var sawServed = false
+      check dep.completeness == mcIncomplete
+      var sawServed, sawFileLoss = false
       for r in dep.records:
         if r.path == served and r.observationKind == moFileRead:
           sawServed = true
-      check sawServed
+        if r.kind == mrEventLoss and
+            r.detail.startsWith(V1BreakawayReportLossDetail):
+          sawFileLoss = true
+      check not sawServed
+      check sawFileLoss
 
     removeDir(work)
   else:

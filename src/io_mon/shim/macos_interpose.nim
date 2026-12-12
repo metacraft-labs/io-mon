@@ -1917,6 +1917,59 @@ proc blessedConnectToken(fd: cint; path: string): string {.raises: [].} =
   " " & BlessedToken & "=" & (if ok: "1" else: "refused") &
     (if gBusyRefused: " busy=refused" else: "")
 
+const ConnectionNonceFds = 4096
+  ## Descriptors below this keep the nonce of their last connect for
+  ## `repro_monitor_shim_connection_nonce`. A connection on a higher
+  ## descriptor is still recorded with its nonce; only the lookup misses.
+
+var
+  connectionNonces: array[ConnectionNonceFds, array[2, uint64]]
+    ## POD, zero-filled at load: nothing for Nim's module init to assign.
+  connectionNonceKnown: array[ConnectionNonceFds, bool]
+
+proc hexNonce(words: array[2, uint64]): string {.raises: [].} =
+  const digits = "0123456789abcdef"
+  result = newString(32)
+  var i = 0
+  for w in words:
+    for shift in countdown(60, 0, 4):
+      result[i] = digits[int((w shr uint64(shift)) and 0xf'u64)]
+      inc i
+
+proc freshConnectionNonce(fd: cint): string {.raises: [].} =
+  ## The per-connection nonce of breakaway-report-authentication.md §6: 128
+  ## bits (two `ct_macos_random_u64` draws, each a raw getentropy(2)), as 32
+  ## hex digits, remembered for `fd` when `fd >= 0`.
+  ##
+  ## ROUND-2 R-D — the shim's OWN nonce randomness must NEVER be recorded as
+  ## the program's non-determinism (it would self-downgrade this capture — the
+  ## cardinal sin). `repro_macos_random_u64` issues the raw syscall, bypassing
+  ## the interposed entropy entry points; muting is the belt-and-suspenders
+  ## guard.
+  muteBegin()
+  let words = [ct_macos_random_u64(), ct_macos_random_u64()]
+  muteEnd()
+  if fd >= 0 and fd < ConnectionNonceFds:
+    connectionNonces[fd] = words
+    connectionNonceKnown[fd] = true
+  hexNonce(words)
+
+proc repro_monitor_shim_connection_nonce*(fd: cint; buf: ptr char;
+    cap: csize_t): cint {.exportc, dynlib, raises: [].} =
+  ## How a cooperating client learns the nonce the shim recorded for the
+  ## connection on `fd`, to hand it to the daemon with its request
+  ## (breakaway-report-authentication.md §6). Writes 32 hex digits and a NUL
+  ## into `buf` and returns 32; returns 0 when `cap` is under 33 or no
+  ## connect on `fd` was recorded. Knowing a nonce authenticates nothing: a
+  ## report counts only when a trusted daemon sends it.
+  if buf == nil or cap < 33 or fd < 0 or fd >= ConnectionNonceFds or
+      not connectionNonceKnown[fd]:
+    return 0
+  let text = hexNonce(connectionNonces[fd])
+  copyMem(buf, unsafeAddr text[0], 32)
+  cast[ptr UncheckedArray[char]](buf)[32] = '\0'
+  32
+
 proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
     callResult: cint) {.raises: [].} =
   ## Record a successful (or in-flight non-blocking) connect(2) to an
@@ -1960,7 +2013,7 @@ proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
   # start time is correctly out-of-tree). ROUND-2 R8 — stamp the run id (report
   # scoping) and an unguessable per-connection nonce (recorded so the merge can
   # reject a trusted-daemon report whose nonce does not match an OBSERVED
-  # connection). See writer.unmonitoredSubtreeLossCount / loadBreakawayReports.
+  # connection). See writer.unmonitoredSubtreeLossCount / foldBreakawayDeliveries.
   var d =
     (if family == AfUnix: "connect af_unix" else: "connect af_inet") &
     (if peerPid != 0: " peer=" & $peerPid else: " peer=unknown")
@@ -1971,15 +2024,9 @@ proc recordIpcConnect(fd: cint; address: pointer; addrLen: uint32;
   d.add runIdToken()
   if family == AfUnix:
     d.add blessedConnectToken(fd, record.path)
-  # ROUND-2 R-D — the shim's OWN nonce randomness must NEVER be recorded as the
-  # program's non-determinism (it would self-downgrade this capture — the cardinal
-  # sin). repro_macos_random_u64 already resolves the genuine arc4random_buf
-  # (bypassing the interpose wrapper); muting here is the belt-and-suspenders guard
-  # against the wrapper being hit during dlsym's one-time internal resolution.
-  muteBegin()
-  let nonce = ct_macos_random_u64()
-  muteEnd()
-  d.add " nonce=" & $nonce
+  # The shim's own randomness, never recorded as the program's (ROUND-2 R-D):
+  # see freshConnectionNonce.
+  d.add " nonce=" & freshConnectionNonce(fd)
   record.detail = d
   emitRecord(record)
 
@@ -2177,11 +2224,9 @@ proc emitMachBreakaway(serviceName: cstring; callResult: cint;
   # daemon could authenticate a breakaway report for this lookup.
   var d = "connect mach-service " & peerDetail & " service=" & $serviceName
   d.add runIdToken()
-  # ROUND-2 R-D — mute the shim's own nonce randomness (see recordIpcConnect).
-  muteBegin()
-  let nonce = ct_macos_random_u64()
-  muteEnd()
-  d.add " nonce=" & $nonce
+  # ROUND-2 R-D — the shim's own nonce randomness (see freshConnectionNonce).
+  # A mach lookup has no descriptor, so there is nothing to remember it for.
+  d.add " nonce=" & freshConnectionNonce(-1)
   record.detail = d
   emitRecord(record)
 

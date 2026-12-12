@@ -10,6 +10,8 @@ import io_mon/types
 import io_mon/encode
 import io_mon/capture_budget
 export encode
+import io_mon/breakaway_auth
+export breakaway_auth
 import io_mon/shm/dep_queue
 # The SET transport (nim-shm-gset, a shared-memory grow-only set) is the
 # PRIMARY Linux dependency channel. The producer publishes each observed record
@@ -2907,7 +2909,9 @@ proc childIsMonitored(childPid: uint64; childStart: string;
     childPid in pids
 
 proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
-    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]()): seq[string] =
+    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]();
+    exemptConnections: HashSet[string] = initHashSet[string]();
+    reportSocket = ""; reportSocketHostPid: uint64 = 0): seq[string] =
   ## T0 — EARN mcComplete. A successful child exit MUST NOT hide a monitor
   ## failure: a capture is complete only when the evidence shows it is.
   ##
@@ -2937,10 +2941,19 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ##     processes are legitimately talking over a socket and we must NOT downgrade
   ##     (the cardinal-sin guard). Otherwise (peer pid known but NOT in the set, OR
   ##     peer pid UNKNOWN) the peer is an out-of-tree breakaway ⇒ one loss ⇒
-  ##     `mcIncomplete` (a conservative re-run). `trustedPeerPids` exempts peers a
-  ##     COOPERATING daemon has reported its reads for (BuildXL Trusted-Tools /
-  ##     Shared-Compilation breakaway compensation; see `mergeFragments` +
-  ##     `loadBreakawayReports`): an accounted-for daemon need not force a re-run.
+  ##     `mcIncomplete` (a conservative re-run). `exemptConnections` exempts
+  ##     the single connections an authenticated breakaway report accounted
+  ##     for, keyed by `exemptConnectionKey(client, peer, nonce)` (BuildXL
+  ##     Trusted-Tools / Shared-Compilation breakaway compensation; see
+  ##     `mergeFragments` + `foldBreakawayDeliveries`): another connection to
+  ##     the same daemon stays a loss. `trustedPeerPids` exempts every
+  ##     connection to the pids it names; the merge passes none, and it is kept
+  ##     for callers that grade records themselves. A connection to the run's
+  ##     own breakaway report socket (`reportSocket`) whose kernel peer is the
+  ##     host that serves it (`reportSocketHostPid`) is not a loss either: the
+  ##     host only reads on that socket and never answers, so nothing can come
+  ##     into the tree through it. A different peer on that path (something in
+  ##     the tree replaced the socket) is judged like any other.
   ##
   ## (a) SPAWN with no child process-start. Every INJECTED process emits an
   ##     `mrProcessStart` with its own osPid. A recorded `mrProcessSpawn`
@@ -3149,6 +3162,19 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
           (childIsMonitored(peer, peerStart, startIdents, startPids) or
            peer in trustedPeerPids):
         continue
+      if peer != 0 and reportSocketHostPid != 0 and reportSocket.len > 0 and
+          peer == reportSocketHostPid and r.path == reportSocket:
+        continue
+      # The one connection an authenticated breakaway report accounted for
+      # (`foldBreakawayDeliveries`): named by its client, its peer and the
+      # nonce the shim recorded on it. A duplicated nonce token is ambiguous
+      # and exempts nothing.
+      if peer != 0 and exemptConnections.len > 0 and
+          not detailTokenDuplicate(r.detail, NonceToken):
+        let nonce = detailToken(r.detail, NonceToken)
+        if nonce.len > 0 and
+            exemptConnectionKey(r.osPid, peer, nonce) in exemptConnections:
+          continue
       # The blessed daemon connection (io_mon/blessed_daemon): the shim, inside
       # the monitored process, found this connect to be to the one endpoint
       # the agent harness named, with its identity checked (an exact path, a
@@ -3179,8 +3205,10 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
         " path=" & r.path)
 
 proc unmonitoredSubtreeLossCount*(records: openArray[MonitorRecord];
-    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]()): int =
-  unmonitoredSubtreeLossDetails(records, trustedPeerPids).len
+    trustedPeerPids: HashSet[uint64] = initHashSet[uint64]();
+    exemptConnections: HashSet[string] = initHashSet[string]()): int =
+  unmonitoredSubtreeLossDetails(records, trustedPeerPids,
+    exemptConnections).len
 
 proc nonDeterminismObservationCount*(records: openArray[MonitorRecord]): int =
   ## Count observed non-deterministic inputs without making a cache policy
@@ -3315,100 +3343,54 @@ proc externalContentLossCount*(records: openArray[MonitorRecord];
 
 const
   BreakawayReportExt* = ".io-mon-report"
-    ## File extension a COOPERATING daemon writes its breakaway report under,
-    ## inside the `IO_MON_BREAKAWAY_REPORT_DIR`. Distinct from `.iomon-frag` so the
-    ## report scan never collides with the per-process fragment files.
+    ## File extension of a version 1 breakaway report, the file-based delivery
+    ## in `IO_MON_BREAKAWAY_REPORT_DIR`. A version 1 report cannot be
+    ## attributed to its writer, so it folds nothing and exempts nothing: the
+    ## merge names each such file in an event loss (`v1BreakawayReportFiles`).
   BreakawayReportMagic* = "io-mon-breakaway-report v1"
-    ## Required first non-empty line of a trusted-daemon breakaway report.
+    ## First line of a version 1 report. Kept so tools can recognise one; no
+    ## version 1 report is trusted.
   IoMonBreakawayReportDirEnv* = "IO_MON_BREAKAWAY_REPORT_DIR"
-    ## Env var naming the directory a trusted daemon drops breakaway reports into
-    ## (and that the merge folds them from). See `loadBreakawayReports`.
+    ## Env var naming the directory of version 1 report files. Each file found
+    ## there is graded as an event loss (see `mergeFragments`).
+  BreakawayReportCompleteToken* = "complete"
+    ## ROUND-2 R8 — a report must end with a bare `complete` line, asserting it
+    ## fully accounts for what the daemon did for the connection. A report
+    ## without it (the round-2 forgery listed no reads and made no claim) is
+    ## refused.
+  V1BreakawayReportLossDetail* = BreakawayReportLossPrefix &
+    "file cannot be authenticated, folded nothing and exempted nothing: "
+    ## Detail of the event loss each version 1 report file is graded as,
+    ## followed by the file's path.
 
 type
-  BreakawayFold = object
-    ## Result of folding a directory of cooperating-daemon breakaway reports into
-    ## a merge: synthetic file-read records to ADD to the depfile (so the
-    ## daemon-served files become visible dependencies) and the set of daemon pids
-    ## that accounted for their reads (so the IPC-connect check does NOT downgrade
-    ## a connection to such a trusted daemon).
-    reads: seq[MonitorRecord]
-    trustedPeerPids: HashSet[uint64]
-
   BreakawayAuthContext* = object
-    ## ROUND-2 R8 — the per-invocation facts a breakaway report must be checked
-    ## against before it is trusted. Derived purely from the merged records, so the
-    ## authentication uses what the SHIM observed, not what a report CLAIMS.
+    ## ROUND-2 R8 — the per-invocation facts a breakaway report is checked
+    ## against, taken from what the SHIM recorded, never from what a report
+    ## claims.
     runId*: string
       ## This invocation's run id (the `run=` token the shim stamped on its
       ## `mrProcessStart` / `mrIpcConnect` records, sourced from
       ## REPRO_MONITOR_SESSION). Empty when no monitored process recorded one.
-    connectedPeers*: HashSet[string]
-      ## "client:daemon" pid pairs the shim OBSERVED the client connect to (from
-      ## `mrIpcConnect`). A report is bound to a real, recorded connection.
-    validNonces*: HashSet[string]
-      ## The per-connection nonces the shim recorded on `mrIpcConnect`. A report
-      ## that carries a `nonce` must echo one of these.
-    inTreeOutputPaths*: HashSet[string]
-      ## ROUND-3 S3a — every path WRITTEN by a monitored in-tree process
-      ## (`observationKind == moFileWrite`, both the raw and the F_GETPATH-canonical
-      ## spelling the shim records). A breakaway report whose OWN file path is in
-      ## this set was AUTHORED INSIDE the monitored tree — but a genuine
-      ## out-of-tree daemon's report write is INVISIBLE to the shim — so such a
-      ## report is a SELF-AUTHORED FORGERY and is rejected. This is the structural
-      ## discriminator that closes res4_forge: an in-tree client can read the run id
-      ## / nonce and forge every field, but it cannot write its report file without
-      ## the shim recording that write.
-    inTreeOutputInos*: HashSet[string]
-      ## ROUND-3 S3a — `dev:ino` identities of in-tree-written files (the shim
-      ## stamps `dev=`/`ino=` on write opens). An alias-proof backstop to the path
-      ## set so a `/tmp` vs `/private/tmp` (or symlink) spelling of the report path
-      ## is still recognised as in-tree-authored.
+    connections*: seq[RecordedConnection]
+      ## Every `mrIpcConnect` with a known peer: who connected, to which pid,
+      ## and the nonce the shim recorded on it ("" when it recorded none, or
+      ## recorded the token twice, which is ambiguous and binds nothing).
 
-const
-  BreakawayReportCompleteToken* = "complete"
-    ## ROUND-2 R8 — a cooperating daemon MUST emit a bare `complete` line to assert
-    ## "this report fully accounts for everything I did on this client's behalf".
-    ## A report lacking it (the round-2 malicious_client.c forgery, which lists NO
-    ## reads and makes no completeness claim) is treated as untrusted, so the
-    ## client's connect still downgrades.
-
-proc comparableReportPath(path: string): string =
-  ## Filesystem iteration uses extended paths on Windows, while monitor records
-  ## deliberately retain ordinary paths. Normalize both spellings before using
-  ## them as report-authentication identities.
-  when defined(windows):
-    var ordinary = path
-    if ordinary.startsWith("\\\\?\\UNC\\"):
-      ordinary = "\\\\" & ordinary[8 .. ^1]
-    elif ordinary.startsWith("\\\\?\\"):
-      ordinary = ordinary[4 .. ^1]
-    normalizedPath(absolutePath(ordinary)).toLowerAscii()
-  else:
-    path
+  BreakawayFold* = object
+    ## What the accepted reports add to a merge: the reads to fold into the
+    ## depfile, and the connections they account for (`exemptConnectionKey`),
+    ## each of which is then not an IPC loss.
+    reads*: seq[MonitorRecord]
+    exemptConnections*: HashSet[string]
+    refusals*: seq[string]
+      ## Why each refused delivery was refused, for diagnostics.
 
 proc breakawayAuthContext*(records: openArray[MonitorRecord]):
     BreakawayAuthContext =
   ## ROUND-2 R8 — extract the report-authentication context from the merged
-  ## records (DRY: one source of truth shared by `mergeFragments`).
-  result.connectedPeers = initHashSet[string]()
-  result.validNonces = initHashSet[string]()
-  result.inTreeOutputPaths = initHashSet[string]()
-  result.inTreeOutputInos = initHashSet[string]()
+  ## records.
   for r in records:
-    # ROUND-3 S3a — any path a monitored process WROTE is an in-tree-authored
-    # identity. A breakaway report file with such an identity is a self-authored
-    # forgery (an honest out-of-tree daemon's report write is never recorded). Both
-    # the raw and the F_GETPATH-canonical write records carry `moFileWrite`, so this
-    # captures both spellings; the (dev, ino) the shim stamps gives an alias-proof
-    # backstop. The shims publish these observations under every interest
-    # (`AuthorshipObservations`), so a narrowed capture still carries them.
-    if r.observationKind in AuthorshipObservations and r.path.len > 0:
-      result.inTreeOutputPaths.incl r.path
-      result.inTreeOutputPaths.incl comparableReportPath(r.path)
-      let dev = detailToken(r.detail, "dev")
-      let ino = detailToken(r.detail, "ino")
-      if dev.len > 0 and ino.len > 0:
-        result.inTreeOutputInos.incl(dev & ":" & ino)
     case r.kind
     of mrProcessStart:
       if result.runId.len == 0:
@@ -3417,249 +3399,80 @@ proc breakawayAuthContext*(records: openArray[MonitorRecord]):
           result.runId = run
     of mrIpcConnect:
       if r.childOsPid != 0:
-        result.connectedPeers.incl($r.osPid & ":" & $r.childOsPid)
-      let nonce = trustedDetailToken(r.detail, NonceToken)
-      if nonce.len > 0:
-        result.validNonces.incl nonce
+        result.connections.add RecordedConnection(client: r.osPid,
+          peer: r.childOsPid, nonce: trustedDetailToken(r.detail, NonceToken))
       if result.runId.len == 0:
         let run = trustedDetailToken(r.detail, RunIdToken)
         if run.len > 0:
           result.runId = run
     else: discard
 
-proc reportAuthoredInTree(reportPath: string;
-    auth: BreakawayAuthContext): bool =
-  ## ROUND-3 S3a — true iff `reportPath` was WRITTEN by a monitored in-tree process
-  ## (and is therefore a self-authored forgery, not a genuine out-of-tree daemon's
-  ## report). Matches on the path in any spelling (the verbatim walked path, plus
-  ## its realpath, against the raw AND F_GETPATH-canonical write paths the shim
-  ## records) and, as an alias-proof backstop, on the file's (dev, ino) identity.
-  ## Defensive: a stat/realpath failure (a vanished report, a permission quirk) is
-  ## treated as NOT-in-tree so a benign race never spuriously rejects an honest
-  ## report — the fail-safe direction here is to fall through to the existing R8
-  ## auth criteria, which still gate the report.
-  if auth.inTreeOutputPaths.len == 0 and auth.inTreeOutputInos.len == 0:
-    return false
-  if reportPath in auth.inTreeOutputPaths:
-    return true
-  if comparableReportPath(reportPath) in auth.inTreeOutputPaths:
-    return true
-  # Realpath the report so a /tmp vs /private/tmp (or symlink) spelling matches the
-  # shim's F_GETPATH-canonical write record.
-  try:
-    let real = expandFilename(reportPath)
-    if real in auth.inTreeOutputPaths:
-      return true
-  except OSError, IOError, ValueError:
-    discard
-  if auth.inTreeOutputInos.len > 0:
-    try:
-      let info = getFileInfo(extendedPath(reportPath), followSymlink = true)
-      let key = $cast[uint64](info.id.device) & ":" & $cast[uint64](info.id.file)
-      if key in auth.inTreeOutputInos:
-        return true
-    except OSError, IOError:
-      discard
-  false
+proc v1BreakawayReportFiles*(reportDir: string): seq[string] =
+  ## Every version 1 report file (`*.io-mon-report`) in `reportDir`, sorted.
+  ## Anything named like one counts, whatever it holds: the merge reads none of
+  ## them, it only says they were there.
+  if reportDir.len == 0 or not dirExists(extendedPath(reportDir)):
+    return
+  for kind, path in walkDir(extendedPath(reportDir)):
+    if kind != pcDir and path.endsWith(BreakawayReportExt):
+      result.add path
+  result.sort()
 
-proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
+proc foldBreakawayDeliveries*(deliveries: openArray[ReportDelivery];
+    trusted: openArray[DaemonIdentity]; monitored: HashSet[uint64];
     auth: BreakawayAuthContext): BreakawayFold =
-  ## BuildXL-style TRUSTED-DAEMON breakaway compensation (T3a), AUTHENTICATED
-  ## (ROUND-2 R8). A cooperating daemon (e.g. a future io-mon-aware sccache) that
-  ## serves a monitored client writes a small text report into `reportDir`:
+  ## BuildXL-style TRUSTED-DAEMON breakaway compensation (T3a), authenticated by
+  ## the sender's kernel identity
+  ## (docs/contributors/breakaway-report-authentication.md). A cooperating
+  ## daemon that served a monitored client delivers, over the run's report
+  ## socket (`IO_MON_BREAKAWAY_REPORT_SOCKET`):
   ##
-  ##   io-mon-breakaway-report v1
+  ##   io-mon-breakaway-report v2
   ##   run <run-id>            # this invocation's REPRO_MONITOR_SESSION
   ##   client <client-pid>
-  ##   daemon <daemon-pid>
-  ##   nonce <nonce>           # optional: a per-connection nonce the shim recorded
+  ##   daemon <daemon-pid>     # the pid the connection authenticated as
+  ##   nonce <nonce>           # the nonce the shim recorded on the connection
   ##   read <abs-path>
-  ##   read <abs-path>
-  ##   complete                # asserts the report fully accounts for its reads
+  ##   complete
   ##
   ## (BuildXL prior art: "Trusted Tools / Shared Compilation" + breakaway-process
   ## compensation, PR #1175.)
   ##
-  ## ROUND-2 R8 — a round-2 adversarial campaign DEFEATED the un-authenticated
-  ## fold two ways (research/.../r2_machinery):
-  ##   (3b) an in-tree UNTRUSTED tool dropped a report naming itself as client and
-  ##        the out-of-tree daemon as daemon, with ZERO read lines — suppressing the
-  ##        IPC downgrade and yielding a false `mcComplete` with the served file
-  ##        missing (malicious_client.c);
-  ##   (3c) a STALE report from a PREVIOUS run was folded into a later run via pid
-  ##        collision.
-  ## A report is now trusted ONLY when ALL hold (else it is ignored, so the
-  ## client's connect still downgrades — fail-closed, a conservative re-run):
-  ##   1. its CLIENT pid is one of THIS invocation's monitored processes;
-  ##   2. it carries a `run` matching this invocation's run id — and the run id is
-  ##      known (defeats 3c: a stale/cross-run report carries a different run id);
-  ##   3. the shim actually OBSERVED the client connect to that daemon pid
-  ##      (`mrIpcConnect` peer binding) — a report cannot be fabricated for a
-  ##      connection the monitor never saw;
-  ##   4. if it carries a `nonce`, the nonce matches one the shim recorded for an
-  ##      observed connection (per-connection binding strengthening);
-  ##   5. it explicitly asserts `complete` AND lists ≥1 `read` — a report that makes
-  ##      no completeness claim or accounts for nothing is not evidence of coverage
-  ##      (defeats 3b: the no-reads forgery).
+  ## THE GUARANTEE AND ITS BASIS. A report counts only when the host's report
+  ## socket accepted it from a process whose kernel credentials (pid, uid and
+  ## the start time of that pid, taken at accept) equal those of a daemon the
+  ## invoker named in `IO_MON_BREAKAWAY_DAEMONS` and the host identified before
+  ## the monitored command started (`judgeBreakawayDelivery`, rule 1). Nothing
+  ## the monitored command can see or write is evidence of authorship: the run
+  ## id, the socket path, the nonce and every record the shim writes all pass
+  ## through it. That is why the earlier checks were not enough. ROUND-2 R8
+  ## (run scoping, an observed connection, the nonce, `complete` with a read)
+  ## and ROUND-3 S3a (refusing a report file a monitored process was recorded
+  ## writing) each reasoned about values or records the command controls, and
+  ## a command could forge a report with a raw `write(2)` the shim never sees,
+  ## or from a helper it detached from the tree. Neither can make the kernel
+  ## report a trusted daemon's pid and start time for its own connection.
   ##
-  ## ROUND-3 S3a — criteria 1–5 were DEFEATED by the res4_forge probe
-  ## (research/.../r3_residual): an in-tree client reads REPRO_MONITOR_SESSION from
-  ## its env, REALLY connects to the daemon (so the connection is observed), then
-  ## forges a `complete` report that lists a DECOY read and OMITS the file the daemon
-  ## truly served — a false `mcComplete` with the real input invisible. The nonce
-  ## (criterion 4) did not help: the shim records the nonce in the CLIENT's own
-  ## fragment, which the in-tree client can read, so no client-side nonce is ever a
-  ## secret from an in-tree forger. We close this STRUCTURALLY instead
-  ## (`reportAuthoredInTree`, applied FIRST): a genuine cooperating daemon is OUT OF
-  ## TREE, so the shim never sees it WRITE its report; an in-tree forger IS
-  ## monitored, so the shim DID record it writing this very report file. A report
-  ## whose own file is an in-tree output write is therefore rejected as a forgery.
+  ## The R8 checks remain, as rules 2-5 of breakaway-report-authentication.md §5: they scope an
+  ## authenticated report to this run, this daemon, a monitored client and the
+  ## one recorded connection whose nonce it echoes. Only that connection is
+  ## exempt (`exemptConnections`); another connection to the same daemon,
+  ## which no report accounts for, is still a loss.
   ##
-  ## HONEST LIMITATION (documented, not hidden): this closes a forger that writes the
-  ## report through the ordinary file API the shim hooks. A forger that writes its
-  ## report via a RAW write(2) syscall (bypassing the libsystem entry the shim
-  ## interposes — the structurally-unfixable raw-syscall gap, finding #6), or that
-  ## delegates the report write to an out-of-tree helper it spawns, would still slip
-  ## a forged report past this check. Fully closing those requires out-of-band kernel
-  ## observation (the EndpointSecurity backend, which accounts the daemon's reads
-  ## directly and needs no client-authored report at all). That is the tracked
-  ## structural endgame; the checks here reject the res4_forge probe and every report
-  ## that does not non-trivially and run-correctly account for an observed connection.
-  result.reads = @[]
-  result.trustedPeerPids = initHashSet[uint64]()
-  if reportDir.len == 0 or not dirExists(extendedPath(reportDir)):
-    return
-  for kind, path in walkDir(extendedPath(reportDir)):
-    if kind != pcFile or not path.endsWith(BreakawayReportExt):
+  ## Version 1 report files are not read here at all (`v1BreakawayReportFiles`).
+  for delivery in deliveries:
+    let verdict = judgeBreakawayDelivery(delivery, trusted, auth.runId,
+      monitored, auth.connections)
+    if not verdict.accepted:
+      result.refusals.add verdict.reason
       continue
-    # ---- ROUND-3 S3a: reject a SELF-AUTHORED (in-tree-written) report ----------
-    # The strongest in-process closure of the res4_forge break: a genuine
-    # cooperating daemon is OUT OF TREE, so the shim never records it writing its
-    # report file; an in-tree forger, by contrast, IS monitored, so the shim DID
-    # record the write of this very report file. If this report's path (in any
-    # spelling) — or its (dev, ino) identity — appears among the in-tree output
-    # writes, it was authored inside the monitored tree and is a forgery, so we skip
-    # it (the client's connect then still downgrades). See the HONEST LIMITATION
-    # note below for the residual (a raw-syscall / out-of-tree-helper write).
-    if reportAuthoredInTree(path, auth):
-      continue
-    var content = ""
-    try:
-      content = readRegularFile(extendedPath(path))
-    except IOError, OSError:
-      # A report that vanished / is unreadable carries no evidence; skip it
-      # rather than abort the whole merge (benign producer race). That
-      # includes an entry that is not a regular file (`NonRegularEntryError`):
-      # a FIFO named like a report is skipped without opening it for a
-      # blocking read, which would never return with no writer.
-      continue
-    var hasMagic = false
-    for rawLine in content.splitLines():
-      if rawLine.strip().len == 0:
-        continue
-      hasMagic = rawLine == BreakawayReportMagic
-      break
-    if not hasMagic:
-      continue
-    var clientPid, daemonPid: uint64 = 0
-    var reportRun, reportNonce: string = ""
-    var declaredComplete = false
-    var sawClient, sawDaemon, sawRun, sawNonce = false
-    var malformedReport = false
-    var readPaths: seq[string] = @[]
-    for rawLine in content.splitLines():
-      let line = rawLine.strip()
-      if line.len == 0 or line == BreakawayReportMagic:
-        continue
-      if line == BreakawayReportCompleteToken:
-        if declaredComplete:
-          malformedReport = true
-          break
-        declaredComplete = true
-        continue
-      let toks = line.splitWhitespace()
-      if toks.len < 2:
-        malformedReport = true
-        break
-      if toks[0] != "read" and toks.len != 2:
-        malformedReport = true
-        break
-      if toks[0] == "read":
-        # A read path may itself contain spaces, so take everything after the
-        # directive verbatim rather than relying on the whitespace split.
-        let readPath = line[("read".len) .. ^1].strip()
-        if readPath.len == 0:
-          malformedReport = true
-          break
-        readPaths.add readPath
-        continue
-      case toks[0]
-      of "client":
-        if sawClient:
-          malformedReport = true
-          break
-        sawClient = true
-        try: clientPid = uint64(parseBiggestUInt(toks[1]))
-        except ValueError:
-          malformedReport = true
-          break
-      of "daemon":
-        if sawDaemon:
-          malformedReport = true
-          break
-        sawDaemon = true
-        try: daemonPid = uint64(parseBiggestUInt(toks[1]))
-        except ValueError:
-          malformedReport = true
-          break
-      of "run":
-        if sawRun:
-          malformedReport = true
-          break
-        sawRun = true
-        reportRun = toks[1]
-      of "nonce":
-        if sawNonce:
-          malformedReport = true
-          break
-        sawNonce = true
-        reportNonce = toks[1]
-      else:
-        malformedReport = true
-        break
-    if malformedReport:
-      continue
-    # ---- ROUND-2 R8 authentication (fail-closed: any unmet criterion ⇒ ignore) --
-    # 1. client must be a monitored process of THIS invocation.
-    if clientPid == 0 or clientPid notin monitored:
-      continue
-    # 2. run-id scoping — defeats stale / cross-run folding (3c).
-    if auth.runId.len == 0 or reportRun != auth.runId:
-      continue
-    # 3. the connection must have been OBSERVED by the shim.
-    if daemonPid == 0 or
-        ($clientPid & ":" & $daemonPid) notin auth.connectedPeers:
-      continue
-    # 4. a supplied nonce must match a recorded one (optional strengthening).
-    if reportNonce.len > 0 and reportNonce notin auth.validNonces:
-      continue
-    # 5. explicit completeness + non-trivial coverage — defeats the no-reads
-    #    forgery (3b). A report that lists nothing accounts for nothing.
-    var hasRead = false
-    for rp in readPaths:
-      if rp.len > 0:
-        hasRead = true
-        break
-    if not declaredComplete or not hasRead:
-      continue
-    # Authenticated — trust the daemon and fold its reads in as real dependencies.
-    result.trustedPeerPids.incl daemonPid
-    for rp in readPaths:
-      if rp.len == 0:
-        continue
+    let rep = verdict.report
+    result.exemptConnections.incl exemptConnectionKey(rep.client,
+      verdict.daemon.pid, rep.nonce)
+    for rp in rep.reads:
       result.reads.add MonitorRecord(kind: mrFileRead,
-        observationKind: moFileRead, osPid: clientPid, path: rp,
-        detail: "breakaway-daemon-report daemon=" & $daemonPid)
+        observationKind: moFileRead, osPid: rep.client, path: rp,
+        detail: "breakaway-daemon-report daemon=" & $verdict.daemon.pid)
 
 proc fragmentRunIds(records: openArray[MonitorRecord]): Table[uint64, HashSet[string]] =
   ## ROUND-3 S3c — map each monitored osPid to the run id its `mrProcessStart`
@@ -3925,7 +3738,25 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     observedEvidenceScope: EvidenceScope = esFull;
     acceptedSiteTable = "";
     expectedPinStamp = "";
-    monitoredInterest: set[EventCategory] = {}): MonitorDepFile =
+    monitoredInterest: set[EventCategory] = {};
+    breakawayDeliveries: openArray[ReportDelivery] = [];
+    trustedDaemons: openArray[DaemonIdentity] = [];
+    breakawayReportSocket = "";
+    breakawayReportSocketHostPid: uint64 = 0): MonitorDepFile =
+  ## `breakawayDeliveries` are the reports the host's breakaway report socket
+  ## read from senders whose kernel credentials matched one of
+  ## `trustedDaemons`, the identities the host took for the daemons named in
+  ## `IO_MON_BREAKAWAY_DAEMONS` before the command started
+  ## (docs/contributors/breakaway-report-authentication.md). The merge checks
+  ## each again against `trustedDaemons` and the recorded connections before
+  ## it folds anything (`foldBreakawayDeliveries`). Both empty: no report
+  ## counts. `breakawayReportDir` (else `IO_MON_BREAKAWAY_REPORT_DIR`) names
+  ## where version 1 report files would be; each one there is an event loss.
+  ## `breakawayReportSocket` and `breakawayReportSocketHostPid` name the run's
+  ## report socket and the host serving it, so a monitored process's
+  ## connection to it is not graded as an out-of-tree peer
+  ## (`unmonitoredSubtreeLossDetails`).
+  ##
   ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
   ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
   ## is graded as one loss (`blessingPinStampLossCount`). Empty checks
@@ -3986,12 +3817,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## depfile. `monitoredInterest` is the interest the host told the producers,
   ## where that differs: a nested capture's inner shims are told every
   ## category while its depfile is narrowed to its request. `{}` means the same
-  ## as `observedInterest`. Breakaway reports are folded only when the
-  ## producers were told every category whose records the authorship check
-  ## reads (`authorshipEvidenceMonitored` of that interest, see the fold
-  ## below). The CLI host adds those categories to what it tells its shims
-  ## whenever a report directory is set, so its captures fold at every
-  ## `--interest`; a caller that narrows the shims' interest must pass it.
+  ## as `observedInterest`.
   #
   # Close the calling thread's cached fragment
   # handle before merging so any post-SIGKILL or pre-close buffered
@@ -4213,43 +4039,41 @@ proc mergeFragments*(fragmentDir, outputPath: string;
       osPid: 0, childOsPid: expectedRootPid,
       detail: "io-mon-root-spawn launcher-expected-root")
   # T3a — TRUSTED-DAEMON breakaway compensation (BuildXL Trusted-Tools prior
-  # art). Fold any cooperating-daemon reports from `breakawayReportDir` (an
-  # explicit arg, else the `IO_MON_BREAKAWAY_REPORT_DIR` env var) into the merge
-  # BEFORE the completeness check: the daemon-reported reads become real
-  # dependencies in the depfile, and the reporting daemons' pids are exempted
-  # from the IPC-connect downgrade so an accounted-for daemon need not force a
-  # re-run. See loadBreakawayReports.
+  # art), authenticated by the sender's kernel identity
+  # (docs/contributors/breakaway-report-authentication.md). The reports the
+  # host's report socket accepted from a trusted daemon (`breakawayDeliveries`,
+  # with the identities the host took before the command started in
+  # `trustedDaemons`) are judged against what the shim recorded BEFORE the
+  # completeness check: an accepted report's reads become dependencies and the
+  # one connection it accounts for is not an IPC loss. See
+  # foldBreakawayDeliveries.
+  #
+  # Not gated on the interest the producers were told: the decision no longer
+  # reads any write record (the ROUND-3 S3a authorship check it used to need is
+  # replaced by the kernel's account of the sender), so a narrowed capture
+  # judges a report exactly as a full one does.
+  var exemptConnections = initHashSet[string]()
+  if breakawayDeliveries.len > 0:
+    let fold = foldBreakawayDeliveries(breakawayDeliveries, trustedDaemons,
+      monitoredStartPids(records), breakawayAuthContext(records))
+    for rd in fold.reads:
+      records.add rd
+    exemptConnections = fold.exemptConnections
+  # Version 1 report files (`IO_MON_BREAKAWAY_REPORT_DIR`, an explicit
+  # `breakawayReportDir` first): a file cannot be attributed to its writer, so
+  # it folds nothing and exempts nothing, and each one found is an event loss
+  # naming it, so the capture is `mcIncomplete` and says why (breakaway-report-authentication.md §5, "Version 1
+  # reports"). That is the fix for a report forged with a raw `write(2)` or by
+  # a detached helper, which the old write-provenance check could not see.
   let reportDir =
     if breakawayReportDir.len > 0: breakawayReportDir
     else: getEnv(IoMonBreakawayReportDirEnv)
-  var trustedPeerPids = initHashSet[uint64]()
-  # Breakaway reports are folded only when the producers published every record
-  # the authorship check (ROUND-3 S3a, `breakawayAuthContext`) reads: the write
-  # observations (`AuthorshipObservations`), carried by an `mrFileOpen` for
-  # writing (`file-reads`) as well as by an `mrFileWrite` (`file-writes`). A
-  # current shim publishes those under every interest (`shimRecordWanted`), but
-  # one built before that gates them by category, so the fold also requires
-  # that the producers were TOLD both categories (`authorshipEvidenceMonitored`).
-  # The CLI host adds them whenever a report directory is set (fs_snoop's
-  # `toldInterest`), so the fold, like the grade, is the same whatever
-  # `--interest` asked for. A capture whose producers were told less folds no
-  # report: a peer the tree talked to stays unaccounted for and the capture
-  # grades `mcIncomplete`, as with no report directory, rather than trust a
-  # report whose author may have gone unrecorded. The test is on the interest
-  # the HOST told the producers, never on anything a producer reports, and `{}`
-  # (none stated) reads as every category.
-  let foldInterest =
-    if monitoredInterest != {}: monitoredInterest else: observedInterest
-  if reportDir.len > 0 and
-      authorshipEvidenceMonitored(normalizeInterest(foldInterest)):
-    # ROUND-2 R8 — authenticate reports against what the shim actually observed
-    # (run id, connected peers, recorded nonces) so a forged / partial / stale
-    # report can no longer suppress the downgrade. See loadBreakawayReports.
-    let fold = loadBreakawayReports(reportDir, monitoredStartPids(records),
-      breakawayAuthContext(records))
-    for rd in fold.reads:
-      records.add rd
-    trustedPeerPids = fold.trustedPeerPids
+  for path in v1BreakawayReportFiles(reportDir):
+    records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+      detail: V1BreakawayReportLossDetail & path)
+  # The merge exempts connections, never pids: no peer pid is trusted
+  # wholesale, for IPC connections or for content channels.
+  let trustedPeerPids = initHashSet[uint64]()
   # T0/T3a — downgrade completeness when the merged evidence proves some
   # spawn/exec subtree ran UN-monitored (un-injectable spawn child or a
   # SETEXEC/execve into a hardened image) OR a client talked to an out-of-tree
@@ -4259,7 +4083,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # rather than a false skip — self-flagged by io-mon, not left solely to the
   # consumer. See
   # unmonitoredSubtreeLossCount.
-  let subtreeLosses = unmonitoredSubtreeLossDetails(records, trustedPeerPids)
+  let subtreeLosses = unmonitoredSubtreeLossDetails(records, trustedPeerPids,
+    exemptConnections, breakawayReportSocket, breakawayReportSocketHostPid)
   for loss in subtreeLosses:
     records.add MonitorRecord(kind: mrEventLoss,
       observationKind: moEventLoss,
@@ -4272,9 +4097,9 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # channel a monitored process itself created+fed is paired and does NOT downgrade
   # (the cardinal-sin guard); an inherited socket/pipe is record-not-downgrade
   # (socket provenance is owned by the IPC-connect machinery). Tree membership: a consume
-  # whose PRODUCER is a monitored pid (or a trusted reporting daemon) does not
-  # downgrade either, pairing or no pairing — hence `trustedPeerPids` is threaded
-  # in, exactly as it is for the subtree check above. See
+  # whose PRODUCER is a monitored pid does not downgrade either, pairing or no
+  # pairing. (`trustedPeerPids` is empty here: an authenticated breakaway report
+  # accounts for one connection, not for whatever else its daemon produced.) See
   # externalContentLossCount.
   let externalContentLosses = externalContentLossCount(records, trustedPeerPids)
   for _ in 0 ..< externalContentLosses:

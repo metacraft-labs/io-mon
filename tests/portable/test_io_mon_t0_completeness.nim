@@ -463,9 +463,20 @@ suite "io-mon R7 (pid, start-time) identity (defeat pid-reuse)":
 
 suite "io-mon R8 authenticated breakaway-report folding (mergeFragments)":
   # ROUND-2 R8 — the un-authenticated fold was DEFEATED by a forged no-reads
-  # report (3b) and a stale cross-run report (3c). A report is now trusted only if
-  # it is run-scoped, bound to an OBSERVED connection, explicitly complete, and
-  # accounts for ≥1 read. These platform-independent tests lock the auth in.
+  # report (3b) and a stale cross-run report (3c). The checks added then (run
+  # scoping, an OBSERVED connection, `complete` with ≥1 read) all read values
+  # the monitored command can produce, so a command could still forge a report
+  # file that met them. A report is now authenticated by the kernel
+  # credentials of the daemon that sent it over the run's report socket
+  # (docs/contributors/breakaway-report-authentication.md, and
+  # tests/portable/test_io_mon_breakaway_auth.nim for those rules). A version 1
+  # report FILE in the report directory cannot be attributed to its writer, so
+  # it folds nothing and exempts nothing, and is named in an event loss.
+  #
+  # THE BEHAVIOUR CHANGE IS THE FIX: the first case below used to show a
+  # well-formed version 1 file keeping `mcComplete`; it now shows it exempting
+  # nothing. The forged, partial, malformed and stale cases keep their old
+  # expectation (refused), now for the stronger reason.
   # Synthetic records belong to this fixture, even under an outer monitor.
   const runId = "session-abc-123"
 
@@ -479,7 +490,7 @@ suite "io-mon R8 authenticated breakaway-report folding (mergeFragments)":
       "/tmp/sccache.sock", runId, "noncedeadbeef"))
     frag
 
-  test "an AUTHENTICATED report keeps mcComplete and adds the read":
+  test "a well-formed version 1 report file exempts nothing and folds nothing":
     let work = getTempDir() / ("io-mon-r8-ok-" & $getCurrentProcessId())
     removeDir(work); createDir(work)
     let reportDir = work / "reports"
@@ -491,13 +502,22 @@ suite "io-mon R8 authenticated breakaway-report folding (mergeFragments)":
         "read " & served & "\ncomplete\n")
     # WITHOUT the report the out-of-tree peer downgrades…
     check mergeFragments(frag, work / "no.iomon", currentRunId = runId).completeness == mcIncomplete
-    # …WITH the authenticated report it stays complete and the read is folded in.
+    # …and WITH it too: anything could have written the file, so the
+    # connection keeps its downgrade, the read is not folded, and the file is
+    # named in an event loss.
     let dep = mergeFragments(frag, work / "yes.iomon", reportDir, currentRunId = runId)
-    check dep.completeness == mcComplete
-    var sawServed = false
+    check dep.completeness == mcIncomplete
+    var sawServed, sawIpcLoss, sawFileLoss = false
     for r in dep.records:
       if r.path == served and r.observationKind == moFileRead: sawServed = true
-    check sawServed
+      if r.kind == mrEventLoss and IpcPeerLossPrefix in r.detail: sawIpcLoss = true
+      if r.kind == mrEventLoss and
+          r.detail.startsWith(V1BreakawayReportLossDetail) and
+          r.detail.endsWith("report-4242-9999-0.io-mon-report"):
+        sawFileLoss = true
+    check not sawServed
+    check sawIpcLoss
+    check sawFileLoss
     removeDir(work)
 
   test "3b FORGED: a report with NO reads does NOT suppress the downgrade":
@@ -760,6 +780,17 @@ suite "io-mon R5 kill-before-flush durability (in-fragment marker)":
     removeDir(work)
 
 suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
+  # SUPERSEDED BY SENDER AUTHENTICATION. The write-provenance check this suite
+  # was written for could not see a report written with a raw write(2) or by a
+  # detached helper, so a version 1 report file is no longer trusted at all
+  # (docs/contributors/breakaway-report-authentication.md §5). The forged
+  # cases keep their expectation (refused, decoy not folded). The honest
+  # out-of-tree daemon's FILE, which this suite used to show honoured, now
+  # exempts nothing either: that is the fix, and a daemon delivers its report
+  # over the run's socket instead (tests/portable/test_io_mon_breakaway_auth.nim,
+  # tests/linux/test_io_mon_breakaway_report_authentication.nim). The original
+  # header follows.
+  #
   # ROUND-3 S3a — the res4_forge break: an in-tree client reads REPRO_MONITOR_SESSION
   # from its env, REALLY connects to an out-of-tree daemon (so the connection is
   # observed), then forges a `complete` report listing a DECOY read and OMITTING the
@@ -838,10 +869,11 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
     check dep.completeness == mcIncomplete
     removeDir(work)
 
-  test "CARDINAL SIN: an out-of-tree daemon's report (no in-tree write) is honored":
-    # The legitimate trusted-daemon path: the daemon is out of tree, so NO write
-    # record for its report file exists; the report stays authenticated, the build
-    # stays mcComplete, and the served read is folded.
+  test "an out-of-tree daemon's report FILE (no in-tree write) exempts nothing":
+    # The daemon is out of tree, so NO write record for its report file exists.
+    # That used to authenticate the file; it does not any more, because the
+    # absence of a write record is equally the result of a raw write(2) or a
+    # detached helper. The connection keeps its downgrade and nothing is folded.
     let work = getTempDir() / ("io-mon-s3a-legit-" & $getCurrentProcessId())
     removeDir(work); createDir(work)
     let reportDir = work / "reports"
@@ -856,11 +888,11 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
       "io-mon-breakaway-report v1\nrun " & runId & "\nclient 4242\ndaemon 9999\n" &
         "read " & served & "\ncomplete\n")
     let dep = mergeFragments(frag, work / "out.iomon", reportDir, currentRunId = runId)
-    check dep.completeness == mcComplete
+    check dep.completeness == mcIncomplete
     var sawServed = false
     for r in dep.records:
       if r.path == served and r.observationKind == moFileRead: sawServed = true
-    check sawServed
+    check not sawServed
     removeDir(work)
 
   proc mergeWithReport(observed, monitored: set[EventCategory];
@@ -905,23 +937,22 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
     for cat in EventCategory:
       if (bits and (1'u16 shl uint16(ord(cat)))) != 0: result.incl(cat)
 
-  test "a breakaway report is folded under every interest set":
-    # A host with a report directory tells its shims the AUTHORSHIP categories
-    # whatever the request (fs_snoop's `toldInterest`), so the fold guard
-    # (`authorshipEvidenceMonitored`) holds and an out-of-tree daemon's report
-    # is honoured whatever the capture asked for: the grade is the full
-    # capture's (event-interest-filter.md §6). Over all 256 depfile interests.
-    var folded = 0
+  test "a version 1 report file is refused the same under every interest set":
+    # The grade does not move with the interest (event-interest-filter.md §6):
+    # an out-of-tree daemon's version 1 report file folds nothing at any of
+    # the 256 depfile interests, as at full interest. (It used to be folded at
+    # every interest; refusing it everywhere is the fix.)
+    var refused = 0
     for bits in 0'u16 ..< 256'u16:
       let observed = interestSet(bits)
       let monitored = normalizeInterest(observed) + authorshipCategories()
       let got = mergeWithReport(observed, monitored)
       checkpoint($observed & " / " & $monitored & " -> " &
         $got.completeness & " served=" & $got.served)
-      check got.completeness == mcComplete
-      check got.served
-      if got.served: inc folded
-    check folded == 256
+      check got.completeness == mcIncomplete
+      check not got.served
+      if got.completeness == mcIncomplete and not got.served: inc refused
+    check refused == 256
 
   test "producers told less than the authorship categories fold no report":
     # The guard's refusing side. Producers that were not told both `file-reads`

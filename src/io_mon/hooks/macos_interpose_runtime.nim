@@ -616,11 +616,13 @@ int repro_macos_self_image_path(void *out_buf, int cap) {
 
 /*
  * ROUND-2 R8 (trusted-daemon report authentication): a cryptographically random
- * per-connection nonce stamped into each `mrIpcConnect` record (and offered to a
- * cooperating daemon via the ticket sidecar). The merge rejects a breakaway
- * report whose `nonce` token does not match a nonce the shim actually recorded
- * for an observed connection, so a report cannot be fabricated for a connection
- * the monitor never saw. arc4random_buf is CSPRNG-grade and unguessable.
+ * per-connection nonce stamped into each `mrIpcConnect` record (two draws make
+ * the 128-bit nonce; a cooperating client reads it back with the shim's
+ * `repro_monitor_shim_connection_nonce` and hands it to the daemon). A
+ * breakaway report names the connection it accounts for by this nonce; the
+ * merge trusts a report only when a trusted daemon's kernel credentials sent
+ * it (docs/contributors/breakaway-report-authentication.md). getentropy(2) is
+ * CSPRNG-grade and unguessable.
  *
  * ROUND-2 R-D — the shim now INTERPOSES arc4random_buf (entropy observation).
  * The shim's OWN nonce randomness here MUST NOT be recorded as the monitored

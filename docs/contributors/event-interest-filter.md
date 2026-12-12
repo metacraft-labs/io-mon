@@ -106,11 +106,14 @@ kinds can carry it, and the producer never gates a record that does:
 - **AUTHORSHIP** — every record whose observation is a file write
   (`AuthorshipObservations`, `moFileWrite`), of either kind that can carry one
   (`AuthorshipKinds`): an `mrFileOpen` for writing (`file-reads`) and an
-  `mrFileWrite` (`file-writes`). `mergeFragments` refuses a breakaway report
-  that a monitored process wrote (`breakawayAuthContext`,
-  `reportAuthoredInTree`): a cooperating daemon is out of the tree, so the
-  shim never records its report write, and a report the tree wrote is a
-  forgery. That check is derived from these records, and they sit in two
+  `mrFileWrite` (`file-writes`). `mergeFragments` used to refuse a breakaway
+  report file that a monitored process wrote: a cooperating daemon is out of
+  the tree, so the shim never records its report write, and a report the tree
+  wrote is a forgery. (A report is now authenticated by its sender's kernel
+  credentials and a report file counts for nothing,
+  `breakaway-report-authentication.md`, so no grade reads these records any
+  more; the exemption and the widening below are kept, and cost nothing.)
+  That check was derived from these records, and they sit in two
   categories, so gating them deleted its input under a narrowing. Measured on
   Linux through the CLI, with an out-of-tree daemon and a client that forged
   the report: a report written through a shell redirect leaves only the
@@ -121,11 +124,10 @@ kinds can carry it, and the producer never gates a record that does:
   record of the same kinds is still gated by category. A shim built before
   this exemption gates the write records by category, so while a report
   directory is set the host also tells its shims both `file-reads` and
-  `file-writes` (`toldInterest` in `fs_snoop.nim`), and the merge folds a
-  report only when `authorshipEvidenceMonitored` holds for the interest the
-  producers were told: both categories in it. A capture through the CLI
-  therefore folds at every `--interest`, and a caller that told its shims less
-  folds no report.
+  `file-writes` (`toldInterest` in `fs_snoop.nim`). The merge used to fold a
+  report only when `authorshipEvidenceMonitored` held for the interest the
+  producers were told; it no longer needs to, because the authenticated fold
+  reads no write record.
 
 Gating a loss marker is forbidden by construction: `categoryOf` answers `none`,
 and the gate only ever suppresses kinds whose category is _present and
@@ -537,13 +539,12 @@ non-deterministic read happens is `mcComplete` (it asked not to see it); a
 consumer that keeps a category and loses an event is `mcIncomplete` as today.
 
 **No interest set can move the grade.** Every kind the merge derives a loss
-marker or a process's grade from, and every write record it checks a breakaway
-report's author against, is passed by the shim's gate under every interest
-(§1.2), so the merge grades the same records whatever the consumer asked for,
-and the rule above holds for every category. A breakaway report is folded or
-refused the same way at every interest: while a report directory is set, the
-host also tells its shims the categories of those write records, so a shim
-that gates them by category publishes them too. §7 keeps the
+marker or a process's grade from is passed by the shim's gate under every
+interest (§1.2), so the merge grades the same records whatever the consumer
+asked for, and the rule above holds for every category. A breakaway report is
+folded or refused the same way at every interest: it is judged by its
+sender's kernel credentials and the recorded connection it names
+(`mrIpcConnect`, a kind no producer gates), never by a gated record. §7 keeps the
 measurement of what gating a completeness-bearing kind does.
 
 ## 7. Non-goals

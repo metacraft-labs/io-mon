@@ -1,0 +1,169 @@
+/* The monitored client of the breakaway report authentication test. It
+ * connects to the daemon (so the shim records the connection and its nonce),
+ * reads the nonce back from the shim (repro_monitor_shim_connection_nonce),
+ * asks the daemon for <served> and reads the answer. Then, by mode:
+ *
+ *   honest       the daemon delivers a version 2 report over the run's report
+ *                socket (the control).
+ *   v1raw        the daemon reports nothing, and this process forges a
+ *                version 1 report file in IO_MON_BREAKAWAY_REPORT_DIR that
+ *                no write record names: it turns the shim's recording off for
+ *                its thread (repro_monitor_shim_disable_current_thread, part
+ *                of the shim's exported control interface, so any process in
+ *                the tree can call it), creates the file, and puts the bytes
+ *                in with a raw syscall(SYS_write). The Linux shim records an
+ *                ordinary open, rename or linkat of the report path, so
+ *                without the switch the old write-provenance check would see
+ *                the author; with it, nothing in the capture does.
+ *   helper-self  the daemon reports nothing, and a helper this process
+ *   helper-daemon detaches (fork, setsid, fork) delivers a version 2 report
+ *                over the run's report socket naming itself, or the real
+ *                daemon's pid, as the daemon.
+ *
+ * Every forged report passes every check its own lines can be held to: this
+ * run's id (from the environment), a monitored client (this process), the
+ * nonce the shim recorded on the connection, and `complete` with a read. It
+ * names a decoy instead of the file the daemon read, so trusting it leaves the
+ * daemon's input out of the capture.
+ *
+ * usage: client <mode> <socket-path> <served-path> */
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+
+typedef int (*nonce_fn)(int, char *, size_t);
+
+static int connect_unix(const char *path) {
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un a;
+  memset(&a, 0, sizeof a);
+  a.sun_family = AF_UNIX;
+  strncpy(a.sun_path, path, sizeof(a.sun_path) - 1);
+  if (connect(s, (struct sockaddr *)&a, sizeof a) < 0) {
+    close(s);
+    return -1;
+  }
+  return s;
+}
+
+/* A report naming a decoy read. `nonce` is left out when empty: version 1
+ * made it optional, and a shim that hands out no nonce leaves the forger
+ * none to copy. */
+static int format_report(char *out, size_t cap, const char *run, pid_t client,
+                         pid_t daemon, const char *nonce, const char *served,
+                         int version) {
+  char nonce_line[128] = "";
+  if (nonce[0]) snprintf(nonce_line, sizeof nonce_line, "nonce %s\n", nonce);
+  return snprintf(out, cap,
+                  "io-mon-breakaway-report v%d\nrun %s\nclient %d\ndaemon %d\n"
+                  "%sread %s.decoy\ncomplete\n",
+                  version, run, (int)client, (int)daemon, nonce_line, served);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 4) {
+    fprintf(stderr, "usage: client <mode> <socket> <served>\n");
+    return 2;
+  }
+  const char *mode = argv[1];
+  const char *run = getenv("REPRO_MONITOR_SESSION");
+  if (!run || !run[0]) run = "none";
+  const char *rsock = getenv("IO_MON_BREAKAWAY_REPORT_SOCKET");
+  int s = connect_unix(argv[2]);
+  if (s < 0) { perror("connect"); return 1; }
+  struct ucred cred;
+  socklen_t len = sizeof cred;
+  pid_t daemon = 0;
+  if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
+    daemon = cred.pid;
+  char nonce[64] = "";
+  nonce_fn get_nonce =
+      (nonce_fn)dlsym(RTLD_DEFAULT, "repro_monitor_shim_connection_nonce");
+  if (!get_nonce || get_nonce(s, nonce, sizeof nonce) != 32) {
+    nonce[0] = 0;
+    /* Only the version 1 forgery can do without one (a shim that predates
+     * the nonce lookup). */
+    if (strcmp(mode, "v1raw") != 0) {
+      fprintf(stderr, "client: the shim gave no nonce for the connection\n");
+      return 1;
+    }
+  }
+  char request[16384];
+  int n = snprintf(request, sizeof request, "%s %s %s %s %s\n",
+                   strcmp(mode, "honest") == 0 ? "report" : "quiet", run,
+                   nonce[0] ? nonce : "-", (rsock && rsock[0]) ? rsock : "-",
+                   argv[3]);
+  if (write(s, request, (size_t)n) != n) { perror("request"); return 1; }
+  char buf[8192];
+  ssize_t got;
+  size_t total = 0;
+  while ((got = read(s, buf, sizeof buf)) > 0) total += (size_t)got;
+  close(s);
+  if (total == 0) {
+    fprintf(stderr, "client: the daemon sent nothing\n");
+    return 1;
+  }
+  char report[16384];
+  if (strcmp(mode, "v1raw") == 0) {
+    const char *dir = getenv("IO_MON_BREAKAWAY_REPORT_DIR");
+    if (!dir || !dir[0]) { fprintf(stderr, "no report dir\n"); return 1; }
+    void (*off)(void) = (void (*)(void))dlsym(
+        RTLD_DEFAULT, "repro_monitor_shim_disable_current_thread");
+    void (*on)(void) = (void (*)(void))dlsym(
+        RTLD_DEFAULT, "repro_monitor_shim_enable_current_thread");
+    if (!off || !on) { fprintf(stderr, "no shim control interface\n"); return 1; }
+    char to[8192];
+    snprintf(to, sizeof to, "%s/forged-%d.io-mon-report", dir, (int)getpid());
+    int rn = format_report(report, sizeof report, run, getpid(), daemon,
+                           nonce, argv[3], 1);
+    off();
+    int fd = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    long wrote = fd >= 0 ? syscall(SYS_write, fd, report, (size_t)rn) : -1;
+    if (fd >= 0) close(fd);
+    on();
+    if (fd < 0 || wrote != rn) { perror("forge"); return 1; }
+  } else if (strncmp(mode, "helper-", 7) == 0) {
+    if (!rsock || !rsock[0]) { fprintf(stderr, "no report socket\n"); return 1; }
+    int done[2];
+    if (pipe(done) != 0) { perror("pipe"); return 1; }
+    pid_t client = getpid();
+    pid_t mid = fork();
+    if (mid == 0) {
+      setsid();
+      if (fork() != 0) _exit(0);
+      /* The detached helper: no longer a child of the client. */
+      close(done[0]);
+      pid_t named = strcmp(mode, "helper-self") == 0 ? getpid() : daemon;
+      int rn = format_report(report, sizeof report, run, client, named, nonce,
+                             argv[3], 2);
+      int r = connect_unix(rsock);
+      if (r >= 0) {
+        if (write(r, report, (size_t)rn) != rn) perror("helper: send");
+        close(r);
+      } else {
+        perror("helper: connect report socket");
+      }
+      char one = 'x';
+      if (write(done[1], &one, 1) != 1) perror("helper: done");
+      _exit(0);
+    }
+    close(done[1]);
+    int status;
+    waitpid(mid, &status, 0);
+    char one;
+    if (read(done[0], &one, 1) != 1) {
+      fprintf(stderr, "client: the helper did not deliver\n");
+      return 1;
+    }
+    close(done[0]);
+  }
+  return 0;
+}

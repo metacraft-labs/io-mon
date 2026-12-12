@@ -403,6 +403,10 @@ package io_mon:
           # Runs the CLI at narrowed interests with a private shim; an outer
           # monitor would make every capture a nested one told every category.
           "test_io_mon_breakaway_report_under_interest.nim",
+          # Runs the CLI with a private shim against a daemon named in
+          # IO_MON_BREAKAWAY_DAEMONS; an outer monitor would make every
+          # capture a nested one.
+          "test_io_mon_breakaway_report_authentication.nim",
           # The same, for the posix grade-invariance test's CLI captures.
           "test_io_mon_grade_is_invariant_under_interest.nim",
           "test_io_mon_fortified_open.nim",

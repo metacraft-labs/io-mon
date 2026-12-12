@@ -23,8 +23,9 @@
 ## is anything else (a FIFO, a symlink, a directory) is evidence the merge
 ## cannot use, so the capture is graded `mcIncomplete`, exactly as for a
 ## fragment it cannot read; the readable fragments beside it are still
-## merged. A report-named entry that is not a regular file carries no
-## evidence and is skipped. Nothing blocks: a watchdog alarm fails this
+## merged. A report-named entry is never opened at all: no version 1 report
+## is trusted, so whatever is there is only named in an event loss. Nothing
+## blocks: a watchdog alarm fails this
 ## program if any merge does not return.
 ##
 ## The shim obeys the same rule on its side: it opens its fragment with
@@ -39,7 +40,7 @@
 
 import foreign_preload_isolation
 
-import std/[os, osproc, posix, strtabs, strutils, tempfiles, unittest]
+import std/[os, osproc, posix, sequtils, strtabs, strutils, tempfiles, unittest]
 
 import io_mon
 import io_mon/writer
@@ -169,9 +170,15 @@ suite "io-mon merge — a non-regular entry in the fragment directory":
     armWatchdog("FIFO report")
     let dep = mergeFragments(frag, work / "out.iomon", reports)
     disarmWatchdog()
-    # The report carries no evidence and accounts for no connection, so the
-    # fragment set alone decides the grade.
-    check dep.completeness == mcComplete
+    # The merge never opens a report file: a version 1 report cannot be
+    # attributed to its writer, so whatever is there is named in an event
+    # loss (docs/contributors/breakaway-report-authentication.md §5) and the
+    # grade is `mcIncomplete`. (It used to be read and found empty, leaving
+    # the grade to the fragments; naming it instead is the fix.)
+    check dep.completeness == mcIncomplete
+    check dep.records.anyIt(it.kind == mrEventLoss and
+      it.detail == V1BreakawayReportLossDetail &
+        (reports / "report-1-2-0.io-mon-report"))
     check dep.hasStart(4321'u64)
 
 when defined(linux):

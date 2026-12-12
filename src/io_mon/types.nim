@@ -1213,10 +1213,15 @@ const AuthorshipObservations* = {moFileWrite}
   ## `observationKind` is in this set, whatever its kind. No producer gates
   ## them, and only the host filter removes them, by their kind's category.
   ##
-  ## `mergeFragments` rejects a breakaway report that a monitored process wrote
-  ## (`breakawayAuthContext`, `reportAuthoredInTree`): a cooperating daemon is
-  ## out of the tree, so its report write is never recorded, and a report the
-  ## tree wrote is a forgery. That check reads these observations, and they are
+  ## `mergeFragments` used to reject a breakaway report file that a monitored
+  ## process wrote (ROUND-3 S3a): a cooperating daemon is out of the tree, so
+  ## its report write is never recorded, and a report the tree wrote is a
+  ## forgery. A report is now authenticated by its sender's kernel credentials
+  ## instead, and a report file counts for nothing
+  ## (docs/contributors/breakaway-report-authentication.md), so no grade reads
+  ## these observations any more. They stay published under every interest,
+  ## which costs nothing and keeps a consumer's view of who wrote what the
+  ## same at every interest. The check read these observations, and they are
   ## spread over TWO categories. On Linux an `open(2)` for writing is an
   ## `mrFileOpen` (`file-reads`) and a stdio `fopen(..., "w")` or a `write(2)`
   ## is an `mrFileWrite` (`file-writes`); a shell redirect leaves only the

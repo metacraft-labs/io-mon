@@ -19,7 +19,8 @@ These variables are intended for operators, system integrators, and package main
 | :---------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `REPRO_MONITOR_SHIM_LIB`      | Explicit path to the `io-mon` interposition shared library (`librepro_monitor_shim.so` / `.dylib` / `.dll`). When set, `io-mon` uses this path exclusively. If set to a non-existent path, `io-mon` fails immediately with an error rather than falling back to auto-discovery. |
 | `CT_SANDBOX_TOOLS_DIR`        | macOS only. Directory containing non-SIP replacement binaries for protected utilities (`sh`, `cat`, etc.). If unset, `io-mon` dynamically creates a temporary drop-in directory during execution.                                                                               |
-| `IO_MON_BREAKAWAY_REPORT_DIR` | Directory where cooperating background daemons deposit out-of-band file access reports. `io-mon` reads these reports and merges the observations into the final depfile.                                                                                                        |
+| `IO_MON_BREAKAWAY_DAEMONS`    | The Unix-socket endpoints of trusted background daemons, colon-separated. Before the command starts, `io-mon` records which process listens on each; only those processes can deliver a breakaway report that counts. Removed from the command's environment.                   |
+| `IO_MON_BREAKAWAY_REPORT_DIR` | The earlier, file-based delivery of breakaway reports. A report file found there cannot be attributed to its writer, so it is not merged: the capture is `mcIncomplete` and names the file in an event loss.                                                                     |
 
 ---
 
@@ -37,6 +38,7 @@ These variables are automatically configured by the `io-mon` driver when launchi
 | `IO_MON_LINUX_DESCENDANT_GRACE_CEILING_MS` | The most the Linux guard extends that wait while the only thing left to check is tree-ledger entries written during its last round. Defaults to `5000`. |
 | `IO_MON_MACOS_DESCENDANT_GRACE_MS` | Milliseconds the macOS tree-lifetime guard waits for the tree to quiesce after the root exits. Defaults to `500`. |
 | `IO_MON_MACOS_DESCENDANT_GRACE_CEILING_MS` | The most the macOS guard stretches that wait while only unclassifiable young processes remain and keep changing (a starved host). Defaults to `5000`. |
+| `IO_MON_BREAKAWAY_REPORT_SOCKET` | The Unix socket the driver serves for the run while `IO_MON_BREAKAWAY_DAEMONS` names a daemon. A client passes it to its daemon, which delivers its breakaway report there; a report counts only when a trusted daemon's kernel credentials sent it. |
 
 ---
 

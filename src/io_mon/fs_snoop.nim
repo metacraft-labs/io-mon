@@ -14,6 +14,7 @@ import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
 when defined(macosx) or defined(linux):
   import io_mon/nested_capture
+  import io_mon/breakaway_socket
 export shim_discovery  ## `findShimLibrary`/`ShimLibOverrideEnv` moved to their
                        ## own module (capture-machinery-free so a `--mm:refc`
                        ## consumer can locate the shim without compiling the
@@ -1909,6 +1910,12 @@ type
     when defined(linux) or defined(macosx):
       process: Process
       nestedCapture: NestedCapture
+      trustedDaemons: seq[DaemonIdentity]
+        ## The daemons `IO_MON_BREAKAWAY_DAEMONS` named, as the host identified
+        ## them before the spawn (breakaway-report-authentication.md §3).
+      reportServer: ReportServer
+        ## The run's breakaway report socket (§4); inactive when no daemon
+        ## was named.
     pinContent: string
       ## The pin the host wrote for the root (`hostPinContent`): the file in
       ## the fragment directory on every platform, and on Linux the set's
@@ -2183,6 +2190,13 @@ proc settleMonitorDescendants(h: var MonitorHandle) =
         osPid: uint64(getCurrentProcessId()),
         detail: settled.lossDetail & " run=" & h.runId))
 
+proc stopBreakawayReporting(h: var MonitorHandle): seq[ReportDelivery] =
+  ## Stop the run's report socket and return what trusted daemons delivered.
+  ## Bounded (`stopReportServer`). Idempotent.
+  when defined(linux) or defined(macosx):
+    if h.reportServer.active:
+      result = stopReportServer(h.reportServer).deliveries
+
 proc releaseMonitor(h: var MonitorHandle) =
   ## Release everything the monitor owns: mark the consumer gone and unmap it,
   ## then delete the scratch directories. Idempotent.
@@ -2197,6 +2211,7 @@ proc releaseMonitor(h: var MonitorHandle) =
   if not h.active:
     return
   h.active = false
+  discard stopBreakawayReporting(h)
   when defined(linux):
     if h.siteTableFd > 0:
       discard posix.close(h.siteTableFd)
@@ -2258,6 +2273,32 @@ proc `=destroy`*(h: MonitorHandle) =
   for name, value in fieldPairs(self[]):
     `=destroy`(value)
 
+proc startBreakawayReporting(h: var MonitorHandle; request: FsSnoopRequest;
+                              injected: var seq[(string, string)]) =
+  ## breakaway-report-authentication.md §3-§4, BEFORE the spawn: identify the
+  ## daemons the invoker named in `IO_MON_BREAKAWAY_DAEMONS` (the request's
+  ## value, else the host's; the command never sees it, `childEnv`'s caller
+  ## removes it) and serve the run's report socket, named to the command in
+  ## `IO_MON_BREAKAWAY_REPORT_SOCKET`. Nothing is served when no daemon is
+  ## named, because no report could count. A socket the host cannot create is
+  ## a warning, not a failed run: no report counts then either, so every
+  ## connection to a daemon stays a loss.
+  when defined(linux) or defined(macosx):
+    let named = requestEnvValue(request, IoMonBreakawayDaemonsEnv)
+    if parseDaemonEndpoints(named).len == 0:
+      return
+    h.trustedDaemons = probeDaemonEndpoints(named)
+    for daemon in h.trustedDaemons:
+      if not daemon.identified:
+        stderr.writeLine("io-mon: breakaway daemon endpoint " &
+          daemon.endpoint & " is not trusted for this run: " & daemon.failure)
+    try:
+      h.reportServer = startReportServer(h.trustedDaemons)
+      injected.add (IoMonBreakawayReportSocketEnv, h.reportServer.path)
+    except CatchableError as err:
+      stderr.writeLine("io-mon: cannot serve the breakaway report socket, " &
+        "no breakaway report counts for this run: " & err.msg)
+
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
   when defined(macosx):
@@ -2305,7 +2346,7 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.runId = newRunId()
     h.nestedCapture = startNestedCapture(getEnv("REPRO_MONITOR_FRAGMENT_DIR"),
       getEnv("REPRO_MONITOR_SESSION"), h.runId)
-    let injected = @[
+    var injected = @[
       ("CT_SANDBOX_TOOLS_DIR", sandboxDir),
       ("DYLD_INSERT_LIBRARIES",
         injectionValue(shimLib,
@@ -2315,7 +2356,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       ("REPRO_MONITOR_SESSION", h.runId),
       ("REPRO_MONITOR_SHIM_LIB", shimLib)
     ]
+    startBreakawayReporting(h, request, injected)
     let spawnEnv = childEnv(request, injected)
+    spawnEnv.del(IoMonBreakawayDaemonsEnv)
 
     if h.nestedCapture.active:
       # Capture enough for both consumers. The ordinary host-side filter still
@@ -2465,7 +2508,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
               "/proc/" & $getCurrentProcessId() & "/fd/" & $fd)
           else:
             discard posix.close(fd)
+    startBreakawayReporting(h, request, injected)
     let spawnEnv = childEnv(request, injected)
+    spawnEnv.del(IoMonBreakawayDaemonsEnv)
     if not h.depSetLive:
       # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
       # not create one): the child must write to THIS run's fragment
@@ -2752,12 +2797,21 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       "io-mon internal invariant: refusing to produce evidence for a monitor " &
         "whose detached-descendant guard has not run — that would risk a " &
         "false mcComplete over a set a detached descendant is still growing")
+  # The command and every process it started have exited (the guard above), so
+  # the report socket stops here: what is pending is drained, and only then is
+  # anything merged (breakaway-report-authentication.md §4).
+  when defined(linux) or defined(macosx):
+    let breakawayDeliveries = stopBreakawayReporting(h)
   when defined(macosx):
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
-      monitoredInterest = monitoredInterestOf(h))
+      monitoredInterest = monitoredInterestOf(h),
+      breakawayDeliveries = breakawayDeliveries,
+      trustedDaemons = h.trustedDaemons,
+      breakawayReportSocket = h.reportServer.path,
+      breakawayReportSocketHostPid = uint64(getCurrentProcessId()))
   elif defined(linux):
     # SINGLE-THREADED final merge over
     # the SET's DISTINCT elements. The DEP-FLUSH shutdown guarantees every producer
@@ -2820,7 +2874,11 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       acceptedSiteTable = h.siteTableIdentity,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
-      expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
+      expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)),
+      breakawayDeliveries = breakawayDeliveries,
+      trustedDaemons = h.trustedDaemons,
+      breakawayReportSocket = h.reportServer.path,
+      breakawayReportSocketHostPid = uint64(getCurrentProcessId()))
   elif defined(windows):
     var launcherRecords: seq[MonitorRecord] = @[]
     if h.injection.monitoringSkipped:

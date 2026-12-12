@@ -5094,6 +5094,68 @@ proc blessedConnectToken(path: string; peerUid: clong): string
   " " & BlessedToken & "=" & (if ok: "1" & gBlessedPinStamp else: "refused") &
     busyToken
 
+const ConnectionNonceFds = 4096
+  ## Descriptors below this keep the nonce of their last connect for
+  ## `repro_monitor_shim_connection_nonce`. A connection on a higher
+  ## descriptor is still recorded with its nonce; only the lookup misses.
+
+var
+  connectionNonces: array[ConnectionNonceFds, array[16, uint8]]
+    ## POD, zero-filled at load: nothing for Nim's module init to assign.
+  connectionNonceKnown: array[ConnectionNonceFds, bool]
+
+proc hexNonce(bytes: array[16, uint8]): string {.raises: [].} =
+  const digits = "0123456789abcdef"
+  result = newString(32)
+  for i, b in bytes:
+    result[2 * i] = digits[int(b shr 4)]
+    result[2 * i + 1] = digits[int(b and 0x0f)]
+
+proc freshConnectionNonce(fd: cint): string {.raises: [].} =
+  ## The per-connection nonce of breakaway-report-authentication.md §6: 128
+  ## bits from getrandom(2), as 32 hex digits, remembered for `fd`.
+  ##
+  ## Issued through the shim's own raw-syscall primitive, never through libc's
+  ## `getrandom`/`syscall` symbols, which this shim interposes and records as
+  ## the program's entropy use (`recordNonDeterministic`). The shim's nonce is
+  ## not the program's non-determinism, and recording it would make every
+  ## capture with a connection look entropy-dependent (the macOS shim avoids
+  ## the same trap, ROUND-2 R-D). "" when getrandom(2) is unavailable: the
+  ## connection then carries no nonce and no report can name it.
+  when LinuxSysGetrandom < 0:
+    return ""
+  else:
+    var bytes: array[16, uint8]
+    var got = 0
+    while got < bytes.len:
+      let n = c_raw_syscall6(LinuxSysGetrandom,
+        cast[clong](addr bytes[got]), clong(bytes.len - got), 0, 0, 0, 0)
+      if n == -4: # EINTR
+        continue
+      if n <= 0:
+        return ""
+      got += int(n)
+    if fd >= 0 and fd < ConnectionNonceFds:
+      connectionNonces[fd] = bytes
+      connectionNonceKnown[fd] = true
+    hexNonce(bytes)
+
+proc repro_monitor_shim_connection_nonce*(fd: cint; buf: ptr char;
+    cap: csize_t): cint {.exportc, dynlib, raises: [].} =
+  ## How a cooperating client learns the nonce the shim recorded for the
+  ## connection on `fd`, to hand it to the daemon with its request
+  ## (breakaway-report-authentication.md §6). Writes 32 hex digits and a NUL
+  ## into `buf` and returns 32; returns 0 when `cap` is under 33 or no
+  ## connect on `fd` was recorded with a nonce. Knowing a nonce authenticates
+  ## nothing: a report counts only when a trusted daemon sends it.
+  if buf == nil or cap < 33 or fd < 0 or fd >= ConnectionNonceFds or
+      not connectionNonceKnown[fd]:
+    return 0
+  let text = hexNonce(connectionNonces[fd])
+  copyMem(buf, unsafeAddr text[0], 32)
+  cast[ptr UncheckedArray[char]](buf)[32] = '\0'
+  32
+
 proc recordIpcConnect(fd: cint; address: pointer;
                       addrLen: uint32): bool {.raises: [].} =
   ## Records the connect and returns whether it did: false when the address
@@ -5149,6 +5211,12 @@ proc recordIpcConnect(fd: cint; address: pointer;
     (if peerUid >= 0: " peeruid=" & $peerUid else: "")
   if family == 1:
     record.detail.add blessedConnectToken(endpoint, peerUid)
+  # ROUND-2 R8 — every connection carries a nonce, as on macOS, so a trusted
+  # daemon's breakaway report can name exactly this connection
+  # (breakaway-report-authentication.md §6).
+  let nonce = freshConnectionNonce(fd)
+  if nonce.len > 0:
+    record.detail.add " nonce=" & nonce
   emitRecord(record)
   true
 
