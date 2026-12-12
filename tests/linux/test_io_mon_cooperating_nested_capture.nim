@@ -86,10 +86,14 @@ if mode.startsWith("inner-"):
     quit(0)
   let observed = runMonitored(request)
   doAssert observed.exitCode == 0
-  if mode == "inner-loss":
-    doAssert observed.completeness == mcIncomplete
-  else:
-    doAssert observed.completeness == mcComplete
+  # A capture inside an enclosing one is never graded complete on its own:
+  # its grade is the enclosing capture's (`NestedContingentLoss`).
+  doAssert observed.completeness == mcIncomplete
+  doAssert observed.records.anyIt(it.kind == mrEventLoss and
+    it.detail == NestedContingentLoss)
+  if mode != "inner-loss":
+    doAssert observed.records.filterIt(it.kind == mrEventLoss).mapIt(
+      it.detail) == @[NestedContingentLoss]
     doAssert observed.records.anyIt(it.kind == mrFileRead and it.path == input)
     doAssert not observed.records.anyIt(it.kind == mrFileWrite and it.path == output)
   quit(0)
