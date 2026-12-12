@@ -2,7 +2,7 @@
 
 |             |                                                                                                |
 | ----------- | ---------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                           |
+| Status | in-progress (nixos-ci-bare-002:fix-linux-inline-clone3-clear-sighand-child)                                                                                           |
 | Recorded    | 2026-11-14                                                                                     |
 | Observed in | io-mon @ `3f0c0e6ff` plus the child-stack inline-clone fix; x86_64 Linux                       |
 | Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (inline-syscall trap handler, clone resume stubs) |
