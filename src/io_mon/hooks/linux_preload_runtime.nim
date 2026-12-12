@@ -4509,14 +4509,68 @@ static void ct_restore_vfork_exec_guard(void) {
 extern int ct_linux_preload_image_active(void)
     __attribute__((weak, visibility("hidden")));
 
+/* Defined by the io-mon monitor shim (its "HOOKS ARMED" note). Weak for the
+ * same reason as ct_linux_preload_image_active; absent, the hooks are taken
+ * as armed. `unarmed_program_call`: whether a call is the program's, made
+ * before the hooks are registered. `note_unarmed_call`: count one such call
+ * as unrecorded. `defer_unarmed_key`: keep the key of one such call whose
+ * whole evidence is that key, to record it once the shim records. */
+extern int ct_linux_preload_unarmed_program_call(void)
+    __attribute__((weak, visibility("hidden")));
+extern void ct_linux_preload_note_unarmed_call(void)
+    __attribute__((weak, visibility("hidden")));
+extern void ct_linux_preload_defer_unarmed_key(int kind, const char *name,
+                                               long number)
+    __attribute__((weak, visibility("hidden")));
+
+/* Kinds of deferred key, matched by the monitor shim's replay
+ * (`replayDeferredCalls`). */
+enum {
+  CT_UNARMED_GETENV = 1,
+  CT_UNARMED_SYSCONF = 2,
+  CT_UNARMED_UNAME = 3,
+  CT_UNARMED_CLOCK_GETTIME = 4,
+  CT_UNARMED_GETTIMEOFDAY = 5,
+  CT_UNARMED_TIME = 6
+};
+
+static int ct_preload_image_stands_down(void) {
+  return ct_linux_preload_image_active != NULL &&
+         !ct_linux_preload_image_active();
+}
+
+/* A call made by the program (depth zero, active image) before the hooks are
+ * registered: a library initializer that runs before this image's. */
+static int ct_preload_call_before_arming(void) {
+  if (ct_linux_preload_unarmed_program_call == NULL) return 0;
+  if (ct_preload_image_stands_down()) return 0;
+  if (!stackable_linux_preload_hooks_allowed()) return 0;
+  return ct_linux_preload_unarmed_program_call();
+}
+
+static void ct_preload_defer_before_arming(int kind, const char *name,
+                                           long number) {
+  int saved_errno = errno;
+  ct_linux_preload_defer_unarmed_key(kind, name, number);
+  errno = saved_errno;
+}
+
 static int ct_preload_hooks_allowed(void) {
   ct_restore_vfork_exec_guard();
   /* A standing-down image forwards every call to the next definition
    * unrecorded and leaves the child environment of an exec or spawn as the
    * active image prepared it. */
-  if (ct_linux_preload_image_active != NULL && !ct_linux_preload_image_active())
+  if (ct_preload_image_stands_down()) return 0;
+  if (!stackable_linux_preload_hooks_allowed()) return 0;
+  /* A program call made before the hooks are registered is forwarded
+   * unrecorded, and the monitor shim reports it as a loss. The calls whose
+   * evidence is only a key are deferred instead, by their wrappers. */
+  if (ct_linux_preload_unarmed_program_call != NULL &&
+      ct_linux_preload_unarmed_program_call()) {
+    ct_linux_preload_note_unarmed_call();
     return 0;
-  return stackable_linux_preload_hooks_allowed();
+  }
+  return 1;
 }
 
 #define CT_BYPASS() (!ct_preload_hooks_allowed())
@@ -5829,6 +5883,51 @@ void *ct_linux_preload_real_dlmopen(long namespace_id, char *path, int flags) {
     real_dlmopen_ptr = (ct_dlmopen_real_fn)ct_resolve("dlmopen");
   if (real_dlmopen_ptr == NULL) { errno = ENOSYS; return NULL; }
   return real_dlmopen_ptr((Lmid_t)namespace_id, path, flags);
+}
+
+/* The program's dlopen/dlmopen is forwarded at the program's hook depth, not
+ * the hook's. The real loader runs the initializers of every object it loads
+ * (ELF constructors, DT_INIT, DT_INIT_ARRAY) before it returns, and those are
+ * the program's code: a constructor that opens and reads a file is the
+ * program reading it, so its calls must reach the hooks like any other
+ * program call.
+ *
+ * The hook dispatches only at depth zero (CT_BYPASS), so the depth this
+ * drops is exactly the hook's own. Nothing of the shim's is held across the
+ * call: the scan before it has released its lock, and the dlopen hook takes
+ * the next one only after the loader returns. A constructor that leaves the
+ * loader by a jump leaves the thread at depth zero, which is the program's
+ * own depth. */
+static int ct_leave_hook_depth(void) {
+  int depth = stackable_linux_preload_current_depth();
+  for (int i = 0; i < depth; ++i) stackable_linux_preload_exit_hook();
+  return depth;
+}
+
+static void ct_resume_hook_depth(int depth) {
+  while (stackable_linux_preload_current_depth() < depth)
+    stackable_linux_preload_enter_hook();
+}
+
+__attribute__((visibility("hidden")))
+void *ct_linux_preload_program_dlopen(char *path, int flags) {
+  int depth = ct_leave_hook_depth();
+  void *handle = ct_linux_preload_real_dlopen(path, flags);
+  int saved_errno = errno;
+  ct_resume_hook_depth(depth);
+  errno = saved_errno;
+  return handle;
+}
+
+__attribute__((visibility("hidden")))
+void *ct_linux_preload_program_dlmopen(long namespace_id, char *path,
+                                       int flags) {
+  int depth = ct_leave_hook_depth();
+  void *handle = ct_linux_preload_real_dlmopen(namespace_id, path, flags);
+  int saved_errno = errno;
+  ct_resume_hook_depth(depth);
+  errno = saved_errno;
+  return handle;
 }
 
 /* --- Monitor transparency: caller-scoped dlopen soname resolution -----------
@@ -8817,6 +8916,11 @@ int pkey_mprotect(void *addr, size_t len, int prot, int pkey) {
 
 char *getenv(const char *name) __attribute__((visibility("default")));
 char *getenv(const char *name) {
+  if (ct_preload_call_before_arming()) {
+    char *value = ct_linux_preload_real_getenv((char *)name);
+    ct_preload_defer_before_arming(CT_UNARMED_GETENV, name, 0);
+    return value;
+  }
   if (CT_BYPASS() || ct_getenv_hook == NULL)
     return ct_linux_preload_real_getenv((char *)name);
   return CT_CALL_HOOK(ct_getenv_hook((char *)name));
@@ -8824,6 +8928,11 @@ char *getenv(const char *name) {
 
 int uname(struct utsname *buf) __attribute__((visibility("default")));
 int uname(struct utsname *buf) {
+  if (ct_preload_call_before_arming()) {
+    int rc = ct_linux_preload_real_uname((void *)buf);
+    if (rc == 0) ct_preload_defer_before_arming(CT_UNARMED_UNAME, NULL, 0);
+    return rc;
+  }
   if (CT_BYPASS() || ct_uname_hook == NULL)
     return ct_linux_preload_real_uname((void *)buf);
   return CT_CALL_HOOK(ct_uname_hook((void *)buf));
@@ -8831,6 +8940,11 @@ int uname(struct utsname *buf) {
 
 long sysconf(int name) __attribute__((visibility("default")));
 long sysconf(int name) {
+  if (ct_preload_call_before_arming()) {
+    long value = ct_linux_preload_real_sysconf(name);
+    ct_preload_defer_before_arming(CT_UNARMED_SYSCONF, NULL, name);
+    return value;
+  }
   if (CT_BYPASS() || ct_sysconf_hook == NULL)
     return ct_linux_preload_real_sysconf(name);
   return CT_CALL_HOOK(ct_sysconf_hook(name));
@@ -8839,6 +8953,13 @@ long sysconf(int name) {
 int clock_gettime(clockid_t clock_id, struct timespec *tp)
     __attribute__((visibility("default")));
 int clock_gettime(clockid_t clock_id, struct timespec *tp) {
+  if (ct_preload_call_before_arming()) {
+    int rc = ct_linux_preload_real_clock_gettime((int)clock_id, (void *)tp);
+    if (rc == 0)
+      ct_preload_defer_before_arming(CT_UNARMED_CLOCK_GETTIME, NULL,
+                                     (long)clock_id);
+    return rc;
+  }
   if (CT_BYPASS() || ct_clock_gettime_hook == NULL)
     return ct_linux_preload_real_clock_gettime((int)clock_id, (void *)tp);
   return CT_CALL_HOOK(ct_clock_gettime_hook((int)clock_id, (void *)tp));
@@ -8847,6 +8968,11 @@ int clock_gettime(clockid_t clock_id, struct timespec *tp) {
 int gettimeofday(struct timeval *tv, void *tz)
     __attribute__((visibility("default")));
 int gettimeofday(struct timeval *tv, void *tz) {
+  if (ct_preload_call_before_arming()) {
+    int rc = ct_linux_preload_real_gettimeofday((void *)tv, (void *)tz);
+    if (rc == 0) ct_preload_defer_before_arming(CT_UNARMED_GETTIMEOFDAY, NULL, 0);
+    return rc;
+  }
   if (CT_BYPASS() || ct_gettimeofday_hook == NULL)
     return ct_linux_preload_real_gettimeofday((void *)tv, (void *)tz);
   return CT_CALL_HOOK(ct_gettimeofday_hook((void *)tv, (void *)tz));
@@ -8854,6 +8980,12 @@ int gettimeofday(struct timeval *tv, void *tz) {
 
 time_t time(time_t *tloc) __attribute__((visibility("default")));
 time_t time(time_t *tloc) {
+  if (ct_preload_call_before_arming()) {
+    time_t value = (time_t)ct_linux_preload_real_time((void *)tloc);
+    if (value != (time_t)-1)
+      ct_preload_defer_before_arming(CT_UNARMED_TIME, NULL, 0);
+    return value;
+  }
   if (CT_BYPASS() || ct_time_hook == NULL)
     return (time_t)ct_linux_preload_real_time((void *)tloc);
   return (time_t)CT_CALL_HOOK(ct_time_hook((void *)tloc));
@@ -9542,6 +9674,13 @@ proc realDlopen*(path: cstring; flags: cint): pointer
   {.importc: "ct_linux_preload_real_dlopen", raises: [].}
 proc realDlmopen*(namespaceId: clong; path: cstring; flags: cint): pointer
   {.importc: "ct_linux_preload_real_dlmopen", raises: [].}
+proc programDlopen(path: cstring; flags: cint): pointer
+  {.importc: "ct_linux_preload_program_dlopen", raises: [].}
+  ## The real `dlopen` at the program's hook depth: the initializers it runs
+  ## are recorded like any other program code (see the C note above
+  ## `ct_linux_preload_program_dlopen`).
+proc programDlmopen(namespaceId: clong; path: cstring; flags: cint): pointer
+  {.importc: "ct_linux_preload_program_dlmopen", raises: [].}
 proc realDlsym*(handle: pointer; name: cstring): pointer
   {.importc: "ct_linux_preload_real_dlsym", raises: [].}
 proc realMmap*(address: pointer; length: csize_t; prot, flags, fd: cint;
@@ -11209,6 +11348,12 @@ var
   programSitePatched = false
     ## Whether a site of the program's own code (not of an excluded image)
     ## has been patched. Until then the guard has not run.
+  librarySitesPatched = 0
+    ## How many sites of the program's own code that lie in a shared object
+    ## (not the executable, not an anonymous range) the scans have patched.
+    ## The loader runs a shared object's initializers before any scan can
+    ## reach its code, so each such site was live, unpatched, while they ran
+    ## (`librarySitesPatchedCount`).
   inlineScanEpoch = 0
     ## Raised by every scan, so the guard runs at most once per scan.
   trapGuardEpoch = -1
@@ -11238,7 +11383,7 @@ proc ensureTrapSignalGuard(status: var InlineSyscallPatchStatus): bool
 
 proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
                             statusPtr: ptr InlineSyscallPatchStatus;
-                            programSite: bool):
+                            programSite: bool; librarySite = false):
     proc(site: LinuxSyscallSite): bool {.closure, raises: [].} =
   ## The visitor that patches each site a scan of `mapping` finds. A site of
   ## the program's own code (`programSite`) is patched only once the trap
@@ -11253,6 +11398,8 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
         inc statusPtr[].patchedSites
         if programSite:
           programSitePatched = true
+          if librarySite:
+            inc librarySitesPatched
     elif statusPtr[].firstPatchDiagnostic == lrsOk:
       statusPtr[].firstPatchDiagnostic = tx.diagnostic
       statusPtr[].firstPatchStage = tx.stage
@@ -11262,11 +11409,12 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
 
 proc patchInlineSyscallMapping(mapping: LinuxExecutableMapping;
                                status: var InlineSyscallPatchStatus;
-                               programSite = true)
+                               programSite = true; librarySite = false)
     {.raises: [].} =
   noteThumbCapableMapping(mapping, status)
   let statusPtr = addr status
-  let patchSite = inlinePatchSiteVisitor(mapping, statusPtr, programSite)
+  let patchSite = inlinePatchSiteVisitor(mapping, statusPtr, programSite,
+                                         librarySite)
   if mapping.path.len == 0 or mapping.path[0] != '/':
     # An anonymous (JIT) range has no image to consult; the caller established
     # through the mmap wrapper that the program created it as code.
@@ -11667,7 +11815,8 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
       continue
-    patchInlineSyscallMapping(mapping, status)
+    patchInlineSyscallMapping(mapping, status, librarySite =
+      isLibraryImageMapping(mapping, executablePath))
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -11728,7 +11877,8 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
       continue
-    patchInlineSyscallMapping(mapping, status)
+    patchInlineSyscallMapping(mapping, status, librarySite =
+      isLibraryImageMapping(mapping, executablePath))
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -11742,6 +11892,13 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
 
 proc inlineSyscallPatchInstallStatus*(): InlineSyscallPatchStatus {.raises: [].} =
   inlineSyscallPatchStatus
+
+proc librarySitesPatchedCount*(): int {.raises: [].} =
+  ## How many raw-syscall sites in shared objects the scans have patched so
+  ## far (`librarySitesPatched`). A scan that raises it found code that the
+  ## loader had already let run: the object's initializers ran before the
+  ## scan, with that code's raw syscalls unrecorded.
+  librarySitesPatched
 
 proc inlineSyscallTrapCount*(): int {.raises: [].} =
   int(cInlineSyscallTrapCount())
@@ -11859,10 +12016,10 @@ proc callReal*(ctx: var RenameatContext) {.raises: [].} =
       ctx.newPath)
 
 proc callReal*(ctx: var DlopenContext) {.raises: [].} =
-  ctx.result = realDlopen(ctx.path, ctx.flags)
+  ctx.result = programDlopen(ctx.path, ctx.flags)
 
 proc callReal*(ctx: var DlmopenContext) {.raises: [].} =
-  ctx.result = realDlmopen(ctx.namespaceId, ctx.path, ctx.flags)
+  ctx.result = programDlmopen(ctx.namespaceId, ctx.path, ctx.flags)
 
 proc callReal*(ctx: var DlsymContext) {.raises: [].} =
   ctx.result = realDlsym(ctx.handle, ctx.name)

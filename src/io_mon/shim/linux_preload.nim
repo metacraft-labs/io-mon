@@ -1490,6 +1490,126 @@ int repro_linux_monitor_shim_is_active(void) {
   return ct_linux_preload_image_active();
 }
 
+/* HOOKS ARMED. The hooks are registered by this image's Nim module
+ * initialisation, a constructor of this image. The loader runs the
+ * initializers of the startup objects, dependencies first, and an LD_PRELOAD
+ * object depends only on the C runtime, so every other DT_NEEDED object of
+ * the program (and every later preload) is initialised BEFORE this image
+ * (measured with glibc 2.42: LD_DEBUG=files lists each "calling init" of the
+ * program's own libraries ahead of the shim's). Their constructors already
+ * reach this image's interposers, which forward unrecorded until the hooks
+ * are registered. Arming the hooks from that first call would run this
+ * image's whole initialisation inside a foreign constructor, possibly under
+ * that library's own locks (an allocator initialising itself reads its
+ * environment); so the call is forwarded instead. A call whose whole
+ * evidence is a key (the name `getenv` looks up, the `sysconf` name, the
+ * clock read) loses nothing by waiting: its key is kept here and recorded
+ * once the shim records (`replayDeferredCalls`). Every other call, and a key
+ * the table cannot hold, is COUNTED and reported as event loss
+ * (`reportCallsBeforeArming`): the capture is never complete without it.
+ * Measured with clang 21 and rustc 1.94 (libLLVM's static initializers look
+ * up 17-18 names) and python 3.13 (mimalloc's process init reads clocks and
+ * `sysconf`): every pre-arming call they make is deferred, none is lost.
+ *
+ * The image's own initialisation makes interposed calls too (its C runtime
+ * calls bind to its own interposers under -Bsymbolic); those are not the
+ * program's. They run on the thread that runs this image's constructors,
+ * which the first of them (priority 101, before every default-priority
+ * constructor of this image) marks. Another thread's call before the hooks
+ * are armed is the program's like a foreign constructor's. */
+static int repro_linux_hooks_armed = 0;
+static __thread int repro_linux_own_init_thread = 0;
+static unsigned long repro_linux_unarmed_calls = 0;
+
+#define REPRO_LINUX_DEFERRED_CAP 256
+#define REPRO_LINUX_DEFERRED_NAME 128
+typedef struct {
+  int ready;
+  int kind;
+  long number;
+  char name[REPRO_LINUX_DEFERRED_NAME];
+} repro_linux_deferred_call;
+static repro_linux_deferred_call repro_linux_deferred[REPRO_LINUX_DEFERRED_CAP];
+static unsigned long repro_linux_deferred_reserved = 0;
+
+__attribute__((constructor(101)))
+static void repro_linux_mark_own_init_thread(void) {
+  repro_linux_own_init_thread = 1;
+}
+
+__attribute__((visibility("hidden")))
+int ct_linux_preload_unarmed_program_call(void) {
+  if (__atomic_load_n(&repro_linux_hooks_armed, __ATOMIC_ACQUIRE)) return 0;
+  return !repro_linux_own_init_thread;
+}
+
+__attribute__((visibility("hidden")))
+void ct_linux_preload_note_unarmed_call(void) {
+  __atomic_fetch_add(&repro_linux_unarmed_calls, 1, __ATOMIC_RELAXED);
+}
+
+/* No libc call: this runs inside a foreign constructor, before this image
+ * has initialised anything. A slot is reserved by one atomic add and
+ * published by a release store of `ready`, so concurrent callers never share
+ * a slot. */
+__attribute__((visibility("hidden")))
+void ct_linux_preload_defer_unarmed_key(int kind, const char *name,
+                                        long number) {
+  unsigned long slot = __atomic_fetch_add(&repro_linux_deferred_reserved, 1,
+                                          __ATOMIC_RELAXED);
+  if (slot >= REPRO_LINUX_DEFERRED_CAP) {
+    ct_linux_preload_note_unarmed_call();
+    return;
+  }
+  repro_linux_deferred_call *call = &repro_linux_deferred[slot];
+  size_t length = 0;
+  if (name != NULL) {
+    while (name[length] != '\0' && length < REPRO_LINUX_DEFERRED_NAME - 1) {
+      call->name[length] = name[length];
+      ++length;
+    }
+    if (name[length] != '\0') {
+      /* Too long to keep: published as kind 0, which the replay skips. */
+      ct_linux_preload_note_unarmed_call();
+      kind = 0;
+    }
+  }
+  call->name[length] = '\0';
+  call->kind = kind;
+  call->number = number;
+  __atomic_store_n(&call->ready, 1, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("hidden")))
+void repro_linux_arm_hooks(void) {
+  __atomic_store_n(&repro_linux_hooks_armed, 1, __ATOMIC_RELEASE);
+}
+
+__attribute__((visibility("hidden")))
+unsigned long repro_linux_unarmed_call_count(void) {
+  return __atomic_load_n(&repro_linux_unarmed_calls, __ATOMIC_ACQUIRE);
+}
+
+__attribute__((visibility("hidden")))
+unsigned long repro_linux_deferred_call_count(void) {
+  unsigned long reserved =
+      __atomic_load_n(&repro_linux_deferred_reserved, __ATOMIC_ACQUIRE);
+  return reserved < REPRO_LINUX_DEFERRED_CAP ? reserved
+                                             : REPRO_LINUX_DEFERRED_CAP;
+}
+
+/* The deferred call in `slot`: its kind (0 when it holds nothing to record),
+ * or -1 while the thread that reserved it has not published it yet. */
+__attribute__((visibility("hidden")))
+int repro_linux_deferred_call_at(unsigned long slot, long *number,
+                                 char **name) {
+  repro_linux_deferred_call *call = &repro_linux_deferred[slot];
+  if (!__atomic_load_n(&call->ready, __ATOMIC_ACQUIRE)) return -1;
+  *number = call->number;
+  *name = call->name;
+  return call->kind;
+}
+
 /* Addendum to the kill-before-flush recovery — interpose libc's
  * `syscall(3)` wrapper so raw `syscall(SYS_exit_group, N)` and
  * `syscall(SYS_exit, N)` calls flush the fragment slot before the kernel
@@ -2787,6 +2907,93 @@ proc emitUnscannedImagesLoss(status: InlineSyscallPatchStatus; source: string)
     " images=" & $status.imagesUnscanned &
     " first=" & firstUnscannedImageText(status))
 
+proc reproLinuxUnarmedCallCount(): culong
+  {.importc: "repro_linux_unarmed_call_count", cdecl, raises: [].}
+proc reproLinuxNoteUnarmedCall()
+  {.importc: "ct_linux_preload_note_unarmed_call", cdecl, raises: [].}
+proc reproLinuxDeferredCallCount(): culong
+  {.importc: "repro_linux_deferred_call_count", cdecl, raises: [].}
+proc reproLinuxDeferredCallAt(slot: culong; number: ptr clong;
+                              name: ptr cstring): cint
+  {.importc: "repro_linux_deferred_call_at", cdecl, raises: [].}
+proc reproLinuxArmHooks() {.importc: "repro_linux_arm_hooks", cdecl, raises: [].}
+
+var unarmedCallsReported: culong = 0
+  ## `repro_linux_unarmed_call_count` as of the last loss record emitted.
+var deferredCallsReplayed: culong = 0
+  ## How many slots of the deferred-call table have been replayed.
+var librarySitesReported = 0
+  ## `librarySitesPatchedCount` as of the last loss record emitted.
+
+# Kinds of deferred key, as the runtime's `CT_UNARMED_*` names them.
+const
+  DeferredGetenv = 1
+  DeferredSysconf = 2
+  DeferredUname = 3
+  DeferredClockGettime = 4
+  DeferredGettimeofday = 5
+  DeferredTime = 6
+
+proc recordEnvRead(name: cstring) {.raises: [].}
+proc recordSysconfRead(name: cint) {.raises: [].}
+proc recordUnameRead() {.raises: [].}
+proc recordTimeRead(source: string) {.raises: [].}
+
+proc replayDeferredCalls() {.raises: [].} =
+  ## Record the calls kept before the hooks were armed (the C note "HOOKS
+  ## ARMED"), each as its hook would have. A slot its thread has not
+  ## published yet is counted as unrecorded instead: waiting for a thread
+  ## that may never return to the shim would stall this one.
+  let reserved = reproLinuxDeferredCallCount()
+  while deferredCallsReplayed < reserved:
+    var number: clong = 0
+    var name: cstring = nil
+    let kind = reproLinuxDeferredCallAt(deferredCallsReplayed, addr number,
+                                        addr name)
+    inc deferredCallsReplayed
+    case kind
+    of DeferredGetenv: recordEnvRead(name)
+    of DeferredSysconf: recordSysconfRead(cint(number))
+    of DeferredUname: recordUnameRead()
+    of DeferredClockGettime: recordTimeRead("clock_gettime:" & $number)
+    of DeferredGettimeofday: recordTimeRead("gettimeofday")
+    of DeferredTime: recordTimeRead("time")
+    of -1: reproLinuxNoteUnarmedCall()
+    else: discard
+
+proc reportCallsBeforeArming(source: string) {.raises: [].} =
+  ## The program calls that reached this image's interposers before its
+  ## hooks were registered (the C note "HOOKS ARMED"), made by a library
+  ## initialised before the shim. The deferred ones are recorded now; the
+  ## rest were forwarded unrecorded, so each new batch of them is one event
+  ## loss: the capture cannot be complete without them.
+  if not initialized:
+    return
+  replayDeferredCalls()
+  let calls = reproLinuxUnarmedCallCount()
+  if calls <= unarmedCallsReported:
+    return
+  let fresh = calls - unarmedCallsReported
+  unarmedCallsReported = calls
+  emitEventLoss("library initializer ran before the shim's hooks were " &
+    "armed: " & $fresh & " interposed call(s) forwarded unrecorded (" &
+    source & ")")
+
+proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
+  ## Raw-syscall sites in a shared object that a scan patched only after the
+  ## loader had run the object's initializers (`librarySitesPatchedCount`):
+  ## until the scan those `syscall` instructions ran untrapped, so whatever
+  ## an initializer did through them is unrecorded. Startup objects are all
+  ## initialised before the shim; a `dlopen`'d one before its hook returns.
+  let sites = librarySitesPatchedCount()
+  if sites <= librarySitesReported:
+    return
+  let fresh = sites - librarySitesReported
+  librarySitesReported = sites
+  emitEventLoss("library raw syscall sites patched after the library's " &
+    "initializers ran: " & $fresh & " site(s) were live unrecorded (" &
+    source & ")")
+
 var trapGuardRefusalsReported = 0
   ## `trapGuardRefusals` as of the last loss record emitted.
 
@@ -3666,6 +3873,8 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   recordRawSyscallCoverage(rawStatus)
   let inlineStatus = installInlineSyscallPatches()
   recordInlineSyscallCoverage(inlineStatus)
+  reportLibrarySitesPatchedLate("startup")
+  reportCallsBeforeArming("startup")
   installLinuxVdsoPatches()
   if killDiagDeepIsOn() and inlineStatus.handlerInstalled:
     setKillDiagDeepShimState(
@@ -3717,6 +3926,8 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
   ## teardown emits no new records (`withShimMuted`).
   sampleKillDiag("shutdown-enter")
   recordInlineSyscallTrapCoverage()
+  # A thread that counted a call while the hooks were being armed.
+  reportCallsBeforeArming("shutdown")
   # LIBRARY-LOAD OBSERVATION — the closing scan. Its job is less to find new
   # libraries (the load-time scans do that) than to CLOSE THE ACCOUNT: it is the
   # last chance to compare the loader's cumulative load counter against what was
@@ -5412,6 +5623,7 @@ proc repro_hook_dlopen*(ctx: var DlopenContext) {.raises: [].} =
     cooperativeLibraryScan("dlopen")
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlopen")
+    reportLibrarySitesPatchedLate("dlopen")
     if ctx.path != nil and ($ctx.path == "linux-vdso.so.1" or
         ($ctx.path).endsWith("/linux-vdso.so.1")):
       emitLinuxVdsoPatchFailures("dlopen")
@@ -5429,6 +5641,7 @@ proc repro_hook_dlmopen*(ctx: var DlmopenContext) {.raises: [].} =
     cooperativeLibraryScan("dlmopen")
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlmopen")
+    reportLibrarySitesPatchedLate("dlmopen")
     if ctx.namespaceId != 0:
       emitEventLoss("linux dlmopen non-base namespace unmonitored " &
         "namespace-id=" & $ctx.namespaceId)
@@ -6835,3 +7048,8 @@ registerExitHook(repro_hook_exit)
 registerRawSyscallHook(repro_hook_raw_syscall)
 registerInlineRawSyscallDrain(repro_linux_drain_inline_events)
 registerUninjectableExecRecorder(repro_linux_record_uninjectable_exec)
+# Last: every hook above is registered, so from here on a program call is
+# recorded (the C note "HOOKS ARMED"). The calls that came earlier are
+# reported now if the shim already records, else by its initialisation.
+reproLinuxArmHooks()
+reportCallsBeforeArming("armed")

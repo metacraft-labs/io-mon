@@ -79,6 +79,14 @@ wants a wider bar still calls `evaluateMonitorEvidence` with its own required-se
 - **Body-Patching**: Overwrites entry points of libsystem syscall wrappers (e.g., via `mach_vm_remap` overwrites). The constructor installs this automatically to catch all callers and close the interpose blind spot.
 - **SIP Bypass**: System Integrity Protection (SIP) automatically strips `DYLD_INSERT_LIBRARIES` for binaries in `/bin`, `/usr/bin`, etc. `io-mon` handles this by mapping system calls to GNU drop-in equivalents (sandbox-tools) that are not protected by SIP.
 - **Tree-lifetime guard (kernel census)**: after the root is reaped, the capture is complete only once one sweep finds no live process carrying this run's injection needles and no young process it could not classify. A sweep is one `sysctl(KERN_PROC_ALL)` snapshot, then `KERN_PROCARGS2` (the live argument/environment area) for each process no older than the root by monotonic start time, and a liveness check of every entry in the run's tree ledger (`src/io_mon/tree_ledger.nim`) against the same snapshot, which finds a descendant that overwrote its needles in place (`src/io_mon/macos_tree_guard.nim`, decided in `fs_snoop.settleMonitorDescendants`). Platform binaries hide their environment from the census. They are graded by the unmonitored-subtree accounting instead, whose creating record survives a creator that is SIGKILLed right after the spawn. Normative contract: `docs/usage.md`, "The macOS tree-lifetime guard (normative)".
+- **Library initializers**: what a library's initializer reads is recorded,
+  or the capture is `mcIncomplete` (the Linux section says why this matters).
+  `dlopen` is not interposed (loads are seen through the add-image callback),
+  so a `dlopen`'d image's initializers run at the program's own depth and pass
+  through the hooks. dyld initialises inserted libraries and their
+  dependencies before the main executable's closure, so the shim is armed
+  before a dylib the program links runs its initializer. Test:
+  `tests/macos/test_io_mon_macos_library_initializer_reads.nim`.
 - **Diagnostics (Debug builds only)**: Toggles such as `IO_MON_DEBUG_DISABLE_BODYPATCH`, `IO_MON_DEBUG_DISABLE_INTERPOSE`, and `IO_MON_DEBUG_SKIP` allow isolating mechanisms for A/B testing.
 
 #### Cooperating nested macOS monitors
@@ -197,6 +205,50 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   (the pre-existing kill-before-flush inherent-loss class). `LD_AUDIT`'s `la_objopen`
   would close that at the cost of a second injected copy of io-mon per process, in its
   own link-map namespace — see `docs/cases/dlopen-runpath-transparency.md` alternative C.
+- **Library initializers**: the loader runs a library's initializers (ELF
+  constructors, `DT_INIT`, `DT_INIT_ARRAY`) itself, and they are the program's
+  code, so what they read is an input like any other. Each one is either
+  recorded, or the capture is `mcIncomplete` with an event loss naming the
+  window. It is never `mcComplete` without it. There are three windows:
+  - _`dlopen`/`dlmopen`_: the shim forwards the real loader call at the
+    program's hook depth (zero), not its own, so the constructors' calls pass
+    through the hooks and are recorded like any other program call. Nothing of
+    the shim's is held across that call.
+  - _Start-up_: the loader initialises dependencies first, and the preloaded
+    shim depends on the C runtime only, so every `DT_NEEDED` library of the
+    program is initialised before the shim registers its hooks (glibc 2.42
+    calls each of the program's own libraries' initializers ahead of the
+    shim's). A call one of them makes reaches an interposer before the hooks
+    are armed and is forwarded. A call whose whole evidence is a key
+    (`getenv`, `sysconf`, `uname`, `clock_gettime`, `gettimeofday`, `time`)
+    is kept in a fixed table and recorded once the shim records. Any other
+    call, or a key the table cannot hold, is counted and reported as one
+    event loss ("library initializer ran before the shim's hooks were
+    armed"). The shim does not arm itself from the first such call: that
+    would run its whole initialisation inside a foreign constructor,
+    possibly under that library's own locks. Measured with clang 21,
+    rustc 1.94 and python 3.13: every call their start-up libraries make
+    before arming is a key, so their captures stay complete.
+  - _Raw `syscall` instructions_ (x86-64, 32-bit ARM): a library's sites are
+    patched by the scan at shim start-up or after the `dlopen` that loaded it,
+    and in both cases its initializers have already run. A scan that patches
+    a site in a shared object (not the executable, whose initializers run
+    after the shim's) therefore reports an event loss ("library raw syscall
+    sites patched after the library's initializers ran"). Images under the
+    system prefixes are not patched at all (`isSystemRuntimeMappingPath`), so
+    this concerns libraries outside them, such as a project's own.
+    The shim cannot tell whether an initializer reached a site, so the loss
+    also fires for a library whose sites only the program calls later (the
+    start-up case in `tests/linux/test_io_mon_linux_stdio_ipc.nim`). This is
+    a decided trade-off, not an oversight: a loss the library did not need
+    costs a consumer one cache miss, while a complete grade over a site an
+    initializer did run would be a false cache hit, so the shim fails
+    closed. Narrowing it to libraries with an initializer the toolchain did
+    not supply (anything but `_init` and `frame_dummy`) is tracked in
+    `issues/2026-12-12-linux-library-raw-sites-loss-ignores-whether-an-initializer-could-reach-them.md`.
+
+  Test: `tests/linux/test_io_mon_library_initializer_reads.nim`.
+
 - **32-bit glibc (armhf)**: On LP64 each `*64` function is an alias of its plain
   twin, and the shim exports the `*64` names as aliases of its interpositions. On
   ILP32 they are different functions with different structures (`struct stat64`,
