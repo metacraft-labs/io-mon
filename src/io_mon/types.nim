@@ -1203,15 +1203,74 @@ const LifecycleKinds* = {mrProcessStart, mrProcessExec, mrProcessSpawn}
   ## `tests/posix/test_io_mon_grade_is_invariant_under_interest.nim`, which
   ## sees the gate and `interestToShimTokens` only together.
 
+const AuthorshipObservations* = {moFileWrite}
+  ## The AUTHORSHIP class (docs/contributors/event-interest-filter.md §1.2): the
+  ## observations the merge reads to tell who WROTE a file — a record whose
+  ## `observationKind` is in this set, whatever its kind. No producer gates
+  ## them, and only the host filter removes them, by their kind's category.
+  ##
+  ## `mergeFragments` rejects a breakaway report that a monitored process wrote
+  ## (`breakawayAuthContext`, `reportAuthoredInTree`): a cooperating daemon is
+  ## out of the tree, so its report write is never recorded, and a report the
+  ## tree wrote is a forgery. That check reads these observations, and they are
+  ## spread over TWO categories. On Linux an `open(2)` for writing is an
+  ## `mrFileOpen` (`file-reads`) and a stdio `fopen(..., "w")` or a `write(2)`
+  ## is an `mrFileWrite` (`file-writes`); a shell redirect leaves only the
+  ## shell's `mrFileOpen`, because the command then writes to descriptor 1,
+  ## which the shim never records. A shim that gated these kinds by their
+  ## category therefore deleted the check's input under a narrowing, and a
+  ## forged report graded `mcComplete` while the full capture graded
+  ## `mcIncomplete`: a redirect-written report under `--interest file-writes`,
+  ## a stdio-written one under `--interest file-reads`. Pinned through the CLI
+  ## by `tests/linux/test_io_mon_breakaway_report_under_interest.nim`.
+
+const AuthorshipKinds* = {mrFileOpen, mrFileWrite}
+  ## The kinds whose records can carry an `AuthorshipObservations` member: an
+  ## `mrFileOpen` for writing and an `mrFileWrite`. `shimRecordWanted` answers
+  ## per kind for the padding of `interestToShimTokens`, and a kind here counts
+  ## as published under every interest, so a shim built before the consumer
+  ## split is asked for it too.
+
+func shimRecordWanted*(interest: set[EventCategory];
+                       kind: MonitorRecordKind;
+                       observation: MonitorObservationKind): bool =
+  ## The SHIM's emit gate: should a producer told `interest` publish this
+  ## record? `true` means publish. It answers as `recordWanted` does, except
+  ## for a LIFECYCLE kind and an AUTHORSHIP observation, which it publishes
+  ## under every interest (event-interest-filter.md §1.2, §4). The Linux and
+  ## macOS shims call this at their one emit funnel, so the lifecycle records
+  ## the merge grades the tree from, and the write records it checks a
+  ## breakaway report's author against, are the same whatever the consumer
+  ## asked for (event-interest-filter.md §6).
+  kind in LifecycleKinds or observation in AuthorshipObservations or
+    recordWanted(interest, kind)
+
 func shimRecordWanted*(interest: set[EventCategory];
                        kind: MonitorRecordKind): bool =
-  ## The SHIM's emit gate: should a producer told `interest` publish a record
-  ## of `kind`? `true` means publish. It answers as `recordWanted` does, except
-  ## for a LIFECYCLE kind, which it publishes under every interest
-  ## (event-interest-filter.md §1.2, §4). The Linux and macOS shims call this
-  ## at their one emit funnel, so the lifecycle records the merge grades the
-  ## tree from are the same whatever the consumer asked for (§6).
-  kind in LifecycleKinds or recordWanted(interest, kind)
+  ## Per kind: does a producer told `interest` publish records of `kind` at
+  ## all? True for every kind `recordWanted` keeps, every LIFECYCLE kind, and
+  ## every kind that can carry an AUTHORSHIP observation (`AuthorshipKinds`),
+  ## whose write records are published under every interest. What
+  ## `interestToShimTokens` asks a shim for.
+  kind in LifecycleKinds or kind in AuthorshipKinds or
+    recordWanted(interest, kind)
+
+func authorshipEvidenceMonitored*(interest: set[EventCategory]): bool =
+  ## Did producers told `interest` publish every record the breakaway report
+  ## authorship check reads? The merge folds a report only when this holds
+  ## (`mergeFragments`); otherwise the report is not trusted and the peer it
+  ## names stays a loss. Derived from the shim's gate over every kind that can
+  ## carry a write observation, so it covers `file-reads` (a write-open) as well
+  ## as `file-writes`. The gate publishes those records under every interest,
+  ## so this holds for every interest set and the fold, like the grade, does
+  ## not depend on `--interest` (event-interest-filter.md §6). A gate that
+  ## stopped publishing them under some interest would make this false there,
+  ## and the merge would refuse the report rather than trust it unchecked.
+  for kind in AuthorshipKinds:
+    for observation in AuthorshipObservations:
+      if not shimRecordWanted(interest, kind, observation):
+        return false
+  true
 
 func lifecycleCategories(): set[EventCategory] =
   ## The categories of the LIFECYCLE kinds — `{ecProcessTree}` today. Derived
@@ -1240,6 +1299,14 @@ static:
       $kind & " is a LIFECYCLE kind with no category: the host filter could " &
       "no longer remove it from a capture that did not ask for it. Move it " &
       "out of LifecycleKinds or give it its category back. See LifecycleKinds."
+  # The same for the kinds that carry an AUTHORSHIP observation: published under
+  # every interest, so the host filter is the only place their category can
+  # narrow the depfile.
+  for kind in AuthorshipKinds:
+    doAssert categoryOf(kind).isSome,
+      $kind & " carries AUTHORSHIP observations but has no category: the " &
+      "host filter could no longer remove it from a capture that did not ask " &
+      "for it. See AuthorshipObservations."
 
 # ---------------------------------------------------------------------------
 # Evidence scope. A predicate on the RESULT of a lookup, composed with

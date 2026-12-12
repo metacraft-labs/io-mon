@@ -35,7 +35,7 @@
 
 import foreign_preload_isolation
 
-import std/[algorithm, os, sets, strutils, unittest]
+import std/[algorithm, options, os, sets, strutils, unittest]
 import io_mon
 import io_mon/shm/dep_queue
 
@@ -863,77 +863,87 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
     check sawServed
     removeDir(work)
 
-  proc mergeWithReport(observed, monitored: set[EventCategory]):
-      tuple[completeness: MonitorCompleteness, served: bool] =
+  proc mergeWithReport(observed, monitored: set[EventCategory];
+                       authorship = none(MonitorRecordKind)):
+      tuple[completeness: MonitorCompleteness, served, decoy: bool] =
     ## The records and the report of the honoured case above, merged under the
-    ## given interests. Returns the grade and whether the report's read was
-    ## folded; the caller checks them (a `check` in a proc fails nothing).
+    ## given interests. With `authorship`, the client also wrote the report
+    ## itself, recorded as that kind with a write observation, and the report
+    ## names a decoy instead of the served file: a forgery. Returns the grade
+    ## and which read was folded; the caller checks them (a `check` in a proc
+    ## fails nothing).
     const served = "/some/served/header.h"
+    const decoy = "/some/served/decoy.h"
     let work = getTempDir() / ("io-mon-s3a-interest-" & $getCurrentProcessId())
     removeDir(work); createDir(work)
     let reportDir = work / "reports"
     createDir(reportDir)
     let frag = work / "frags"
     createDir(frag)
+    let reportPath = reportDir / "report-4242-9999-0.io-mon-report"
     appendFragmentRecord(frag, startAt(4242'u64, "7000", runId))
     appendFragmentRecord(frag, ipcPeerAt(4242'u64, 9999'u64, "8000",
       "/tmp/sccache.sock", runId, "noncedeadbeef"))
-    writeFile(reportDir / "report-4242-9999-0.io-mon-report",
+    if authorship.isSome:
+      # The write the shim publishes under every interest: an `open(2)` for
+      # writing (a shell redirect leaves only this) or a stdio/`write(2)` write.
+      appendFragmentRecord(frag, MonitorRecord(kind: authorship.get,
+        observationKind: moFileWrite, osPid: 4242'u64, path: reportPath))
+    writeFile(reportPath,
       "io-mon-breakaway-report v1\nrun " & runId & "\nclient 4242\ndaemon 9999\n" &
-        "read " & served & "\ncomplete\n")
+        "read " & (if authorship.isSome: decoy else: served) & "\ncomplete\n")
     let dep = mergeFragments(frag, work / "out.iomon", reportDir,
       currentRunId = runId, observedInterest = observed,
       monitoredInterest = monitored)
     result.completeness = dep.completeness
     for r in dep.records:
       if r.path == served: result.served = true
+      if r.path == decoy: result.decoy = true
     removeDir(work)
 
-  test "breakaway reports are folded only when file writes were monitored":
-    # The authorship check is made from the capture's file-write records, so a
-    # capture whose interest leaves out `file-writes` folds no report: a peer
-    # the tree talked to stays unaccounted for and the capture grades
-    # `mcIncomplete`, as it would with no report directory. Over all 256
-    # interest sets, a report is folded exactly when `file-writes` is in the
-    # normalised set, so the full interest, and `{}`, which states none, keep
-    # the behaviour of the honoured case above.
-    var folded, notFolded = 0
+  func interestSet(bits: uint16): set[EventCategory] =
+    for cat in EventCategory:
+      if (bits and (1'u16 shl uint16(ord(cat)))) != 0: result.incl(cat)
+
+  test "a breakaway report is folded under every interest set":
+    # The shims publish the write records the authorship check reads under
+    # every interest (`AuthorshipObservations`), so the fold guard
+    # (`authorshipEvidenceMonitored`) holds for every set, and an out-of-tree
+    # daemon's report is honoured whatever the capture asked for: the grade
+    # is the full capture's (event-interest-filter.md §6). Over all 256 sets,
+    # as the depfile's interest and as the producers'.
+    var folded = 0
     for bits in 0'u16 ..< 256'u16:
-      var interest: set[EventCategory] = {}
-      for cat in EventCategory:
-        if (bits and (1'u16 shl uint16(ord(cat)))) != 0: interest.incl(cat)
-      let got = mergeWithReport(interest, {})
-      checkpoint($interest & " -> " & $got.completeness &
-        " served=" & $got.served)
-      if ecFileWrites in normalizeInterest(interest):
+      let interest = interestSet(bits)
+      for (observed, monitored) in [(interest, default(set[EventCategory])),
+                                    (FullInterest, interest)]:
+        let got = mergeWithReport(observed, monitored)
+        checkpoint($observed & " / " & $monitored & " -> " &
+          $got.completeness & " served=" & $got.served)
         check got.completeness == mcComplete
         check got.served
-        inc folded
-      else:
-        check got.completeness == mcIncomplete
-        check not got.served
-        inc notFolded
-    # 128 sets name `file-writes`, and `{}` reads as all of them.
-    check folded == 129
-    check notFolded == 127
+        if got.served: inc folded
+    check folded == 512
 
-  test "the interest the producers were told decides the fold":
-    # `monitoredInterest` is what the host told the producers, where that
-    # differs from the depfile's interest: a nested capture's inner shims are
-    # told every category while its depfile is narrowed to its request, so
-    # file writes were monitored and its reports fold.
-    let nested = mergeWithReport({ecFileReads}, FullInterest)
-    check nested.completeness == mcComplete
-    check nested.served
-    let writesMonitored = mergeWithReport({ecFileReads},
-      {ecFileReads, ecFileWrites})
-    check writesMonitored.completeness == mcComplete
-    check writesMonitored.served
-    # And the other way round: producers told to leave out file writes fold
-    # nothing, whatever the depfile asked for.
-    let notMonitored = mergeWithReport(FullInterest, {ecFileReads})
-    check notMonitored.completeness == mcIncomplete
-    check not notMonitored.served
+  test "a self-authored report is refused under every interest set":
+    # Whichever record carries the client's write of its own report — the
+    # `mrFileOpen` a shell redirect leaves (`file-reads`) or the `mrFileWrite`
+    # a stdio write leaves (`file-writes`) — the merge has it under every
+    # interest and refuses the forgery: the peer stays a loss and the decoy is
+    # not folded in.
+    var refused = 0
+    for kind in [mrFileOpen, mrFileWrite]:
+      for bits in 0'u16 ..< 256'u16:
+        let interest = interestSet(bits)
+        for (observed, monitored) in [(interest, default(set[EventCategory])),
+                                      (FullInterest, interest)]:
+          let got = mergeWithReport(observed, monitored, some(kind))
+          checkpoint($kind & " " & $observed & " / " & $monitored & " -> " &
+            $got.completeness & " decoy=" & $got.decoy)
+          check got.completeness == mcIncomplete
+          check not got.decoy
+          if got.completeness == mcIncomplete and not got.decoy: inc refused
+    check refused == 2 * 512
 
 suite "io-mon S3c warm-restart stale-fragment guard (mergeFragments run-id)":
   # ROUND-3 S3c — mergeFragments consumes the kill-sentinels but does NOT delete the

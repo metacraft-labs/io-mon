@@ -2846,10 +2846,14 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   # docs/contributors/event-interest-filter.md §5). The shim is meant to skip
   # emitting the categories the consumer did not ask for, so when the shims
   # were told the request, a current shim leaves this only the LIFECYCLE kinds
-  # to drop: it publishes `mrProcessStart` / `mrProcessExec` / `mrProcessSpawn`
-  # under every interest (`shimRecordWanted`), because `mergeFragments` above
-  # grades the tree from them, and this filter is the one place `proc` takes
-  # effect. A host with a nested capture tells its shims every category
+  # and the AUTHORSHIP records to drop: it publishes `mrProcessStart` /
+  # `mrProcessExec` / `mrProcessSpawn` under every interest
+  # (`shimRecordWanted`), because `mergeFragments` above grades the tree from
+  # them, and every write record (`AuthorshipObservations`: an `mrFileOpen` for
+  # writing, an `mrFileWrite`) because the merge checks who wrote a breakaway
+  # report against them. This filter is the one place `proc`, and `file-reads`
+  # or `file-writes` for those records, takes effect. A host with a nested
+  # capture tells its shims every category
   # (`monitoredInterestOf`), so there this drops every kind outside the request,
   # after the parent has received the full evidence. In both cases the HOST is
   # also the source of truth for "the depfile contains only requested

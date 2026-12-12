@@ -865,9 +865,10 @@ proc emitRecord(record: MonitorRecord) {.raises: [].} =
   # (`mrProcessStart`/`Exec`/`Spawn`) under every interest: the merge grades
   # the tree from them (the root guard, the exec count against the starts, the
   # IPC in-tree test), and the host filter removes them from the depfile
-  # afterwards when `proc` was not asked for. See
-  # docs/contributors/event-interest-filter.md §1.2, §4.
-  if not shimRecordWanted(gInterest, record.kind):
+  # afterwards when `proc` was not asked for. So are the write records
+  # (`AuthorshipObservations`): the merge checks who wrote a breakaway report
+  # against them. See docs/contributors/event-interest-filter.md §1.2, §4.
+  if not shimRecordWanted(gInterest, record.kind, record.observationKind):
     return
   # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
   # not the program's input: it is written as a counted `mrParticipantElision`

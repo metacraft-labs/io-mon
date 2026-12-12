@@ -32,11 +32,9 @@
 ## alone is pinned by `tests/linux/test_io_mon_lifecycle_shim_gate.nim`, which
 ## sets the value by hand with no host.
 ##
-## ONE DELIBERATE EXCEPTION, not exercised here: breakaway reports are folded
-## only when file writes were monitored (`mergeFragments`), so with a report
-## directory in effect, a capture whose interest leaves out `file-writes` and
-## whose tree talks to a reporting daemon grades `mcIncomplete` where the full
-## capture can grade `mcComplete`. This test's fixture talks to no daemon.
+## BREAKAWAY REPORTS, not exercised here: this fixture talks to no daemon. The
+## same property for a tree that does, with an honest report and with reports
+## forged in the tree, is `tests/linux/test_io_mon_breakaway_report_under_interest.nim`.
 ##
 ## CONTROL. The same two captures with `--interest file-reads,proc`, which never
 ## gated the kinds, grade the same. That shows a failure of the main case is

@@ -116,10 +116,11 @@ last one wins):
 process records (`proc`) are always captured: the `REPRO_MONITOR_INTEREST` value
 handed to the child always names `proc`, the merge grades the process tree from
 those records, and only then are they left out of a depfile that did not ask
-for them. One case grades differently on purpose: breakaway reports
-(`IO_MON_BREAKAWAY_REPORT_DIR`, below) are folded only when file writes were
-monitored, so a capture whose interest leaves out `file-writes` folds none, and
-a tree that talks to a reporting daemon then grades `mcIncomplete`.
+for them. The same holds for every file-write record, whether it is an open for
+writing (`file-reads`) or a write (`file-writes`): the merge refuses a
+breakaway report (`IO_MON_BREAKAWAY_REPORT_DIR`, below) that a process in the
+tree wrote, and it can tell only from those records. So a report is judged the
+same way at every interest, and a capture grades as the full capture would.
 
 With `--events text` / `--events jsonl` and no `--event-stream`, the rendered
 event stream goes to **stderr**.
@@ -279,9 +280,10 @@ Variables a user or consumer cares about:
 | `REPRO_MONITOR_BLESSED_DAEMON` | Set by an agent harness that wraps the build (Agent Harbor) to name its one daemon connection: `endpoint=unix:<absolute socket path>;client=<absolute library path>[;client=...]`, exactly one endpoint and one to three client libraries. A connect to that endpoint whose identity holds (the exact path, a socket and not a symlink, owned by the process's uid, with a peer of that uid) is not an out-of-tree IPC loss; no other connect is ever exempted. The clients' own file, environment and entropy work, and the loads of their own images, are elided and counted (depfile reference, "Elided Participant Work"). Any other value is refused whole and blesses nothing. **Only the action's own value counts:** a build step could set the variable for its children, naming a socket it serves and its own library as a client. So the monitor's host writes the value the action was started with into its fragment directory (`blessed-daemon`), and the shim honours the variable only when it equals that pin, read through the fragment directory it writes its records to. A different pin marks the process start `blessed=diverged`, a missing or unreadable one `blessed=unverified`, and either way connects to the named endpoint carry `blessed=refused` and nothing is elided. A matching pin is honoured on macOS and on both Linux transports: on the shared-memory transport the host's pin travels in the dependency set, and on the file transport it is read through the same directory handle every fragment is written through (depfile reference, "Elided Participant Work"). |
 | `IO_MON_BREAKAWAY_REPORT_DIR`  | Directory where a cooperating "trusted daemon" drops breakaway reports; `mergeFragments` folds the daemon-read files into the depfile and exempts the one connection each report accounts for (`docs/site/content/guides/monitoring-builds.md`, "Compiler Daemons & Breakaway Processes"; BuildXL Trusted-Tools prior art).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 
-Breakaway reports are folded only when file writes were monitored: a capture
-whose `--interest` leaves out `file-writes` folds no report, so a tree that
-talks to a reporting daemon grades `mcIncomplete`.
+A report that a process inside the monitored tree wrote is refused, at every
+`--interest`: the shim records every file write under every interest, and the
+host leaves those records out of a depfile that did not ask for them only after
+the merge has checked who wrote each report.
 
 Variables the **driver sets for the shim** (you normally do not set these by
 hand): `REPRO_MONITOR_FRAGMENT_DIR` (per-capture fragment-log dir),

@@ -100,10 +100,34 @@ The fourth class has a category, and the producer never gates it either:
   `proc` grades as the full capture does and its depfile carries no process
   records.
 
+One class of _observation_, rather than of kind, is never gated either. Two
+kinds can carry it, and the producer never gates a record that does:
+
+- **AUTHORSHIP** — every record whose observation is a file write
+  (`AuthorshipObservations`, `moFileWrite`), of either kind that can carry one
+  (`AuthorshipKinds`): an `mrFileOpen` for writing (`file-reads`) and an
+  `mrFileWrite` (`file-writes`). `mergeFragments` refuses a breakaway report
+  that a monitored process wrote (`breakawayAuthContext`,
+  `reportAuthoredInTree`): a cooperating daemon is out of the tree, so the
+  shim never records its report write, and a report the tree wrote is a
+  forgery. That check is derived from these records, and they sit in two
+  categories, so gating them deleted its input under a narrowing. Measured on
+  Linux through the CLI, with an out-of-tree daemon and a client that forged
+  the report: a report written through a shell redirect leaves only the
+  shell's `mrFileOpen` (the command then writes to descriptor 1, which the shim
+  never records) and graded `mcComplete` under `--interest file-writes` while
+  the full capture graded `mcIncomplete`; one written through stdio leaves only
+  an `mrFileWrite` and did the same under `--interest file-reads`. A read
+  record of the same kinds is still gated by category. The merge folds a
+  report only when `authorshipEvidenceMonitored` holds for the interest the
+  producers were told; it is derived from the gate and holds for every
+  interest set, so no `--interest` refuses an honest report either.
+
 Gating a loss marker is forbidden by construction: `categoryOf` answers `none`,
 and the gate only ever suppresses kinds whose category is _present and
-disabled_. The shim's gate also passes every LIFECYCLE kind, so the records the
-grade is derived from are the same under every interest. `recordIsFailedExistenceLookup` asks the same `categoryOf`, so the
+disabled_. The shim's gate also passes every LIFECYCLE kind and every
+AUTHORSHIP record, so the records the grade is derived from are the same under
+every interest. `recordIsFailedExistenceLookup` asks the same `categoryOf`, so the
 evidence axis inherits the identical protection from one definition.
 
 ## 2. Request API
@@ -371,8 +395,9 @@ vocabulary change, including one that retires `proc` or `lib`.
 **Recording, at the emit funnel.** The POSIX shims read `REPRO_MONITOR_INTEREST`
 at init into a global `set[EventCategory]` and consult it at exactly ONE site
 each — `emitRecord` in `shim/linux_preload.nim` and in `shim/macos_interpose.nim`
-— returning early when the record's category is disabled and the record is not
-a LIFECYCLE kind (§1.2), _before_ constructing the record and publishing it to
+— returning early when the record's category is disabled and the record is
+neither a LIFECYCLE kind nor an AUTHORSHIP record (§1.2), _before_ constructing
+the record and publishing it to
 the gset. That removes the expensive part
 (record build + shm insert + dedup) for unwanted categories. The hook still
 fires but does almost nothing.
@@ -406,7 +431,9 @@ before it reaches the depfile, so:
 
 `mrEventLoss`/meta are never dropped. This filter is the only place `proc`
 takes effect: the LIFECYCLE kinds reach the merge under every interest (§1.2),
-and the filter removes them from the depfile when `proc` was not asked for.
+and the filter removes them from the depfile when `proc` was not asked for. It
+is likewise where `file-reads` and `file-writes` take effect for the AUTHORSHIP
+records, which reach the merge under every interest too.
 
 **"THE HOST IS THE SOURCE OF TRUTH" IS TRUE OF WHAT THE DEPFILE CONTAINS AND
 FALSE OF WHAT IT IS MISSING**, and the two used to be stated as one. This filter
@@ -506,9 +533,11 @@ non-deterministic read happens is `mcComplete` (it asked not to see it); a
 consumer that keeps a category and loses an event is `mcIncomplete` as today.
 
 **No interest set can move the grade.** Every kind the merge derives a loss
-marker or a process's grade from is passed by the shim's gate under every
-interest (§1.2), so the merge grades the same records whatever the consumer
-asked for, and the rule above holds for every category. §7 keeps the
+marker or a process's grade from, and every write record it checks a breakaway
+report's author against, is passed by the shim's gate under every interest
+(§1.2), so the merge grades the same records whatever the consumer asked for,
+and the rule above holds for every category. A breakaway report is folded or
+refused the same way at every interest. §7 keeps the
 measurement of what gating a completeness-bearing kind does.
 
 ## 7. Non-goals

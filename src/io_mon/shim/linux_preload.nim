@@ -2418,8 +2418,10 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # (`mrProcessStart`/`Exec`/`Spawn`) under every interest: the merge grades
   # the tree from them, and the host filter removes them from the depfile
   # afterwards when `proc` was not asked for
-  # (docs/contributors/event-interest-filter.md §1.2, §5).
-  if not shimRecordWanted(gInterest, record.kind):
+  # (docs/contributors/event-interest-filter.md §1.2, §5). So are the write
+  # records (`AuthorshipObservations`, whether an `mrFileOpen` for writing or an
+  # `mrFileWrite`): the merge checks who wrote a breakaway report against them.
+  if not shimRecordWanted(gInterest, record.kind, record.observationKind):
     return false
   # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
   # not the program's input: it is written as a counted `mrParticipantElision`

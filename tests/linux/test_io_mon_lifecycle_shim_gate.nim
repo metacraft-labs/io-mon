@@ -26,9 +26,15 @@
 ## ("spawn child missing process-start").
 ##
 ## ANTI-VACUITY. A shim that ignored the variable would pass the checks above
-## trivially. The fixture also writes a file, and the narrowed arm must carry no
-## `file-writes` record where the full arm carries one: the shim did read the
+## trivially. The fixture is dynamically linked, and the narrowed arm must carry
+## no library-load record where the full arm carries some: the shim did read the
 ## value and narrowed by it.
+##
+## THE WRITE RECORDS TOO. The fixture writes its output through stdio, which
+## the shim records as an `mrFileWrite`. The value leaves out `file-writes`, and
+## the narrowed arm must still carry that write: the merge tells who wrote a
+## breakaway report from these records (`AuthorshipObservations`), so the gate
+## publishes them under every interest, exactly as it does the lifecycle kinds.
 ##
 ## LINUX-ONLY: the macOS shim asks the same predicate at `emitRecord`, but the
 ## direct-injection path used here is the Linux preload's.
@@ -133,21 +139,31 @@ suite "io-mon lifecycle records pass the Linux shim's interest gate":
     template rootGuardFired(dep: MonitorDepFile): bool =
       dep.records.anyIt(it.kind == mrEventLoss and RootGuardLoss in it.detail)
 
-    template writeRecords(dep: MonitorDepFile): int =
-      dep.records.countIt(categoryOf(it.kind) == some(ecFileWrites))
+    template libraryRecords(dep: MonitorDepFile): int =
+      dep.records.countIt(categoryOf(it.kind) == some(ecLibraryLoads))
+
+    template wrote(dep: MonitorDepFile; target: string): bool =
+      dep.records.anyIt(it.kind == mrFileWrite and
+        it.observationKind in AuthorshipObservations and it.path == target)
 
     test "t_a_value_without_proc_still_publishes_the_lifecycle_records":
       let full = captureThroughShimOnly("full", "")
       let narrow = captureThroughShimOnly("file-reads", "file-reads")
 
       # Anti-vacuity: the full arm is a monitored root that the root guard
-      # accepted, and it did write.
+      # accepted, and it loaded libraries.
       check hasRootStart(full)
       check not rootGuardFired(full.dep)
-      check writeRecords(full.dep) > 0
+      check libraryRecords(full.dep) > 0
 
-      # The shim read the narrowed value: the fixture's write is not there.
-      check writeRecords(narrow.dep) == 0
+      # The shim read the narrowed value: the fixture's library loads are not
+      # there.
+      check libraryRecords(narrow.dep) == 0
+
+      # The write record passed the gate although the value leaves out
+      # `file-writes` (AUTHORSHIP), as it does in the full arm.
+      check wrote(full.dep, work / "full.out")
+      check wrote(narrow.dep, work / "file-reads.out")
 
       # THE GATE: `proc` is not in the value, and the root's start is there.
       check hasRootStart(narrow)

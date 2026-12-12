@@ -85,6 +85,12 @@ const Lifecycle = {mrProcessStart, mrProcessExec, mrProcessSpawn}
   ## category for the host filter, and that no shim gates, because
   ## `mergeFragments` grades the tree from them.
 
+const Authorship = {mrFileOpen, mrFileWrite}
+  ## The kinds that carry the AUTHORSHIP observations (event-interest-filter.md
+  ## §1.2), restated here independently of `AuthorshipKinds`: an `open(2)` for
+  ## writing is an `mrFileOpen`, a stdio or `write(2)` write an `mrFileWrite`.
+  ## Their write records pass every shim's gate.
+
 func wantedKinds(interest: set[EventCategory]): set[MonitorRecordKind] =
   ## The record kinds a shim must emit under `interest`, by the shipped shim
   ## gate: what `recordWanted` keeps, plus the LIFECYCLE kinds.
@@ -466,11 +472,51 @@ suite "event-interest env channel (the value a SHIM is told)":
           check shimRecordWanted(s, kind)
           check recordWanted(s, kind) == (ecProcessTree in normalizeInterest(s))
           if not recordWanted(s, kind): inc hostRemoved
+        elif kind in Authorship:
+          # Some of its records (the writes) pass under every interest; the
+          # rest are gated by category. See the AUTHORSHIP suite below.
+          check shimRecordWanted(s, kind)
         else:
           check shimRecordWanted(s, kind) == recordWanted(s, kind)
     # Not vacuous: the host filter removes the three kinds under each of the
     # 127 non-empty interest sets without `proc` (the empty set means all).
     check hostRemoved == 127 * Lifecycle.card
+
+  test "t_the_shim_gate_passes_every_AUTHORSHIP_record_under_every_interest_set":
+    # The AUTHORSHIP class (event-interest-filter.md §1.2), over all 256
+    # interest sets. The merge refuses a breakaway report that a monitored
+    # process wrote, and it tells who wrote one from the write observations.
+    # On Linux those are carried by an `mrFileOpen` for writing (`file-reads`)
+    # and by an `mrFileWrite` (`file-writes`), so the SHIM's gate passes a write
+    # observation of either kind whatever the interest, the merge's fold guard
+    # (`authorshipEvidenceMonitored`) therefore holds for every set, and the
+    # HOST filter still removes the records exactly when their category was not
+    # asked for. A read is still gated by category, so a narrowing still skips
+    # the reads it was asked to skip.
+    check AuthorshipObservations == {moFileWrite}
+    check AuthorshipKinds == Authorship
+    check expectedCategory(mrFileOpen) == some(ecFileReads)
+    check expectedCategory(mrFileWrite) == some(ecFileWrites)
+    var hostRemoved, readsGated = 0
+    for bits in 0'u16 ..< 256'u16:
+      var s: set[EventCategory] = {}
+      for cat in EventCategory:
+        if (bits and (1'u16 shl uint16(ord(cat)))) != 0: s.incl(cat)
+      checkpoint($s)
+      check authorshipEvidenceMonitored(s)
+      for kind in MonitorRecordKind:
+        check shimRecordWanted(s, kind, moFileWrite)
+      for kind in Authorship:
+        if not recordWanted(s, kind): inc hostRemoved
+      check shimRecordWanted(s, mrFileOpen, moFileOpen) ==
+        (ecFileReads in normalizeInterest(s))
+      check shimRecordWanted(s, mrFileRead, moFileRead) ==
+        (ecFileReads in normalizeInterest(s))
+      if not shimRecordWanted(s, mrFileOpen, moFileOpen): inc readsGated
+    # Not vacuous: each kind's category is left out of 127 non-empty sets, and
+    # a read-open is gated under each of the 127 without `file-reads`.
+    check hostRemoved == 127 * Authorship.card
+    check readsGated == 127
 
   test "t_the_shim_value_names_every_legacy_category_holding_a_wanted_kind":
     # THE RULE, over all 256 interest sets. `interestToShimTokens` emits a legacy

@@ -3400,8 +3400,9 @@ proc breakawayAuthContext*(records: openArray[MonitorRecord]):
     # forgery (an honest out-of-tree daemon's report write is never recorded). Both
     # the raw and the F_GETPATH-canonical write records carry `moFileWrite`, so this
     # captures both spellings; the (dev, ino) the shim stamps gives an alias-proof
-    # backstop.
-    if r.observationKind == moFileWrite and r.path.len > 0:
+    # backstop. The shims publish these observations under every interest
+    # (`AuthorshipObservations`), so a narrowed capture still carries them.
+    if r.observationKind in AuthorshipObservations and r.path.len > 0:
       result.inTreeOutputPaths.incl r.path
       result.inTreeOutputPaths.incl comparableReportPath(r.path)
       let dev = detailToken(r.detail, "dev")
@@ -3986,9 +3987,11 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## where that differs: a nested capture's inner shims are told every
   ## category while its depfile is narrowed to its request. `{}` means the same
   ## as `observedInterest`. Breakaway reports are folded only when the
-  ## producers monitored file writes (`ecFileWrites` in that interest), because
-  ## the authorship check is made from the capture's file-write records (see
-  ## the fold below). A caller that narrows the shim's interest must pass it.
+  ## producers published every write record the authorship check reads
+  ## (`authorshipEvidenceMonitored` of that interest, see the fold below). This
+  ## build's shims publish them under every interest, so the fold does not
+  ## depend on either interest; a caller that narrows the shim's interest
+  ## still passes it, so a gate that ever did gate them is refused here.
   #
   # Close the calling thread's cached fragment
   # handle before merging so any post-SIGKILL or pre-close buffered
@@ -4220,18 +4223,23 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     if breakawayReportDir.len > 0: breakawayReportDir
     else: getEnv(IoMonBreakawayReportDirEnv)
   var trustedPeerPids = initHashSet[uint64]()
-  # Breakaway reports are folded only when file writes were monitored. The
-  # authorship check (ROUND-3 S3a, `breakawayAuthContext`) is made from the
-  # capture's file-write records, which a capture whose producers were told to
-  # leave out `file-writes` does not have. Such a capture folds no report: a
-  # peer the tree talked to stays unaccounted for, and the capture grades
-  # `mcIncomplete`, exactly as it would with no report directory. The test is
-  # on the interest the HOST told the producers, never on anything a producer
-  # reports, and `{}` (none stated) reads as every category, so a full capture
-  # and a caller that passes neither interest fold as before.
+  # Breakaway reports are folded only when the producers published every record
+  # the authorship check (ROUND-3 S3a, `breakawayAuthContext`) reads: the write
+  # observations (`AuthorshipObservations`), carried by an `mrFileOpen` for
+  # writing (`file-reads`) as well as by an `mrFileWrite` (`file-writes`). The
+  # shims publish those under every interest (`shimRecordWanted`), so
+  # `authorshipEvidenceMonitored` holds for every interest set and the fold,
+  # like the grade, is the same whatever `--interest` asked for. Were the gate
+  # ever to drop them under some interest, the guard would refuse every report
+  # there: a peer the tree talked to would stay unaccounted for and the capture
+  # would grade `mcIncomplete`, as it would with no report directory, rather
+  # than trust a report whose author nothing recorded. The test is on the
+  # interest the HOST told the producers, never on anything a producer reports,
+  # and `{}` (none stated) reads as every category.
   let foldInterest =
     if monitoredInterest != {}: monitoredInterest else: observedInterest
-  if reportDir.len > 0 and ecFileWrites in normalizeInterest(foldInterest):
+  if reportDir.len > 0 and
+      authorshipEvidenceMonitored(normalizeInterest(foldInterest)):
     # ROUND-2 R8 — authenticate reports against what the shim actually observed
     # (run id, connected peers, recorded nonces) so a forged / partial / stale
     # report can no longer suppress the downgrade. See loadBreakawayReports.
