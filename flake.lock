@@ -196,17 +196,17 @@
     "cli-spec-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1795709356,
-        "narHash": "sha256-H8275yFYko6rMzlYYHu042GWCHqZK1nqdrwGuh9sOq4=",
+        "lastModified": 1796920169,
+        "narHash": "sha256-08zBqeLUt1vuvupm2rDZqZ7Y73qwN0hZOwOkrvxJ1Z4=",
         "owner": "metacraft-labs",
         "repo": "nim-cli-spec",
-        "rev": "4b25b3fda304a567be036dfadbe4ef42b0c93924",
+        "rev": "636f937563bda303983a6aa939ed63f546c7e9e7",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "nim-cli-spec",
-        "rev": "4b25b3fda304a567be036dfadbe4ef42b0c93924",
+        "rev": "636f937563bda303983a6aa939ed63f546c7e9e7",
         "type": "github"
       }
     },
@@ -2157,17 +2157,17 @@
     "shm-gset-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796641984,
-        "narHash": "sha256-mgN8WgKblouquv9+XfFG5Ii5e/lgw2l/NZuwaIjYlUA=",
+        "lastModified": 1796991111,
+        "narHash": "sha256-xopUtFwg0/HXdU4gpUtFIZ5IKfc7XZc/1+DmNJDNq14=",
         "owner": "metacraft-labs",
         "repo": "nim-shm-gset",
-        "rev": "d0bef92147533b0767246dc37f0340c358c91e0d",
+        "rev": "b87e0d78fcf6682099bdb3fe03cbcfb36cddd7e1",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "nim-shm-gset",
-        "rev": "d0bef92147533b0767246dc37f0340c358c91e0d",
+        "rev": "b87e0d78fcf6682099bdb3fe03cbcfb36cddd7e1",
         "type": "github"
       }
     },
@@ -2194,17 +2194,17 @@
     "stackable-hooks-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1796062819,
-        "narHash": "sha256-Sem9TFkpwJHu3f22OjgUP8jims7ptYxOvMYAQjur0W0=",
+        "lastModified": 1796870411,
+        "narHash": "sha256-wc0/IeWZBDnp3oyN9A7KPauAWe64/f02J53WAdXCyAI=",
         "owner": "metacraft-labs",
         "repo": "nim-stackable-hooks",
-        "rev": "88de09a62b23204bac9ca3dd2660822213221863",
+        "rev": "af4cc49aec9b72db67fbb394a4e56967834a0bce",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "nim-stackable-hooks",
-        "rev": "88de09a62b23204bac9ca3dd2660822213221863",
+        "rev": "af4cc49aec9b72db67fbb394a4e56967834a0bce",
         "type": "github"
       }
     },

@@ -158,6 +158,9 @@ package io_mon:
         # tests/linux/test_io_mon_linux_arm_time64_waits_strip_the_trap_signal.nim
         "io-mon-test-armhf-cc"
         "io-mon-test-qemu-arm"
+        # tests/linux/test_io_mon_linux_syscall_front_probe.nim (AArch64)
+        "io-mon-test-zig"
+        "io-mon-test-qemu-aarch64"
       when defined(amd64) or defined(arm64):
         # tests/linux/test_io_mon_linux_shim_refuses_non_glibc.nim
         "io-mon-test-musl-cc"
@@ -460,10 +463,18 @@ package io_mon:
           # stack the shim's trap paths add; an outer shim would be loaded
           # into the unmonitored controls too.
           "test_io_mon_linux_trap_signal_stays_the_shims.nim",
+          # Compares hosts that load a library from an excluded prefix
+          # unmonitored with runs under its private shim; an outer shim would
+          # be loaded into the unmonitored controls too.
+          "test_io_mon_linux_excluded_image_signal_calls.nim",
           # Compares C hosts and cgo Go programs unmonitored with runs under
           # its private shim, and preloads that shim directly; an outer shim
           # would be loaded into the unmonitored controls too.
-          "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim"]) or
+          "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack.nim",
+          # Compares a host that vforks through syscall(2) unmonitored with
+          # runs under its private shim; an outer shim would be loaded into
+          # the unmonitored control and would own the host's syscall(2).
+          "test_io_mon_linux_syscall_vfork_on_callers_stack.nim"]) or
         (defined(windows) and source.extractFilename in [
         "test_io_mon_cli_exit_status.nim",
         "test_io_mon_windows_exit_status.nim",
@@ -532,7 +543,9 @@ package io_mon:
           "test_io_mon_linux_tree_ledger.nim",
           "test_io_mon_uninjectable_image_entry.nim",
           "test_io_mon_inline_site_table.nim",
-          "test_io_mon_userns_requirement.nim"]
+          "test_io_mon_userns_requirement.nim",
+          # Installs its excluded library under an overlay of /usr.
+          "test_io_mon_linux_excluded_image_signal_calls.nim"]
       let executeEnv =
         if usesUserNamespaces: @[("IO_MON_TEST_REQUIRE_USERNS", "1")]
         else: newSeq[(string, string)]()
@@ -579,9 +592,13 @@ package io_mon:
                     "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack"]:
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["go"])
         when defined(amd64):
-          if stem == "test_io_mon_linux_arm_time64_waits_strip_the_trap_signal":
+          if stem in ["test_io_mon_linux_arm_time64_waits_strip_the_trap_signal",
+                      "test_io_mon_linux_syscall_front_probe"]:
             appendRegisteredActionToolIdentityRefs(executeEdge.id,
               ["io-mon-test-armhf-cc", "io-mon-test-qemu-arm"])
+          if stem == "test_io_mon_linux_syscall_front_probe":
+            appendRegisteredActionToolIdentityRefs(executeEdge.id,
+              ["io-mon-test-zig", "io-mon-test-qemu-aarch64"])
         when defined(amd64) or defined(arm64):
           if stem == "test_io_mon_linux_shim_refuses_non_glibc":
             appendRegisteredActionToolIdentityRefs(executeEdge.id,

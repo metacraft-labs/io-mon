@@ -264,6 +264,58 @@ suite "io-mon T0 earned-completeness (unmonitoredSubtreeLossCount)":
     let records = @[start(1), spawn(1, 2), start(2)]
     check unmonitoredSubtreeLossCount(records) == 0
 
+  # A raw vfork (or CLONE_VM | CLONE_VFORK clone) made through syscall(2) or
+  # an inline `syscall` is recorded by the parent as a spawn marked
+  # `vfork=1`. Its child runs in the parent's memory until it execs or exits
+  # and records a process-start only if it execs, so it is graded as the
+  # child of glibc's unhooked vfork(3), which has no spawn record, for
+  # signal (a). Signal (b) holds its pid to the vfork form: every monitored
+  # image it execs adds one start to one exec, so `execs > starts` means its
+  # last exec ran unmonitored (stricter than vfork(3), which has none).
+  proc vforkSpawn(parent, child: uint64): MonitorRecord =
+    MonitorRecord(kind: mrProcessSpawn, observationKind: moExecute,
+      osPid: parent, childOsPid: child, result: int64(child),
+      detail: "vfork route=syscall vfork=1")
+
+  test "a vfork spawn whose child exited without exec'ing yields NO loss":
+    let records = @[start(1), vforkSpawn(1, 2)]
+    check unmonitoredSubtreeLossCount(records) == 0
+
+  test "a vfork spawn whose child exec'd through a hooked exec yields NO loss":
+    # The exec record and the new image's start: one each, as for vfork(3).
+    let records = @[start(1), vforkSpawn(1, 2), execRec(2), start(2)]
+    check unmonitoredSubtreeLossCount(records) == 0
+
+  test "a vfork child whose exec has no post-exec process-start is a loss":
+    # The exec'd image never loaded the shim (a setuid or otherwise
+    # uninjectable image): one exec, no start.
+    let records = @[start(1), vforkSpawn(1, 2), execRec(2)]
+    let details = unmonitoredSubtreeLossDetails(records)
+    check details.len == 1
+    check details.len == 1 and
+      details[0].startsWith("exec without post-exec process-start pid=2 ")
+
+  test "a vfork child whose LAST exec has no post-exec start is a loss":
+    # A monitored image, then an exec into an unmonitored one.
+    let records = @[start(1), vforkSpawn(1, 2), execRec(2), start(2),
+      execRec(2)]
+    check unmonitoredSubtreeLossCount(records) == 1
+
+  test "a vfork child whose exec failed yields NO loss":
+    # The attempt and its `execstatus=failed` follow-up, then a raw exit.
+    let failed = MonitorRecord(kind: mrProcessExec, observationKind: moExecute,
+      osPid: 2, result: -2, detail: "execstatus=failed errno=2")
+    let records = @[start(1), vforkSpawn(1, 2), execRec(2), failed]
+    check unmonitoredSubtreeLossCount(records) == 0
+
+  test "only `vfork=1` exempts a spawn; the same child unmarked is checked":
+    let marked = vforkSpawn(1, 2)
+    var unmarked = marked
+    unmarked.detail = "vfork route=syscall vfork=0"
+    check unmonitoredSubtreeLossCount(@[start(1), unmarked]) == 1
+    check unmonitoredSubtreeLossCount(
+      @[start(1), unmarked, execRec(2), start(2)]) == 1
+
 suite "io-mon T3a IPC-breakaway downgrade (unmonitoredSubtreeLossCount)":
   test "connect to an OUT-OF-TREE daemon (peer pid not in set) yields one loss":
     # The adv_proctree escape: client 100 connects to daemon pid 999 which never

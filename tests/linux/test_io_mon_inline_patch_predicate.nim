@@ -153,6 +153,70 @@ suite "inline-syscall patch predicate precedence":
     check not shouldPatchInlineSyscallMapping(
       mapping(""), executablePath = userApp, own = noOwn)
 
+suite "the raw syscalls of excluded images, once the process has a site":
+  ## An image the program scan excludes by its directory (a runtime under
+  ## `/nix/store`, `/lib` or `/usr/lib`) can issue a raw `rt_sigaction` or
+  ## `rt_sigprocmask` that takes the trap signal away from every patched
+  ## site, so `shouldTrapExcludedImageMapping` selects it for the pass that
+  ## patches such images' raw syscalls. The C runtime, the loader and the
+  ## shim stay unpatched: the shim's own interposers reach the kernel
+  ## through them. `tests/linux/test_io_mon_linux_excluded_image_signal_calls.nim`
+  ## drives the real shim; these cases pin the selection.
+  let exe = "/opt/app/bin/app"
+
+  test "a runtime excluded by its directory is selected":
+    for path in ["/nix/store/aaaa-go-1.25/lib/libgo-runtime.so",
+                 "/usr/lib/x86_64-linux-gnu/libclang_rt.asan.so",
+                 "/lib/libfoo.so.1", "/usr/lib64/libbar.so"]:
+      let m = mapping(path)
+      check not shouldPatchInlineSyscallMapping(m, exe, noOwn)
+      check shouldTrapExcludedImageMapping(m, exe, noOwn)
+
+  test "a store executable is selected, as cc1 is excluded from the program scan":
+    let cc1 = "/nix/store/aaaa-gcc-14.3.0/libexec/gcc/x86_64/14.3.0/cc1"
+    check shouldTrapExcludedImageMapping(mapping(cc1), cc1, noOwn)
+
+  test "an executable mapping that is neither the executable nor a .so is selected":
+    check shouldTrapExcludedImageMapping(mapping("/opt/app/plugin.bundle"),
+                                         exe, noOwn)
+
+  test "the C runtime and the loader are never selected, wherever they are":
+    for path in ["/nix/store/aaaa-glibc-2.40/lib/libc.so.6",
+                 "/usr/lib/x86_64-linux-gnu/libc.so.6",
+                 "/lib64/ld-linux-x86-64.so.2",
+                 "/nix/store/aaaa-glibc-2.40/lib/libpthread.so.0",
+                 "/usr/lib/libnss_files.so.2", "/opt/glibc/lib/librt.so.1"]:
+      check isLibcRuntimeMappingPath(path)
+      check not shouldTrapExcludedImageMapping(mapping(path), exe, noOwn)
+    check not isLibcRuntimeMappingPath("/nix/store/aaaa-go/lib/libgo.so")
+
+  test "a monitor shim is never selected, by name or by address":
+    check not shouldTrapExcludedImageMapping(
+      mapping("/nix/store/aaaa-io-mon/lib/librepro_monitor_shim.so"), exe,
+      noOwn)
+    let renamed = mapping("/nix/store/aaaa-x/lib/renamed.so",
+                          start = 0x7f0000001000'u, stop = 0x7f0000080000'u,
+                          inode = 9)
+    let own = ownImageOf([renamed], 0x7f0000002000'u)
+    check shouldTrapExcludedImageMapping(renamed, exe, noOwn)
+    check not shouldTrapExcludedImageMapping(renamed, exe, own)
+
+  test "a mapping the program scan patches is not selected twice":
+    check not shouldTrapExcludedImageMapping(mapping("/opt/app/lib/libfoo.so"),
+                                             exe, noOwn)
+    check not shouldTrapExcludedImageMapping(mapping(exe), exe, noOwn)
+
+  test "writable, shared, anonymous and non-code mappings are never selected":
+    let store = "/nix/store/aaaa-go/lib/libgo.so"
+    check not shouldTrapExcludedImageMapping(mapping(store, writable = true),
+                                             exe, noOwn)
+    check not shouldTrapExcludedImageMapping(
+      mapping(store, privateMapping = false), exe, noOwn)
+    check not shouldTrapExcludedImageMapping(mapping(""), exe, noOwn)
+    check not shouldTrapExcludedImageMapping(mapping("[vdso]"), exe, noOwn)
+    check not shouldTrapExcludedImageMapping(
+      mapping(store, executable = false), exe, noOwn)
+
 suite "the running image is excluded by address, not by file name":
   ## The shim used to recognise its own mapping by file name, so a copy of the
   ## shim under any other file name patched its own raw-syscall sites and died

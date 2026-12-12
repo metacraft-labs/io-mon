@@ -34,6 +34,9 @@
 ##   `_Fork()`, and on x86_64 an inline `syscall` instruction), none of which
 ##   runs atfork handlers: the child skips bookkeeping, so the
 ##   capture must report the skipped-evidence loss and not be complete.
+## - the same raw clones from a single-threaded parent: no lock can be held,
+##   so the child records its open under its own pid, after its own
+##   process-start, and the capture is complete with no loss.
 ## - libc `fork` while a second thread holds a shim lock, each lock the
 ##   atfork child handler checks in turn: the child must skip and report.
 ##   Contention cannot force that path, so a shim built with the test-only
@@ -310,17 +313,29 @@ type Outcome = object
   missing: int
   skippedLoss: bool
   complete: bool
+  ownIdentity: bool  ## every input open is the child's own: its pid has a
+                     ## process-start whose parent pid has one too
+  losses: int
 
 proc capture(f: Fixture; tag, route, thread, ending: string;
-             count: int): Outcome =
+             count: int; fileTransport = false): Outcome =
+  ## `fileTransport`: capture on the file transport
+  ## (`REPRO_MONITOR_DEP_SHM_DISABLE=1`), which keeps every record's pid, so
+  ## `ownIdentity` can be read; the default transport keeps a record's
+  ## identity only as far as the dependency set needs it.
   let tree = f.work / ("tree-" & tag)
   createDir(tree)
   writeFile(tree / "busy.txt", "b\n")
   for i in 0 ..< count:
     writeFile(tree / ("input-" & $i & ".txt"), "child input\n")
   let depfile = f.work / (tag & ".iomon")
+  var env = f.env
+  if fileTransport:
+    env = newStringTable(modeCaseSensitive)
+    for k, v in f.env: env[k] = v
+    env["REPRO_MONITOR_DEP_SHM_DISABLE"] = "1"
   let cap = run(f.snoopBin, @["run", "--depfile", depfile, "--", f.host,
-    tree, route, thread, ending, f.noop, $count], f.env)
+    tree, route, thread, ending, f.noop, $count], env)
   checkpoint(tag & ": " & cap.output)
   doAssert cap.code == 0, tag & ": host failed with " & $cap.code
   let dep = readMonitorDepFile(depfile)
@@ -331,6 +346,20 @@ proc capture(f: Fixture; tag, route, thread, ending: string;
   result.skippedLoss = dep.records.anyIt(it.kind == mrEventLoss and
     it.detail.startsWith(skippedEvidenceDetail))
   result.complete = dep.completeness == mcComplete
+  result.losses = dep.records.countIt(it.kind == mrEventLoss)
+  var started: seq[(uint64, uint64)]   # (pid, parent pid) of each start
+  for r in dep.records:
+    if r.kind == mrProcessStart: started.add((r.osPid, r.parentOsPid))
+  proc childStart(pid: uint64): bool =
+    for (p, parent) in started:
+      if p == pid and started.anyIt(it[0] == parent): return true
+    false
+  result.ownIdentity = true
+  for i in 0 ..< count:
+    let path = tree / ("input-" & $i & ".txt")
+    for r in dep.records:
+      if r.kind == mrFileOpen and r.path == path and not childStart(r.osPid):
+        result.ownIdentity = false
   for r in dep.records:
     if r.kind == mrEventLoss:
       checkpoint(tag & ": event-loss " & r.detail)
@@ -382,6 +411,28 @@ suite "io-mon Linux shim: fork children of multi-threaded processes":
         check o.missing == 1
         check o.skippedLoss
         check not o.complete
+    removeDir(f.work)
+
+  test "t_raw_clone_child_of_a_single_threaded_parent_records_as_itself":
+    ## A single-threaded parent's raw clone child keeps recording, as a libc
+    ## fork child does: under its own pid, after its own process-start, into
+    ## its own fragment, and the capture is complete. Through io-mon df61531
+    ## its records carried the parent's cached pid, it recorded no
+    ## process-start, and the syscall(2) and inline routes graded the capture
+    ## incomplete with `unsupported nr=56` from the clone itself.
+    let f = setUpFixture("single")
+    var routes = @["syscall-clone", "glibc-clone", "_Fork"]
+    when defined(amd64):
+      routes.add "inline-clone"
+    for route in routes:
+      for ending in ["exec", "exit"]:
+        let o = capture(f, "single-" & route & "-" & ending, route, "none",
+          ending, 1, fileTransport = true)
+        check o.missing == 0
+        check o.ownIdentity
+        check not o.skippedLoss
+        check o.losses == 0
+        check o.complete
     removeDir(f.work)
 
   test "t_libc_fork_child_with_a_held_shim_lock_reports_skipped_evidence":

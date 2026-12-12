@@ -215,9 +215,7 @@
 ##     dequeues a signal of the waited set that arrives during the wait,
 ##     blocked or not); wait-other: a wait whose set does not hold SIGTRAP
 ##     leaves a held one held; wait-cancel: a thread cancelled in sigwait
-##     runs a cleanup handler that reaches the patched site. A wait does
-##     not take a SIGTRAP the shim already holds (a residual stated in
-##     linux_trap_signal.c), so no case waits for one. wait-saved: the wait
+##     runs a cleanup handler that reaches the patched site. wait-saved: the wait
 ##     set is getcontext's mask saved while SIGTRAP was blocked; sigwait,
 ##     sigwaitinfo and sigtimedwait each take a SIGTRAP sent (tgkill) once
 ##     the thread is inside rt_sigtimedwait (read from
@@ -227,6 +225,24 @@
 ##     until these took the saved-mask record as SIGTRAP the waits never
 ##     returned (exit 142, alarm) and the signalfd's mask lacked it. Each
 ##     mode arms alarm(10), so a wait that never returns ends with SIGALRM.
+##   - wait-held-*: a wait on SIGTRAP made after a SIGTRAP was sent while
+##     the host blocked it, so the signal is pending when the wait starts
+##     and the wait must take it at once: sigwait, sigwaitinfo and
+##     sigtimedwait after a raise (a delivery held for the thread);
+##     sigwaitinfo after kill(getpid()) in a one-thread host (held for the
+##     process); rt_sigtimedwait through syscall(2) and at the patched site
+##     (raw); and sigwait and a loop around the raw call at the patched site
+##     while a SIGUSR1 handler, sent once the host is inside
+##     rt_sigtimedwait, raises SIGTRAP (held while the handler runs, which
+##     the kernel leaves pending for the resumed wait). The shim kept
+##     SIGTRAP really unblocked and held each one in its own state, which
+##     the kernel never saw, so before the fix (io-mon `727b9ce1`) sigwait
+##     and sigwaitinfo never returned (exit 142, alarm), sigtimedwait and
+##     the syscall(2) form timed out (r=-1) and the raw form returned
+##     -EAGAIN (r=-11), each leaving SIGTRAP pending (pending-after=111);
+##   - wait-signalfd: the stated limit. Unmonitored, a signalfd made after
+##     a held raise reads SIGTRAP; under the shim it is not readable, the
+##     signal stays pending in the host's view, and sigwait then takes it.
 ## A cgo Go program is a further host: it must print the same line and exit
 ## 0 under the shim, and its raw open of a file must be recorded. It is
 ## built with `IO_MON_TEST_GO` when that is set, else with the `go` on PATH.
@@ -1177,6 +1193,130 @@ static unsigned long long signalfd_kernel_mask(int fd) {
   return line != NULL ? strtoull(line + 8, NULL, 16) : 0;
 }
 
+/* wait-held-*: SIGUSR1, sent once the waiter is inside rt_sigtimedwait,
+ * runs a handler that raises SIGTRAP while SIGTRAP is blocked. */
+static volatile int held_usr1 = 0;
+static void on_usr1_raise_trap(int sig) {
+  (void)sig;
+  held_usr1++;
+  raise(SIGTRAP);
+}
+static volatile pid_t held_waiter = 0;
+static void *usr1_held_waiter(void *arg) {
+  (void)arg;
+  for (int i = 0; i < 5000 && !thread_in_syscall(held_waiter,
+                                                  SYS_rt_sigtimedwait); ++i)
+    usleep(1000);
+  syscall(SYS_tgkill, getpid(), held_waiter, SIGUSR1);
+  return NULL;
+}
+
+/* wait-held-*: a wait on SIGTRAP made AFTER a SIGTRAP was sent while it
+ * was blocked: the signal is pending when the wait starts, and each wait
+ * must take it at once. A wait that does not returns only at alarm(10). */
+static int wait_held_case(const char *mode, const char *name) {
+  sigset_t w;
+  sigemptyset(&w);
+  sigaddset(&w, SIGTRAP);
+  char pending[4];
+  block_trap(SIG_BLOCK);
+  siginfo_t si;
+  memset(&si, 0, sizeof si);
+  struct timespec bound = {5, 0};
+  int r = -100, sig = 0, tries = 0;
+  if (strcmp(mode, "wait-held-sigwait") == 0) {
+    raise(SIGTRAP);
+    r = sigwait(&w, &sig);
+    si.si_code = 1000;
+  } else if (strcmp(mode, "wait-held-waitinfo") == 0) {
+    raise(SIGTRAP);
+    r = sigwaitinfo(&w, &si);
+  } else if (strcmp(mode, "wait-held-timedwait") == 0) {
+    raise(SIGTRAP);
+    r = sigtimedwait(&w, &si, &bound);
+  } else if (strcmp(mode, "wait-held-process") == 0) {
+    /* Directed at the process, whose only thread blocks it. */
+    kill(getpid(), SIGTRAP);
+    r = sigwaitinfo(&w, &si);
+  } else if (strcmp(mode, "wait-held-syscall") == 0) {
+    raise(SIGTRAP);
+    r = (int)syscall(SYS_rt_sigtimedwait, &w, &si, &bound, 8);
+  } else if (strcmp(mode, "wait-held-raw") == 0) {
+    /* At the patched site. */
+    raise(SIGTRAP);
+    r = (int)raw6(SYS_rt_sigtimedwait, (long)&w, (long)&si, (long)&bound, 8,
+                  0, 0);
+  } else if (strcmp(mode, "wait-held-handler") == 0 ||
+             strcmp(mode, "wait-held-handler-raw") == 0) {
+    /* The SIGTRAP is raised by a handler that interrupts the wait: the
+     * kernel leaves it pending (the handler runs with the thread's mask),
+     * and the wait, resumed by glibc's sigwait or by the host's own loop
+     * around the raw call, takes it. */
+    signal(SIGUSR1, on_usr1_raise_trap);
+    held_waiter = gettid();
+    pthread_t t;
+    if (pthread_create(&t, NULL, usr1_held_waiter, NULL) != 0) return 45;
+    if (strcmp(mode, "wait-held-handler") == 0) {
+      r = sigwait(&w, &sig);
+      tries = 1;
+    } else {
+      do {
+        ++tries;
+        r = (int)raw6(SYS_rt_sigtimedwait, (long)&w, (long)&si, (long)&bound,
+                      8, 0, 0);
+      } while (r == -EINTR && tries < 10);
+    }
+    pthread_join(t, NULL);
+    printf("%s r=%d sig=%d tries=%d usr1=%d", mode, r, sig, tries,
+           held_usr1);
+    si.si_code = 1000;
+  } else {
+    return 46;
+  }
+  trap_pending(pending);
+  block_trap(SIG_UNBLOCK);
+  if (strncmp(mode, "wait-held-handler", 17) == 0)
+    printf(" pending-after=%s got=%d open=%d\n", pending, saved_got,
+           raw_open(name));
+  else
+    printf("%s r=%d sig=%d code=%d own=%d pending-after=%s got=%d "
+           "open=%d\n", mode, r, sig, si.si_code,
+           si.si_code == 1000 || si.si_pid == getpid(), pending, saved_got,
+           raw_open(name));
+  return 0;
+}
+
+/* wait-signalfd: a signalfd made after a SIGTRAP was sent while it was
+ * blocked. Without the shim the signal is pending and the signalfd reads
+ * it. Under the shim the signalfd never reports SIGTRAP (a limit stated in
+ * linux_trap_signal.c's header): the signal stays pending in the
+ * program's view, and a sigwait after it takes it. */
+static int wait_signalfd_case(const char *mode, const char *name) {
+  sigset_t w;
+  sigemptyset(&w);
+  sigaddset(&w, SIGTRAP);
+  char pending[4], before[4];
+  block_trap(SIG_BLOCK);
+  raise(SIGTRAP);
+  int sfd = signalfd(-1, &w, SFD_CLOEXEC | SFD_NONBLOCK);
+  struct pollfd p = {sfd, POLLIN, 0};
+  int readable = sfd >= 0 && poll(&p, 1, 100) == 1 && (p.revents & POLLIN);
+  struct signalfd_siginfo ssi;
+  int signo = 0;
+  if (readable && read(sfd, &ssi, sizeof ssi) == (ssize_t)sizeof ssi)
+    signo = (int)ssi.ssi_signo;
+  if (sfd >= 0) close(sfd);
+  trap_pending(before);
+  int sig = 0, r = -100;
+  if (!readable) r = sigwait(&w, &sig);
+  trap_pending(pending);
+  block_trap(SIG_UNBLOCK);
+  printf("%s readable=%d signo=%d pending=%s sigwait=%d sig=%d "
+         "pending-after=%s got=%d open=%d\n", mode, readable, signo, before,
+         r, sig, pending, saved_got, raw_open(name));
+  return 0;
+}
+
 static int wait_case(const char *mode) {
   alarm(10);
   signal(SIGTRAP, on_trap_saved);
@@ -1185,6 +1325,9 @@ static int wait_case(const char *mode) {
   sigaddset(&w, SIGTRAP);
   char name[64], pending[4];
   snprintf(name, sizeof name, "in-%s.txt", mode);
+  if (strncmp(mode, "wait-held-", 10) == 0) return wait_held_case(mode, name);
+  if (strcmp(mode, "wait-signalfd") == 0)
+    return wait_signalfd_case(mode, name);
   if (strcmp(mode, "wait-saved") == 0) {
     /* The wait set is a mask saved while SIGTRAP was blocked; a SIGTRAP
      * sent while the thread waits on it is taken by each wait. */
@@ -2051,7 +2194,11 @@ suite "the trap signal stays the shim's for the life of the image":
                  "stamped-setmask", "stamped-sigsuspend", "stamped-ppoll",
                  "stamped-samask", "stamped-attr", "stamped-spawn",
                  "sigsuspend-null", "wait-thread", "wait-process",
-                 "wait-other", "wait-cancel", "wait-saved"]:
+                 "wait-other", "wait-cancel", "wait-saved",
+                 "wait-held-sigwait", "wait-held-waitinfo",
+                 "wait-held-timedwait", "wait-held-process",
+                 "wait-held-syscall", "wait-held-raw", "wait-held-handler",
+                 "wait-held-handler-raw", "wait-signalfd"]:
       writeFile(tree / ("in-" & name & ".txt"), name)
     let bareEnv = unmonitoredEnv()
     let monitoredEnv = unmonitoredEnv()
@@ -2490,6 +2637,38 @@ suite "the trap signal stays the shim's for the life of the image":
         check r.code == 0
         check r.output.strip == mode & " " & expected
         check openedThroughSite(depfile, mode)
+
+    for (mode, expected) in [
+        ("wait-held-sigwait", "r=0 sig=5 code=1000 own=1"),
+        ("wait-held-waitinfo", "r=5 sig=0 code=0 own=1"),
+        ("wait-held-timedwait", "r=5 sig=0 code=0 own=1"),
+        ("wait-held-process", "r=5 sig=0 code=0 own=1"),
+        ("wait-held-syscall", "r=5 sig=0 code=-6 own=1"),
+        ("wait-held-raw", "r=5 sig=0 code=-6 own=1"),
+        ("wait-held-handler", "r=0 sig=5 tries=1 usr1=1"),
+        ("wait-held-handler-raw", "r=5 sig=0 tries=2 usr1=1")]:
+      test "a wait on SIGTRAP takes one sent while it was blocked: " & mode:
+        var depfile: string
+        let r = sameAsBareWith(plainHost, mode, depfile)
+        check r.code == 0
+        check r.output.strip == mode & " " & expected &
+          " pending-after=000 got=0 open=1"
+        check openedThroughSite(depfile, mode)
+
+    test "a signalfd never reports SIGTRAP, which stays pending for sigwait":
+      # The limit linux_trap_signal.c's header states: unmonitored, the
+      # signalfd reads the pending SIGTRAP; monitored it is not readable,
+      # the signal stays pending in the program's view, and sigwait takes it.
+      let control = bareWith(plainHost, "wait-signalfd")
+      check control.code == 0
+      check control.output.strip == "wait-signalfd readable=1 signo=5 " &
+        "pending=000 sigwait=-100 sig=0 pending-after=000 got=0 open=1"
+      var depfile: string
+      let r = monitoredWith(plainHost, "wait-signalfd", depfile)
+      check r.code == 0
+      check r.output.strip == "wait-signalfd readable=0 signo=0 " &
+        "pending=111 sigwait=0 sig=5 pending-after=000 got=0 open=1"
+      check openedThroughSite(depfile, "wait-signalfd")
 
     test "a handler installed before the shim's constructor loses SIGTRAP from its sa_mask":
       # A library the host links against installs, from its constructor

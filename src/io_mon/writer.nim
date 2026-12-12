@@ -1,6 +1,8 @@
 import std/[algorithm, atomics, locks, monotimes, os, sets, strutils, tables,
             times]
 from io_mon/paths import extendedPath
+import io_mon/regular_file
+export regular_file.NonRegularEntryError
 
 import io_mon/codec
 import io_mon/capabilities
@@ -334,9 +336,20 @@ when fragmentFileIsFd:
     ## fragment directory is pinned, only a fragment in it is opened, relative
     ## to its handle: no symlink is followed, only a regular file with one
     ## link is accepted, and a path anywhere else is refused.
+    ##
+    ## `O_NONBLOCK`, and only a regular file is accepted on either branch.
+    ## The monitored command can write the fragment directory, so it can put
+    ## a FIFO at its own fragment's name; a write-only open of a FIFO with no
+    ## reader would otherwise block this process in its own monitor for ever
+    ## (POSIX `open(2)`, `O_NONBLOCK`:
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html).
+    ## With `O_NONBLOCK` that open fails (ENXIO) and any other non-regular
+    ## entry is refused after `fstat`, so the append fails as for any other
+    ## open failure, and the merge grades the entry left at that name as
+    ## event loss. `O_NONBLOCK` changes nothing for a regular file.
     doAssert mode == fmAppend
     let Flags = posix.O_WRONLY or posix.O_CREAT or posix.O_APPEND or
-      posix.O_CLOEXEC
+      posix.O_CLOEXEC or posix.O_NONBLOCK
     f = noFragFile()
     if gFragDirFdPlus1 > 0:
       if parentDir(path) != gFragDirPath:
@@ -356,8 +369,14 @@ when fragmentFileIsFd:
       f = FragFile(fd)
       return true
     let fd = posix.open(cstring(path), Flags, posix.Mode(0o666))
+    if fd < 0:
+      return false
+    var st: posix.Stat
+    if posix.fstat(fd, st) != 0 or not posix.S_ISREG(st.st_mode):
+      discard posix.close(fd)
+      return false
     f = FragFile(fd)
-    fd >= 0
+    true
 
   proc writeBuffer(f: FragFile; buffer: pointer; len: Natural): int
       {.raises: [].} =
@@ -2631,7 +2650,10 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   markReadingSentinel(record)
 
 proc readFragmentRecords*(path: string): seq[MonitorRecord] =
-  let raw = readFile(extendedPath(path)).toBytes()
+  ## Raises `NonRegularEntryError` for an entry that is not a regular file
+  ## (`regular_file.readRegularFile`): it never blocks on a FIFO and never
+  ## follows a link.
+  let raw = readRegularFile(extendedPath(path)).toBytes()
   decodeFrames(raw)
 
 proc readFragmentRecordsTolerant*(path: string; cleanEof: var bool):
@@ -2641,8 +2663,10 @@ proc readFragmentRecordsTolerant*(path: string; cleanEof: var bool):
   ## instead of raising, so a SIGKILL'd producer's fragment can still
   ## be merged into the canonical depfile. ``cleanEof`` reports whether
   ## the fragment decoded fully (see ``decodeFramesTolerant``); a
-  ## ``false`` value MUST block cache publication (fail-closed).
-  let raw = readFile(extendedPath(path)).toBytes()
+  ## ``false`` value MUST block cache publication (fail-closed). Raises
+  ## `NonRegularEntryError` for an entry that is not a regular file, without
+  ## blocking on it (`regular_file.readRegularFile`).
+  let raw = readRegularFile(extendedPath(path)).toBytes()
   decodeFramesTolerant(raw, cleanEof)
 
 proc readFragmentRecordsTolerant*(path: string): seq[MonitorRecord] =
@@ -2713,6 +2737,12 @@ const
   NonceToken = "nonce"              ## ipc-connect: per-connection nonce (R8)
   ChanToken = "chan"                ## ROUND-3 S1: external-content channel class
   RoleToken = "role"                ## ROUND-3 S1: external-content channel side
+  VforkSpawnToken* = "vfork"        ## spawn: `1` when the child shares its
+                                    ## creator's memory until it execs or
+                                    ## exits (vfork, or a CLONE_VM |
+                                    ## CLONE_VFORK clone): it records a
+                                    ## process-start only if it execs, so the
+                                    ## subtree check expects none from it
   ExecStatusToken = "execstatus"    ## Process-exec follow-up marker
                                     ## (``failed`` = execve returned an error,
                                     ## e.g. ENOENT for bash configure's platform
@@ -2777,6 +2807,14 @@ proc detailTokenDuplicate(detail, key: string): bool =
         return true
       seen = true
   false
+
+proc isVforkSpawn(record: MonitorRecord): bool =
+  ## A spawn whose child shares its creator's memory until it execs or exits
+  ## (`VforkSpawnToken`). Exempting it from the subtree check weakens nothing
+  ## a program could not weaken by omitting the record, so a duplicate token
+  ## needs no fail-closed treatment beyond requiring the value `1`.
+  record.kind == mrProcessSpawn and
+    detailToken(record.detail, VforkSpawnToken) == "1"
 
 proc trustedDetailToken(detail, key: string): string =
   ## Extract a detail token only when it is unique. Duplicate identity tokens are
@@ -2911,7 +2949,11 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ##     whole subtree (and every file it read) ran unmonitored (a posix_spawn into
   ##     a hardened/notarized binary, or break #1's spawn arm). A fork child is
   ##     safe: it inherits the loaded shim and emits its OWN process-start, so it
-  ##     is always matched.
+  ##     is always matched. A spawn marked `vfork=1` (`VforkSpawnToken`) is not
+  ##     checked here: its child runs in the creator's memory until it execs
+  ##     or exits and records a process-start only if it execs, so a child
+  ##     that exited without exec'ing has none. Its pid is held to the vfork
+  ##     form of (b) instead.
   ##
   ## (b) EXEC into an un-injectable image. An exec — `execve`, or a
   ##     POSIX_SPAWN_SETEXEC spawn (break #2) — REPLACES the current image in the
@@ -2923,7 +2965,13 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   ##     `execCount(pid) >= startCount(pid)` (with execCount > 0) means the LAST
   ##     exec in that pid ran un-monitored — catching a SETEXEC into a hardened
   ##     binary (break #2, which the subtree fail-safe alone misses) AND a plain
-  ##     execve into one.
+  ##     execve into one. A pid named only by `vfork=1` spawns starts with no
+  ##     process-start of its own, so there every monitored image keeps its
+  ##     starts EQUAL to its execs, and `execCount(pid) > startCount(pid)`
+  ##     means its last exec ran unmonitored. That is stricter than the child
+  ##     of glibc's unhooked vfork(3), which has no spawn record and so no
+  ##     form of (b) at all (see below), and it never trips on a child that
+  ##     exits without exec'ing (no execs) or whose execs all failed.
   # ROUND-2 R7 — match on (pid, kernel-start-time), not the bare pid, so a wrapped
   # (recycled) child/peer pid cannot false-match a stale monitored process-start.
   let (startIdents, startPids) = processStartIdentities(records)
@@ -2969,7 +3017,7 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   var flaggedChildren: HashSet[ProcIdentity]
   for r in records:
     if r.kind == mrProcessSpawn and r.childOsPid != 0 and
-        r.childOsPid != r.osPid:
+        r.childOsPid != r.osPid and not isVforkSpawn(r):
       let duplicateChildStart = detailTokenDuplicate(r.detail, ChildStartTimeToken)
       let childStart = trustedDetailToken(r.detail, ChildStartTimeToken)
       let ident = (r.childOsPid, childStart)
@@ -3045,12 +3093,20 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
   #     workloads and would still show up as an out-of-tree IPC
   #     connect if the child does any real I/O.
   var pidsWithAnchoredSpawn = initHashSet[uint64]()
+  # Pids named by a `vfork=1` spawn (and by no other): their initial image
+  # records no process-start, so each monitored exec adds one start to one
+  # exec, and only `execs > starts` means the last exec ran unmonitored.
+  var pidsWithVforkSpawn = initHashSet[uint64]()
   for r in records:
     if r.kind == mrProcessSpawn and r.childOsPid != 0 and
         r.childOsPid != r.osPid:
-      pidsWithAnchoredSpawn.incl r.childOsPid
+      if isVforkSpawn(r):
+        pidsWithVforkSpawn.incl r.childOsPid
+      else:
+        pidsWithAnchoredSpawn.incl r.childOsPid
   for pid, execs in execCount:
-    if pid notin pidsWithAnchoredSpawn:
+    let anchored = pid in pidsWithAnchoredSpawn
+    if not anchored and pid notin pidsWithVforkSpawn:
       continue
     # Subtract failed execs (execve returned an error) from
     # the tally: the exec never landed in an un-injectable image, so
@@ -3064,7 +3120,8 @@ proc unmonitoredSubtreeLossDetails*(records: openArray[MonitorRecord];
     if effectiveExecs <= 0:
       continue
     let starts = startCount.getOrDefault(pid)
-    if effectiveExecs >= starts:
+    if (anchored and effectiveExecs >= starts) or
+        (not anchored and effectiveExecs > starts):
       # Name the image, not just the pid. The pid is dead by the time anyone
       # reads this; the path is what the operator can act on (provision a
       # non-SIP build of it, or accept that this action cannot be cached).
@@ -3487,10 +3544,13 @@ proc loadBreakawayReports*(reportDir: string; monitored: HashSet[uint64];
       continue
     var content = ""
     try:
-      content = readFile(extendedPath(path))
+      content = readRegularFile(extendedPath(path))
     except IOError, OSError:
       # A report that vanished / is unreadable carries no evidence; skip it
-      # rather than abort the whole merge (benign producer race).
+      # rather than abort the whole merge (benign producer race). That
+      # includes an entry that is not a regular file (`NonRegularEntryError`):
+      # a FIFO named like a report is skipped without opening it for a
+      # blocking read, which would never return with no writer.
       continue
     var hasMagic = false
     for rawLine in content.splitLines():
@@ -3937,13 +3997,28 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # Recovered complete frames are still kept for diagnostics/streaming.
   var corruptFragments = 0
   var unreadableFragments = 0
+  # Fragment-named entries that are not regular files. A monitored command
+  # can write its own fragment directory, so it can leave a FIFO, a socket, a
+  # symlink or a directory at a fragment's name. `walkDir` reports a FIFO,
+  # socket or device as `pcFile`. Reading such an entry with `readFile` used
+  # to block for ever (a read-only open of a FIFO waits for a writer), so the
+  # read goes through `readRegularFile`, which never blocks and never follows
+  # a link. Each such entry is evidence the merge cannot use, so it is graded
+  # as event loss, like a fragment that cannot be read; it is never skipped
+  # silently and never followed.
+  var nonRegularFragments: seq[string] = @[]
   if dirExists(extendedPath(fragmentDir)):
     for kind, path in walkDir(extendedPath(fragmentDir)):
-      if kind == pcFile and path.endsWith(".iomon-frag"):
+      if kind != pcFile and path.endsWith(".iomon-frag"):
+        # A symlink (to anything) or a directory at a fragment's name. The
+        # producer writes neither, and following the link would read evidence
+        # from outside this capture.
+        nonRegularFragments.add extractFilename(path)
+      elif kind == pcFile and path.endsWith(".iomon-frag"):
         # TOCTOU tolerance: a monitored build spawns many short-lived children,
         # each writing its own .iomon-frag. A producer can remove/rotate its
         # fragment (or its whole per-process fragment dir) between this walkDir
-        # enumeration and the read below — `readFile` then raises IOError
+        # enumeration and the read below — `readRegularFile` then raises IOError
         # ("cannot open"). A vanished fragment carries no recoverable records, so
         # skip it rather than abort the WHOLE merge (which would fail the entire
         # monitored run on a benign cleanup race). OSError covers a directory
@@ -3958,6 +4033,8 @@ proc mergeFragments*(fragmentDir, outputPath: string;
           records.add readFragmentRecordsForMerge(path, cleanEof)
           if not cleanEof:
             inc corruptFragments
+        except NonRegularEntryError:
+          nonRegularFragments.add fragName
         except IOError, OSError:
           # A vanished entry is the benign walk/read race described above. Any
           # fragment that still exists but cannot be read is missing evidence,
@@ -4042,6 +4119,11 @@ proc mergeFragments*(fragmentDir, outputPath: string;
       records.add MonitorRecord(kind: mrEventLoss,
         observationKind: moEventLoss,
         detail: "unreadable iomon fragment in " & fragmentDir)
+  for name in nonRegularFragments:
+    records.add MonitorRecord(kind: mrEventLoss,
+      observationKind: moEventLoss,
+      detail: "iomon fragment entry is not a regular file: " & name &
+        " in " & fragmentDir)
   # ROUND-5 F (kill-before-flush) — net the IN-FRAGMENT read-tail markers. A
   # monitored process that buffered read records wrote a durable `read-tail-pending`
   # marker to its fragment the instant a batch went dirty, and a `read-tail-committed`

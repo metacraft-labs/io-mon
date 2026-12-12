@@ -8,6 +8,7 @@ import stackable_hooks/platform/linux_raw_syscalls
 import stackable_hooks/platform/linux_image_code_ranges
 import io_mon/hooks/linux_arm_image
 import ./linux_mapping_policy
+import ./linux_excluded_image_scan
 import ../exec_image_header
 import ../inline_site_table
 
@@ -23,6 +24,21 @@ const TrapSignalCHash =
   $cast[uint](trapSignalHashes.hash(staticRead("linux_trap_signal.c")))
 {.compile: ("linux_trap_signal.c",
             "linux_trap_signal_" & TrapSignalCHash & ".o").}
+# Function starts from an image's unwind table, for the pass over excluded
+# images (linux_function_starts.c's header). Named after its hash for the
+# same reason.
+const FunctionStartsCHash =
+  $cast[uint](trapSignalHashes.hash(staticRead("linux_function_starts.c")))
+{.compile: ("linux_function_starts.c",
+            "linux_function_starts_" & FunctionStartsCHash & ".o").}
+# The syscall(2) replacement's assembly front (a child that shares the
+# caller's stack runs no C): see linux_syscall_front.h. Named after a hash of
+# the file and the header it instantiates, as above.
+const SyscallFrontCHash = $cast[uint](trapSignalHashes.hash(
+  staticRead("linux_syscall_replacement_front.c") &
+  staticRead("linux_syscall_front.h")))
+{.compile: ("linux_syscall_replacement_front.c",
+            "linux_syscall_replacement_front_" & SyscallFrontCHash & ".o").}
 
 const linuxPreloadBackend* = "stackable_hooks/platform/linux_preload"
 const
@@ -444,6 +460,19 @@ type
       ## the host handed this process (`io_mon/inline_site_table`) instead of
       ## being decoded. Each one received exactly the sites a decode would
       ## have found; the shim reports the table it used once per process.
+    excludedImagesScanned*: int
+      ## How many mappings of images the scan otherwise excludes
+      ## (`shouldTrapExcludedImageMapping`) had their raw syscalls patched,
+      ## once the process had a patched site to protect
+      ## (`ensureTrapSignalGuard`).
+    trapGuardRefusals*: int
+      ## How many scans left every site of the program unpatched because,
+      ## before the process's first site, another thread's real mask blocked
+      ## the trap signal: code the shim did not see blocked it, and a site
+      ## reached on that thread would have ended the process. Reported as
+      ## event loss; a later scan tries again.
+    trapGuardBlockedTid*: cint
+      ## The first such thread, for the loss record.
 
   AnonymousExecutableRange = object
     start: uint
@@ -700,6 +729,16 @@ extern char **environ;
 # EVENT-LOSS" below. Included (all `static`) rather than linked, so this shim
 # exports no symbol of it.
 {.emit: execImageIncludeDirective.}
+
+# The syscall(2) front's kinds and clone3 layout, which the classification
+# below shares with the front's assembly (linux_syscall_front.h). Included by
+# absolute path, with the header's digest in the emitted text so an edit to
+# it regenerates this module's C (as execImageIncludeDirective does).
+const syscallFrontHeaderPath = currentSourcePath().parentDir() /
+  "linux_syscall_front.h"
+{.emit: "/* linux_syscall_front.h digest " &
+  $trapSignalHashes.hash(staticRead(syscallFrontHeaderPath)) & " */\n" &
+  "#include \"" & syscallFrontHeaderPath & "\"\n".}
 
 {.emit: """
 typedef long ssize_like_t;
@@ -974,6 +1013,9 @@ struct ct_raw_syscall_event {
   int how_set;
   unsigned long long how_flags;
   unsigned long long how_mode;
+  /* A successful fork / vfork / clone / clone3 in its creator: the class of
+   * child it made (CT_RAW_CHILD_*), decided when it trapped. */
+  int child_class;
 };
 static struct ct_raw_syscall_event ct_raw_syscall_events[CT_RAW_SYSCALL_EVENT_CAP];
 static long ct_raw_syscall_event_reserved = 0;
@@ -1293,6 +1335,10 @@ extern int ct_trapsig_stub_wait_begin(long nr, const long *args, int *saved,
     __attribute__((visibility("hidden")));
 extern void ct_trapsig_stub_wait_end(int saved)
     __attribute__((visibility("hidden")));
+extern int ct_trapsig_stub_trap_wait_begin(const long *args)
+    __attribute__((visibility("hidden")));
+extern void ct_trapsig_stub_trap_wait_end(void)
+    __attribute__((visibility("hidden")));
 extern void ct_trapsig_before_sigreturn(unsigned long sp)
     __attribute__((visibility("hidden")));
 #endif
@@ -1400,6 +1446,27 @@ static void ct_note_vm_process_parent(long child_pid) {
   ct_vm_process_parent(child_pid);
 }
 
+/* Reads the first `n` bytes of a clone3 call's struct clone_args BEFORE
+ * the kernel has accepted it, so the pointer is still the program's word
+ * alone: copied through the kernel, a bad one makes this return -1 (the
+ * call then fails in the kernel with EFAULT, as it does unmonitored)
+ * instead of faulting inside the shim. process_vm_readv on the calling
+ * process always passes the kernel's access check (same thread group;
+ * ptrace(2) "Ptrace access mode checking"); where a seccomp filter refuses
+ * it, the copy is made directly, as linux_trap_signal.c's ct_ts_copy_in
+ * does. errno is not touched (raw system calls). */
+static int ct_clone_args_read(void *dst, long a1, size_t n) {
+  struct iovec local = {dst, n};
+  struct iovec remote = {(void *)a1, n};
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long r = ct_raw_syscall6(SYS_process_vm_readv, pid, (long)&local, 1,
+                           (long)&remote, 1, 0);
+  if (r == (long)n) return 0;
+  if (r >= 0 || r == -EFAULT) return -1; /* a partial copy too */
+  memcpy(dst, (const void *)a1, n);
+  return 0;
+}
+
 static int ct_raw_call_forks_process(long nr, long a1) {
 #ifdef SYS_fork
   if (nr == SYS_fork) return 1;
@@ -1409,13 +1476,134 @@ static int ct_raw_call_forks_process(long nr, long a1) {
 #endif
 #ifdef SYS_clone3
   if (nr == SYS_clone3 && a1 != 0) {
+    /* Also asked before the call (an unreadable clone_args fails in the
+     * kernel with EFAULT and makes no process). */
     unsigned long long flags;
-    memcpy(&flags, (void *)a1, sizeof(flags));
+    if (ct_clone_args_read(&flags, a1, sizeof(flags)) != 0) return 0;
     return (flags & CLONE_VM) == 0;
   }
 #endif
   (void)a1;
   return 0;
+}
+
+/* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
+ *
+ * The raw-syscall classifier (linux_preload.nim, classifyRawChildCreation)
+ * records such a call by what the kernel made, which the call's flags decide
+ * (clone(2)):
+ *   CT_RAW_CHILD_FORK        no CLONE_VM: a process with a private copy of
+ *                            the caller's memory (fork, a fork-like clone,
+ *                            and CLONE_VFORK without CLONE_VM);
+ *   CT_RAW_CHILD_VFORK       CLONE_VM | CLONE_VFORK, neither CLONE_THREAD
+ *                            nor CLONE_SETTLS (vfork itself): a process
+ *                            that runs in the caller's memory and on its
+ *                            thread-local state, with the caller suspended,
+ *                            until it execs or exits;
+ *   CT_RAW_CHILD_VM_PROCESS  CLONE_VM, neither CLONE_THREAD nor CLONE_VFORK
+ *                            (ct_clone_flags_make_vm_process);
+ *   CT_RAW_CHILD_FOREIGN_TLS CLONE_THREAD (which the kernel accepts only
+ *                            with CLONE_VM): a thread of the caller made
+ *                            outside pthread_create; or CLONE_VM |
+ *                            CLONE_VFORK with CLONE_SETTLS: a vfork child on
+ *                            a thread pointer the program set up itself (a
+ *                            sandbox helper's minimal TLS block), where the
+ *                            C library allocated no thread-local storage for
+ *                            the shim, so a hook the child runs before it
+ *                            execs cannot record soundly;
+ *   CT_RAW_CHILD_UNKNOWN     the flags could not be read.
+ * A clone3's flags live in memory the call points at, which a child that
+ * shares that memory may change, and which the program may free or reuse,
+ * once the call returns. So the class is decided as close to the call as the
+ * route allows and never later: before the call where the route runs code
+ * before it (the syscall(2) replacement's body and front, a trapped call's
+ * resume stub, whose class the stub's index names), and otherwise right after
+ * it, in the creator, before the call returns to the program (a trapped call
+ * replayed in place, which makes only a FORK child with its own copy of
+ * that memory). A trapped call's class is captured with its event, so the
+ * deferred classification of the event reads no program memory. */
+#define CT_RAW_CHILD_UNKNOWN 0
+#define CT_RAW_CHILD_FORK 1
+#define CT_RAW_CHILD_VM_PROCESS 2
+#define CT_RAW_CHILD_VFORK 3
+#define CT_RAW_CHILD_FOREIGN_TLS 4
+
+static int ct_raw_child_class_of_flags(unsigned long long flags) {
+  if ((flags & CLONE_VM) == 0) return CT_RAW_CHILD_FORK;
+  if ((flags & CLONE_THREAD) != 0) return CT_RAW_CHILD_FOREIGN_TLS;
+  if ((flags & CLONE_VFORK) != 0)
+    return (flags & CLONE_SETTLS) != 0 ? CT_RAW_CHILD_FOREIGN_TLS
+                                       : CT_RAW_CHILD_VFORK;
+  return CT_RAW_CHILD_VM_PROCESS;
+}
+
+/* The class of child call `nr` makes, read now. `a1` / `a2` are its first
+ * two arguments: clone's flags are a register value; clone3's are read from
+ * its argument block through ct_clone_args_read, which cannot fault. Any
+ * other call makes no child (CT_RAW_CHILD_UNKNOWN). */
+static int ct_raw_child_class_now(long nr, long a1, long a2) {
+  (void)a2;
+#ifdef SYS_fork
+  if (nr == SYS_fork) return CT_RAW_CHILD_FORK;
+#endif
+#ifdef SYS_vfork
+  if (nr == SYS_vfork) return CT_RAW_CHILD_VFORK;
+#endif
+#ifdef SYS_clone
+  if (nr == SYS_clone)
+    return ct_raw_child_class_of_flags((unsigned long long)(unsigned long)a1);
+#endif
+#ifdef SYS_clone3
+  if (nr == SYS_clone3) {
+    unsigned long long flags;
+    /* The kernel refuses a block smaller than its first version (EINVAL),
+     * and such a call makes no child, so only a readable flags word counts. */
+    if (a1 == 0 || (unsigned long)a2 < sizeof(flags) ||
+        ct_clone_args_read(&flags, a1, sizeof(flags)) != 0)
+      return CT_RAW_CHILD_UNKNOWN;
+    return ct_raw_child_class_of_flags(flags);
+  }
+#endif
+  return CT_RAW_CHILD_UNKNOWN;
+}
+
+/* The syscall(2) route's capture of a clone3's class, taken before the call
+ * by the replacement's body or front (ct_raw_clone3_capture_before) and read
+ * by the classifier the same call runs in the creator right after it
+ * (ct_linux_raw_syscall_child_class). Per thread, and naming the argument
+ * block it was taken for. It is overwritten before every clone3 this route
+ * issues and never cleared: a child that continues in the body's C on a new
+ * stack (a CLONE_VM clone that names one) shares this storage when it was
+ * created without CLONE_SETTLS, and clearing there could race the creator's
+ * read. A capture left from an earlier call is never read for a later one,
+ * because the later one captures first. */
+static __thread long ct_raw_clone3_captured_args = 0;
+static __thread int ct_raw_clone3_captured_class = CT_RAW_CHILD_UNKNOWN;
+
+static void ct_raw_clone3_capture_before(long nr, long a1, long a2) {
+#ifdef SYS_clone3
+  if (nr == SYS_clone3) {
+    ct_raw_clone3_captured_class = ct_raw_child_class_now(nr, a1, a2);
+    ct_raw_clone3_captured_args =
+        ct_raw_clone3_captured_class == CT_RAW_CHILD_UNKNOWN ? 0 : a1;
+    return;
+  }
+#endif
+  (void)nr;
+  (void)a1;
+  (void)a2;
+}
+
+/* For the classifier of a call made through syscall(2) (not a trapped one,
+ * whose class comes with its event): the class captured before the call
+ * when this thread's replacement captured one for this argument block, else
+ * read now (another image's route forwarded the call, or no capture ran). */
+int ct_linux_raw_syscall_child_class(long nr, long a1, long a2) {
+#ifdef SYS_clone3
+  if (nr == SYS_clone3 && a1 != 0 && ct_raw_clone3_captured_args == a1)
+    return ct_raw_clone3_captured_class;
+#endif
+  return ct_raw_child_class_now(nr, a1, a2);
 }
 
 /* A child cannot inherit a registration lock held by a vanished thread.
@@ -1900,7 +2088,15 @@ static int ct_write_loss_frame(const unsigned char *frame, long frame_len,
    * only the short file name is built here, whatever the directory's
    * length. The name differs from the thread's ordinary fragment by its
    * suffix, and a reused pid/tid appends another whole frame to it
-   * (O_APPEND), which the merge reads like any other. */
+   * (O_APPEND), which the merge reads like any other.
+   *
+   * O_NONBLOCK: the monitored program knows its pid and tid, so it can put a
+   * FIFO at this name first, and a write-only open of a FIFO with no reader
+   * waits for one for ever (POSIX open(2), O_NONBLOCK). Non-blocking, that
+   * open fails (ENXIO) and the frame is not written; the merge grades the
+   * non-regular entry it finds at the name as event loss instead. A full
+   * pipe with a reader fails the writev with EAGAIN the same way. It changes
+   * nothing for a regular file. */
   char name[96];
   const long cap = (long)sizeof(name) - 1;
   long at = 0;
@@ -1916,7 +2112,7 @@ static int ct_write_loss_frame(const unsigned char *frame, long frame_len,
   if (dirfd >= 0) {
     fd = ct_raw_syscall6(SYS_openat, dirfd, (long)name,
                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC |
-                             O_NOFOLLOW,
+                             O_NOFOLLOW | O_NONBLOCK,
                          0600, 0, 0);
     ct_raw_syscall6(SYS_close, dirfd, 0, 0, 0, 0, 0);
   }
@@ -2829,9 +3025,14 @@ void ct_linux_retract_inline_loss_if_drained(void) {
   errno = saved_errno;
 }
 
-static void ct_record_raw_syscall_event(long nr, const long args[6],
-                                        long result, int source,
-                                        unsigned long address) {
+/* `child_class`: for a fork / vfork / clone / clone3, the class of child
+ * the call made when the caller decided it before the call (a resume stub's
+ * class), else CT_RAW_CHILD_UNKNOWN and it is decided here, right after the
+ * call (see "THE CLASS OF CHILD"). */
+static void ct_record_raw_syscall_event_child(long nr, const long args[6],
+                                              long result, int source,
+                                              unsigned long address,
+                                              int child_class) {
   for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
     if (__atomic_load_n(&ct_raw_subscribers[i], __ATOMIC_ACQUIRE) != NULL)
       ct_raw_subscriber_enqueue[i](nr, args, result, source, address);
@@ -2855,6 +3056,13 @@ static void ct_record_raw_syscall_event(long nr, const long args[6],
   event->source = source;
   event->address = address;
   ct_raw_capture_event(event);
+  /* Only the creator of a child records it; the child (0) and a failed call
+   * record nothing, so they need no class. */
+  event->child_class =
+      result <= 0 ? CT_RAW_CHILD_UNKNOWN
+      : child_class != CT_RAW_CHILD_UNKNOWN
+          ? child_class
+          : ct_raw_child_class_now(nr, args[0], args[1]);
   __atomic_store_n(&event->state, CT_RAW_EVENT_READY, __ATOMIC_RELEASE);
   /* Trapped after this process's final drain (another thread still running
    * while the main thread exits, or a later finaliser): no drain is
@@ -2866,6 +3074,13 @@ static void ct_record_raw_syscall_event(long nr, const long args[6],
   if (__atomic_load_n(&ct_inline_final_drain_pid, __ATOMIC_RELAXED) ==
       event->pid)
     ct_report_unclassified_inline_events();
+}
+
+static void ct_record_raw_syscall_event(long nr, const long args[6],
+                                        long result, int source,
+                                        unsigned long address) {
+  ct_record_raw_syscall_event_child(nr, args, result, source, address,
+                                    CT_RAW_CHILD_UNKNOWN);
 }
 
 void ct_linux_preload_raw_enqueue_v1(long nr, const long *args,
@@ -3084,6 +3299,14 @@ int ct_linux_raw_syscall_event_capture(long index, int slot, char **text,
   return 1;
 }
 
+/* The class of child event `index` made (CT_RAW_CHILD_*; see "THE CLASS OF
+ * CHILD"), captured when it trapped; CT_RAW_CHILD_UNKNOWN for any other. */
+int ct_linux_raw_syscall_event_child_class(long index) {
+  if (index < 0 || index >= ct_linux_raw_syscall_event_count())
+    return CT_RAW_CHILD_UNKNOWN;
+  return ct_raw_syscall_events[index].child_class;
+}
+
 int ct_linux_raw_syscall_event_open_how(long index, unsigned long long *flags,
                                         unsigned long long *mode) {
   if (index < 0 || index >= ct_linux_raw_syscall_event_count()) return 0;
@@ -3300,7 +3523,10 @@ static int ct_raw_process_is_single_threaded(void) {
  *                 parameter is 2 * the virtual trap bit before the call +
  *                 the bit after it;
  *   CT_CTX_WAIT   a mask-taking wait under the virtualisation; the
- *                 parameter is the virtual trap bit to restore after it.
+ *                 parameter is the virtual trap bit to restore after it;
+ *   CT_CTX_TWAIT  an rt_sigtimedwait whose set holds the trap signal, under
+ *                 the virtualisation (linux_trap_signal.c, "Waits on the
+ *                 trap signal"); no parameter.
  * Numbers newer than some C libraries' headers are spelt out (x86-64,
  * arch/x86/entry/syscalls/syscall_64.tbl). */
 #ifndef SYS_io_pgetevents
@@ -3321,6 +3547,7 @@ static int ct_raw_process_is_single_threaded(void) {
 #define CT_CTX_PLAIN 0
 #define CT_CTX_MASK 1
 #define CT_CTX_WAIT 2
+#define CT_CTX_TWAIT 3
 #define CT_INLINE_CTX_CALLS(X)                                                \
   /* The signal mask, and an inline signal return's frame. */                 \
   X(SYS_rt_sigprocmask, CT_CTX_PLAIN, 0)                                      \
@@ -3339,6 +3566,7 @@ static int ct_raw_process_is_single_threaded(void) {
   X(SYS_epoll_pwait2, CT_CTX_WAIT, 0) X(SYS_epoll_pwait2, CT_CTX_WAIT, 1)     \
   /* A signal the caller sends to itself, and waiting for one. */             \
   X(SYS_rt_sigtimedwait, CT_CTX_PLAIN, 0)                                     \
+  X(SYS_rt_sigtimedwait, CT_CTX_TWAIT, 0)                                     \
   X(SYS_kill, CT_CTX_PLAIN, 0) X(SYS_tkill, CT_CTX_PLAIN, 0)                  \
   X(SYS_tgkill, CT_CTX_PLAIN, 0) X(SYS_rt_sigqueueinfo, CT_CTX_PLAIN, 0)      \
   X(SYS_rt_tgsigqueueinfo, CT_CTX_PLAIN, 0)                                   \
@@ -3396,11 +3624,16 @@ _Static_assert(sizeof(ct_inline_ctx_calls) / sizeof(ct_inline_ctx_calls[0]) ==
 #define CT_INLINE_CLONE_KIND_CLONE3 1
 #define CT_INLINE_CLONE_KIND_VFORK 2 /* always CT_INLINE_CLONE_VM_SHARED */
 #define CT_INLINE_CLONE_KINDS 3
-/* The class of child, decided from the flags before the call runs: */
+/* The class of child, decided from the flags before the call runs. A
+ * vfork child and a thread (or a vfork child on its own TLS block) are kept
+ * apart, although the stub treats them alike, because the parent's record of the call differs (see "THE CLASS OF
+ * CHILD"): at the second trap only the stub's index survives to say which. */
 #define CT_INLINE_CLONE_FORK 0       /* no CLONE_VM: a private copy */
 #define CT_INLINE_CLONE_VM_PROCESS 1 /* ct_clone_flags_make_vm_process */
-#define CT_INLINE_CLONE_VM_SHARED 2  /* a CLONE_VM thread or vfork child */
-#define CT_INLINE_CLONE_CLASSES 3
+#define CT_INLINE_CLONE_VM_SHARED 2  /* a CLONE_VM | CLONE_VFORK child */
+/* A CLONE_THREAD child, or a CLONE_VFORK child with CLONE_SETTLS. */
+#define CT_INLINE_CLONE_VM_FOREIGN_TLS 3
+#define CT_INLINE_CLONE_CLASSES 4
 /* After the clone stubs, each site has one stub for `sigaltstack` (see "A
  * TRAPPED sigaltstack RUNS OUTSIDE THE HANDLER" below), then one per class
  * of call in CT_INLINE_CTX_CALLS (see "A TRAPPED CALL WHOSE EFFECT LIVES IN
@@ -3423,7 +3656,7 @@ __asm__(
   ".hidden ct_inline_clone_stubs\n"
   ".type ct_inline_clone_stubs, @function\n"
   "ct_inline_clone_stubs:\n"
-  ".rept 87 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
+  ".rept 91 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
   "  syscall\n"
   "  int3\n"
   "  int3\n"
@@ -3440,7 +3673,7 @@ __asm__(
   ".popsection\n");
 extern const unsigned char ct_inline_sigreturn_stub[]
     __attribute__((visibility("hidden")));
-_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 87,
+_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 91,
                "the .rept count above spells CT_INLINE_CLONE_STUBS_PER_SITE");
 
 /* Per site and kind, the tid of the thread that last sent a fork-like clone
@@ -3501,11 +3734,38 @@ static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
   /* A child with neither its own stack nor CLONE_VM gets a private copy of
    * the handler's frames and is replayed in place. */
   if (!known || (!named && (flags & CLONE_VM) == 0)) return 0;
-  *child_class = (flags & CLONE_VM) == 0 ? CT_INLINE_CLONE_FORK
-                 : ct_clone_flags_make_vm_process(flags)
-                     ? CT_INLINE_CLONE_VM_PROCESS
-                     : CT_INLINE_CLONE_VM_SHARED;
+  switch (ct_raw_child_class_of_flags(flags)) {
+  case CT_RAW_CHILD_FORK: *child_class = CT_INLINE_CLONE_FORK; break;
+  case CT_RAW_CHILD_VM_PROCESS: *child_class = CT_INLINE_CLONE_VM_PROCESS; break;
+  case CT_RAW_CHILD_FOREIGN_TLS:
+    *child_class = CT_INLINE_CLONE_VM_FOREIGN_TLS;
+    break;
+  default: *child_class = CT_INLINE_CLONE_VM_SHARED; break;
+  }
   return 1;
+}
+
+/* Whether `pc` is the first instruction (the `syscall`) of a CT_CTX_TWAIT
+ * stub of a patched site: an rt_sigtimedwait on the trap signal the handler
+ * sent there and whose call has not run (linux_trap_signal.c,
+ * ct_ts_complete_unissued_wait). The handler returns a program to that
+ * address, and a signal delivered before the `syscall` runs reports it as
+ * the interrupted instruction pointer. */
+static int ct_inline_ctx_class(long nr, int kind, int param);
+__attribute__((visibility("hidden"))) int
+ct_inline_ctx_unissued_trap_wait(unsigned long pc) {
+  unsigned long base = (unsigned long)ct_inline_clone_stubs;
+  if (pc < base) return 0;
+  unsigned long offset = pc - base;
+  if (offset % CT_INLINE_CLONE_STUB_SIZE != 0) return 0;
+  unsigned long index = offset / CT_INLINE_CLONE_STUB_SIZE;
+  if (index >= (unsigned long)CT_INLINE_CLONE_STUB_COUNT) return 0;
+  if (index / CT_INLINE_CLONE_STUBS_PER_SITE >=
+      (unsigned long)ct_inline_syscall_site_count_value)
+    return 0;
+  int cls = ct_inline_ctx_class(SYS_rt_sigtimedwait, CT_CTX_TWAIT, 0);
+  return cls >= 0 && index % CT_INLINE_CLONE_STUBS_PER_SITE ==
+                         (unsigned long)(CT_INLINE_CTX_FIRST_SLOT + cls);
 }
 
 /* The stub index a trap at `trap_rip` came from, or -1. */
@@ -3745,6 +4005,15 @@ static int ct_inline_ctx_route(long nr, const long *args, long *override,
     return how == 2 ? ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0)
                     : ct_inline_ctx_class(nr, CT_CTX_WAIT, saved);
   }
+  if (nr == SYS_rt_sigtimedwait) {
+    /* A set that holds the trap signal is the virtualisation's
+     * (linux_trap_signal.c, "Waits on the trap signal"): a delivery it
+     * already holds is answered in the handler. */
+    if (!ct_trapsig_active()) return ct_inline_ctx_class(nr, CT_CTX_PLAIN, 0);
+    int how = ct_trapsig_stub_trap_wait_begin(args);
+    if (how == 0) return -1;
+    return ct_inline_ctx_class(nr, how == 2 ? CT_CTX_PLAIN : CT_CTX_TWAIT, 0);
+  }
   if (nr == SYS_kill || nr == SYS_tkill || nr == SYS_tgkill ||
       nr == SYS_rt_sigqueueinfo || nr == SYS_rt_tgsigqueueinfo)
     return ct_inline_signal_targets_caller(nr, args)
@@ -3779,6 +4048,8 @@ static void ct_inline_ctx_stub_trap(
     ct_trapsig_stub_mask_end(args, result, call->param >> 1, call->param & 1);
   else if (call->kind == CT_CTX_WAIT)
     ct_trapsig_stub_wait_end(call->param);
+  else if (call->kind == CT_CTX_TWAIT)
+    ct_trapsig_stub_trap_wait_end();
   unsigned long site_address = ct_inline_syscall_sites[site];
   int held = ct_inline_ctx_holds_in_flight(call->nr);
   if (!held) {
@@ -3848,8 +4119,17 @@ static void ct_inline_clone_stub_trap(
   /* The creator (a failed call, or the parent of a child sharing this
    * memory): settle the trap bit it recorded for a child's own TLS. */
   if (child_class != CT_INLINE_CLONE_FORK) ct_trapsig_clone_after(nr, args, result);
-  ct_record_raw_syscall_event(nr, args, result, CT_RAW_SYSCALL_SOURCE_INLINE,
-                              site_address);
+  /* The class of child goes with the event as the stub's index names it,
+   * decided from the flags before the call: a clone3's argument block may
+   * have changed since (a child sharing this memory may have written it). */
+  static const int raw_class[CT_INLINE_CLONE_CLASSES] = {
+      [CT_INLINE_CLONE_FORK] = CT_RAW_CHILD_FORK,
+      [CT_INLINE_CLONE_VM_PROCESS] = CT_RAW_CHILD_VM_PROCESS,
+      [CT_INLINE_CLONE_VM_SHARED] = CT_RAW_CHILD_VFORK,
+      [CT_INLINE_CLONE_VM_FOREIGN_TLS] = CT_RAW_CHILD_FOREIGN_TLS};
+  ct_record_raw_syscall_event_child(nr, args, result,
+                                    CT_RAW_SYSCALL_SOURCE_INLINE,
+                                    site_address, raw_class[child_class]);
   __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(ucontext, result,
                                                        resume) == 0) {
@@ -4149,6 +4429,11 @@ void *ct_linux_inline_syscall_handler_address(void) { return NULL; }
 
 long ct_linux_inline_syscall_site_count(void) {
   return (long)ct_inline_syscall_site_count_value;
+}
+
+/* Whether `address` is a site this process patched. */
+int ct_linux_inline_syscall_site_known(unsigned long address) {
+  return ct_inline_syscall_site_index(address) >= 0;
 }
 
 /* The address of the `index`th site this process patched, 0 out of range. */
@@ -4761,6 +5046,8 @@ static long ct_linux_preload_raw_syscall6(long nr, long a1, long a2, long a3,
   return result;
 }
 
+/* Defined in assembly (linux_syscall_replacement_front.c): the front of
+ * ct_linux_preload_syscall_body below. */
 long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
                                           long a4, long a5, long a6)
     __attribute__((visibility("default")));
@@ -4980,8 +5267,106 @@ int ct_linux_preload_raw_owner_join(void *target) {
 #endif
 }
 
-long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
-                                          long a4, long a5, long a6) {
+/* Whether a syscall(2) call makes a child that runs on the CALLER'S stack:
+ * vfork, or a clone or clone3 with CLONE_VM and no child stack. Such a call
+ * must run no C in the child (linux_syscall_front.h), so both syscall(2)
+ * entries -- the replacement below and the shim's `syscall` interposer --
+ * send it through their assembly front. Returns the front's kind
+ * (CT_SYSCALL_FRONT_*), or CT_SYSCALL_FRONT_ORDINARY. The clone3 arguments
+ * are read through ct_clone_args_read, as ct_raw_call_forks_process reads
+ * them; a clone_args the kernel would refuse (smaller than its first
+ * version, or unreadable) is ordinary and fails in the kernel. */
+__attribute__((visibility("hidden"))) int
+ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2) {
+#ifdef SYS_vfork
+  if (nr == SYS_vfork) return CT_SYSCALL_FRONT_VFORK;
+#endif
+#ifdef SYS_clone
+  /* clone(flags, stack, ...) on every architecture this shim supports. */
+  if (nr == SYS_clone)
+    return (a1 & CLONE_VM) != 0 && a2 == 0 ? CT_SYSCALL_FRONT_CLONE
+                                           : CT_SYSCALL_FRONT_ORDINARY;
+#endif
+#ifdef SYS_clone3
+  if (nr == SYS_clone3 && a1 != 0 &&
+      (unsigned long)a2 >= CT_SYSCALL_FRONT_CLONE3_SIZE_VER0) {
+    /* An unreadable clone_args is ordinary: the kernel refuses it with
+     * EFAULT and makes no child. */
+    unsigned long long head[CT_SYSCALL_FRONT_CLONE3_STACK_OFFSET / 8 + 1];
+    if (ct_clone_args_read(head, a1, sizeof(head)) != 0)
+      return CT_SYSCALL_FRONT_ORDINARY;
+    unsigned long long flags = head[CT_SYSCALL_FRONT_CLONE3_FLAGS_OFFSET / 8];
+    unsigned long long stack = head[CT_SYSCALL_FRONT_CLONE3_STACK_OFFSET / 8];
+    return (flags & CLONE_VM) != 0 && stack == 0 ? CT_SYSCALL_FRONT_CLONE3
+                                                 : CT_SYSCALL_FRONT_ORDINARY;
+  }
+#endif
+  (void)a1;
+  (void)a2;
+  return CT_SYSCALL_FRONT_ORDINARY;
+}
+
+/* The replacement's front, before a call whose child shares the caller's
+ * stack: what ct_linux_preload_syscall_body does before such a call (the
+ * trap-signal record of a CLONE_SETTLS child's creator; nothing else of the
+ * body applies to a vfork or a CLONE_VM clone, which is no fork, exec or
+ * exit). `frame` is {nr, a1, ..., a6}. errno is the program's. */
+__attribute__((visibility("hidden"), used)) int
+ct_linux_preload_syscall_front_prepare(long *frame) {
+  int kind = ct_linux_syscall_shares_callers_stack(frame[0], frame[1],
+                                                   frame[2]);
+  if (kind == CT_SYSCALL_FRONT_ORDINARY) return kind;
+  int saved_errno = errno;
+  ct_trapsig_clone_before(frame[0], frame + 1);
+  /* The class of child the classifier records, from the flags as the kernel
+   * is about to read them (see "THE CLASS OF CHILD"). */
+  ct_raw_clone3_capture_before(frame[0], frame[1], frame[2]);
+  errno = saved_errno;
+  return kind;
+}
+
+/* The replacement's front, in the PARENT of such a call (or after it
+ * failed): what ct_linux_preload_syscall_body does after the call for the
+ * creator -- settle the trap-signal record, then the primary raw-syscall
+ * hook and the subscribers with the result, which record the call and, for
+ * a CLONE_VM process, write its tree-ledger entry
+ * (ct_linux_preload_after_raw_fork_syscall). The child returned straight to
+ * the program and did none of it, as the inline route's child does
+ * (ct_inline_clone_stub_trap). Returns syscall(2)'s value: -1 with errno for
+ * an error, otherwise the result with errno as the parent found it here (a
+ * vfork child may have changed it, as with glibc's syscall(2)). */
+__attribute__((visibility("hidden"), used)) long
+ct_linux_preload_syscall_front_finish(long result, const long *frame) {
+  int saved_errno = errno;
+  long nr = frame[0];
+  long args[6] = {frame[1], frame[2], frame[3], frame[4], frame[5], frame[6]};
+  ct_trapsig_clone_after(nr, args, result);
+  ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
+  if (!CT_BYPASS() && primary != NULL) {
+    CT_CALL_HOOK((primary(nr, args[0], args[1], args[2], args[3], args[4],
+                          args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+    for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
+      ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
+                                                        __ATOMIC_ACQUIRE);
+      if (callback != NULL)
+        CT_CALL_HOOK((callback(nr, args[0], args[1], args[2], args[3], args[4],
+                               args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+    }
+  }
+  if (result < 0 && result >= -4095) {
+    errno = (int)-result;
+    return -1;
+  }
+  errno = saved_errno;
+  return result;
+}
+
+/* The C replacement: every call but one whose child shares the caller's
+ * stack, which the front (ct_linux_preload_syscall_replacement,
+ * linux_syscall_replacement_front.c) finishes itself. */
+__attribute__((visibility("hidden"), used)) long
+ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
+                              long a5, long a6) {
   int saved_errno = errno;
   /* Once installed, this replacement is what libc's syscall(2) -- and the
    * shim's own `syscall` interposer, whose body the same patch redirects --
@@ -5010,6 +5395,9 @@ long ct_linux_preload_syscall_replacement(long nr, long a1, long a2, long a3,
   int forks = ct_raw_call_forks_process(nr, a1) && !CT_BYPASS() &&
               ct_raw_fork_sample != NULL && ct_raw_fork_child != NULL;
   int parent_single = forks ? CT_CALL_HOOK(ct_raw_fork_sample()) : 1;
+  /* The class of child the classifier records, from the flags as the kernel
+   * is about to read them (see "THE CLASS OF CHILD"). */
+  ct_raw_clone3_capture_before(nr, a1, a2);
   int execs = nr == SYS_execve
 #ifdef SYS_execveat
               || nr == SYS_execveat
@@ -9327,6 +9715,12 @@ proc cTrapSignalInstalled()
   {.importc: "ct_trapsig_installed", raises: [].}
 proc cTrapSignalHandlerFlags(): cint
   {.importc: "ct_trapsig_handler_flags", raises: [].}
+proc cTrapSignalResync()
+  {.importc: "ct_trapsig_resync", raises: [].}
+proc cInlineSyscallSiteKnown(address: culong): cint
+  {.importc: "ct_linux_inline_syscall_site_known", raises: [].}
+proc cFunctionStart(address, floor: culong): culong
+  {.importc: "ct_linux_function_start", raises: [].}
 proc cInlineSyscallSiteCount(): clong
   {.importc: "ct_linux_inline_syscall_site_count", raises: [].}
 proc cInlineSyscallSiteTailMatches(index: clong; limit: culong): cint
@@ -9362,6 +9756,10 @@ proc cRawSyscallEventCapture(index: clong; slot: cint; text: ptr cstring;
   {.importc: "ct_linux_raw_syscall_event_capture", raises: [].}
 proc cRawSyscallEventOpenHow(index: clong; flags, mode: ptr culonglong): cint
   {.importc: "ct_linux_raw_syscall_event_open_how", raises: [].}
+proc cRawSyscallEventChildClass(index: clong): cint
+  {.importc: "ct_linux_raw_syscall_event_child_class", raises: [].}
+proc cRawSyscallChildClass(nr, a1, a2: clong): cint
+  {.importc: "ct_linux_raw_syscall_child_class", raises: [].}
 proc cRegisterInlineDrain(observer: proc() {.cdecl, raises: [].})
   {.importc: "ct_linux_preload_register_inline_drain", raises: [].}
 proc cArmInlineLossReport(dir: cstring; frame: pointer; frameLen: clong;
@@ -10061,6 +10459,37 @@ proc rawSyscallEventCapture*(index: int; slot: RawSyscallCaptureSlot):
     copyMem(addr copy[0], text, int(len))
   (true, copy)
 
+type
+  RawChildClass* = enum
+    ## The class of child a raw fork / vfork / clone / clone3 made
+    ## (CT_RAW_CHILD_* in the C half, "THE CLASS OF CHILD").
+    rccUnknown,    ## the flags could not be read
+    rccFork,       ## no CLONE_VM: a process with its own copy of memory
+    rccVmProcess,  ## CLONE_VM, neither CLONE_THREAD nor CLONE_VFORK
+    rccVfork,      ## CLONE_VM | CLONE_VFORK: runs in the creator's memory,
+                   ## the creator suspended, until it execs or exits
+    rccForeignTls  ## CLONE_THREAD (a thread of the creator), or
+                   ## CLONE_VM | CLONE_VFORK | CLONE_SETTLS (a vfork child on
+                   ## a thread pointer the program set up itself)
+
+proc toRawChildClass(value: cint): RawChildClass {.raises: [].} =
+  if value >= cint(ord(low(RawChildClass))) and
+      value <= cint(ord(high(RawChildClass))):
+    RawChildClass(value)
+  else:
+    rccUnknown
+
+proc rawSyscallEventChildClass*(index: int): RawChildClass {.raises: [].} =
+  ## The class of child trapped event `index` made, captured when it trapped
+  ## (never read from program memory now); `rccUnknown` for any other event.
+  toRawChildClass(cRawSyscallEventChildClass(clong(index)))
+
+proc rawSyscallChildClass*(nr, a1, a2: clong): RawChildClass {.raises: [].} =
+  ## For a call made through syscall(2), classified in its creator right
+  ## after the call: the class captured before it when this route captured
+  ## one, else read now (`ct_linux_raw_syscall_child_class`).
+  toRawChildClass(cRawSyscallChildClass(nr, a1, a2))
+
 proc rawSyscallEventOpenHow*(index: int):
     tuple[ok: bool, flags, mode: uint64] {.raises: [].} =
   var flags, mode: culonglong
@@ -10733,23 +11162,111 @@ proc visitAroundOwnPatches(start, stop: uint;
       return
   visitLinuxX8664SyscallMemory(cast[pointer](start), int(stop - start), visitor)
 
-proc patchInlineSyscallMapping(mapping: LinuxExecutableMapping;
-                               status: var InlineSyscallPatchStatus)
+proc runtimeOwnImageOf(mappings: openArray[LinuxExecutableMapping]): OwnImage
     {.raises: [].} =
-  noteThumbCapableMapping(mapping, status)
-  let statusPtr = addr status
-  let patchSite = proc(site: LinuxSyscallSite): bool {.closure, raises: [].} =
+  ## The image this runtime was loaded from, located by the address of its
+  ## SIGTRAP handler: the shim under whatever name it was preloaded as, or the
+  ## hook library that embeds the runtime. The scan never patches it.
+  ownImageOf(mappings, cast[uint](cInlineSyscallHandlerAddress()))
+
+# THE TRAP SIGNAL'S GUARD: THE RAW SYSCALLS OF EXCLUDED IMAGES.
+#
+# A patched site is a trap instruction, so it is only as safe as the trap
+# signal's disposition and mask (linux_trap_signal.c). The shim keeps both by
+# interposing the libc calls that change them and by trapping the raw ones at
+# patched sites. An image the scan excludes (`shouldTrapExcludedImageMapping`:
+# another runtime under `/nix/store`, `/lib` or `/usr/lib`, or an executable
+# mapping that is neither the executable nor a `.so`) could issue a raw
+# `rt_sigaction` or `rt_sigprocmask` that was neither, install its own SIGTRAP
+# handler or block the signal for real, and the next patched site in the
+# program then ended the process (exit 139 or 132 / 133 under the shim, 0
+# without).
+#
+# So before the first site of the program is patched, and again after every
+# later scan, `ensureTrapSignalGuard`:
+#   1. patches every raw syscall of every excluded image not patched yet
+#      (`scanExcludedImage`), so from then on such a call traps and goes
+#      through the same view as the program's own;
+#   2. takes into the view whatever such an image changed before its sites
+#      were patched (`ct_trapsig_resync`): a foreign real disposition becomes
+#      the virtual one and the shim's handler is installed again, the calling
+#      thread's real block becomes its virtual one, sa_masks are stripped and
+#      SA_SIGINFO handlers go behind the stub;
+#   3. before the process's first site only, reads every other thread's real
+#      mask from /proc, both before step 1 and after step 2: a thread that
+#      blocks the trap signal for real cannot be repaired from this one, so
+#      when the first read finds one nothing is patched in this scan, the
+#      excluded images included, and when only the second does (a raw block
+#      made while step 1 ran) no site of the program is; either is reported
+#      as event loss (`trapGuardRefusals`), and a later scan tries again.
+#
+# A process with no patched site is left alone: the trap signal's state can
+# break nothing there, and scanning every runtime image of every compiler
+# process would cost each one its start-up time and its resident set (a
+# 100 MB libLLVM is read in full by the byte search).
+
+var
+  programSitePatched = false
+    ## Whether a site of the program's own code (not of an excluded image)
+    ## has been patched. Until then the guard has not run.
+  inlineScanEpoch = 0
+    ## Raised by every scan, so the guard runs at most once per scan.
+  trapGuardEpoch = -1
+  trapGuardVerdict = false
+    ## The guard's answer for `trapGuardEpoch`: whether the program's sites
+    ## may be patched.
+
+const excludedScannedCap = 512
+var
+  excludedScannedStart: array[excludedScannedCap, uint]
+  excludedScannedInode: array[excludedScannedCap, uint64]
+  excludedScannedFirstSite: array[excludedScannedCap, uint]
+    ## The first site patched in that mapping, 0 when it had none: an image
+    ## unmapped and mapped again at the same address (`dlclose` then
+    ## `dlopen`) holds fresh code, which no longer reads `cc` there.
+  excludedScannedCount = 0
+    ## Mappings of excluded images already scanned, by start and inode. A
+    ## full table only costs a scan again: a scan meets the sites it patched
+    ## before as `cc 05` and steps over them (`visitExcludedImageSyscalls`).
+    ## Plain old data (`tests/linux/test_io_mon_shim_globals_are_static`).
+
+const trapSignalNumber = when defined(arm): 4 else: 5
+  ## SIGILL on 32-bit ARM, SIGTRAP on x86-64: the signal a patched site raises.
+
+proc ensureTrapSignalGuard(status: var InlineSyscallPatchStatus): bool
+    {.raises: [].}
+
+proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
+                            statusPtr: ptr InlineSyscallPatchStatus;
+                            programSite: bool):
+    proc(site: LinuxSyscallSite): bool {.closure, raises: [].} =
+  ## The visitor that patches each site a scan of `mapping` finds. A site of
+  ## the program's own code (`programSite`) is patched only once the trap
+  ## signal's guard allows it (`ensureTrapSignalGuard`).
+  result = proc(site: LinuxSyscallSite): bool {.closure, raises: [].} =
+    if programSite and not ensureTrapSignalGuard(statusPtr[]):
+      return true
     let tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
     if tx.diagnostic == lrsOk and tx.patchLive:
       if cInlineSyscallRecordSite(culong(site.address),
                                   culong(mapping.stop)) == 0:
         inc statusPtr[].patchedSites
+        if programSite:
+          programSitePatched = true
     elif statusPtr[].firstPatchDiagnostic == lrsOk:
       statusPtr[].firstPatchDiagnostic = tx.diagnostic
       statusPtr[].firstPatchStage = tx.stage
       statusPtr[].firstPatchErrno = tx.osErrno
       statusPtr[].firstPatchAddress = site.address
     true
+
+proc patchInlineSyscallMapping(mapping: LinuxExecutableMapping;
+                               status: var InlineSyscallPatchStatus;
+                               programSite = true)
+    {.raises: [].} =
+  noteThumbCapableMapping(mapping, status)
+  let statusPtr = addr status
+  let patchSite = inlinePatchSiteVisitor(mapping, statusPtr, programSite)
   if mapping.path.len == 0 or mapping.path[0] != '/':
     # An anonymous (JIT) range has no image to consult; the caller established
     # through the mmap wrapper that the program created it as code.
@@ -10791,6 +11308,150 @@ proc patchInlineSyscallMapping(mapping: LinuxExecutableMapping;
   for r in ranges.ranges:
     visitAroundOwnPatches(r.start, r.stop, patchSite)
 
+proc excludedImageScanned(mapping: LinuxExecutableMapping): int
+    {.raises: [].} =
+  ## The slot recording `mapping` as scanned, -1 when it is not (or no
+  ## longer holds the code that was scanned).
+  for i in 0 ..< excludedScannedCount:
+    if excludedScannedStart[i] != mapping.start or
+        excludedScannedInode[i] != mapping.inode:
+      continue
+    let first = excludedScannedFirstSite[i]
+    if first != 0 and first >= mapping.start and first < mapping.stop and
+        cast[ptr byte](first)[] != linuxInt3Opcode:
+      return -1 - i                 # mapped again: scan it, reuse the slot
+    return i
+  -1 - excludedScannedCount
+
+proc scanExcludedImage(mapping: LinuxExecutableMapping;
+                       status: var InlineSyscallPatchStatus) {.raises: [].} =
+  ## Patch every raw syscall of an excluded image's mapping. On x86-64 only
+  ## the code around each `0f 05` pair is decoded, from the start of its
+  ## function (`visitExcludedImageSyscalls`); a 32-bit ARM `svc #0` is a
+  ## fixed word, so the mapping is scanned as the program's are, with the
+  ## same Thumb limit (`noteThumbCapableMapping`). An image whose section
+  ## table cannot be read is reported as unscanned, as for the program's.
+  let slot = excludedImageScanned(mapping)
+  if slot >= 0:
+    return
+  let before = cInlineSyscallSiteCount()
+  when defined(amd64):
+    let ranges = linuxImageCodeRanges(mapping)
+    if ranges.diagnostic != licrOk:
+      noteUnscannedImage(mapping, ranges, status)
+    else:
+      let patchSite = inlinePatchSiteVisitor(mapping, addr status, false)
+      let functionStart: FunctionStartLookup =
+        proc(address, floor: uint): uint {.closure, raises: [].} =
+          uint(cFunctionStart(culong(address), culong(floor)))
+      let patchedSite: PatchedSiteLookup =
+        proc(address: uint): bool {.closure, raises: [].} =
+          cInlineSyscallSiteKnown(culong(address)) != 0
+      for r in ranges.ranges:
+        visitExcludedImageSyscalls(r.start, r.stop, functionStart, patchedSite,
+                                   patchSite)
+  else:
+    patchInlineSyscallMapping(mapping, status, programSite = false)
+  inc status.excludedImagesScanned
+  let after = cInlineSyscallSiteCount()
+  let first = if after > before: uint(cInlineSyscallSiteAt(before)) else: 0'u
+  let index = -1 - slot
+  if index < excludedScannedCap:
+    excludedScannedStart[index] = mapping.start
+    excludedScannedInode[index] = mapping.inode
+    excludedScannedFirstSite[index] = first
+    if index == excludedScannedCount:
+      inc excludedScannedCount
+
+proc scanExcludedImages(status: var InlineSyscallPatchStatus) {.raises: [].} =
+  ## Patch the raw syscalls of every excluded image mapped now and not
+  ## scanned before.
+  let executablePath = currentExecutablePath()
+  let mappings =
+    try:
+      enumerateLinuxExecutableMappings()
+    except CatchableError:
+      (diagnostic: lrsInvalidArgument, mappings: newSeq[LinuxExecutableMapping]())
+  if mappings.diagnostic != lrsOk:
+    status.scanDiagnostic = mappings.diagnostic
+    return
+  let own = runtimeOwnImageOf(mappings.mappings)
+  for mapping in coalesceSplitImageMappings(mappings.mappings):
+    if shouldTrapExcludedImageMapping(mapping, executablePath, own):
+      scanExcludedImage(mapping, status)
+
+proc otherThreadBlockingTrapSignal(): cint {.raises: [].} =
+  ## A thread of this process, other than the caller, whose real signal mask
+  ## blocks the trap signal (`SigBlk` in /proc/self/task/<tid>/status,
+  ## https://man7.org/linux/man-pages/man5/proc_pid_status.5.html); 0 when
+  ## there is none, or when /proc cannot tell.
+  var self = ""
+  try:
+    self = expandSymlink("/proc/thread-self").extractFilename
+  except CatchableError:
+    discard
+  try:
+    for kind, path in walkDir("/proc/self/task"):
+      let tid = path.extractFilename
+      if tid == self:
+        continue
+      var text = ""
+      try:
+        text = readFile(path / "status")
+      except CatchableError:
+        continue                    # the thread has exited
+      let at = text.find("\nSigBlk:")
+      if at < 0:
+        continue
+      var i = at + len("\nSigBlk:")
+      while i < text.len and text[i] in {' ', '\t'}:
+        inc i
+      var j = i
+      while j < text.len and text[j] in HexDigits:
+        inc j
+      if j == i:
+        continue
+      let mask = fromHex[uint64](text[i ..< j])
+      if ((mask shr (trapSignalNumber - 1)) and 1'u64) == 1'u64:
+        return cint(parseInt(tid))
+  except CatchableError:
+    discard
+  0
+
+proc ensureTrapSignalGuard(status: var InlineSyscallPatchStatus): bool
+    {.raises: [].} =
+  ## Whether the program's sites may be patched in this scan; run before the
+  ## first one and after every scan of a process that has one (see "THE TRAP
+  ## SIGNAL'S GUARD" above).
+  if trapGuardEpoch == inlineScanEpoch:
+    return trapGuardVerdict
+  trapGuardEpoch = inlineScanEpoch
+  proc refused(status: var InlineSyscallPatchStatus): bool {.raises: [].} =
+    let blocked = otherThreadBlockingTrapSignal()
+    if blocked == 0:
+      return false
+    inc status.trapGuardRefusals
+    if status.trapGuardBlockedTid == 0:
+      status.trapGuardBlockedTid = blocked
+    trapGuardVerdict = false
+    true
+  # Before the first site, the other threads' masks are read before anything
+  # is patched, the excluded images included: a thread that blocks the trap
+  # signal for real dies at any site it reaches, a site of such an image as
+  # much as one of the program's.
+  if not programSitePatched and refused(status):
+    return false
+  scanExcludedImages(status)
+  cTrapSignalResync()
+  # And again once the excluded images are patched: until then a raw call in
+  # one of them could still block the signal on another thread, and from then
+  # on such a call traps. A block made in that interval leaves the excluded
+  # images patched; only the program's sites can still be held back.
+  if not programSitePatched and refused(status):
+    return false
+  trapGuardVerdict = true
+  true
+
 proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].}
 
 proc patchOwnedAnonymousInlineSyscallRange(start, stop: uint;
@@ -10829,6 +11490,7 @@ proc scanInlineSyscallPatchesForOwnedAnonymousRange*(start: pointer;
     return status
   let rangeStart = cast[uint](start)
   let rangeStop = rangeStart + uint(length)
+  inc inlineScanEpoch
   patchOwnedAnonymousInlineSyscallRange(rangeStart, rangeStop, status)
   status.patchedSites = int(cInlineSyscallSiteCount())
   if cInlineSyscallOverflowed() != 0 and status.firstPatchDiagnostic == lrsOk:
@@ -10850,6 +11512,7 @@ proc scanInlineSyscallPatchesForTrackedMprotectRange*(start: pointer;
     return status
   let requestedStart = cast[uint](start)
   let requestedStop = requestedStart + uint(length)
+  inc inlineScanEpoch
   # Snapshot the intersecting tracked ranges under the lock, then
   # release the lock before the (potentially slow, procfs-reading) mapping
   # enumeration + patch loop.
@@ -10950,10 +11613,7 @@ proc scanInlineSyscallPatchesForTrackedMprotectRange*(start: pointer;
 
 proc runtimeOwnImage(mappings: openArray[LinuxExecutableMapping]): OwnImage
     {.raises: [].} =
-  ## The image this runtime was loaded from, located by the address of its
-  ## SIGTRAP handler: the shim under whatever name it was preloaded as, or the
-  ## hook library that embeds the runtime. The scan never patches it.
-  ownImageOf(mappings, cast[uint](cInlineSyscallHandlerAddress()))
+  runtimeOwnImageOf(mappings)
 
 proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
   if inlineSyscallPatchAttempted:
@@ -11003,10 +11663,16 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     return status
 
   let own = runtimeOwnImage(mappings.mappings)
+  inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
       continue
     patchInlineSyscallMapping(mapping, status)
+  # A scan that patched no site of the program can still have mapped an
+  # excluded image, whose raw syscalls the sites patched before must be
+  # protected from.
+  if programSitePatched:
+    discard ensureTrapSignalGuard(status)
   # REVERTED: the targeted INT3 patch on libc's
   # `_exit` / `_Exit` inline syscalls caused clang to die with SIGTRAP
   # (WIFSIGNALED, exit code 128+5) on its LLVM crash-handler path, which
@@ -11058,10 +11724,16 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
     inlineSyscallPatchStatus = status
     return status
   let own = runtimeOwnImage(mappings.mappings)
+  inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
       continue
     patchInlineSyscallMapping(mapping, status)
+  # A scan that patched no site of the program can still have mapped an
+  # excluded image, whose raw syscalls the sites patched before must be
+  # protected from.
+  if programSitePatched:
+    discard ensureTrapSignalGuard(status)
   status.patchedSites = int(cInlineSyscallSiteCount())
   if cInlineSyscallOverflowed() != 0 and status.firstPatchDiagnostic == lrsOk:
     status.firstPatchDiagnostic = lrsInvalidArgument

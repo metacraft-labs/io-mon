@@ -27,7 +27,9 @@
 ## empty mask) and then under `io-mon run`, which must print the same line.
 ## `libc-raw` is the control that a trapped `syscall` in a CLONE_VM child
 ## that was not created from the trap is handled. In the `raw-*` modes the
-## depfile must carry the trapped clone, so the site really was patched.
+## depfile must carry the trapped clone, so the site really was patched: the
+## parent's spawn record of the child, `route=inline`, and no event-loss for
+## the clone.
 ##
 ## x86_64 only: the trap substrate this test exercises is the x86_64 one.
 ##
@@ -167,12 +169,18 @@ suite "io-mon Linux shim: a vfork child of a trapped inline clone":
         check resultLine(cap.output, mode) == expected
         if mode.startsWith("raw-"):
           # The clone's site really was trapped: an unpatched `syscall`
-          # would leave no trace of the clone at all.
+          # would leave no trace of the clone at all. The trace is the
+          # parent's record of the child it made, from the trapped route;
+          # the child shares the parent's memory until it exits, so it is
+          # marked `vfork=1`. The call is no loss.
           let dep = readMonitorDepFile(depfile)
-          let trapped = dep.records.filterIt(it.kind == mrEventLoss and
-            it.detail.startsWith("inline raw syscall") and
-            "nr=56" in it.detail)   # SYS_clone on x86_64
+          let trapped = dep.records.filterIt(it.kind == mrProcessSpawn and
+            it.detail.startsWith("clone ") and
+            "route=inline" in it.detail and
+            detailToken(it.detail, "vfork") == "1")
           checkpoint($dep.records.mapIt(it.detail))
           check trapped.len >= 1
+          check not dep.records.anyIt(it.kind == mrEventLoss and
+            "unsupported nr=56" in it.detail)   # SYS_clone on x86_64
 
     removeDir(work)

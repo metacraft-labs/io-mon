@@ -57,7 +57,9 @@
       # cbcc139 -> 88de09a (2026-12-05): documentation only; the `agents` tip
       # the workspace's ../nim-stackable-hooks sibling sits on, which the
       # engine refuses when it differs from this pin.
-      url = "github:metacraft-labs/nim-stackable-hooks/88de09a62b23204bac9ca3dd2660822213221863";
+      # 88de09a -> af4cc49 (2026-12-10, `agents`): safe_tls refuses a pthread
+      # key outside the inline range.
+      url = "github:metacraft-labs/nim-stackable-hooks/af4cc49aec9b72db67fbb394a4e56967834a0bce";
       flake = false;
     };
     shm-gset-src = {
@@ -84,7 +86,13 @@
       # Bumped 693906d -> d0bef92 (2026-12-07, `agents`): a pool retires a
       # chain that grew on release instead of keeping it idle with all its
       # shards, so one runaway capture is not held resident afterwards.
-      url = "github:metacraft-labs/nim-shm-gset/d0bef92147533b0767246dc37f0340c358c91e0d";
+      # Bumped d0bef92 -> b95bb35 (`agents`): shard linking and chain
+      # retirement are serialized under a per-chain lock.
+      # Bumped b95bb35 -> f514975 -> b87e0d7 (`agents`): a shard opened by
+      # name is accepted only as a regular file and opened without blocking,
+      # so a monitored command that puts a FIFO in shard0's place cannot hang
+      # its own producer; b87e0d7 follows a symlink to a real shard again.
+      url = "github:metacraft-labs/nim-shm-gset/b87e0d78fcf6682099bdb3fe03cbcfb36cddd7e1";
       flake = false;
     };
     cli-spec-src = {
@@ -103,7 +111,10 @@
       # engine extracts this repository's repro.nim against the sibling and
       # needs `CliCommandLocations` (f1abde5), so at 6e0b4e7
       # tests/test_dev_shell_repro_shim_compiler.sh could not run.
-      url = "github:metacraft-labs/nim-cli-spec/4b25b3fda304a567be036dfadbe4ef42b0c93924";
+      # 4b25b3f -> 636f937 (`agents`): completion and program-note changes;
+      # the opt-in `clispec/program_note` now imports nim-exec-protocols,
+      # which io-mon does not import.
+      url = "github:metacraft-labs/nim-cli-spec/636f937563bda303983a6aa939ed63f546c7e9e7";
       flake = false;
     };
   };
@@ -261,6 +272,14 @@
             else
               null;
           qemuArmTest = if system == "x86_64-linux" then "${pkgs.qemu-user}/bin/qemu-arm" else null;
+          # zig (its `cc`, which carries an AArch64 musl libc) and the
+          # qemu-aarch64 user-mode emulator, for
+          # tests/linux/test_io_mon_linux_syscall_front_probe.nim, which builds
+          # the shim's hand-written syscall(2) front for AArch64 and runs it:
+          # the CI hosts are x86-64. Both are already in the dev shell's
+          # closure (zig, and qemu-user for qemu-arm).
+          zigTest = if system == "x86_64-linux" then "${pkgs.zig}/bin/zig" else null;
+          qemuAarch64Test = if system == "x86_64-linux" then "${pkgs.qemu-user}/bin/qemu-aarch64" else null;
           # The dev shell's `cc`/`clang`, and so the sanitizer arm's, is
           # darwinSanitizerCc on Darwin.
           mkDevShell =
@@ -344,6 +363,15 @@
               mkdir -p "$out/bin"
               ln -s ${qemuArmTest} "$out/bin/io-mon-test-qemu-arm"
             '';
+            # zig and qemu-aarch64 (see zigTest), under distinct names.
+            io-mon-test-zig = pkgs.runCommand "io-mon-test-zig" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${zigTest} "$out/bin/io-mon-test-zig"
+            '';
+            io-mon-test-qemu-aarch64 = pkgs.runCommand "io-mon-test-qemu-aarch64" { } ''
+              mkdir -p "$out/bin"
+              ln -s ${qemuAarch64Test} "$out/bin/io-mon-test-qemu-aarch64"
+            '';
           }
           // pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
             # A musl C compiler, for the test that the Linux shim refuses a
@@ -382,6 +410,12 @@
             # there) and skips elsewhere, where they are empty.
             IO_MON_TEST_ARMHF_CC = if armhfTestCc == null then "" else "${armhfTestCc}";
             IO_MON_TEST_QEMU_ARM = if qemuArmTest == null then "" else "${qemuArmTest}";
+            # zig and qemu-aarch64.
+            # tests/linux/test_io_mon_linux_syscall_front_probe.nim requires
+            # both on x86_64-linux (a missing value fails that test there) and
+            # skips elsewhere, where they are empty.
+            IO_MON_TEST_ZIG = if zigTest == null then "" else "${zigTest}";
+            IO_MON_TEST_QEMU_AARCH64 = if qemuAarch64Test == null then "" else "${qemuAarch64Test}";
             # Paired workspace editing keeps using siblings. Release scripts
             # explicitly select the immutable inputs exported above.
             shellHook = ''

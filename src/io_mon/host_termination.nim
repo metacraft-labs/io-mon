@@ -44,6 +44,15 @@
 ##   terminated monitored host orphaned its tree and left its scratch behind.
 ##   Restoring the shim's handler on release and re-raising runs the shim's
 ##   flush last, as before.
+##   The shim installs its handler over `SIG_IGN` too, and restores the
+##   ignore before it re-raises, so its handler alone does not say whether
+##   the signal would end the host. The host asks the shim image which
+##   disposition its handler replaced
+##   (`repro_linux_monitor_shim_restores_default_disposition`), and treats
+##   the handler as the default only when that was `SIG_DFL`. A host started
+##   with a signal ignored (`nohup io-mon run …`) therefore keeps ignoring it
+##   whether or not it is monitored. An image that does not answer the query
+##   is not treated as the default.
 ## * A second terminating signal ends the host at once, as the default
 ##   disposition would have. A root that ignores the forwarded signal cannot
 ##   keep the host alive against a sender who insists.
@@ -113,18 +122,40 @@ when defined(posix):
 
     var RTLD_NOLOAD {.importc: "RTLD_NOLOAD", header: "<dlfcn.h>".}: cint
 
-    const MonitorShimImageMarker = "repro_linux_monitor_shim_image_marker"
-      ## A function every io-mon Linux shim image exports, and nothing else
-      ## defines (`src/io_mon/shim/linux_preload.nim`).
+    const
+      MonitorShimImageMarker = "repro_linux_monitor_shim_image_marker"
+        ## A function every io-mon Linux shim image exports, and nothing else
+        ## defines (`src/io_mon/shim/linux_preload.nim`).
+      MonitorShimRestoresDefault =
+        "repro_linux_monitor_shim_restores_default_disposition"
+        ## `int (int signum)`, exported by the same image: 1 when the image's
+        ## terminating-signal handler for `signum` restores `SIG_DFL` before
+        ## it re-raises (the disposition it replaced was `SIG_DFL`), 0 when
+        ## it restores something else, such as an inherited `SIG_IGN`.
 
-    proc isMonitorShimHandler(handler: pointer): bool =
-      ## Whether `handler` lies in an io-mon monitor shim image: the loaded
-      ## object containing it exports `MonitorShimImageMarker`, and that
-      ## definition lies in the same object (a lookup through the object's
-      ## handle also searches its dependencies). The only handlers such an
-      ## image installs for the guarded signals are its flush-and-re-raise
-      ## terminating-signal handlers. The object is already loaded, so
-      ## `RTLD_NOLOAD` only takes a reference, which is dropped again.
+    type RestoresDefaultQuery = proc (signum: cint): cint {.cdecl.}
+
+    proc definedIn(image: pointer; name: cstring; base: pointer): pointer =
+      ## `name` looked up through `image`, or nil unless the definition lies
+      ## in the object loaded at `base` (a lookup through an object's handle
+      ## also searches its dependencies).
+      let sym = dlsym(image, name)
+      var info: DlInfo
+      if sym != nil and c_dladdr(sym, addr info) != 0 and
+          info.dli_fbase == base:
+        sym
+      else:
+        nil
+
+    proc isMonitorShimDefaultHandler(sig: cint; handler: pointer): bool =
+      ## Whether `handler` is an io-mon monitor shim's terminating-signal
+      ## handler that ends the process as the default disposition would: the
+      ## loaded object containing it exports `MonitorShimImageMarker`, and
+      ## that object answers `MonitorShimRestoresDefault` with 1 for `sig`.
+      ## The only handlers such an image installs for the guarded signals are
+      ## its flush-and-re-raise terminating-signal handlers. The object is
+      ## already loaded, so `RTLD_NOLOAD` only takes a reference, which is
+      ## dropped again.
       var info: DlInfo
       if c_dladdr(handler, addr info) == 0 or info.dli_fname == nil or
           info.dli_fbase == nil:
@@ -132,10 +163,10 @@ when defined(posix):
       let image = dlopen(info.dli_fname, RTLD_LAZY or RTLD_NOLOAD)
       if image == nil:
         return false
-      let marker = dlsym(image, MonitorShimImageMarker)
-      var markerInfo: DlInfo
-      result = marker != nil and c_dladdr(marker, addr markerInfo) != 0 and
-        markerInfo.dli_fbase == info.dli_fbase
+      if definedIn(image, MonitorShimImageMarker, info.dli_fbase) != nil:
+        let query = definedIn(image, MonitorShimRestoresDefault,
+          info.dli_fbase)
+        result = query != nil and cast[RestoresDefaultQuery](query)(sig) == 1
       discard dlclose(image)
 
   proc isDefaultDisposition(sig: cint; current: var Sigaction): bool =
@@ -151,7 +182,8 @@ when defined(posix):
         return true
     when defined(linux):
       # SIG_IGN is not an address in any object, so dladdr refuses it.
-      if handler != cast[pointer](SIG_IGN) and isMonitorShimHandler(handler):
+      if handler != cast[pointer](SIG_IGN) and
+          isMonitorShimDefaultHandler(sig, handler):
         return true
     false
 
