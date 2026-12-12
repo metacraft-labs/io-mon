@@ -3718,6 +3718,76 @@ proc retractPrearmLoss() {.raises: [].} =
   if initialized:
     reproLinuxPrearmRetract()
 
+proc hexBytes(bytes: openArray[uint8]): string {.raises: [].} =
+  const digits = "0123456789abcdef"
+  for b in bytes:
+    result.add digits[int(b shr 4)]
+    result.add digits[int(b and 15)]
+
+proc loadListedImages() {.raises: [].} =
+  ## Read the launcher's list (`ListedImagesFileName`), once, before the
+  ## first scan: lines of `<major> <minor> <inode> <size> <mtime> <ctime>
+  ## <sha256> <path>` (io_mon/fs_snoop, `writeListedImages`). No file: no
+  ## list. A file that cannot be read or parsed is a loss and exempts
+  ## nothing.
+  if fragmentDir.len == 0:
+    return
+  let path = fragmentDir / ListedImagesFileName
+  if not fileExists(path):
+    return
+  var entries: seq[ImageIdentity]
+  try:
+    for line in lines(path):
+      let fields = line.split(' ', 7)
+      if fields.len < 7 or fields[6].len != 64:
+        raise newException(ValueError, "malformed line")
+      var id: ImageIdentity
+      id.major = uint32(parseUInt(fields[0]))
+      id.minor = uint32(parseUInt(fields[1]))
+      id.inode = uint64(parseBiggestUInt(fields[2]))
+      id.size = uint64(parseBiggestUInt(fields[3]))
+      let ctime = fields[5].split('.')
+      if ctime.len != 2:
+        raise newException(ValueError, "malformed change time")
+      id.ctimeSec = int64(parseBiggestInt(ctime[0]))
+      id.ctimeNsec = uint32(parseUInt(ctime[1]))
+      for k in 0 ..< 64:
+        id.sha256[k] = fields[6][k]
+      entries.add id
+  except CatchableError:
+    emitEventLoss("launcher's image list could not be read: " & path)
+    setListedImages([])
+    return
+  setListedImages(entries)
+
+proc sha256Text(id: ImageIdentity): string {.raises: [].} =
+  for c in id.sha256:
+    if c == '\0': break
+    result.add c
+
+proc reportImageExemptions() {.raises: [].} =
+  ## In-band, after each scan: each listed object exempted from raw-syscall
+  ## coverage (the launcher checks these against its own copy of the list);
+  ## the located C runtime when the launcher did not list it (unpatched, but
+  ## not covered); and a C runtime that could not be located at all (then no
+  ## site of this process is patched).
+  var id: ImageIdentity
+  while nextExemptionToReport(id):
+    var record = baseRecord(mrCapabilityGap, moCapabilityGap)
+    record.detail = "backend=linux-preload-hooks;capability=" &
+      "adversarial-raw-syscall;required=false;input=false;" & ExemptImageKey &
+      "=" & exemptImageToken(id.major, id.minor, id.inode, id.sha256Text) &
+      ";reason=raw syscalls of an object the launcher listed are not trapped"
+    emitRecord(record)
+  if takeUnlistedCRuntimeReport(id):
+    emitEventLoss("C runtime object not on the launcher's image list: " &
+      exemptImageToken(id.major, id.minor, id.inode, "") &
+      " (left untrapped: the monitor's own calls reach the kernel through it)")
+  if takeCRuntimeUnidentifiableReport():
+    emitEventLoss("C runtime could not be identified (" &
+      "getpid is bound outside a C runtime image): no raw-syscall site of " &
+      "this process is trapped")
+
 proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## Raw-syscall sites in a shared object that a scan patched only after the
   ## loader had run the object's initializers (`librarySitesPatchedCount`):
@@ -4610,8 +4680,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   registerCooperativeLibraryScan(observerLibraryScan)
   let rawStatus = installRawSyscallWrapperPatch()
   recordRawSyscallCoverage(rawStatus)
+  loadListedImages()
   let inlineStatus = installInlineSyscallPatches()
   recordInlineSyscallCoverage(inlineStatus)
+  reportImageExemptions()
   reportLibrarySitesPatchedLate("startup")
   reportCallsBeforeArming("startup")
   retractPrearmLoss()
@@ -6449,6 +6521,7 @@ proc repro_hook_dlopen*(ctx: var DlopenContext) {.raises: [].} =
     cooperativeLibraryScan("dlopen")
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlopen")
+    reportImageExemptions()
     reportLibrarySitesPatchedLate("dlopen")
     if ctx.path != nil and ($ctx.path == "linux-vdso.so.1" or
         ($ctx.path).endsWith("/linux-vdso.so.1")):
@@ -6467,6 +6540,7 @@ proc repro_hook_dlmopen*(ctx: var DlmopenContext) {.raises: [].} =
     cooperativeLibraryScan("dlmopen")
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlmopen")
+    reportImageExemptions()
     reportLibrarySitesPatchedLate("dlmopen")
     if ctx.namespaceId != 0:
       emitEventLoss("linux dlmopen non-base namespace unmonitored " &

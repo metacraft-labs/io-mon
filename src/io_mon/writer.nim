@@ -3800,6 +3800,23 @@ const
     ## hooks were armed, kept and recorded once they were (`linux_preload.nim`,
     ## "READS BEFORE ARMING").
 
+const
+  ListedImagesFileName* = "listed-images"
+    ## The launcher's list of objects exempt from raw-syscall coverage
+    ## (SEC-747), written mode 0400 into the run's fragment directory before
+    ## the tree starts, one object per line:
+    ## `<dev major> <dev minor> <inode> <build-id hex> <path>`. The shim exempts
+    ## an object only when its (device, inode) AND its loaded build-id match a
+    ## line, and reports each exemption in-band (`ExemptImageKey`); the
+    ## launcher keeps its own copy and grades any exemption not on it as a loss.
+  ExemptImageKey* = "exempt-image"
+    ## The key of the in-band exemption report, in a capability-gap record's
+    ## detail: `exempt-image=<major>:<minor>:<inode>:<build-id hex>`.
+
+proc exemptImageToken*(major, minor: uint32; inode: uint64;
+                       buildIdHex: string): string =
+  $major & ":" & $minor & ":" & $inode & ":" & buildIdHex
+
 proc prearmLossRecord*(fileName: string): MonitorRecord =
   ## The event-loss a pre-arming loss file stands for, scoped to the pid in
   ## its name exactly as `armedInlineLossRecord` scopes an armed file.
@@ -3945,7 +3962,14 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     observedInterest: set[EventCategory] = {};
     observedEvidenceScope: EvidenceScope = esFull;
     acceptedSiteTable = "";
-    expectedPinStamp = ""): MonitorDepFile =
+    expectedPinStamp = "";
+    listedImages: openArray[string] = @[]): MonitorDepFile =
+  ## `listedImages` is the launcher's own copy of the image list it wrote
+  ## (`ListedImagesFileName`), as `exemptImageToken`s. Every in-band report
+  ## of an object the shim exempted (`ExemptImageKey`) must name one of them;
+  ## any other is one loss (the list it was read from is not the one this
+  ## host wrote). With no list issued, every such report is a loss.
+  ##
   ## `expectedPinStamp` is the stamp of the blessing pin this capture's host
   ## wrote (`blessed_pin_words.pinStamp`); every record whose stamp differs
   ## is graded as one loss (`blessingPinStampLossCount`). Empty checks
@@ -4108,6 +4132,19 @@ proc mergeFragments*(fragmentDir, outputPath: string;
           detailToken(r.detail, "table") == acceptedSiteTable):
         kept.add r
     records = move(kept)
+  # After the stale-run drop too: an exemption a previous run reported in a
+  # reused directory is not this run's.
+  var unlistedExemptions = 0
+  for r in records:
+    if r.kind == mrCapabilityGap:
+      for part in r.detail.split(';'):
+        if part.startsWith(ExemptImageKey & "=") and
+            part[ExemptImageKey.len + 1 .. ^1] notin listedImages:
+          inc unlistedExemptions
+  if unlistedExemptions > 0:
+    records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+      detail: "an object was exempted from raw-syscall coverage that the " &
+        "launcher did not list (" & $unlistedExemptions & " report(s))")
   # After the stale-run drop, so a previous run's stamps in a reused directory
   # are not this run's evidence.
   let forgedPinReads = blessingPinStampLossCount(records, expectedPinStamp)
