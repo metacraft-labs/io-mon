@@ -1351,8 +1351,14 @@ extern void ct_trapsig_before_sigreturn(unsigned long sp)
  * read-tail sentinel so mergeFragments does not inject a synthetic
  * kill-before-flush event-loss (the SIGTRAP-flush wiring). No-op when the slot
  * is not open (e.g. shim not initialised) so the handler stays safe on
- * every code path. */
-extern void repro_linux_sig_safe_flush(void);
+ * every code path. Weak: the shim keeps it local to its image, so a
+ * program that links this runtime beside the published shim (some tests do)
+ * finds no definition; there the flush is skipped (ct_sig_safe_flush), as
+ * there is no fragment slot of this runtime's to flush. */
+extern void repro_linux_sig_safe_flush(void) __attribute__((weak));
+static void ct_sig_safe_flush(void) {
+  if (repro_linux_sig_safe_flush != NULL) repro_linux_sig_safe_flush();
+}
 /* Provided by shim/linux_preload.nim beside it: the same flush for an image
  * a signal is about to terminate. It first reports trapped inline events
  * still queued (ct_linux_report_inline_events_at_signal_death) and writes
@@ -2737,7 +2743,7 @@ static void ct_report_uninjectable_exec(const char *entry,
     if (recorded) {
       /* The exec discards this image: make a batched record durable first
        * (the shared-memory set needs no flush; the file fallback does). */
-      repro_linux_sig_safe_flush();
+      ct_sig_safe_flush();
       errno = saved_errno;
       return;
     }
@@ -3476,7 +3482,7 @@ int ct_linux_drain_inline_events_before_image_end(void) {
 }
 
 static void ct_raw_flush_observers(void) {
-  repro_linux_sig_safe_flush();
+  ct_sig_safe_flush();
   for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
     if (__atomic_load_n(&ct_raw_subscribers[i], __ATOMIC_ACQUIRE) != NULL)
       ct_raw_subscriber_flush[i]();
@@ -4438,7 +4444,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
         repro_linux_sig_safe_flush_at_signal_death();
       } else {
         (void)ct_linux_report_inline_events_at_signal_death();
-        repro_linux_sig_safe_flush();
+        ct_sig_safe_flush();
       }
       /* The real default and a re-raise, never through the interposed
        * signal(3), which would only change the virtual disposition. */
@@ -5767,7 +5773,7 @@ int ct_linux_preload_raw_owner_join(void *target) {
   ct_raw_owner_join_reason = "owner-rejected-subscription";
   int joined = ((ct_raw_owner_subscribe_fn)api)(CT_RAW_OWNER_ABI_V2, target,
           replacement, __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE),
-          ct_linux_preload_raw_enqueue_v1, repro_linux_sig_safe_flush,
+          ct_linux_preload_raw_enqueue_v1, ct_sig_safe_flush,
           __atomic_load_n(&ct_library_scan, __ATOMIC_ACQUIRE));
   if (joined != 1) {
     snprintf(ct_raw_owner_refusal, sizeof(ct_raw_owner_refusal),

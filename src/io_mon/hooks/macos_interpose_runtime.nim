@@ -1174,7 +1174,9 @@ static int repro_macos_image_identity(const struct mach_header *mh,
   int n = proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO,
                        (uint64_t)(uintptr_t)mh, &info, (int)sizeof(info));
   if (n != (int)sizeof(info)) return 0;
-  *dev = (unsigned long long)info.prp_vip.vip_vi.vi_stat.vst_dev;
+  /* Device numbers are compared as 32-bit unsigned everywhere: the kernel
+   * reports this one as uint32_t, stat() as a signed dev_t. */
+  *dev = (unsigned long long)(uint32_t)info.prp_vip.vip_vi.vi_stat.vst_dev;
   *ino = (unsigned long long)info.prp_vip.vip_vi.vi_stat.vst_ino;
   return 1;
 }
@@ -1216,31 +1218,6 @@ static void repro_macos_record_shim_header(const struct mach_header *mh,
   }
 }
 
-static int repro_macos_is_loaded_shim_path(const char *p, size_t len) {
-  if (p == NULL || len == 0 || len >= 1024) return 0;
-  for (uint32_t i = 0; i < repro_shim_mach_header_count; i++) {
-    const char *raw = repro_shim_header_paths[i];
-    if (raw[0] != '\0' && strlen(raw) == len && strncmp(p, raw, len) == 0)
-      return 1;
-    const char *real = repro_shim_header_real_paths[i];
-    if (real[0] != '\0' && strlen(real) == len && strncmp(p, real, len) == 0)
-      return 1;
-  }
-  char cand[1024];
-  memcpy(cand, p, len);
-  cand[len] = '\0';
-  char cand_real[1024];
-  if (realpath(cand, cand_real) != NULL) {
-    for (uint32_t i = 0; i < repro_shim_mach_header_count; i++) {
-      const char *raw = repro_shim_header_paths[i];
-      if (raw[0] != '\0' && strcmp(cand_real, raw) == 0) return 1;
-      const char *real = repro_shim_header_real_paths[i];
-      if (real[0] != '\0' && strcmp(cand_real, real) == 0) return 1;
-    }
-  }
-  return 0;
-}
-
 static int repro_macos_same_shim_path(const char *a, size_t a_len,
                                       const char *b, size_t b_len) {
   if (a == NULL || b == NULL || a_len == 0 || b_len == 0) return 0;
@@ -1279,7 +1256,7 @@ int repro_macos_image_is_route_shim(const struct mach_header *mh) {
   const char *lib = repro_macos_env_value(environ, "REPRO_MONITOR_SHIM_LIB");
   struct stat st;
   if (lib != NULL && lib[0] != '\0' && stat(lib, &st) == 0 &&
-      (unsigned long long)st.st_dev == dev &&
+      (unsigned long long)(uint32_t)st.st_dev == dev &&
       (unsigned long long)st.st_ino == ino)
     return 1;
   const char *chain = repro_macos_env_value(environ, "REPRO_MONITOR_SHIM_CHAIN");
@@ -1334,9 +1311,33 @@ static int repro_macos_shim_entry(const char *p, size_t len, char *canon,
   size_t n = strlen(resolved);
   if (n + 1 > canon_cap) return 0;
   memcpy(canon, resolved, n + 1);
-  *dev = (unsigned long long)st.st_dev;
+  *dev = (unsigned long long)(uint32_t)st.st_dev;
   *ino = (unsigned long long)st.st_ino;
   return 1;
+}
+
+/* The shim record (repro_macos_record_shim_header) that caller path 'p' (of
+ * 'len' bytes) names, resolved ONCE here, or -1. A kept DYLD entry is
+ * written only from the record this returns (its canonical path and
+ * identity), never from another resolution of the caller's string. */
+static int repro_macos_loaded_shim_record(const char *p, size_t len) {
+  if (p == NULL || len == 0 || len >= 1024) return -1;
+  char raw[1024];
+  memcpy(raw, p, len);
+  raw[len] = '\0';
+  char real[1024];
+  const char *resolved = realpath(raw, real);
+  for (uint32_t i = 0; i < repro_shim_mach_header_count; i++) {
+    if (!repro_shim_header_has_id[i] ||
+        repro_shim_header_real_paths[i][0] == '\0')
+      continue;
+    if (strcmp(raw, repro_shim_header_paths[i]) == 0 ||
+        strcmp(raw, repro_shim_header_real_paths[i]) == 0 ||
+        (resolved != NULL &&
+         strcmp(resolved, repro_shim_header_real_paths[i]) == 0))
+      return (int)i;
+  }
+  return -1;
 }
 
 void repro_macos_capture_shim_image(void) {
@@ -1956,15 +1957,53 @@ static char **repro_macos_env_with_preload(char **envp) {
         last_ok = 0;                                                        \
       }                                                                     \
     } while (0)
+    /* One pass over the caller's list, each entry resolved once: an entry
+     * that names a shim image loaded here is written from that image's
+     * record; every other entry is kept as the caller wrote it, after the
+     * shims, as a plain library. */
+    size_t other_cap = 1;
+    for (const char *q = existing_dyld; q && *q; q++) if (*q == ':') other_cap++;
+    const char **other_p = (const char **)malloc(other_cap * sizeof(char *));
+    size_t *other_len = (size_t *)malloc(other_cap * sizeof(size_t));
+    size_t other_count = 0;
+    if (other_p == NULL || other_len == NULL) {
+      free(other_p);
+      free(other_len);
+      free(canon);
+      for (size_t j = 0; j < seed_count; j++) free(seeds[j]);
+      free(result);
+      return envp;
+    }
     for (const char *p = existing_dyld; p && *p;) {
       const char *end = strchr(p, ':');
       size_t len = end ? (size_t)(end - p) : strlen(p);
       int is_primary = repro_macos_same_shim_path(p, len, primary_shim, primary_len);
       int is_secondary = (secondary_shim &&
                           repro_macos_same_shim_path(p, len, secondary_shim, secondary_len));
-      if (len && !is_primary && !is_secondary &&
-          repro_macos_is_loaded_shim_path(p, len))
-        REPRO_ADD_SHIM(p, len);
+      if (len && !is_primary && !is_secondary) {
+        int rec = repro_macos_loaded_shim_record(p, len);
+        if (rec >= 0) {
+          if (shim_count < REPRO_SHIM_ENTRY_CAP) {
+            int dup = 0;
+            for (size_t k = 0; k < shim_count; k++)
+              if (devs[k] == repro_shim_header_dev[rec] &&
+                  inos[k] == repro_shim_header_ino[rec]) dup = 1;
+            if (!dup) {
+              size_t n = strlen(repro_shim_header_real_paths[rec]);
+              memcpy(canon[shim_count], repro_shim_header_real_paths[rec], n + 1);
+              devs[shim_count] = repro_shim_header_dev[rec];
+              inos[shim_count] = repro_shim_header_ino[rec];
+              has_id[shim_count] = 1;
+              shim_text[shim_count] = canon[shim_count];
+              shim_count++;
+            }
+          }
+        } else {
+          other_p[other_count] = p;
+          other_len[other_count] = len;
+          other_count++;
+        }
+      }
       if (!end) break;
       p = end + 1;
     }
@@ -1989,6 +2028,8 @@ static char **repro_macos_env_with_preload(char **envp) {
       free(value);
       free(chain);
       free(canon);
+      free(other_p);
+      free(other_len);
       for (size_t j = 0; j < seed_count; j++) free(seeds[j]);
       free(result);
       return envp;
@@ -2013,24 +2054,16 @@ static char **repro_macos_env_with_preload(char **envp) {
                                 k == 0 ? "" : ":", devs[k], inos[k],
                                 shim_text[k]);
     }
-    for (const char *p = existing_dyld; p && *p;) {
-      const char *end = strchr(p, ':');
-      size_t len = end ? (size_t)(end - p) : strlen(p);
-      int is_primary = repro_macos_same_shim_path(p, len, primary_shim, primary_len);
-      int is_secondary = (secondary_shim &&
-                          repro_macos_same_shim_path(p, len, secondary_shim, secondary_len));
-      if (len && !is_primary && !is_secondary &&
-          !repro_macos_is_loaded_shim_path(p, len)) {
-        if (any_emitted) value[used++] = ':';
-        memcpy(value + used, p, len);
-        used += len;
-        any_emitted = 1;
-      }
-      if (!end) break;
-      p = end + 1;
+    for (size_t k = 0; k < other_count; k++) {
+      if (any_emitted) value[used++] = ':';
+      memcpy(value + used, other_p[k], other_len[k]);
+      used += other_len[k];
+      any_emitted = 1;
     }
     value[used] = '\0';
     free(canon);
+    free(other_p);
+    free(other_len);
     result[slot++] = value;
     result[slot++] = chain;
   }
