@@ -2,7 +2,7 @@
 
 |             |                                                                  |
 | ----------- | ---------------------------------------------------------------- |
-| Status | in-progress (eli-pc:fix-windows-exit-handler-repeats-termination); source mismatch established, timeout attribution pending   |
+| Status | open; source mismatch established, timeout attribution pending   |
 | Recorded    | 2026-10-01                                                       |
 | Observed in | io-mon `5e71adf` and current dev `2d07041`                       |
 | Area        | `src/io_mon/shim/windows_interpose.nim`, `src/io_mon/writer.nim` |
