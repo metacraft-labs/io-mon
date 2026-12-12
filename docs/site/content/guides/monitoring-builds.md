@@ -108,14 +108,31 @@ Some build environments use long-running daemon processes (such as Gradle daemon
 
 If the daemon is trusted and cooperates with `io-mon`:
 
-- Configure the daemon to emit breakaway dependency reports into a shared directory.
-- Point `IO_MON_BREAKAWAY_REPORT_DIR` at that location.
-- `io-mon` will merge the daemon's recorded reads into the main depfile and exempt the connection from downgrading completeness.
+- Name the daemon's Unix-socket endpoint in `IO_MON_BREAKAWAY_DAEMONS` (several
+  endpoints are separated by colons). Before the build step starts, `io-mon`
+  connects to each endpoint and asks the kernel which process is listening; only
+  that process, with that start time, can deliver a report for this run.
+- The daemon delivers each report over the socket `io-mon` serves for the run,
+  whose path the build step finds in `IO_MON_BREAKAWAY_REPORT_SOCKET` and hands
+  on with its request.
+- `io-mon` merges the daemon's recorded reads into the main depfile and exempts
+  the connection the report accounts for from downgrading completeness.
 
-A report accounts for one connection, named by its nonce. `io-mon` gives every IPC connection a monitored process makes
-an unguessable nonce, records it on the connection's `mrIpcConnect` record, and makes it available to the daemon. A
-report names this run, the monitored client and the daemon (by its pid and kernel start time), and echoes the nonce of
-the connection it accounts for, covering everything the daemon did for that connection. Only that connection is exempt.
-A report without a nonce, or with one `io-mon` did not record for a connection between that client and that daemon in
-this run, exempts nothing. Another connection that no report accounts for, such as a second connection from the same
-client or a second request the daemon served concurrently, still makes the run `mcIncomplete`.
+A report accounts for one connection, named by its nonce. `io-mon` gives every IPC
+connection a monitored process makes an unguessable nonce, records it on the
+connection's `mrIpcConnect` record, and makes it available to the daemon. A report
+names this run, the monitored client and the daemon, and echoes the nonce of the
+connection it accounts for, covering everything the daemon did for that connection.
+Only that connection is exempt. A report from any process other than a daemon named
+in `IO_MON_BREAKAWAY_DAEMONS`, one without a nonce, or one whose nonce `io-mon` did
+not record for a connection between that client and that daemon in this run, exempts
+nothing. Another connection that no report accounts for, such as a second connection
+from the same client or a second request the daemon served concurrently, still makes
+the run `mcIncomplete`.
+
+Nothing the build step can see makes a report count: the run id, the socket path
+and the nonce all pass through it. What decides is the kernel's account of which
+process sent the report. Report files dropped in `IO_MON_BREAKAWAY_REPORT_DIR`, the
+earlier way of delivering a report, cannot be checked that way, so they exempt
+nothing: a run that relies on one is `mcIncomplete`, and the file is named in an
+event loss. See `docs/contributors/breakaway-report-authentication.md`.
