@@ -33,6 +33,7 @@ import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, tempfiles,
             unittest]
+import monitor_image_list
 import io_mon
 import io_mon/nested_capture
 import build_test_shim
@@ -116,6 +117,7 @@ if paramCount() == 4 and paramStr(1) == "--host":
     let session = "engine-route-" & $getCurrentProcessId()
     let fragments = work / "inner-fragments"
     createDir(fragments)
+    let listed = imageListFor(fragments)
     let capture = startNestedCapture(getEnv("REPRO_MONITOR_FRAGMENT_DIR"),
       getEnv("REPRO_MONITOR_SESSION"), session)
     var env = newStringTable(modeCaseSensitive)
@@ -137,7 +139,8 @@ if paramCount() == 4 and paramStr(1) == "--host":
     child.close()
     doAssert code == 0, "inner reader failed"
     let inner = mergeFragments(fragments, work / "inner.iomon",
-      expectedRootPid = uint64(childPid), currentRunId = session)
+      expectedRootPid = uint64(childPid), currentRunId = session,
+      listedImages = listed)
     finishNestedCapture(capture, inner.records)
   doAssert readFile(work / "outer-input") == "outer"
   quit(0)
