@@ -41,6 +41,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, unittest]
+import monitor_image_list
 
 import io_mon
 import build_test_shim
@@ -97,6 +98,7 @@ suite "io-mon evidence-scope gate in the shim (Linux)":
       let fragmentDir = work / ("frag-" & tag)
       removeDir(fragmentDir)
       createDir(fragmentDir)
+      let listed = imageListFor(fragmentDir)
       let outputPath = work / (tag & ".out")
       removeFile(outputPath)
 
@@ -123,7 +125,7 @@ suite "io-mon evidence-scope gate in the shim (Linux)":
       removeFile(depfile)
       # NO `observedEvidenceScope` ARGUMENT. The host-side filter is not in this
       # call path, so nothing here can remove a record the shim published.
-      discard mergeFragments(fragmentDir, depfile)
+      discard mergeFragments(fragmentDir, depfile, listedImages = listed)
       (readMonitorDepFile(depfile), bytes)
 
     proc failedLookups(dep: MonitorDepFile): int =
