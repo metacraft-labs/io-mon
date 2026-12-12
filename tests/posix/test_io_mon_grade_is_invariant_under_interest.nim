@@ -10,23 +10,23 @@
 ## WHAT THIS TEST PROVOKES. The process lifecycle kinds (`mrProcessStart`,
 ## `mrProcessExec`, `mrProcessSpawn`) are such inputs: the launcher's root guard
 ## (`mergeFragments`, `expectedRootPid`) reports a loss unless an
-## `mrProcessStart` for the root is present. They are nevertheless gated under
-## `ecProcessTree`. So one command captured twice through the real CLI, at full
-## interest and at `--interest file-reads`, must grade the same. The narrowed
-## arm is where the defect shows: it loses the root's `mrProcessStart` at the
-## producer and the merge then reports the monitored root as unmonitored.
+## `mrProcessStart` for the root is present. They keep their `ecProcessTree`
+## category, and event-interest-filter.md §1.2 classes them LIFECYCLE: the
+## shim's gate passes them under every interest, and `proc` is applied only by
+## the host filter after the merge (§4, §5). So one command captured twice
+## through the real CLI, at full interest and at `--interest file-reads`, must
+## grade the same, and the narrowed depfile must still carry no process record.
 ##
-## CONTROL. The same two captures with `--interest file-reads,proc`, which keeps
-## the gated kinds, grade the same today. That shows the failure of the main
-## case is the gating of `proc`, not the fixture or the narrowing as such.
+## THE DEFECT THIS PINS. The shims' gate used to decline the three kinds when
+## `proc` was left out, so the narrowed capture lost the root's
+## `mrProcessStart` at the producer and the merge reported the monitored root as
+## an unmonitored subtree: `mcIncomplete` ("spawn child missing process-start")
+## where the full capture grades `mcComplete`. The main case below fails that
+## way when the shim gates the kinds again.
 ##
-## EXPECTED-FAILURE STATUS. On the current head the narrowed capture grades
-## `mcIncomplete` while the full one grades `mcComplete`, so the
-## defect is present. The case is a strict expected failure
-## (`tests/helpers/expected_failure.nim`): it is green while `checkFixed` fails
-## and every fixture `check` holds, and it turns the suite red with UNEXPECTED
-## PASS once the fix makes `checkFixed` hold. The fix then renames
-## `expectedFailure` to `test` and `checkFixed` to `check`, weakening nothing.
+## CONTROL. The same two captures with `--interest file-reads,proc`, which never
+## gated the kinds, grade the same. That shows a failure of the main case is
+## the gating of `proc`, not the fixture or the narrowing as such.
 ##
 ## NOT COVERED: the macOS exec-into-an-uninjectable-image count check, which
 ## needs a SIP or hardened image on a macOS host.
@@ -43,7 +43,6 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
-import expected_failure
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -116,6 +115,9 @@ suite "io-mon grade is invariant under the event interest (live)":
     dep.records.anyIt(it.path.len > 0 and inputPath in it.path and
       (it.observationKind == moFileOpen or it.observationKind == moFileRead))
 
+  template carriesProcessRecords(dep: MonitorDepFile): bool =
+    dep.records.anyIt(it.kind in {mrProcessStart, mrProcessExec, mrProcessSpawn})
+
   let full = capture("full", @[])
 
   test "control: a narrowing that keeps proc grades as the full capture does":
@@ -124,16 +126,18 @@ suite "io-mon grade is invariant under the event interest (live)":
     check capturedTheInput(withProc)
     check withProc.completeness == full.completeness
 
-  expectedFailure "a narrowing without proc grades as the full capture does":
+  test "a narrowing without proc grades as the full capture does":
     let narrow = capture("file-reads", @["--interest", "file-reads"])
-    # Anti-vacuity: both arms are real captures of the input read.
+    # Anti-vacuity: both arms are real captures of the input read, and the
+    # full capture does carry process records for the narrowing to remove.
     check capturedTheInput(full)
     check capturedTheInput(narrow)
-    # The property (event-interest-filter.md §6). Does not hold today: the
-    # narrowed capture loses the root's mrProcessStart at the producer and the
-    # root guard reports the monitored root as an unmonitored subtree.
-    checkFixed narrow.completeness == full.completeness
+    check carriesProcessRecords(full)
+    # The property (event-interest-filter.md §6): the shim passed the root's
+    # mrProcessStart, so the root guard saw a monitored root.
+    check narrow.completeness == full.completeness
+    # `proc` still narrows the consumer's projection (§1.2, §5): the host
+    # filter removed the lifecycle records after the merge graded them.
+    check not carriesProcessRecords(narrow)
 
   removeDir(work)
-
-reportExpectedFailures()
