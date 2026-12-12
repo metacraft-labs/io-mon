@@ -1936,6 +1936,13 @@ proc hexNonce(words: array[2, uint64]): string {.raises: [].} =
       result[i] = digits[int((w shr uint64(shift)) and 0xf'u64)]
       inc i
 
+proc forgetConnectionNonce(fd: cint) {.inline, raises: [].} =
+  ## A descriptor's nonce dies with it: at close(2), and when dup2(2) puts
+  ## another file on its number, so a reused number never hands out a stale
+  ## nonce. An exec starts a fresh image of the shim, so no entry outlives one.
+  if fd >= 0 and fd < ConnectionNonceFds:
+    connectionNonceKnown[fd] = false
+
 proc freshConnectionNonce(fd: cint): string {.raises: [].} =
   ## The per-connection nonce of breakaway-report-authentication.md §6: 128
   ## bits from a raw getentropy(2) (`ct_macos_random_bytes`), as 32 hex
@@ -3408,6 +3415,7 @@ proc repro_hook_write*(fd: cint; buf: pointer; count: csize_t): int {.exportc, c
     recordFdWrite(fd, result)
 
 proc repro_hook_close*(fd: cint): cint {.exportc, cdecl, dynlib.} =
+  forgetConnectionNonce(fd)
   if not initialized or shouldBypass():
     return ct_macos_interpose_real_close(fd)
   hookScope()
@@ -3432,6 +3440,8 @@ proc repro_hook_dup2*(oldfd, newfd: cint): cint {.exportc, cdecl, dynlib.} =
   ## the hooked close) and made to refer to `oldfd`'s file. copyFdPath clears the
   ## stale destination entry first, so a read of A via a swapped fd B is attributed
   ## to A, not B's old file (r3_fd p_dup2 / p_dup2swap). On success result == newfd.
+  if oldfd != newfd:
+    forgetConnectionNonce(newfd)
   if not initialized or shouldBypass():
     return ct_macos_real_dup2(oldfd, newfd)
   hookScope()

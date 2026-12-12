@@ -54,30 +54,46 @@ command started.
 
 The invoker names the trusted daemons in `IO_MON_BREAKAWAY_DAEMONS`: a
 colon-separated list of entries, each the path of a Unix-socket endpoint a
-daemon listens on, optionally followed by `@<pid>`, the daemon's pid as the
-program that started it knows it (a **pin**): `/run/user/1000/cc.sock@4711`.
-A path that itself contains `@` is written with a pin, so the last `@`
-followed by digits always separates the two. The host reads the variable from
-its own environment (or the request's) and removes it from the monitored
-command's.
+daemon listens on, optionally followed by a **pin**: `@<pid>`, the daemon's
+pid as the program that started it knows it, or `@<pid>+<start>`, the pid and
+the process's start time:
+
+```
+/run/user/1000/cc.sock@4711
+/run/user/1000/cc.sock@4711+91234567
+```
+
+The pin is what follows the last `@` of an entry; within it, `+` separates
+the pid from the start time, and both must be all digits and above 0. When
+what follows the last `@` is anything else, the entry has no pin and the
+whole entry is the path, so a path that itself contains `@` is written with
+a pin. The start time is in the units the host records (below): on Linux field 22 of
+`/proc/<pid>/stat`, clock ticks since boot; on macOS the start time
+`proc_pidinfo(PROC_PIDTBSDINFO)` reports, in microseconds since the epoch.
+The host reads the variable from its own environment (or the request's) and
+removes it from the monitored command's.
 
 Before it starts the monitored command, the host connects to each endpoint
 and asks the kernel who is listening: `SO_PEERCRED` on Linux, which reports
 the credentials of the process that created the listening socket, and the
 peer's audit token (`LOCAL_PEERTOKEN`) on macOS. It records the pid, the uid and
-the process's start time (Linux: field 22 of `/proc/<pid>/stat`; macOS:
-`proc_pidinfo(PROC_PIDTBSDINFO)`). If the endpoint is busy (its backlog is
-full), the probe retries for up to one second. The probe closes its
-connection without sending anything; a daemon sees an empty connection and
-must tolerate it.
+the process's start time. If the endpoint is busy (its backlog is full), the
+probe retries for up to one second. The probe closes its connection without
+sending anything; a daemon sees an empty connection and must tolerate it.
 
 The listener it finds is trusted only when one of these holds:
 
-- **the entry is pinned and the listener's pid is the pin.** A listener with
-  any other pid is not trusted, whoever it is;
-- **the entry is not pinned and the listener runs as a different uid from the
-  host** (a system daemon, say). A process of the host's own uid could have
-  put it there.
+- **the entry is pinned and the listener's pid is the pin**, and, when the
+  pin carries a start time, the listener's start time is that one. A
+  listener with any other pid (or start time) is not trusted, whoever it is;
+- **the entry is not pinned, the listener runs as a different uid from the
+  host** (a system daemon, say), **and the host cannot start processes as
+  another uid.** A process of the host's own uid could have put a listener of
+  the host's uid there; and a host that runs as root, or holds `CAP_SETUID` or
+  `CAP_SETGID` (in its effective or permitted set; Linux reads them from
+  `/proc/self/status`), could have a build step leave a listener of any uid,
+  so on such a host only a pin decides. On macOS that host is one whose
+  effective uid is 0.
 
 An unpinned endpoint whose listener runs as the host's uid is not trusted:
 any earlier build step of the same user could have left a detached helper
@@ -93,20 +109,30 @@ does afterwards (unlinking or replacing an endpoint, spawning a listener of
 its own) changes which process io-mon trusts. A daemon restarted during the
 run has a new start time and is not trusted for that run.
 
-**How to pin a daemon.** Whatever starts the daemon, outside any monitored
-build step, records its pid and passes it on. A shell wrapper:
+**How to pin a daemon.** The program that starts the daemon, outside any
+monitored build step, passes the pid it got from starting it straight into
+`IO_MON_BREAKAWAY_DAEMONS`. A shell wrapper:
 
 ```sh
 cc-daemon --listen "$XDG_RUNTIME_DIR/cc.sock" &
-export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$!"
+pid=$!
+start=$(sed 's/.*) //' "/proc/$pid/stat" | cut -d' ' -f20)   # Linux: field 22
+export IO_MON_BREAKAWAY_DAEMONS="$(printf '%s@%s+%s' "$XDG_RUNTIME_DIR/cc.sock" "$pid" "$start")"
 io-mon run -- make
 ```
 
-A daemon that writes a pidfile:
+The `sed` drops everything up to the `)` that closes the process name (which
+may hold spaces), so field 22 is the 20th of what is left. `@$pid` alone is
+also accepted. A pid-only pin trusts whatever process has that pid when the
+run starts: if the daemon died and another process of the same user was
+given its pid between the launcher's export and the run, that process is
+trusted. The start time closes that gap.
 
-```sh
-export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$(cat "$XDG_RUNTIME_DIR/cc.pid")"
-```
+Read the pin from the program that started the daemon, not from a file a
+build step can write. A pidfile in `$XDG_RUNTIME_DIR`, for instance, can be
+rewritten by any process of the user, so a pin read from it is only as
+trustworthy as that file: a build step could point it at a listener of its
+own.
 
 The pid must be that of the process that listens on the endpoint and sends
 the reports (§4): on Linux the probe reports the process that created the
@@ -148,7 +174,20 @@ The guarantee of BRA-1 rests on these, and holds only where they do:
   probe) and `connect(2)` (for a report), not at the time of the read.** A
   process that changes its uid afterwards is still identified by the uid it
   had then.
-- **The pin is right** (above): io-mon trusts the pid it is given.
+- **The pin is right** (above): io-mon trusts the pid (and start time) it is
+  given, so it comes from the program that started the daemon, not from a
+  file a build step can write.
+- **An unpinned other-uid listener is trusted only where the host cannot
+  start processes as another uid.** A host running as root, or holding
+  `CAP_SETUID` or `CAP_SETGID`, refuses every unpinned entry.
+- **The daemon never writes on a socket a client gave it.** A client can pass
+  its own descriptors to the daemon (`SCM_RIGHTS`). On macOS the identity
+  read at accept is the audit token where the SDK has `LOCAL_PEERTOKEN`, but
+  the fallback (`LOCAL_PEERPID`) names the process that last did I/O on the
+  peer socket, so a daemon that writes a report, or anything, on a socket a
+  client connected to the report socket and handed over would make that
+  connection look like its own. A daemon writes reports only on connections
+  it opened itself.
 
 ## 4. Delivery
 
@@ -278,7 +317,9 @@ must be run on a macOS host.
   the control.
 - An endpoint taken over by another listener before the run is not trusted:
   unpinned (the listener runs as the host's uid) or pinned to the original
-  daemon's pid.
+  daemon's pid. A pin whose start time is not the listener's is not trusted.
+- A host that can start processes as another uid (root, `CAP_SETUID`,
+  `CAP_SETGID`) trusts no unpinned endpoint.
 - A falsifying mutation that skips the credential comparison of §4 turns the
   forgery case red.
 - A flood of connections to the report socket does not keep the host from

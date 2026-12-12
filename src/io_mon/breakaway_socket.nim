@@ -280,6 +280,7 @@ proc peerCredentials(fd: cint; creds: var SenderCredentials): bool =
   true
 
 proc probeDaemonEndpoint*(endpoint: DaemonEndpoint; hostUid: int64;
+                          hostCanSwitchUid: bool;
                           timeoutMs = ProbeTimeoutMs): DaemonIdentity =
   ## breakaway-report-authentication.md §3: who listens on `endpoint`,
   ## according to the kernel, and may the host trust it
@@ -297,14 +298,31 @@ proc probeDaemonEndpoint*(endpoint: DaemonEndpoint; hostUid: int64;
   if not peerCredentials(fd, creds):
     creds = SenderCredentials()
   discard posix.close(fd)
-  decideDaemonTrust(endpoint, creds, hostUid)
+  decideDaemonTrust(endpoint, creds, hostUid, hostCanSwitchUid)
+
+proc hostCanSwitchUid*(): bool =
+  ## Can this process start a process as another uid? Root, or (Linux) a
+  ## `CAP_SETUID`/`CAP_SETGID` in its effective or permitted set. On Linux an
+  ## unreadable `/proc/self/status` counts as "can", so the host fails closed
+  ## and trusts only pinned endpoints.
+  let euid = int64(geteuid())
+  when defined(linux):
+    var caps = 0'u64
+    try:
+      caps = parseProcStatusUidCaps(readFile("/proc/self/status"))
+    except IOError, OSError:
+      return true
+    hostCanStartOtherUid(euid, caps)
+  else:
+    hostCanStartOtherUid(euid, 0)
 
 proc probeDaemonEndpoints*(value: string): seq[DaemonIdentity] =
   ## Probe every endpoint `IO_MON_BREAKAWAY_DAEMONS` names, judged against
-  ## this process's effective uid.
+  ## this process's effective uid and whether it can switch uids.
   let hostUid = int64(geteuid())
+  let canSwitch = hostCanSwitchUid()
   for endpoint in parseDaemonEndpoints(value):
-    result.add probeDaemonEndpoint(endpoint, hostUid)
+    result.add probeDaemonEndpoint(endpoint, hostUid, canSwitch)
 
 type
   OpenReport = object

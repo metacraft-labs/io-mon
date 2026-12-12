@@ -142,25 +142,35 @@ left from an earlier run counts for nothing and is not graded again. See
 
 ### Pinning the daemon
 
-Whatever starts the daemon, outside any monitored build step, records its pid
-and exports the pinned endpoint. From a shell wrapper:
+The program that starts the daemon, outside any monitored build step, passes
+the daemon's pid (and, on Linux, its start time) straight into
+`IO_MON_BREAKAWAY_DAEMONS`. From a shell wrapper:
 
 ```sh
 cc-daemon --listen "$XDG_RUNTIME_DIR/cc.sock" &
-export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$!"
+pid=$!
+start=$(sed 's/.*) //' "/proc/$pid/stat" | cut -d' ' -f20)   # field 22
+export IO_MON_BREAKAWAY_DAEMONS="$(printf '%s@%s+%s' "$XDG_RUNTIME_DIR/cc.sock" "$pid" "$start")"
 io-mon run -- make
 ```
 
-For a daemon that writes a pidfile:
+`cc.sock@$pid` alone also works, but then `io-mon` trusts whatever process has
+that pid when the build starts: if the daemon has died and another process of
+yours was given its pid, that one. The start time rules it out. On macOS the
+start time is the one `proc_pidinfo(PROC_PIDTBSDINFO)` reports, in
+microseconds since the epoch.
 
-```sh
-export IO_MON_BREAKAWAY_DAEMONS="$XDG_RUNTIME_DIR/cc.sock@$(cat "$XDG_RUNTIME_DIR/cc.pid")"
-```
+Take the pin from the program that started the daemon, not from a file a build
+step could write. A pidfile in `$XDG_RUNTIME_DIR` can be rewritten by any of
+your processes, so a pin read from it is only as trustworthy as that file.
 
 An endpoint without a pin is trusted only when its listener runs as a
-different user from `io-mon` (a system daemon). A listener of your own user
-could have been put there by an earlier build step, or started on demand by
-the build itself, so without a pin its reports exempt nothing.
+different user from `io-mon` (a system daemon), and only when `io-mon` itself
+cannot start processes as another user. A listener of your own user could have
+been put there by an earlier build step, or started on demand by the build
+itself; and when `io-mon` runs as root, or with `CAP_SETUID` or `CAP_SETGID`
+(common in CI and containers), a build step could leave a listener of any
+user. In those cases only a pin is trusted.
 
 Pin the process that listens on the endpoint and sends the reports. On Linux
 the kernel names the process that created the listening socket, so a

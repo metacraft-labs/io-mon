@@ -20,7 +20,8 @@ import std/[sets, strutils]
 const
   IoMonBreakawayDaemonsEnv* = "IO_MON_BREAKAWAY_DAEMONS"
     ## The trusted daemons' Unix-socket endpoints, colon-separated, each
-    ## optionally pinned to the daemon's pid as `<path>@<pid>`. Read by the
+    ## optionally pinned to the daemon's pid as `<path>@<pid>`, or to its pid
+    ## and start time as `<path>@<pid>+<start>`. Read by the
     ## host from its own environment and removed from the monitored command's.
   IoMonBreakawayReportSocketEnv* = "IO_MON_BREAKAWAY_REPORT_SOCKET"
     ## Set by the host for the monitored command: the socket it serves for the
@@ -40,6 +41,9 @@ type
     path*: string
     pin*: uint64
       ## The daemon's pid as whatever started it knows it; 0 when unpinned.
+    pinStartTime*: uint64
+      ## The start time the pin names, in `DaemonIdentity.startTime`'s units;
+      ## 0 when the pin names a pid only.
 
   DaemonIdentity* = object
     ## What the host recorded for one endpoint named in
@@ -91,40 +95,86 @@ type
     daemon*: DaemonIdentity
     report*: BreakawayReportV2
 
+proc parsePositive(digits: string): uint64 =
+  ## `digits` as a number above 0, or 0 when it is empty, holds anything but
+  ## the digits 0-9, is 0, or does not fit.
+  if digits.len == 0 or not allCharsInSet(digits, {'0' .. '9'}):
+    return 0
+  try:
+    uint64(parseBiggestUInt(digits))
+  except ValueError:
+    0
+
 proc parseDaemonEndpoint*(entry: string): DaemonEndpoint =
-  ## One entry: `<path>` or `<path>@<pid>`. The pin is what follows the LAST
-  ## '@' when that is all digits and names a pid above 0; otherwise the whole
-  ## entry is the path (a path containing '@' is written with a pin).
+  ## One entry: `<path>`, `<path>@<pid>` or `<path>@<pid>+<start>`. The pin is
+  ## what follows the LAST '@'; within it, '+' separates the pid from the
+  ## start time. Both must be all digits and above 0. When what follows the
+  ## last '@' is anything else, there is no pin and the whole entry is the
+  ## path (so a path containing '@' is written with a pin).
   let at = entry.rfind('@')
-  if at > 0 and at < entry.high and
-      allCharsInSet(entry[at + 1 .. ^1], {'0' .. '9'}):
-    try:
-      let pin = uint64(parseBiggestUInt(entry[at + 1 .. ^1]))
-      if pin > 0:
-        return DaemonEndpoint(path: entry[0 ..< at], pin: pin)
-    except ValueError:
-      discard
-  DaemonEndpoint(path: entry)
+  if at <= 0:
+    return DaemonEndpoint(path: entry)
+  let pinText = entry[at + 1 .. ^1]
+  let plus = pinText.find('+')
+  let pidText = if plus < 0: pinText else: pinText[0 ..< plus]
+  let pid = parsePositive(pidText)
+  if pid == 0:
+    return DaemonEndpoint(path: entry)
+  if plus < 0:
+    return DaemonEndpoint(path: entry[0 ..< at], pin: pid)
+  let start = parsePositive(pinText[plus + 1 .. ^1])
+  if start == 0:
+    return DaemonEndpoint(path: entry)
+  DaemonEndpoint(path: entry[0 ..< at], pin: pid, pinStartTime: start)
 
 proc parseDaemonEndpoints*(value: string): seq[DaemonEndpoint] =
-  ## `IO_MON_BREAKAWAY_DAEMONS` split on ':'. Empty entries are dropped; the
-  ## order and any repeats are kept (a repeat is probed twice and matches the
-  ## same listener).
+  ## `IO_MON_BREAKAWAY_DAEMONS` split on ':', each item one entry
+  ## (`parseDaemonEndpoint`). Empty entries are dropped; the order and any
+  ## repeats are kept (a repeat is probed twice and matches the same
+  ## listener).
   for part in value.split(':'):
     if part.len > 0:
       result.add parseDaemonEndpoint(part)
 
+proc parseProcStatusUidCaps*(status: string): uint64 =
+  ## The union of `CapEff` and `CapPrm` from `/proc/self/status` (hex masks):
+  ## what the process may use now, or make usable, to start a process as
+  ## another uid. 0 when neither line is there.
+  for line in status.splitLines():
+    for key in ["CapEff:", "CapPrm:"]:
+      if line.startsWith(key):
+        try:
+          result = result or uint64(parseHexInt(line[key.len .. ^1].strip()))
+        except ValueError:
+          discard
+
+const
+  CapSetgidBit* = 6'u64   ## CAP_SETGID
+  CapSetuidBit* = 7'u64   ## CAP_SETUID
+
+func hostCanStartOtherUid*(euid: int64; uidCaps: uint64): bool =
+  ## Can the host (or a process it starts) run something as another uid? True
+  ## as root, or with `CAP_SETUID` or `CAP_SETGID` in `uidCaps`
+  ## (`parseProcStatusUidCaps`). Such a host trusts no unpinned endpoint
+  ## (breakaway-report-authentication.md §3).
+  euid == 0 or (uidCaps and (1'u64 shl CapSetuidBit)) != 0 or
+    (uidCaps and (1'u64 shl CapSetgidBit)) != 0
+
 proc decideDaemonTrust*(endpoint: DaemonEndpoint; listener: SenderCredentials;
-                        hostUid: int64): DaemonIdentity =
+                        hostUid: int64;
+                        hostCanSwitchUid: bool): DaemonIdentity =
   ## breakaway-report-authentication.md §3: may the host trust `listener`,
   ## the process the kernel named for `endpoint` before the command started?
   ## A listener of pid 0 is one the probe could not identify, and a start time
   ## of 0 one whose start time it could not read.
   ##
-  ## Pinned: only when the listener's pid is the pin. Unpinned: only when the
-  ## listener runs as another uid than the host, because a process of the
-  ## host's own uid (an earlier build step's detached helper, or a daemon the
-  ## build itself started on demand) could have put it there.
+  ## Pinned: only when the listener's pid is the pin, and its start time the
+  ## pin's when the pin names one. Unpinned: only when the listener runs as
+  ## another uid than the host AND the host cannot start processes as another
+  ## uid (`hostCanSwitchUid`, `hostCanStartOtherUid`): a process of the host's
+  ## own uid (an earlier build step's detached helper, or a daemon the build
+  ## itself started on demand) could have put a same-uid listener there, and
+  ## on a host that can switch uids, a listener of any uid.
   result.endpoint = endpoint.path
   result.pin = endpoint.pin
   if listener.pid == 0:
@@ -141,6 +191,15 @@ proc decideDaemonTrust*(endpoint: DaemonEndpoint; listener: SenderCredentials;
       result.failure = "the listener is pid " & $listener.pid &
         ", not the pinned pid " & $endpoint.pin
       return
+    if endpoint.pinStartTime != 0 and
+        listener.startTime != endpoint.pinStartTime:
+      result.failure = "the listener started at " & $listener.startTime &
+        ", not at the pinned start time " & $endpoint.pinStartTime
+      return
+  elif hostCanSwitchUid:
+    result.failure = "the host can start processes as another uid, so " &
+      "only a pinned endpoint is trusted"
+    return
   elif listener.uid == hostUid:
     result.failure = "the listener runs as the host's own uid " & $hostUid &
       " and the endpoint is not pinned to a pid"

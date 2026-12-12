@@ -12,11 +12,12 @@
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import io_mon/breakaway_socket
 import unmonitored_env
 # The suite is a template, so the modules its body calls into must be visible
 # where it is instantiated.
 export os, osproc, sequtils, streams, strtabs, strutils, unittest, io_mon,
-  unmonitored_env
+  breakaway_socket, unmonitored_env
 
 type
   BreakawayRow* = object
@@ -102,7 +103,12 @@ template breakawayAuthLiveSuite*(repoRoot, shimLib: string;
   # every capture's tree.
   let (daemon, daemonPid) = startFixtureDaemon(daemonBin, sock,
     work / "daemon.ready")
-  let pinned = sock & "@" & $daemonPid
+  # Pinned to the pid and, where this test can read it the way a launcher
+  # would (Linux: field 22 of /proc/<pid>/stat), the start time.
+  let daemonStart = startTimeOf(uint64(daemonPid))
+  let pinned =
+    if daemonStart != 0: sock & "@" & $daemonPid & "+" & $daemonStart
+    else: sock & "@" & $daemonPid
   try:
     proc capture(tag, mode: string; daemons: string; interest = "";
                  withReportDir = false; dial = sock): BreakawayRow =
@@ -215,11 +221,23 @@ template breakawayAuthLiveSuite*(repoRoot, shimLib: string;
         stopFixtureDaemon(original)
 
     when defined(linux):
-      test "a reused or replaced descriptor never hands out a stale nonce":
-        # The Linux shim forgets a descriptor's nonce at close(2) and answers
-        # only while the descriptor still names the socket it was drawn for.
-        let row = capture("reuse", "reuse", pinned)
+      test "a pin whose start time is not the listener's is not trusted":
+        # What a pid-only pin cannot tell: the daemon died and its pid went
+        # to another process. Simulated with the right pid, a wrong start.
+        check daemonStart != 0
+        let row = capture("wrong-start", "honest",
+          sock & "@" & $daemonPid & "+" & $(daemonStart + 1))
         check row.code == 0
+        check row.ipcLoss
+        check not row.served
+        check row.completeness == mcIncomplete
+
+    test "a reused or replaced descriptor never hands out a stale nonce":
+      # The shim forgets a descriptor's nonce at close(2) and when dup2(2)
+      # replaces it (on Linux it also answers only while the descriptor still
+      # names the socket the nonce was drawn for).
+      let row = capture("reuse", "reuse", pinned)
+      check row.code == 0
 
     test "CONTROL: the pinned daemon's report exempts its connection at every interest":
       for interest in ["", "file-reads", "file-writes", "proc",

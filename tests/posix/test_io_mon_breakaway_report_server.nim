@@ -52,7 +52,7 @@ when defined(linux) or defined(macosx):
     var probeServer = startReportServer(@[])
     result = @[probeDaemonEndpoint(
       DaemonEndpoint(path: probeServer.path, pin: uint64(getpid())),
-      hostUid = int64(geteuid()))]
+      hostUid = int64(geteuid()), hostCanSwitchUid = hostCanSwitchUid())]
     discard stopReportServer(probeServer)
 
 suite "breakaway report socket stops in bounded time":
@@ -69,8 +69,8 @@ suite "breakaway report socket stops in bounded time":
       let took = (getMonoTime() - started).inMilliseconds
       flooding.store(false)
       joinThreads(threads)
-      checkpoint("stop took " & $took & " ms; refused " &
-        $stopped.refusedSenders & " connection(s)")
+      echo "  stop took ", took, " ms; refused ", stopped.refusedSenders,
+        " connection(s)"
       # Anti-vacuity: the flood reached the server.
       check stopped.refusedSenders > 0
       check stopped.deliveries.len == 0
@@ -104,7 +104,7 @@ suite "breakaway report socket stops in bounded time":
       let stopped = stopReportServer(server)
       let took = (getMonoTime() - started).inMilliseconds
       s.close()
-      checkpoint("stop took " & $took & " ms")
+      echo "  stop took ", took, " ms"
       check stopped.deliveries.len == 0
       check stopped.discardedReports == 1
       check took < ReportConnectionDeadlineMs + 1000

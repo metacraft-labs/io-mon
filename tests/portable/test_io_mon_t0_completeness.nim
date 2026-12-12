@@ -955,10 +955,10 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
     check refused == 256
 
   test "producers told less than the authorship categories fold no report":
-    # The guard's refusing side. Producers that were not told both `file-reads`
-    # and `file-writes` may include a shim that gated a write record away by
-    # its category, so the merge does not trust a report from such a capture:
-    # the peer stays a loss and the served read is not folded in.
+    # This used to pin the refusing side of a fold guard on the interest the
+    # producers were told. That guard is gone with report-file folding: a
+    # version 1 file folds nothing whatever the producers were told, so the
+    # rows below hold for that simpler reason and are kept as coverage.
     var refused = 0
     for bits in 1'u16 ..< 256'u16:
       let monitored = interestSet(bits)
@@ -976,9 +976,8 @@ suite "io-mon S3a self-authored breakaway-report forgery (write provenance)":
     # `mrFileOpen` a shell redirect leaves (`file-reads`) or the `mrFileWrite`
     # a stdio write leaves (`file-writes`) — the merge has it under every
     # interest and refuses the forgery: the peer stays a loss and the decoy is
-    # not folded in. The producers are told what a host with a report
-    # directory tells them, so the fold guard passes and the author check is
-    # what refuses.
+    # not folded in. (It used to be the author check that refused; now no
+    # report file is folded at all, so the rows hold whatever wrote it.)
     var refused = 0
     for kind in [mrFileOpen, mrFileWrite]:
       for bits in 0'u16 ..< 256'u16:

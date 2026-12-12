@@ -58,6 +58,22 @@ suite "breakaway daemon identity":
     check parseDaemonEndpoints(":/a.sock::/b.sock@42:") == @[
       DaemonEndpoint(path: "/a.sock"), DaemonEndpoint(path: "/b.sock", pin: 42)]
 
+  test "a pin may carry a start time after a '+'":
+    check parseDaemonEndpoint("/a@123+456") ==
+      DaemonEndpoint(path: "/a", pin: 123, pinStartTime: 456)
+    # Anything else after the last '@' is no pin: the entry is a path.
+    for entry in ["/a@123+", "/a@+456", "/a@12x+3", "/a@123+4x", "/a@0+5",
+                  "/a@5+0", "/a@1+2+3"]:
+      checkpoint(entry)
+      check parseDaemonEndpoint(entry) == DaemonEndpoint(path: entry)
+    # A list of two pinned entries, one with a start time.
+    check parseDaemonEndpoints("/a.sock@42+123456:/b.sock@7") == @[
+      DaemonEndpoint(path: "/a.sock", pin: 42, pinStartTime: 123456),
+      DaemonEndpoint(path: "/b.sock", pin: 7)]
+    # A digits-only list item is an entry of its own, never a start time.
+    check parseDaemonEndpoints("/a.sock@42:123") == @[
+      DaemonEndpoint(path: "/a.sock", pin: 42), DaemonEndpoint(path: "123")]
+
   test "an entry's pin is the digits after its last '@'":
     check parseDaemonEndpoint("/run/cc.sock@4711") ==
       DaemonEndpoint(path: "/run/cc.sock", pin: 4711)
@@ -100,39 +116,83 @@ suite "breakaway daemon identity":
   test "a pinned endpoint is trusted only when the listener has the pinned pid":
     let listener = SenderCredentials(pid: 9999, uid: 1000, startTime: 123456)
     let ok = decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
-      listener, hostUid = 1000)
+      listener, hostUid = 1000, hostCanSwitchUid = false)
     check ok.trusted
     check ok.pid == 9999'u64 and ok.startTime == 123456'u64
     check identitiesEqual(daemonSender, ok)
     # Another process took the endpoint over: whatever its uid, it is not the
     # pinned daemon.
     let other = decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9998),
-      listener, hostUid = 1000)
+      listener, hostUid = 1000, hostCanSwitchUid = false)
     check not other.trusted
     check "not the pinned pid 9998" in other.failure
     check not identitiesEqual(daemonSender, other)
     # A pinned daemon of another uid is trusted too: the pin decides.
     check decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
-      SenderCredentials(pid: 9999, uid: 0, startTime: 1), hostUid = 1000).trusted
+      SenderCredentials(pid: 9999, uid: 0, startTime: 1), hostUid = 1000, hostCanSwitchUid = false).trusted
 
   test "an unpinned endpoint is trusted only when its listener runs as another uid":
     let sameUid = decideDaemonTrust(DaemonEndpoint(path: "/d.sock"),
       SenderCredentials(pid: 9999, uid: 1000, startTime: 123456),
-      hostUid = 1000)
+      hostUid = 1000, hostCanSwitchUid = false)
     check not sameUid.trusted
     check "host's own uid" in sameUid.failure
     let system = decideDaemonTrust(DaemonEndpoint(path: "/d.sock"),
-      SenderCredentials(pid: 9999, uid: 0, startTime: 123456), hostUid = 1000)
+      SenderCredentials(pid: 9999, uid: 0, startTime: 123456), hostUid = 1000, hostCanSwitchUid = false)
     check system.trusted
     check identitiesEqual(SenderCredentials(pid: 9999, uid: 0,
       startTime: 123456), system)
 
+  test "a pin with a start time is trusted only when the listener started then":
+    let listener = SenderCredentials(pid: 9999, uid: 1000, startTime: 123456)
+    check decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999,
+      pinStartTime: 123456), listener, hostUid = 1000,
+      hostCanSwitchUid = false).trusted
+    # The daemon died and its pid went to another process: same pid, another
+    # start time. A pid-only pin cannot tell; the start time does.
+    let recycled = decideDaemonTrust(DaemonEndpoint(path: "/d.sock",
+      pin: 9999, pinStartTime: 123400), listener, hostUid = 1000,
+      hostCanSwitchUid = false)
+    check not recycled.trusted
+    check "not at the pinned start time 123400" in recycled.failure
+    check decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
+      listener, hostUid = 1000, hostCanSwitchUid = false).trusted
+
+  test "a host that can start processes as another uid trusts only pins":
+    # Running as root, or holding CAP_SETUID/CAP_SETGID, a build step could
+    # leave a listener of any uid, so another uid proves nothing.
+    let otherUid = SenderCredentials(pid: 9999, uid: 1000, startTime: 123456)
+    let unpinned = decideDaemonTrust(DaemonEndpoint(path: "/d.sock"),
+      otherUid, hostUid = 0, hostCanSwitchUid = true)
+    check not unpinned.trusted
+    check "only a pinned endpoint" in unpinned.failure
+    check decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
+      otherUid, hostUid = 0, hostCanSwitchUid = true).trusted
+    check not decideDaemonTrust(DaemonEndpoint(path: "/d.sock"),
+      SenderCredentials(pid: 9999, uid: 0, startTime: 1), hostUid = 1000,
+      hostCanSwitchUid = true).trusted
+
+  test "root, CAP_SETUID or CAP_SETGID means the host can switch uids":
+    check hostCanStartOtherUid(0, 0)
+    check not hostCanStartOtherUid(1000, 0)
+    check hostCanStartOtherUid(1000, 1'u64 shl CapSetuidBit)
+    check hostCanStartOtherUid(1000, 1'u64 shl CapSetgidBit)
+    check not hostCanStartOtherUid(1000, 1'u64 shl 21)   # CAP_SYS_ADMIN alone
+    let status = "Name:\tio-mon\nCapInh:\t0000000000000000\n" &
+      "CapPrm:\t0000000000000080\nCapEff:\t0000000000000000\n" &
+      "CapBnd:\t000001ffffffffff\n"
+    # A permitted CAP_SETUID counts: the process can make it effective.
+    check parseProcStatusUidCaps(status) == 0x80'u64
+    check hostCanStartOtherUid(1000, parseProcStatusUidCaps(status))
+    check parseProcStatusUidCaps("CapEff:\t0000000000000040\n") == 0x40'u64
+    check parseProcStatusUidCaps("Name:\tx\n") == 0'u64
+
   test "a listener the probe could not identify is never trusted":
     check not decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
-      SenderCredentials(), hostUid = 1000).trusted
+      SenderCredentials(), hostUid = 1000, hostCanSwitchUid = false).trusted
     check not decideDaemonTrust(DaemonEndpoint(path: "/d.sock", pin: 9999),
       SenderCredentials(pid: 9999, uid: 1000, startTime: 0),
-      hostUid = 1000).trusted
+      hostUid = 1000, hostCanSwitchUid = false).trusted
 
   test "an untrusted endpoint matches nothing":
     var unknown = daemon

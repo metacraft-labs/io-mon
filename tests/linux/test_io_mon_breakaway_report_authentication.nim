@@ -14,7 +14,8 @@
 ## run id, the socket path, the nonce, its own records) stands in for that.
 ##
 ## THE ROWS. One out-of-tree daemon, a child of this unmonitored test and named
-## in `IO_MON_BREAKAWAY_DAEMONS` pinned to its pid (`<socket>@<pid>`), serves
+## in `IO_MON_BREAKAWAY_DAEMONS` pinned to its pid and start time
+## (`<socket>@<pid>+<start>`, the start read as a launcher would), serves
 ## one file to a monitored client over a unix socket. The client reads the nonce of its connection back from the
 ## shim. Each row is one author of the report:
 ##
@@ -45,8 +46,10 @@
 ##   * rebound       another listener took the endpoint over before the run
 ##                   (as a helper left by an earlier build step could): not
 ##                   trusted unpinned, nor pinned to the original daemon;
-##   * reuse         (Linux) a descriptor number reused after close(2), or
-##                   replaced by dup2(2), never hands out a stale nonce.
+##   * wrong-start   (Linux) the right pid with another start time, as when
+##                   the daemon died and its pid was reused: not trusted;
+##   * reuse         a descriptor number reused after close(2), or replaced
+##                   by dup2(2), never hands out a stale nonce.
 ##   * honest        the CONTROL: the daemon delivers a version 2 report for
 ##                   the recorded connection and its nonce. The connection is
 ##                   exempt and the daemon's input is folded in, so the capture

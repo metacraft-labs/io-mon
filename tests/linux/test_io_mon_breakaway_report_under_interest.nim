@@ -10,7 +10,11 @@
 ## row below therefore grades `mcIncomplete` at every interest where it used
 ## to grade `mcComplete`; that change is the fix, and the property this file
 ## pins (no interest moves the grade) still holds. The forgery rows are
-## unchanged. The original description follows.
+## unchanged. The authorship check, `reportAuthoredInTree` and the fold guard
+## on `authorshipEvidenceMonitored` named below no longer exist, and the host
+## no longer widens the interest it tells its shims while a report directory
+## is set; the description is kept because it is what the rows were written
+## against.
 ##
 ## THE PROPERTY. `docs/contributors/event-interest-filter.md` §6: no interest
 ## set can move the grade. A breakaway report that a monitored process wrote is
