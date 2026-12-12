@@ -2,7 +2,7 @@
 
 |             |                                                                         |
 | ----------- | ----------------------------------------------------------------------- |
-| Status      | open — design change, needs a human decision                            |
+| Status | in-progress (nixos-ci-bare-001:fix-linux-posix-spawn-chdir-reports-a-false) — design change, needs a human decision                            |
 | Observed in | io-mon `b60947c` (the behaviour arrived in `6fc4ba9`, already on `dev`) |
 | Recorded    | 2026-11-04                                                              |
 | Area        | Linux shim, `posix_spawn` / `posix_spawnp` hooks, post-spawn re-check   |
