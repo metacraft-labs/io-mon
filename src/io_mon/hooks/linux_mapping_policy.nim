@@ -15,60 +15,24 @@ proc normalizeMappingPath(path: string): string {.raises: [].} =
   except CatchableError:
     result = path
 
-proc isLibcRuntimeMappingPath*(path: string): bool {.raises: [].} =
-  ## Whether `path` names a component of the C runtime itself: glibc's
-  ## libraries and the dynamic loader, by file name, wherever they are
-  ## installed. The shim's own interposers reach the kernel through these
-  ## images (`real_sigaction` is libc's `sigaction`, whose `syscall`
-  ## instruction is in libc.so.6), so a trap in one of them would trap the
-  ## shim inside its own interposer. They are never patched, not even by the
-  ## pass over excluded images (`shouldTrapExcludedImageMapping`).
-  let filename = path.extractFilename
-  filename in [
-      "libanl.so.1", "libBrokenLocale.so.1", "libc.so.6", "libdl.so.2",
-      "libm.so.6", "libmvec.so.1", "libpthread.so.0", "libresolv.so.2",
-      "librt.so.1", "libthread_db.so.1", "libutil.so.1",
-    ] or
-    filename.startsWith("libnss_") or
-    filename.startsWith("ld-linux-") or
-    filename.startsWith("ld-musl-")
-
-proc isSystemRuntimeMappingPath*(path: string): bool {.raises: [].} =
-  ## Keep startup DSO scanning out of loader/libc/toolchain runtime mappings.
-  ## io-mon can safely classify file syscalls once a selected site traps, but
-  ## broad runtime-library patching would turn ordinary libc/loader internals
-  ## into false raw-syscall event-loss for every monitored process.
-  ##
-  ## An image excluded here by its directory alone (not by
-  ## `isLibcRuntimeMappingPath`) is still patched once the process has a
-  ## patched site, by the pass over excluded images
-  ## (`shouldTrapExcludedImageMapping`): its own raw `rt_sigaction` or
-  ## `rt_sigprocmask` could otherwise take the trap signal away.
-  ##
-  ## Exported for a regression test
-  ## (`tests/linux/test_io_mon_inline_patch_predicate.nim`) so the
-  ## precedence order between this predicate and the
-  ## `executable-mapping-short-circuit` in
-  ## `shouldPatchInlineSyscallMapping` stays under regression cover.
-  isLibcRuntimeMappingPath(path) or
-    path.startsWith("/lib/") or path.startsWith("/lib64/") or
-    path.startsWith("/usr/lib/") or path.startsWith("/usr/lib64/") or
-    path.startsWith("/nix/store/")
-
-proc isMonitorShimMappingPath*(path: string): bool {.raises: [].} =
-  ## The second line of the shim's exclusion: a mapping whose path names a
-  ## shim by its canonical file name. The first line is the address test
-  ## (`OwnImage`), which finds the running image whatever its name. This one
-  ## still matters for a canonically named shim the address test does not
-  ## cover: the running image when its address was not placed in any
-  ## enumerated mapping, and a second, inactive shim image in the same
-  ## process (a nested monitor's distinct copy).
-  ##
-  ## Exported alongside `isSystemRuntimeMappingPath` for the same
-  ## regression test.
-  path.contains("/librepro_monitor_shim.") or
-    path.endsWith("/librepro_monitor_shim.so") or
-    path.endsWith("/librepro_monitor_shim.so (deleted)")
+type
+  MappingExemption* = enum
+    ## Why the raw-syscall scan leaves an image alone, decided by what the
+    ## image IS (SEC-747), never by its file name or directory, which the
+    ## program chooses: any image of any name in any directory is scanned
+    ## unless it is one of these.
+    meNone      ## scanned and patched like the program's own code
+    meCRuntime  ## the loader or a C runtime object the loader resolved for
+                ## this process (`noteCRuntimeImages`): never patched, since
+                ## the shim's own interposers reach the kernel through it
+    meListed    ## an object the launcher listed, matched by identity
+                ## (`setListedImages`): patched only by the pass over
+                ## excluded images, once the process has a patched site
+    meMonitorShim ## an io-mon shim the launcher listed as one (a
+                ## `monitor-shim` line, matched by identity like any listed
+                ## object): the monitor's own machinery, never patched, as
+                ## the shim scanning the process is not (an outer monitor's
+                ## shim that stood down in a nested capture)
 
 type
   OwnImage* = object
@@ -151,48 +115,41 @@ proc isOwnImageMapping*(mapping: LinuxExecutableMapping;
 
 proc shouldPatchInlineSyscallMapping*(mapping: LinuxExecutableMapping;
                                       executablePath: string;
-                                      own: OwnImage): bool {.raises: [].} =
+                                      own: OwnImage;
+                                      exemption: MappingExemption): bool
+    {.raises: [].} =
   ## Whether the startup / post-loader scan patches `mapping`'s inline
-  ## syscalls. `own` is the image the scan runs from (`ownImageOf`); it is
-  ## never patched, whatever its file name.
+  ## syscalls: every file-backed private code mapping except the running
+  ## image (`own`, by address, whatever its file name) and an image exempt by
+  ## identity (`exemption`). The executable is one such mapping. No file name
+  ## and no directory exempts anything (SEC-747).
   if not (mapping.readable and mapping.executable):
     return false
   if mapping.writable or mapping.path.len == 0 or not mapping.privateMapping:
     return false
-  if mapping.path[0] == '[' or mapping.path[0] != '/':
+  if mapping.path[0] != '/':
     return false
-  # The running image first: it is excluded even when it is the executable
-  # (a program that links the runtime in) and even under a file name the
-  # name test below does not know.
   if isOwnImageMapping(mapping, own):
     return false
-  if executablePath.len == 0:
-    return false
-  let normalized = normalizeMappingPath(mapping.path)
-  # The system-runtime / monitor-shim exclusions MUST take
-  # precedence over the executable short-circuit. When a monitored
-  # subtree's top-of-tree exec is itself a toolchain binary (e.g. Nix's
-  # `/nix/store/…-gcc-14.3.0/…/cc1`) we still want the `isSystemRuntime`
-  # policy to apply: patching a `/nix/store/…/cc1` false-positive `0F 05
-  # XX` byte sequence (from `looksLikeLinuxX8664Syscall`) mid-instruction
-  # corrupts cc1 and crashes it at `init_emit_regs` on the FIRST
-  # sanitycheckc.c meson build. The crash was byte-identical across runs
-  # and depended only on the path the compiler was loaded from, which is
-  # what pins it on the mapping rather than on the program.
-  if isMonitorShimMappingPath(normalized) or isSystemRuntimeMappingPath(normalized):
-    return false
-  if normalized == executablePath:
-    return true
-  normalized.endsWith(".so") or normalized.contains(".so.")
+  exemption == meNone
 
-proc isPatchExemptImagePath*(path: string): bool {.raises: [].} =
-  ## Whether the image at `path` is one `shouldPatchInlineSyscallMapping`
-  ## never patches by its path: a monitor shim, or an image under the system
-  ## prefixes (`isSystemRuntimeMappingPath`). Such an image's initializers
-  ## are not weighed against the program's raw syscall sites
-  ## (`inspectLibraryInitializerWindow`).
-  let normalized = normalizeMappingPath(path)
-  isMonitorShimMappingPath(normalized) or isSystemRuntimeMappingPath(normalized)
+proc isSystemRuntimeMappingPath*(path: string): bool {.deprecated:
+    "no image is exempt from raw-syscall coverage by its path (SEC-747); " &
+    "exemptions are decided by identity at run time (MappingExemption)".} =
+  ## Kept for callers that used it to skip work for images the shim would
+  ## not scan (an inline-site table precomputed off-line): no path names
+  ## such an image any more, so the answer is always false. The images the
+  ## shim does not patch (the process's C runtime, the shims, the objects the
+  ## launcher lists) are recognised in the process, by identity.
+  discard path
+  false
+
+proc isMonitorShimMappingPath*(path: string): bool {.deprecated:
+    "no image is exempt from raw-syscall coverage by its path (SEC-747); " &
+    "the shims are recognised by identity at run time (MappingExemption)".} =
+  ## As `isSystemRuntimeMappingPath`: always false.
+  discard path
+  false
 
 proc isLibraryImageMapping*(mapping: LinuxExecutableMapping;
                             executablePath: string): bool {.raises: [].} =
@@ -205,28 +162,19 @@ proc isLibraryImageMapping*(mapping: LinuxExecutableMapping;
 
 proc shouldTrapExcludedImageMapping*(mapping: LinuxExecutableMapping;
                                      executablePath: string;
-                                     own: OwnImage): bool {.raises: [].} =
+                                     own: OwnImage;
+                                     exemption: MappingExemption): bool
+    {.raises: [].} =
   ## Whether the pass over excluded images patches `mapping`'s raw syscalls:
-  ## a file-backed code mapping that `shouldPatchInlineSyscallMapping` leaves
-  ## alone (a runtime under `/nix/store`, `/lib` or `/usr/lib`, or an
-  ## executable mapping whose file is neither the executable nor a `.so`),
-  ## other than the C runtime, the loader and any monitor shim.
+  ## a file-backed code mapping of an object the launcher listed
+  ## (`meListed`). The C runtime and the loader stay unpatched (`meCRuntime`).
   ##
   ## WHY. A patched site is only as safe as the trap signal's disposition and
-  ## mask, and the shim keeps both by interposing every call that changes
-  ## them and by trapping the raw ones at patched sites. A raw `rt_sigaction`
-  ## or `rt_sigprocmask` in an image the scan excluded was neither: another
-  ## runtime under `/nix/store` could install its own SIGTRAP handler or
-  ## block the signal for real, and the next patched site in the program
-  ## then killed the process (exit 139 or 132 / 133 under the shim, 0
-  ## without it).
-  ## Such an image's raw syscalls are patched like any other once the
-  ## process has a patched site to protect (`installInlineSyscallPatches`),
-  ## and not before: a process with no patched site has nothing the trap
-  ## signal's state can break, and scanning every runtime image of every
-  ## compiler process would cost its start-up time.
-  ##
-  ## The C runtime and the loader stay unpatched (`isLibcRuntimeMappingPath`).
+  ## mask, and a listed image's own raw `rt_sigaction` or `rt_sigprocmask`
+  ## could otherwise take the trap signal away: such an image's raw syscalls
+  ## are patched like any other once the process has a patched site to
+  ## protect (`installInlineSyscallPatches`), and not before, since a process
+  ## with no patched site has nothing the trap signal's state can break.
   if not (mapping.readable and mapping.executable):
     return false
   if mapping.writable or mapping.path.len == 0 or not mapping.privateMapping:
@@ -235,10 +183,4 @@ proc shouldTrapExcludedImageMapping*(mapping: LinuxExecutableMapping;
     return false
   if isOwnImageMapping(mapping, own):
     return false
-  if shouldPatchInlineSyscallMapping(mapping, executablePath, own):
-    return false
-  let normalized = normalizeMappingPath(mapping.path)
-  not (isMonitorShimMappingPath(normalized) or
-       isLibcRuntimeMappingPath(normalized) or
-       isLibcRuntimeMappingPath(mapping.path) or
-       isMonitorShimMappingPath(mapping.path))
+  exemption == meListed

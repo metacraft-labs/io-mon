@@ -18,7 +18,7 @@ import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, strutils, unittest]
 import ../../src/io_mon/[fs_snoop, types, writer]
-import ../helpers/[capture_control_fixtures, build_test_shim]
+import ../helpers/[capture_control_fixtures, build_test_shim, userns_requirement]
 
 let work = captureFixtureDirectory()
 let compiler = findExe("gcc")
@@ -435,11 +435,13 @@ type Run = object
   records: seq[MonitorRecord]
 
 var runs = 0
-proc monitored(command: seq[string]; env: seq[(string, string)]): Run =
+proc monitored(command: seq[string]; env: seq[(string, string)];
+               exempt: seq[string] = @[]): Run =
   inc runs
   var request: FsSnoopRequest
   request.command = command
   request.env = env
+  request.exemptImages = exempt
   request.depFilePath = work / ("run-" & $runs & ".iomon")
   request.streamMode = fsoNone
   let observed = runMonitored(request)
@@ -644,6 +646,46 @@ suite "a library initializer's reads are recorded or graded incomplete":
       check run.exitCode == 0
       check run.mentions(input) or run.completeness == mcIncomplete
       check run.losses(LateSitesLoss) == 1
+
+    # Which objects' initializers are weighed is decided by identity, never
+    # by path (SEC-747): the launcher-vouched runtime (the loader and C
+    # runtime, the monitor shims, the listed objects) is left out, and every
+    # other object is weighed wherever it lies.
+    test "a dlopen'd constructor's raw syscalls, the library under a system prefix: incomplete":
+      # The program puts the library under /usr/lib (an overlay over /usr,
+      # in a user and mount namespace of its own) and loads it from there:
+      # a directory no longer exempts anything.
+      let refusal = usernsRefusal(["--mount"])
+      if refusal.len > 0:
+        skipOrRequireUserns(refusal)
+      else:
+        let upper = work / "usr-upper"
+        let scratch = work / "usr-work"
+        createDir(upper)
+        createDir(scratch)
+        let planted = "/usr/lib/io-mon-sec747-test/" & rawLib.extractFilename
+        let run = monitored(@["unshare", "--user", "--map-root-user", "--mount",
+          "sh", "-c", "mount -t overlay overlay -o lowerdir=/usr,upperdir=" &
+          quoteShell(upper) & ",workdir=" & quoteShell(scratch) &
+          " /usr || exit 90; mkdir -p " & quoteShell(planted.parentDir) &
+          " && cp " & quoteShell(rawLib) & " " & quoteShell(planted) &
+          " && exec " & quoteShell(loader) & " dlopen " & quoteShell(planted)],
+          @[(InputEnv, input)])
+        if run.exitCode == 90:
+          skipOrRequireUserns("the namespace refused an overlay over /usr")
+        else:
+          check run.exitCode == 0
+          check run.losses(LateSitesLoss) == 1
+          check run.completeness == mcIncomplete
+
+    test "a dlopen'd constructor's raw syscalls in a LISTED library: no late-sites loss":
+      # The launcher vouches for it: its raw syscalls are not what the
+      # capture monitors, so neither its late-patched sites nor its
+      # initializers make the loss.
+      let run = monitored(@[loader, "dlopen", rawLib], @[(InputEnv, input)],
+                          @[rawLib])
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 0
 
     # Raw sites patched after initializers ran are a loss only when one of
     # those initializers may have reached them: one the toolchain did not
