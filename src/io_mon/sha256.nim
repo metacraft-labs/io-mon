@@ -1,11 +1,13 @@
-## SHA-256, for the blessing pin's digest (io_mon/shm/blessed_pin_words).
+## SHA-256: the blessing pin's digest (io_mon/shm/blessed_pin_words), the
+## launcher settings' digest and a launcher image's content identity
+## (io_mon/monitor_settings).
 ##
 ## FIPS 180-4, Secure Hash Standard, § 6.2:
 ## https://csrc.nist.gov/pubs/fips/180-4/upd1/final
 ##
 ## Small and dependency-free on purpose: io-mon depends on neither reprobuild
 ## nor any hashing package, and the shim links this into every monitored
-## process. No allocation beyond the result; never raises.
+## process. No allocation beyond the result (`sha256Hex` aside); never raises.
 
 const K: array[64, uint32] = [
   0x428a2f98'u32, 0x71374491'u32, 0xb5c0fbcf'u32, 0xe9b5dba5'u32,
@@ -69,33 +71,73 @@ proc compress(h: var array[8, uint32]; blk: openArray[byte]) =
   h[6] += g
   h[7] += hh
 
-proc sha256*(data: openArray[byte]): array[32, byte] =
-  ## The SHA-256 digest of `data`.
-  var h: array[8, uint32] = [0x6a09e667'u32, 0xbb67ae85'u32, 0x3c6ef372'u32,
+type
+  Sha256State* = object
+    ## An incremental SHA-256: `initSha256`, any number of `update`s, then
+    ## `finish`. No allocation.
+    h: array[8, uint32]
+    buf: array[64, byte]
+    bufLen: int
+    total: uint64
+
+proc initSha256*(): Sha256State =
+  result.h = [0x6a09e667'u32, 0xbb67ae85'u32, 0x3c6ef372'u32,
     0xa54ff53a'u32, 0x510e527f'u32, 0x9b05688c'u32, 0x1f83d9ab'u32,
     0x5be0cd19'u32]
+
+proc update*(st: var Sha256State; data: openArray[byte]) =
+  ## Hash `data` after everything given so far.
+  st.total += uint64(data.len)
   var off = 0
+  if st.bufLen > 0:
+    while off < data.len and st.bufLen < 64:
+      st.buf[st.bufLen] = data[off]
+      inc st.bufLen
+      inc off
+    if st.bufLen < 64:
+      return
+    compress(st.h, st.buf)
+    st.bufLen = 0
   while off + 64 <= data.len:
-    compress(h, data.toOpenArray(off, off + 63))
+    compress(st.h, data.toOpenArray(off, off + 63))
     off += 64
-  # Padding: 0x80, zeros, then the bit length as a big-endian u64.
+  while off < data.len:
+    st.buf[st.bufLen] = data[off]
+    inc st.bufLen
+    inc off
+
+proc finish*(st: var Sha256State): array[32, byte] =
+  ## The digest of everything given. Padding: 0x80, zeros, then the bit
+  ## length as a big-endian u64.
   var tail: array[128, byte]
-  let rest = data.len - off
+  let rest = st.bufLen
   for i in 0 ..< rest:
-    tail[i] = data[off + i]
+    tail[i] = st.buf[i]
   tail[rest] = 0x80
   let tailLen = if rest + 1 + 8 <= 64: 64 else: 128
-  let bits = uint64(data.len) * 8
+  let bits = st.total * 8
   for i in 0 ..< 8:
     tail[tailLen - 1 - i] = byte((bits shr (8 * i)) and 0xff)
-  compress(h, tail.toOpenArray(0, 63))
+  compress(st.h, tail.toOpenArray(0, 63))
   if tailLen == 128:
-    compress(h, tail.toOpenArray(64, 127))
+    compress(st.h, tail.toOpenArray(64, 127))
   for i in 0 ..< 8:
-    result[4*i] = byte(h[i] shr 24)
-    result[4*i+1] = byte((h[i] shr 16) and 0xff)
-    result[4*i+2] = byte((h[i] shr 8) and 0xff)
-    result[4*i+3] = byte(h[i] and 0xff)
+    result[4*i] = byte(st.h[i] shr 24)
+    result[4*i+1] = byte((st.h[i] shr 16) and 0xff)
+    result[4*i+2] = byte((st.h[i] shr 8) and 0xff)
+    result[4*i+3] = byte(st.h[i] and 0xff)
+
+proc sha256*(data: openArray[byte]): array[32, byte] =
+  ## The SHA-256 digest of `data`.
+  var st = initSha256()
+  st.update(data)
+  st.finish()
+
+proc sha256Hex*(digest: array[32, byte]): string =
+  const digits = "0123456789abcdef"
+  for b in digest:
+    result.add digits[int(b shr 4)]
+    result.add digits[int(b and 15)]
 
 proc sha256*(data: string): array[32, byte] =
   sha256(data.toOpenArrayByte(0, data.len - 1))

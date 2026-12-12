@@ -48,6 +48,7 @@ import io_mon/shm/dep_set_policy
 import io_mon/shm/dep_queue          # decode/encode element bytes ↔ MonitorRecord
 import shm_gset                        # attachSet reader / shmGSetSupported
 import shm_gset/transport              # startHost / attachProducer / emit / snapshot
+import monitor_image_list
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -213,6 +214,7 @@ suite "io-mon dep-set (nim-shm-gset real dedup element-key)":
 
     let fragDir = work / "setpub-frags"
     createDir(fragDir)
+    discard imageListFor(fragDir)
     var host = startHostT(fragDir, "setpub-run", IoMonKey)
     check host.available
     check host.path0.endsWith(".shard0")
@@ -261,6 +263,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "storm-frags"
     createDir(fragDir)
+    discard imageListFor(fragDir)
     var host = startHostT(fragDir, "storm-run", IoMonKey)
     check host.available
 
@@ -330,6 +333,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "cross-process-open-frags"
     createDir(fragDir)
+    discard imageListFor(fragDir)
     var host = startHostT(fragDir, "cross-process-open-run", IoMonKey)
     check host.available
 
@@ -622,6 +626,7 @@ int main(int argc, char **argv) {
     # (1) unattached/dead set → no file, mcIncomplete via the root guard.
     let badFragDir = work / "lf2-bad-frags"
     createDir(badFragDir)
+    discard imageListFor(badFragDir)
     let badSetPath = badFragDir / "does-not-exist.shard0"
     let badEnv = childEnvWith(shimLib, {
       "LD_PRELOAD": shimLib,
@@ -646,6 +651,7 @@ int main(int argc, char **argv) {
     # (2) live set → mcComplete AND still no file (file path dormant on success).
     let okFragDir = work / "lf2-ok-frags"
     createDir(okFragDir)
+    let okListed = imageListFor(okFragDir)
     var host = startHostT(okFragDir, "lf2-ok-run", IoMonKey)
     check host.available
     let okEnv = childEnvWith(shimLib, {
@@ -670,7 +676,7 @@ int main(int argc, char **argv) {
       it.path.endsWith(".iomon-frag")).len == 0
     let okDep = mergeFragments(okFragDir, work / "lf2-ok.iomon",
       expectedRootPid = okPid, currentRunId = "lf2-ok-run",
-      setRecords = okRecords)
+      setRecords = okRecords, listedImages = okListed)
     check okDep.completeness == mcComplete
     check hasFileRead(okDep, marker)
 
@@ -680,6 +686,7 @@ int main(int argc, char **argv) {
     check shmGSetSupported
     let dir = work / "orphan"
     createDir(dir)
+    discard imageListFor(dir)
 
     var host = startHostT(dir, "orphan-run", IoMonKey)
     check host.available
@@ -725,6 +732,7 @@ int main(int argc, char **argv) {
     check not hostUsesFileFallback
     let dir = work / "launcher-loss-set"
     createDir(dir)
+    discard imageListFor(dir)
     let runId = "launcher-loss-run"
 
     var host = startHostT(dir, runId, IoMonKey)
@@ -766,6 +774,7 @@ int main(int argc, char **argv) {
     # loss to a fragment file so the edge is honestly `mcIncomplete`, never dropped.
     let dir = work / "launcher-loss-file-fallback"
     createDir(dir)
+    discard imageListFor(dir)
     let runId = "launcher-loss-file-run"
     appendLauncherEventLoss(dir, runId,
       "linux injected-descendant /proc scan failed", "")  # no set → file fallback
@@ -807,6 +816,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "pipeline-frags"
     createDir(fragDir)
+    discard imageListFor(fragDir)
     var host = startHostT(fragDir, "pipeline-run", IoMonKey)
     check host.available
     check host.path0.endsWith(".shard0")
@@ -896,6 +906,7 @@ int main(int argc, char **argv) {
 
     let fragDir = work / "killed-frags"
     createDir(fragDir)
+    discard imageListFor(fragDir)
     var host = startHostT(fragDir, "killed-run", IoMonKey)
     check host.available
 
