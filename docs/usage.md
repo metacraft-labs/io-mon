@@ -300,9 +300,11 @@ Variables for the **shim build script** (`scripts/build_shim.sh`):
 `IO_MON_SHIM_OUT_DIR`, `IO_MON_SHIM_NIMCACHE_DIR` (absolute output / nimcache
 dirs for read-only source trees), `IO_MON_BUILD_MODE` (`debug` | `release`).
 
-**Debug-only diagnostics** — these are compiled out of a `release` shim and are
-no-ops there; in a `debug` shim they enable per-mechanism A/B attribution
-**only** and can never weaken a production capture:
+**macOS diagnostics** — read only by a shim built with the explicit
+`-d:ioMonDebugEnvSwitches` (`scripts/build_shim.sh -d:ioMonDebugEnvSwitches`),
+for per-mechanism A/B attribution; compiled out of every other shim, `debug`
+or `release`, because the monitored program sets its children's environment
+and could otherwise switch their monitoring off:
 `IO_MON_DEBUG_DISABLE_BODYPATCH`, `IO_MON_DEBUG_DISABLE_INTERPOSE`,
 `IO_MON_DEBUG_SKIP=<names>`.
 

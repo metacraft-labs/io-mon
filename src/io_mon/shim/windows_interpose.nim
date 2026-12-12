@@ -986,12 +986,17 @@ when defined(ioMonShimSpawnEscapeTest):
 var disabled {.threadvar.}: int
 
 template withShimMuted(body: untyped) =
+  ## `finally`, so a Defect or a non-catchable exception leaving `body` still
+  ## unmutes the thread: a mute left behind would make every later hook on
+  ## it forward without recording, and without a loss.
   inc disabled
   try:
-    body
-  except CatchableError:
-    discard
-  dec disabled
+    try:
+      body
+    except CatchableError:
+      discard
+  finally:
+    dec disabled
 
 # --- Helpers ---------------------------------------------------------------
 
@@ -2881,17 +2886,20 @@ proc snoopCloseHandle(ctx: var hr.HookContext) {.raises: [].} =
     return
   inc disabled
   try:
-    let hObject = cast[HANDLE](ctx.args[0])
-    forgetHandlePath(hObject)
-    # A section handle is closed through the same call; drop its
-    # mapping->file association so a recycled handle value cannot attribute a
-    # later view to the wrong file.
-    forgetMappingPath(hObject)
-    forgetHandleChannelClass(hObject)
-  except CatchableError:
-    discard
-  hr.callNext(ctx)
-  dec disabled
+    try:
+      let hObject = cast[HANDLE](ctx.args[0])
+      forgetHandlePath(hObject)
+      # A section handle is closed through the same call; drop its
+      # mapping->file association so a recycled handle value cannot
+      # attribute a later view to the wrong file.
+      forgetMappingPath(hObject)
+      forgetHandleChannelClass(hObject)
+    except CatchableError:
+      discard
+    hr.callNext(ctx)
+  finally:
+    # Unmuted however the block is left (see `withShimMuted`).
+    dec disabled
 
 proc snoopGetFileAttributesExW(ctx: var hr.HookContext) {.raises: [].} =
   hr.callNext(ctx)

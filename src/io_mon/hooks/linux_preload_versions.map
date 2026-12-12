@@ -16,12 +16,53 @@
 # whole script whichever node it is written in; no hooked libc function
 # starts with `Nim` or `nim`.
 # `tests/linux/test_io_mon_shim_keeps_its_nim_runtime_private.nim` checks it.
+#
+# The other `local:` patterns keep the shim's internals out of the dynamic
+# symbol table too. Anything exported can be found with `dlsym` and called by
+# the monitored program, and several internals would let it hide its own
+# reads: the hook-depth guard (`stackable_linux_preload_enter_hook` mutes the
+# thread), the raw-syscall event reset and loss retraction, the `*_real_*`
+# entry points (the real libc call, unrecorded), the hook registration and
+# code-patching functions. The shim calls all of them directly, inside its
+# own image, so none needs a dynamic symbol.
+#
+# The patterns are written so that they do NOT match the few non-libc names
+# that must stay exported, so no exact name is needed (an exact name the
+# build does not define is an error under lld's `--no-undefined-version`, and
+# the cross-image functions exist only where the inline-syscall substrate
+# does):
+#   repro_monitor_shim_{init,version,flush,shutdown}  the control ABI
+#   repro_linux_monitor_shim_*                        image queries other
+#                                                     images and the host read
+#   ct_linux_preload_syscall_replacement,
+#   ct_linux_preload_raw_owner_subscribe_v2,
+#   ct_linux_preload_library_scan_owner               the cross-image owner
+#                                                     protocol of nested shims
+#   repro_test_*                                      test-only builds
+# `tests/linux/test_io_mon_shim_exports_only_reviewed_symbols.nim` compares
+# the built shim's whole dynamic symbol table with a reviewed list, and says
+# for each kept name why the program cannot use it to drop a record.
 GLIBC_2.2.5 {
   global:
     dlsym;
   local:
     Nim*;
     nim*;
+    stackable_*;
+    repro_vdso_*;
+    repro_linux_[!m]*;
+    repro_linux_m[!o]*;
+    ct_ild_*;
+    ct_linux_[!p]*;
+    ct_linux_p[!r]*;
+    ct_linux_preload_[!lrs]*;
+    ct_linux_preload_l[!i]*;
+    ct_linux_preload_library_scan_[!o]*;
+    ct_linux_preload_r[!a]*;
+    ct_linux_preload_ra[!w]*;
+    ct_linux_preload_raw_[!o]*;
+    ct_linux_preload_raw_owner_[!s]*;
+    ct_linux_preload_s[!y]*;
 };
 
 GLIBC_2.4 {

@@ -110,7 +110,8 @@ proc buildC(work, name, source: string; extraArgs: seq[string] = @[]): string =
   let sourcePath = work / (name & ".c")
   writeFile(sourcePath, source)
   let cc = getEnv("CC", "cc")
-  let built = run(cc, @[sourcePath, "-o", result] & extraArgs)
+  let built = run(cc, @["-I" & (repoRoot / "tests" / "helpers"), sourcePath,
+    "-o", result] & extraArgs)
   checkpoint(name & " cc: " & built.output)
   check built.code == 0
   check fileExists(result)
@@ -162,6 +163,9 @@ const hostSource = """
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+/* The private heap's entry is not exported (the shim keeps its internals out
+ * of the dynamic symbol table); it is found in the shim's .symtab. */
+#include "shim_local_symbol.h"
 
 /* ---- the host allocator: a bump arena behind a non-recursive lock ------ */
 
@@ -322,7 +326,8 @@ int main(int argc, char **argv) {
    * allocates from. Outside the lock: dladdr may allocate. */
   int shim_loaded = dlsym(RTLD_DEFAULT, "repro_monitor_shim_init") != NULL;
   void *(*entry)(void) =
-      (void *(*)(void))dlsym(RTLD_DEFAULT, "repro_linux_private_heap_malloc_entry");
+      (void *(*)(void))shim_local_symbol(NULL,
+                                         "repro_linux_private_heap_malloc_entry");
   const char *heap = "missing";
   Dl_info info;
   if (entry != NULL) {

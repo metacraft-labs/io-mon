@@ -145,10 +145,10 @@ int main(int argc,char**argv){
   trivialSrc = "int main(void){return 0;}\n"
 
 when defined(macosx):
-  from build_test_shim import buildPrivateMacosShim
+  from build_test_shim import buildPrivateMacosShimWithDebugSwitches
 
   proc buildShim(): string =
-    buildPrivateMacosShim(repoRoot)
+    buildPrivateMacosShimWithDebugSwitches(repoRoot)
 
   proc cc(args: string) =
     let ccBin = getEnv("CC", "cc")

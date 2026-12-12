@@ -70,7 +70,8 @@ proc buildC(work, name, source: string; extraArgs: seq[string] = @[]): string =
   result = work / name
   let sourcePath = work / (name & ".c")
   writeFile(sourcePath, source)
-  let built = run(getEnv("CC", "cc"), @[sourcePath, "-o", result] & extraArgs)
+  let built = run(getEnv("CC", "cc"), @["-I" & (repoRoot / "tests" /
+    "helpers"), sourcePath, "-o", result] & extraArgs)
   checkpoint(name & " cc: " & built.output)
   check built.code == 0
 
@@ -110,9 +111,13 @@ const selftestHostSource = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stdio.h>
+/* The selftest is not exported (the shim keeps its internals out of the
+ * dynamic symbol table); it is found in the shim's .symtab. */
+#include "shim_local_symbol.h"
 int main(void) {
   int (*selftest)(void) =
-      (int (*)(void))dlsym(RTLD_DEFAULT, "repro_linux_private_heap_selftest");
+      (int (*)(void))shim_local_symbol(NULL,
+                                       "repro_linux_private_heap_selftest");
   if (selftest == NULL) { printf("selftest missing\n"); return 2; }
   int failed = selftest();
   printf("selftest result=%d\n", failed);

@@ -42,10 +42,10 @@ const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
 
 when defined(macosx):
-  from build_test_shim import buildPrivateMacosShim
+  from build_test_shim import buildPrivateMacosShimWithDebugSwitches
 
   proc buildShim(): string =
-    buildPrivateMacosShim(repoRoot)
+    buildPrivateMacosShimWithDebugSwitches(repoRoot)
 
   proc cc(args: string) =
     ## Compile a C artifact for this host's primary arm64 slice. Fails loudly.
