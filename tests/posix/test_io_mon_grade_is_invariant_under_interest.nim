@@ -136,6 +136,14 @@ suite "io-mon grade is invariant under the event interest (live)":
   template carriesProcessRecords(dep: MonitorDepFile): bool =
     dep.records.anyIt(it.kind in {mrProcessStart, mrProcessExec, mrProcessSpawn})
 
+  template shimProcessStarts(dep: MonitorDepFile): int =
+    ## The `mrProcessStart` records a shim published. The fixture spawns
+    ## nothing, so this is the root's. Not `carriesProcessRecords`: the merge
+    ## adds a synthetic `mrProcessSpawn` naming the root (the root guard's
+    ## `io-mon-root-spawn`), which a capture whose shim published nothing
+    ## would still carry.
+    dep.records.countIt(it.kind == mrProcessStart and it.osPid != 0)
+
   template rootGuardFired(dep: MonitorDepFile): bool =
     ## The loss the root guard reports for a root with no `mrProcessStart`.
     ## Loss records are META, so the host filter keeps them in every depfile.
@@ -157,7 +165,7 @@ suite "io-mon grade is invariant under the event interest (live)":
     # full capture does carry process records for the narrowing to remove.
     check capturedTheInput(full)
     check capturedTheInput(narrow)
-    check carriesProcessRecords(full)
+    check shimProcessStarts(full) >= 1
     check not rootGuardFired(full)
     # The property (event-interest-filter.md §6): the shim passed the root's
     # mrProcessStart, so the root guard saw a monitored root. Asserted on the

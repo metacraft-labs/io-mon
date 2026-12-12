@@ -191,11 +191,17 @@ suite "io-mon CLI capture-scope stamp (live)":
     # The stamp must describe the RESULT, not merely echo the request. The
     # monitored root emits `mrProcessStart` on every backend, so the full arm has
     # process-tree records to lose and the narrow arm must have lost them.
+    # Counted as the shim's `mrProcessStart` records, not as the category:
+    # the merge's synthetic `mrProcessSpawn` naming the root
+    # (`io-mon-root-spawn`) is in that category too, so `> 0` over the category
+    # would hold with no shim record at all.
     let fullProc = categoryCount(full, ecProcessTree)
+    let fullStarts = full.records.countIt(it.kind == mrProcessStart and
+      it.osPid != 0)
     let narrowProc = categoryCount(narrow, ecProcessTree)
     checkpoint("process-tree records: full=" & $fullProc &
-      " narrow=" & $narrowProc)
-    check fullProc > 0
+      " (process starts " & $fullStarts & ") narrow=" & $narrowProc)
+    check fullStarts >= 1
     check narrowProc == 0
     # Nothing outside the requested scope survives in the narrowed depfile, for
     # any category — the host-side filter's own contract, asserted against a real
