@@ -3797,16 +3797,11 @@ const
     "not recorded: the image ended before its shim initialised"
 
 const
-  ListedImagesFileName* = "listed-images"
-    ## The launcher's list of objects exempt from raw-syscall coverage
-    ## (SEC-747), written mode 0400 into the run's fragment directory before
-    ## the tree starts, one object per line:
-    ## `<dev major> <dev minor> <inode> <build-id hex> <path>`. The shim exempts
-    ## an object only when its (device, inode) AND its loaded build-id match a
-    ## line, and reports each exemption in-band (`ExemptImageKey`); the
-    ## launcher keeps its own copy and grades any exemption not on it as a loss.
   ExemptImageKey* = "exempt-image"
-    ## The key of the in-band exemption report, in a capability-gap record's
+    ## Objects exempt from raw-syscall coverage (SEC-747) are listed by the
+    ## launcher in its settings file (io_mon/monitor_settings.nim) by device,
+    ## inode and GNU build-id; the shim exempts an object only when both
+    ## match. This is the key of the in-band exemption report, in a capability-gap record's
     ## detail: `exempt-image=<major>:<minor>:<inode>:<build-id hex>`.
 
 proc exemptImageToken*(major, minor: uint32; inode: uint64;
@@ -3959,9 +3954,16 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     observedEvidenceScope: EvidenceScope = esFull;
     acceptedSiteTable = "";
     expectedPinStamp = "";
-    listedImages: openArray[string] = @[]): MonitorDepFile =
+    listedImages: openArray[string] = @[];
+    expectedSettingsDigest = ""): MonitorDepFile =
+  ## `expectedSettingsDigest` is the digest of the settings file this host
+  ## wrote (io_mon/monitor_settings.nim), empty when it wrote none. With one,
+  ## every process-start of this run must report it (`settings=<digest>`);
+  ## a process that reports another, `none` or `invalid` ran on settings the
+  ## launcher did not issue, and is one loss each.
+  ##
   ## `listedImages` is the launcher's own copy of the image list it wrote
-  ## (`ListedImagesFileName`), as `exemptImageToken`s. Every in-band report
+  ## into its settings file, as `exemptImageToken`s. Every in-band report
   ## of an object the shim exempted (`ExemptImageKey`) must name one of them;
   ## any other is one loss (the list it was read from is not the one this
   ## host wrote). With no list issued, every such report is a loss.
@@ -4128,6 +4130,18 @@ proc mergeFragments*(fragmentDir, outputPath: string;
           detailToken(r.detail, "table") == acceptedSiteTable):
         kept.add r
     records = move(kept)
+  # The settings every process of this run used. After the stale-run drop:
+  # records of another run are not this run's processes.
+  if expectedSettingsDigest.len > 0:
+    var foreignSettings = 0
+    for r in records:
+      if r.kind == mrProcessStart and r.osPid != 0 and
+          detailToken(r.detail, "settings") != expectedSettingsDigest:
+        inc foreignSettings
+    if foreignSettings > 0:
+      records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+        detail: "process(es) ran on capture settings the launcher did not " &
+          "issue (" & $foreignSettings & ")")
   # After the stale-run drop too: an exemption a previous run reported in a
   # reused directory is not this run's.
   var unlistedExemptions = 0

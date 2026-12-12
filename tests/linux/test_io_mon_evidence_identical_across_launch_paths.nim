@@ -48,6 +48,12 @@
 ##      component is tokenised, through its own bijection; `dev` and the scheme
 ##      are compared verbatim, and a path that is not a `localfd:` pseudo-path is
 ##      not touched at all.
+##   6. **The `settings=` digest** in a process-start (io_mon/monitor_settings.nim):
+##      the digest of the launcher's settings file, which carries the run id
+##      and the run's fragment directory, so two runs can never agree on it.
+##      A 64-hex-digit value becomes `<SETTINGS>`; `none` and `invalid` are
+##      compared verbatim, so a process that ran without the launcher's
+##      settings is still a difference.
 ##
 ## REAL FILESYSTEM PATHS ARE NOT NORMALISED. They are made equal BY CONSTRUCTION
 ## instead: the two runs execute the same command in the SAME directory, one
@@ -291,6 +297,9 @@ proc normaliseDetail(detail: string; n: var Norm): string =
     if parts[i].startsWith("run="):
       inc runSeen
       parts[i] = "run=<RUN>"
+    elif parts[i].startsWith("settings=") and parts[i].len == 9 + 64 and
+        parts[i][9 .. ^1].allCharsInSet(HexDigits):
+      parts[i] = "settings=<SETTINGS>"
     elif parts[i].startsWith("pids="):
       inc pidsSeen
       var toks: seq[string] = @[]
@@ -1187,6 +1196,32 @@ suite "io-mon evidence is identical across launch paths":
             "case is about does not exist as described")
       m.records[lossIdx].detail = d[0 ..< at] & " run=some-other-run-id"
       checkSame("replace the run id", m)
+
+    # ---- (16b) DECLARED EXCLUSION: the settings digest, and its boundary ---
+    #      Another launcher digest renders the same; a process that reports no
+    #      settings does not.
+    block:
+      var startIdx = -1
+      for i, r in real.records:
+        if r.kind == mrProcessStart and " settings=" in r.detail:
+          startIdx = i
+          break
+      if startIdx < 0:
+        raise newException(ValueError,
+          "no process-start carries a ` settings=` digest — the exclusion " &
+            "this case is about does not exist as described")
+      let d = real.records[startIdx].detail
+      let at = d.find(" settings=")
+      let tail = d[at + 1 .. ^1]
+      let stop = tail.find(' ')
+      let rest = if stop < 0: "" else: tail[stop .. ^1]
+      var same = real
+      same.records[startIdx].detail = d[0 ..< at] & " settings=" &
+        repeat('a', 64) & rest
+      checkSame("replace the settings digest", same)
+      var none = real
+      none.records[startIdx].detail = d[0 ..< at] & " settings=none" & rest
+      checkDiffers("a process that reports no settings", none)
 
     # ---- (17) DECLARED EXCLUSION: a wholesale pid RENAMING ----------------
     #      Replacing every pid with a different one, structure preserved, is

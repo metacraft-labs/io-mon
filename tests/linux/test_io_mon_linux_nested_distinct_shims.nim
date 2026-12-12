@@ -25,7 +25,10 @@
 ##   in front of it. The host merges the inner fragments and hands them to the
 ##   outer run through the nested handoff, as an inner monitor does. File
 ##   fragments only: the set is created by a monitor host, and this host is
-##   not one.
+##   not one. Not being a launcher, it issues no settings of its own: the
+##   child runs on the enclosing run's settings file, which names A, so both
+##   captures are graded incomplete (SEC-742), and one active shim is still
+##   what this case checks.
 ##
 ## No mocks: the production shim, real processes, real captures. Every launch
 ## is bounded by the 30-second wait below.
@@ -199,7 +202,16 @@ suite "Linux nested capture with two distinct shims":
       let inner = readMonitorDepFile(nested / "inner.iomon")
       checkpoint("inner losses=" &
         $inner.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
-      check inner.completeness == mcComplete
+      if order == "engine-route":
+        # This host is not a launcher: it seeds a route by hand and keeps the
+        # enclosing run's settings file in the child's environment, which
+        # names shim A. B reads those settings, finds another shim named, and
+        # says so, so the child's settings are not ones a launcher issued.
+        check inner.completeness == mcIncomplete
+        check inner.records.anyIt(it.kind == mrEventLoss and
+          "names another shim file" in it.detail)
+      else:
+        check inner.completeness == mcComplete
       check inner.records.anyIt(it.kind == mrFileRead and
         it.path == nested / "inner-input")
       check inner.records.anyIt(it.kind == mrFileWrite and
@@ -214,7 +226,12 @@ suite "Linux nested capture with two distinct shims":
       let outer = readMonitorDepFile(nested / "outer.iomon")
       checkpoint("outer losses=" &
         $outer.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
-      check outer.completeness == mcComplete
+      if order == "engine-route":
+        check outer.completeness == mcIncomplete
+        check outer.records.anyIt(it.kind == mrEventLoss and
+          "capture settings the launcher did not issue" in it.detail)
+      else:
+        check outer.completeness == mcComplete
       check outer.records.anyIt(it.kind == mrFileRead and
         it.path == nested / "outer-input")
       check outer.records.anyIt(it.kind == mrFileRead and

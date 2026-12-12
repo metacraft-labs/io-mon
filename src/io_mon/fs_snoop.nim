@@ -6,6 +6,7 @@ import io_mon/render
 import io_mon/types
 import io_mon/writer
 import io_mon/elf_build_id
+import io_mon/monitor_settings
 import io_mon/shm/dep_queue
 import io_mon/shim_discovery
 import io_mon/blessed_daemon
@@ -1918,6 +1919,9 @@ type
       siteTableFd: cint        ## This host's descriptor of the sealed inline
                                ## site table it names to the tree, -1 (or 0
                                ## in a default handle, never opened) when none.
+      settingsDigest: string   ## The digest of the settings file this host
+                               ## wrote (`writeMonitorSettings`): the merge
+                               ## holds every process of the run to it.
       listedImageTokens: seq[string] ## The image list this host wrote
                                ## (`writeListedImages`), as `exemptImageToken`s:
                                ## the merge accepts no other exemption.
@@ -2252,13 +2256,12 @@ when defined(linux):
     {.importc: "gnu_dev_minor", header: "<sys/sysmacros.h>".}
   var ONoFollowFlag {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
 
-  proc writeListedImages(fragmentDir: string; paths: seq[string]):
-      seq[string] =
-    ## Write the image list (`ListedImagesFileName`) for `paths` into the
-    ## run's fragment directory, mode 0400, and return the host's own copy
-    ## as `exemptImageToken`s. A path that cannot be stat'ed or read is left
-    ## out (its object is then scanned like any other).
-    var lines = ""
+  proc resolveExemptImages(paths: seq[string]):
+      tuple[entries: seq[ExemptImageEntry], tokens: seq[string]] =
+    ## The objects `paths` name, by device, inode and GNU build-id, for the
+    ## settings file, and as `exemptImageToken`s for the merge's check. A
+    ## path that cannot be stat'ed or read, or has no build-id, is left out
+    ## (its object is then scanned like any other).
     for path in paths:
       var st: Stat
       if stat(cstring(path), st) != 0:
@@ -2270,24 +2273,45 @@ when defined(linux):
         continue
       if buildId.len == 0:
         continue
-      let token = exemptImageToken(uint32(gnuDevMajor(st.st_dev)),
-        uint32(gnuDevMinor(st.st_dev)), uint64(st.st_ino), buildId)
-      result.add token
-      lines.add $gnuDevMajor(st.st_dev) & " " & $gnuDevMinor(st.st_dev) &
-        " " & $st.st_ino & " " & buildId & " " & path & "\n"
-    let file = fragmentDir / ListedImagesFileName
+      let major = uint32(gnuDevMajor(st.st_dev))
+      let minor = uint32(gnuDevMinor(st.st_dev))
+      result.entries.add ExemptImageEntry(major: major, minor: minor,
+        inode: uint64(st.st_ino), buildIdHex: buildId, path: path)
+      result.tokens.add exemptImageToken(major, minor, uint64(st.st_ino),
+                                         buildId)
+
+  proc shimFileIdentity(shimLib: string): string =
+    ## `<dev major> <dev minor> <inode> <build-id hex>` of the shim file the
+    ## tree preloads (`MonitorSettings.shimIdentity`), "" when it cannot be
+    ## established (the shim then checks nothing).
+    let ids = resolveExemptImages(@[shimLib]).entries
+    if ids.len == 1:
+      $ids[0].major & " " & $ids[0].minor & " " & $ids[0].inode & " " &
+        ids[0].buildIdHex
+    else:
+      ""
+
+  proc writeMonitorSettings(fragmentDir: string; settings: MonitorSettings):
+      tuple[path, digest: string] =
+    ## Write the settings file (io_mon/monitor_settings.nim) into the run's
+    ## fragment directory, created exclusively, mode 0400. Raises ValueError
+    ## for a value the format cannot carry, OSError when it cannot be written.
+    let encoded = encodeMonitorSettings(settings)
+    let file = fragmentDir / MonitorSettingsFileName
     let fd = posix.open(cstring(file), O_WRONLY or O_CREAT or O_EXCL or
                         O_CLOEXEC or ONoFollowFlag, 0o400)
     if fd < 0:
       raise newException(OSError, "cannot create " & file)
     var at = 0
-    while at < lines.len:
-      let n = posix.write(fd, unsafeAddr lines[at], lines.len - at)
+    while at < encoded.text.len:
+      let n = posix.write(fd, unsafeAddr encoded.text[at],
+                          encoded.text.len - at)
       if n <= 0:
         discard posix.close(fd)
         raise newException(OSError, "cannot write " & file)
       at += n
     discard posix.close(fd)
+    (file, encoded.digest)
 
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
@@ -2496,9 +2520,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
               "/proc/" & $getCurrentProcessId() & "/fd/" & $fd)
           else:
             discard posix.close(fd)
-    if request.exemptImages.len > 0:
-      h.listedImageTokens = writeListedImages(h.fragmentDir,
-                                              request.exemptImages)
+    let exempt = resolveExemptImages(request.exemptImages)
+    h.listedImageTokens = exempt.tokens
     let spawnEnv = childEnv(request, injected)
     if not h.depSetLive:
       # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
@@ -2513,6 +2536,28 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       # host filter narrows its own result; no parent environment is changed.
       spawnEnv["REPRO_MONITOR_INTEREST"] = interestToShimTokens(FullInterest)
       spawnEnv["REPRO_MONITOR_COLLECTION_EVIDENCE"] = "full:" & h.runId
+    # THE LAUNCHER'S SETTINGS (SEC-742, io_mon/monitor_settings.nim): the
+    # values the child environment now carries, written to a 0400 file the
+    # shim reads first and named by one variable; the REPRO_MONITOR_*
+    # variables stay as the fallback for a shim that reads no file. The
+    # merge holds every process to this digest.
+    block:
+      proc envValue(name: string): string =
+        if spawnEnv.hasKey(name): spawnEnv[name] else: ""
+      let settings = MonitorSettings(runId: h.runId,
+        fragmentDir: h.fragmentDir, output: request.depFilePath,
+        interest: envValue("REPRO_MONITOR_INTEREST"),
+        evidence: envValue("REPRO_MONITOR_EVIDENCE"),
+        collectionEvidence: envValue("REPRO_MONITOR_COLLECTION_EVIDENCE"),
+        depShm: envValue("REPRO_MONITOR_DEP_SHM"),
+        appId: envValue("REPRO_MONITOR_APP_ID"),
+        shimLib: envValue("REPRO_MONITOR_SHIM_LIB"),
+        shimIdentity: shimFileIdentity(envValue("REPRO_MONITOR_SHIM_LIB")),
+        siteTables: envValue(SiteTableEnv),
+        exemptImages: exempt.entries)
+      let written = writeMonitorSettings(h.fragmentDir, settings)
+      spawnEnv[MonitorSettingsEnv] = written.path
+      h.settingsDigest = written.digest
 
     let childArgs =
       if request.command.len > 1:
@@ -2840,6 +2885,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       observedEvidenceScope = h.request.evidenceScope,
       acceptedSiteTable = h.siteTableIdentity,
       listedImages = h.listedImageTokens,
+      expectedSettingsDigest = h.settingsDigest,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
       expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
