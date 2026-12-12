@@ -6,7 +6,9 @@
  * (src/io_mon/hooks/linux_preload_versions.map). A few tests still call one
  * of them on purpose, to drive a path the shim normally takes itself. They
  * find it here instead, in the shim file's own symbol table, relocated by
- * the load address `dl_iterate_phdr` reports.
+ * the load address `dl_iterate_phdr` reports. The published shim has no
+ * such table (`scripts/build_shim.sh` strips it); these tests build theirs
+ * with `IO_MON_SHIM_KEEP_SYMBOLS=1` (`buildPrivateLinuxShimWithSymbols`).
  *
  * shim_local_symbol(image, name): `image` is the path the shim was loaded
  * from, as the loader reports it, or NULL for the first loaded object whose

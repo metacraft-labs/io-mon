@@ -49,6 +49,19 @@
 ##   commit that added these cases the child recorded neither the read
 ##   (`proc`) nor the probe (`reads-only`), and the capture was `mcComplete`.
 ##
+## SHIM INTERNALS.
+## - "the published shim has no static symbol table": `scripts/build_shim.sh`
+##   links the shim with `--strip-all`; only the dynamic symbol table, which
+##   the loader needs, is kept. (A test build keeps the static one,
+##   `IO_MON_SHIM_KEEP_SYMBOLS=1`; the "full symbol table" and attach cases
+##   use it, the most a program could have.)
+## - "a shim-internal function called from outside the shim is refused": the
+##   functions that register the hooks, arm or withdraw a loss, or reset the
+##   raw-syscall queue check that their caller lies in the shim image
+##   (`CT_SHIM_CALLER_ONLY`). A program that finds them in a test build's
+##   symbol table and calls them to unregister the open hooks gets nothing
+##   changed and a loss, and its later read is recorded.
+##
 ## The rest of the export table is reviewed by
 ## `test_io_mon_shim_exports_only_reviewed_symbols`. Code that calls shim
 ## internals by address, or writes shim memory directly, is outside the
@@ -268,6 +281,40 @@ int main(int argc, char **argv) {
 }
 """
 
+const internalCallSource = """
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+#include "shim_local_symbol.h"
+
+/* internal MARKER: call shim-internal functions that change what is
+ * recorded, found in the shim's symbol table (a test build keeps one),
+ * with the arguments that would turn recording of open(2) off, then read
+ * MARKER. Exit 3 when a function is not found. */
+int main(int argc, char **argv) {
+  if (argc != 2) return 2;
+  void (*set_open)(void *) = (void (*)(void *))shim_local_symbol(NULL,
+      "ct_linux_preload_register_open_hook");
+  void (*set_open64)(void *) = (void (*)(void *))shim_local_symbol(NULL,
+      "ct_linux_preload_register_open64_hook");
+  void (*set_openat)(void *) = (void (*)(void *))shim_local_symbol(NULL,
+      "ct_linux_preload_register_openat_hook");
+  void (*reset)(void) = (void (*)(void))shim_local_symbol(NULL,
+      "ct_linux_inline_syscall_reset");
+  if (!set_open || !set_open64 || !set_openat || !reset) return 3;
+  set_open(NULL);
+  set_open64(NULL);
+  set_openat(NULL);
+  reset();
+  char buf[16];
+  int fd = open(argv[1], O_RDONLY);
+  if (fd < 0 || read(fd, buf, sizeof buf) <= 0) return 4;
+  close(fd);
+  return 0;
+}
+"""
+
 const narrowSource = r"""
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -300,6 +347,9 @@ int main(int argc, char **argv) {
 suite "io-mon Linux: a monitored program cannot turn recording off":
   let work = createTempDir("io-mon-cannot-disable-", "")
   let shim = buildPrivateLinuxShim(repoRoot)
+  # The same shim with its symbol table kept (`scripts/build_shim.sh` strips
+  # the one it publishes): the cases that look for shim functions in it.
+  let symShim = buildPrivateLinuxShimWithSymbols(repoRoot)
   # `runMonitored` finds the shim through this process's environment.
   let priorShim = getEnv("REPRO_MONITOR_SHIM_LIB")
   putEnv("REPRO_MONITOR_SHIM_LIB", shim)
@@ -312,13 +362,15 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
   writeFile(marker, "marker\n")
 
   proc capture(mode: string): tuple[result: MonitorResult; report: string] =
+    let useShim = if mode == "symtab": symShim else: shim
+    putEnv("REPRO_MONITOR_SHIM_LIB", useShim)
     let reportPath = work / (mode & ".report")
     var req: FsSnoopRequest
     req.command = @[probe, mode, reportPath, marker]
     req.depFilePath = work / (mode & ".iomon")
     req.streamMode = fsoNone
     for key, value in unmonitoredEnv().pairs: req.env.add (key, value)
-    req.env.add ("REPRO_MONITOR_SHIM_LIB", shim)
+    req.env.add ("REPRO_MONITOR_SHIM_LIB", useShim)
     result.result = runMonitored(req)
     result.report =
       if fileExists(reportPath): readFile(reportPath) else: ""
@@ -351,7 +403,7 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
   test "the switch cannot be found in the shim's full symbol table":
     let (r, report) = capture("symtab")
     check r.exitCode == 0
-    check ("shim " & shim) in report
+    check ("shim " & symShim) in report
     # The parser reached `.symtab`: a function listed only there was found.
     check "control-found symtab" in report
     check "found-symtab" notin report
@@ -368,13 +420,14 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
       result]))
     doAssert built.exitCode == 0, built.output
 
-  proc run(argv: seq[string]; tag: string): MonitorResult =
+  proc run(argv: seq[string]; tag: string; useShim = shim): MonitorResult =
+    putEnv("REPRO_MONITOR_SHIM_LIB", useShim)
     var req: FsSnoopRequest
     req.command = argv
     req.depFilePath = work / (tag & ".iomon")
     req.streamMode = fsoNone
     for key, value in unmonitoredEnv().pairs: req.env.add (key, value)
-    req.env.add ("REPRO_MONITOR_SHIM_LIB", shim)
+    req.env.add ("REPRO_MONITOR_SHIM_LIB", useShim)
     result = runMonitored(req)
     checkpoint(tag & ": exit=" & $result.exitCode & " completeness=" &
       $result.completeness)
@@ -397,11 +450,26 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
       let lib = execCmdEx(quoteShellCommand(@[getEnv("CC", "cc"), "-O1",
         "-shared", "-fPIC", library & ".c", "-o", library]))
       require lib.exitCode == 0
-      let r = run(@[attach, library, marker], "attach")
+      let r = run(@[attach, library, marker], "attach", symShim)
       # Anti-vacuity: the callbacks really attached (exit 0: attach=1).
       check r.exitCode == 0
       check markerRecorded(r) or r.completeness == mcIncomplete
       check r.lossNamed("attached itself as a raw-syscall subscriber")
+
+  test "the published shim has no static symbol table":
+    let (output, code) = execCmdEx("readelf -S -W " & quoteShell(shim))
+    check code == 0
+    check ".dynsym" in output
+    check ".symtab" notin output
+
+  test "a shim-internal function called from outside the shim is refused":
+    # Found in a test build's symbol table; called by the program. Each call
+    # does nothing and is a loss, so the read is still recorded.
+    let internal = build("internal", internalCallSource)
+    let r = run(@[internal, marker], "internal", symShim)
+    check r.exitCode == 0
+    check markerRecorded(r)
+    check r.lossNamed("called from outside the shim image")
 
   let narrow = build("narrow", narrowSource)
   let missing = work / "missing-input"

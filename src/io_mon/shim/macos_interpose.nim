@@ -1008,6 +1008,22 @@ proc bypassEvidence(): bool {.raises: [].} =
     return true
   false
 
+proc reproMacosSnapshotRouteSeeds()
+  {.importc: "repro_macos_snapshot_route_seeds", cdecl, raises: [].}
+
+const RouteNarrowedLossDetail =
+  "macos child capture route invalid (the child's environment changed a " &
+  "capture setting of this route, such as REPRO_MONITOR_INTEREST or " &
+  "REPRO_MONITOR_EVIDENCE; the child was given this route's own values)"
+
+proc repro_macos_note_route_narrowed() {.exportc, cdecl, raises: [].} =
+  ## Called by `repro_macos_env_with_preload` when a child environment that
+  ## names this route changed one of its capture settings: the child is
+  ## given the route's values back, and the attempt is an event loss.
+  var loss = baseRecord(mrEventLoss, moEventLoss)
+  loss.detail = RouteNarrowedLossDetail
+  emitRecord(loss)
+
 proc reportReentrySkippedEvidence() {.raises: [].} =
   ## One event-loss for the hooks that re-entered this thread under a shim
   ## lock and forwarded without recording. The flag is cleared first: the
@@ -2382,6 +2398,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint {.exportc, dynlib.} =
   if initialized:
     return 0
   withShimMuted:
+    # This route's capture settings as the launcher left them, before program
+    # code can change the environment; exec and spawn hooks hand them to
+    # children (`repro_macos_env_with_preload`).
+    reproMacosSnapshotRouteSeeds()
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     # `shimInterestFromEnv`, not `parseInterestTokens`: a value naming nothing
     # this build knows is read as "capture everything" rather than "capture
@@ -5819,6 +5839,10 @@ static __thread int repro_wrap_reentry = 0;
  * it, from the `-d:ioMonDebugEnvSwitches` toggle. */
 __attribute__((visibility("hidden")))
 void repro_macos_set_interpose_disabled(int value) {
+  /* Set once, by the constructor; any later call changes nothing. */
+  static int repro_interpose_disabled_set = 0;
+  if (__atomic_exchange_n(&repro_interpose_disabled_set, 1, __ATOMIC_ACQ_REL))
+    return;
   repro_interpose_disabled = value ? 1 : 0;
 }
 

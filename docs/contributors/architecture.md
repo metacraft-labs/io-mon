@@ -207,8 +207,15 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   patch unavailable, a loss. A subscriber that attaches anyway has found the
   protocol by address, and its attachment is reported as a loss.
 
-  Code that calls shim internals by address, or writes shim memory
-  directly, is outside the threat model. Tests
+  The published shim carries no static symbol table (`scripts/build_shim.sh`
+  links it with `--strip-all`; the macOS dylib is linked with `-x`), and the
+  functions that change what the shim records (hook and observer
+  registration, arming or withdrawing a loss, the raw-syscall queue reset)
+  check that their caller lies in the shim image: a call from anywhere else
+  does nothing and is an event loss (`CT_SHIM_CALLER_ONLY` in
+  `src/io_mon/hooks/linux_preload_runtime.nim`). Code that calls shim
+  internals by address, or writes shim memory directly, is outside the
+  threat model. Tests
   that need a thread in the "inside a hook, cannot record" state build a
   private shim with the test-only define `-d:ioMonShimMuteTest`, which adds
   `repro_test_shim_mute_current_thread`, and a few tests locate a shim
@@ -229,7 +236,9 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   route's own values back (as the parent's shim read them at init, before
   any program code could change its environment), and the attempt is an
   event loss ("linux child capture route invalid code=7"). A new nested
-  capture has its own session and is left to the nested handoff.
+  capture has its own session and is left to the nested handoff. The macOS
+  shim does the same (`repro_macos_env_with_preload`,
+  `tests/macos/test_io_mon_macos_child_cannot_narrow_the_route.nim`).
 
   Program code that leaves a hook of the shim without returning, through
   the shim's `longjmp`-family interposers (x86-64 and 32-bit ARM) or its

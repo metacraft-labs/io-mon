@@ -3286,6 +3286,9 @@ const
     "uninjectable image: an exec or spawn entered an image the loader will " &
     "not inject the shim into, where the shim could not record it by name " &
     "(inside a hook, or a fork child skipping bookkeeping)"
+  ForeignCallLossDetail =
+    "a function internal to the shim was called from outside the shim " &
+    "image; the call was refused"
   SubscriberAttachedLossDetail =
     "an image attached itself as a raw-syscall subscriber of the shim: its " &
     "callbacks run inside the shim's hooks, where the calls they make are " &
@@ -3331,6 +3334,7 @@ var
   vmProcessReportArmed = true
   hookEscapeReportArmed = true
   subscriberReportArmed = true
+  foreignCallReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -3380,6 +3384,18 @@ proc armUninjectableExecReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(UninjectableExecUnrecordedDetail)
     result = armUninjectableExecLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armForeignCallReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame the runtime writes when a shim-internal
+  ## function is called from outside the shim (`CT_SHIM_CALLER_ONLY`).
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(ForeignCallLossDetail)
+    result = armForeignCallLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -3634,6 +3650,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
     hookEscapeReportArmed = inlineLossReportArmed and armHookEscapeReport()
     subscriberReportArmed = inlineLossReportArmed and armSubscriberReport()
+    foreignCallReportArmed = inlineLossReportArmed and armForeignCallReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -3712,6 +3729,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   if not subscriberReportArmed:
     # Likewise, a raw-syscall subscriber attaching.
     emitEventLoss("subscriber loss report unavailable")
+  if not foreignCallReportArmed:
+    # Likewise, a shim-internal function called from outside the shim.
+    emitEventLoss("foreign-call loss report unavailable")
   let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
   if collection.len > 0 and collection != "full:" & runId:
     emitEventLoss("invalid internal collection scope for active capture route")

@@ -1399,8 +1399,68 @@ static long ct_raw_syscall6(long nr, long a1, long a2, long a3, long a4,
                             long a5, long a6);
 static int ct_raw_fork_reset_pid = 0;
 static int ct_raw_subscriber_fork_pid = 0;
-void ct_linux_preload_register_raw_fork(ct_raw_fork_sample_fn sample,
-                                        ct_raw_fork_child_fn child) {
+/* SHIM-INTERNAL FUNCTIONS REFUSE CALLERS FROM OUTSIDE THE SHIM. The
+ * functions that register hooks and observers, arm or withdraw a loss, or
+ * reset the raw-syscall event queue are not exported, but they are code in
+ * the monitored process. Each one checks that its caller lies in the shim
+ * image's own executable segments (found when the image is loaded), and a
+ * call from anywhere else does nothing and is reported as an event loss.
+ * The check reads the return address, so the shim is built without sibling
+ * calls (linux_preload.nim.cfg) and the checked functions are never
+ * inlined. */
+static uintptr_t ct_shim_text_lo = 0, ct_shim_text_hi = 0;
+static int ct_shim_text_known = 0;
+static int ct_shim_text_cb(struct dl_phdr_info *info, size_t size,
+                           void *data) {
+  (void)size;
+  uintptr_t self = (uintptr_t)data;
+  int mine = 0;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD) continue;
+    uintptr_t lo = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
+    if (self >= lo && self < lo + ph->p_memsz) mine = 1;
+  }
+  if (!mine) return 0;
+  uintptr_t lo_all = UINTPTR_MAX, hi_all = 0;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD || !(ph->p_flags & PF_X)) continue;
+    uintptr_t lo = (uintptr_t)info->dlpi_addr + ph->p_vaddr;
+    if (lo < lo_all) lo_all = lo;
+    if (lo + ph->p_memsz > hi_all) hi_all = lo + ph->p_memsz;
+  }
+  if (hi_all > lo_all) {
+    ct_shim_text_lo = lo_all;
+    ct_shim_text_hi = hi_all;
+    __atomic_store_n(&ct_shim_text_known, 1, __ATOMIC_RELEASE);
+  }
+  return 1;
+}
+static void ct_shim_text_find(void) {
+  if (__atomic_load_n(&ct_shim_text_known, __ATOMIC_ACQUIRE)) return;
+  dl_iterate_phdr(ct_shim_text_cb, (void *)(uintptr_t)&ct_shim_text_find);
+}
+__attribute__((constructor(101))) static void ct_shim_text_ctor(void) {
+  ct_shim_text_find();
+}
+static void ct_report_foreign_internal_call(void);
+__attribute__((noinline)) static int ct_called_from_shim(const void *ra) {
+  if (!__atomic_load_n(&ct_shim_text_known, __ATOMIC_ACQUIRE))
+    ct_shim_text_find();
+  if (!__atomic_load_n(&ct_shim_text_known, __ATOMIC_ACQUIRE)) return 1;
+  uintptr_t a = (uintptr_t)ra;
+  return a >= ct_shim_text_lo && a < ct_shim_text_hi;
+}
+#define CT_SHIM_CALLER_ONLY(...) do { \
+  if (!ct_called_from_shim(__builtin_return_address(0))) { \
+    ct_report_foreign_internal_call(); \
+    return __VA_ARGS__; \
+  } \
+} while (0)
+
+__attribute__((noinline)) void ct_linux_preload_register_raw_fork(ct_raw_fork_sample_fn sample,
+                                        ct_raw_fork_child_fn child) { CT_SHIM_CALLER_ONLY();
   ct_raw_fork_sample = sample;
   ct_raw_fork_child = child;
 }
@@ -1424,7 +1484,7 @@ void ct_linux_preload_register_raw_fork(ct_raw_fork_sample_fn sample,
  * hook (a V2 subscriber's report, ct_linux_preload_raw_enqueue_v1). */
 typedef void (*ct_vm_process_parent_fn)(long child_pid);
 static ct_vm_process_parent_fn ct_vm_process_parent = NULL;
-void ct_linux_preload_register_vm_process(ct_vm_process_parent_fn fn) {
+__attribute__((noinline)) void ct_linux_preload_register_vm_process(ct_vm_process_parent_fn fn) { CT_SHIM_CALLER_ONLY();
   ct_vm_process_parent = fn;
 }
 
@@ -2031,10 +2091,10 @@ int ct_linux_preload_arm_inline_loss_report(const char *dir,
                                             long frame_len, long pid_offset,
                                             long tid_offset)
     __attribute__((visibility("default")));
-int ct_linux_preload_arm_inline_loss_report(const char *dir,
+__attribute__((noinline)) int ct_linux_preload_arm_inline_loss_report(const char *dir,
                                             const unsigned char *frame,
                                             long frame_len, long pid_offset,
-                                            long tid_offset) {
+                                            long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   __atomic_store_n(&ct_inline_loss_frame_len, 0, __ATOMIC_RELEASE);
   if (dir == NULL || dir[0] != '/' || frame == NULL || frame_len <= 0 ||
       frame_len > CT_INLINE_LOSS_FRAME_CAP)
@@ -2253,16 +2313,16 @@ static int ct_arm_loss_frame(ct_fork_loss_frame *slot,
   __atomic_store_n(&slot->len, frame_len, __ATOMIC_RELEASE);
   return 1;
 }
-int ct_linux_preload_arm_fork_skip_loss_report(const unsigned char *frame,
-    long frame_len, long pid_offset, long tid_offset) {
+__attribute__((noinline)) int ct_linux_preload_arm_fork_skip_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_fork_skip_loss[0], frame, frame_len, pid_offset,
                            tid_offset);
 }
 int ct_linux_preload_arm_subscriber_fork_skip_loss_report(const unsigned char *frame,
     long frame_len, long pid_offset, long tid_offset)
     __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_subscriber_fork_skip_loss_report(const unsigned char *frame,
-    long frame_len, long pid_offset, long tid_offset) {
+__attribute__((noinline)) int ct_linux_preload_arm_subscriber_fork_skip_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_fork_skip_loss[1], frame, frame_len, pid_offset,
                            tid_offset);
 }
@@ -2359,7 +2419,7 @@ typedef int (*ct_uninjectable_exec_fn)(const char *entry, const char *detail);
 static ct_uninjectable_exec_fn ct_uninjectable_exec_observer = NULL;
 void ct_linux_preload_register_uninjectable_exec(ct_uninjectable_exec_fn fn)
     __attribute__((visibility("hidden")));
-void ct_linux_preload_register_uninjectable_exec(ct_uninjectable_exec_fn fn) {
+__attribute__((noinline)) void ct_linux_preload_register_uninjectable_exec(ct_uninjectable_exec_fn fn) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_uninjectable_exec_observer, fn, __ATOMIC_RELEASE);
 }
 
@@ -2386,9 +2446,9 @@ static int ct_vm_process_reported_pid = 0;
 int ct_linux_preload_arm_vm_process_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
     long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_vm_process_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_vm_process_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
-    long tid_offset) {
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_vm_process_loss, frame, frame_len, pid_offset,
                            tid_offset);
 }
@@ -2424,9 +2484,9 @@ static int ct_vm_process_ledger_reported_pid[2] = {0, 0};
 int ct_linux_preload_arm_vm_process_ledger_loss_report(
     int ns_unknown, const unsigned char *frame, long frame_len,
     long pid_offset, long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_vm_process_ledger_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_vm_process_ledger_loss_report(
     int ns_unknown, const unsigned char *frame, long frame_len,
-    long pid_offset, long tid_offset) {
+    long pid_offset, long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_vm_process_ledger_loss[ns_unknown != 0], frame,
                            frame_len, pid_offset, tid_offset);
 }
@@ -2453,9 +2513,9 @@ static ct_fork_loss_frame ct_uninjectable_exec_loss;
 int ct_linux_preload_arm_uninjectable_exec_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
     long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_uninjectable_exec_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_uninjectable_exec_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
-    long tid_offset) {
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_uninjectable_exec_loss, frame, frame_len,
                            pid_offset, tid_offset);
 }
@@ -2493,9 +2553,9 @@ static int ct_hook_escape_reported_pid = 0;
 int ct_linux_preload_arm_hook_escape_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
     long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_hook_escape_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_hook_escape_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
-    long tid_offset) {
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_hook_escape_loss, frame, frame_len,
                            pid_offset, tid_offset);
 }
@@ -2542,9 +2602,9 @@ static int ct_subscriber_reported_pid = 0;
 int ct_linux_preload_arm_subscriber_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
     long tid_offset) __attribute__((visibility("hidden")));
-int ct_linux_preload_arm_subscriber_loss_report(
+__attribute__((noinline)) int ct_linux_preload_arm_subscriber_loss_report(
     const unsigned char *frame, long frame_len, long pid_offset,
-    long tid_offset) {
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
   return ct_arm_loss_frame(&ct_subscriber_loss, frame, frame_len,
                            pid_offset, tid_offset);
 }
@@ -2561,6 +2621,37 @@ static void ct_report_subscriber_attached(void) {
                             ct_subscriber_loss.tid_offset,
                             "-subscriber-loss.iomon-frag", pid, tid))
       __atomic_store_n(&ct_subscriber_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
+/* The loss for a call to a shim-internal function from outside the shim
+ * (CT_SHIM_CALLER_ONLY), once per process, through a pre-encoded frame. */
+static ct_fork_loss_frame ct_foreign_call_loss;
+static int ct_foreign_call_reported_pid = 0;
+int ct_linux_preload_arm_foreign_call_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+__attribute__((noinline)) int ct_linux_preload_arm_foreign_call_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
+  return ct_arm_loss_frame(&ct_foreign_call_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static void ct_report_foreign_internal_call(void) {
+  long frame_len = __atomic_load_n(&ct_foreign_call_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_foreign_call_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_foreign_call_loss.bytes, frame_len,
+                            ct_foreign_call_loss.pid_offset,
+                            ct_foreign_call_loss.tid_offset,
+                            "-foreign-call-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_foreign_call_reported_pid, (int)pid,
                        __ATOMIC_RELEASE);
   }
   errno = saved_errno;
@@ -3012,7 +3103,7 @@ static void ct_inline_exec_disarm(long pid, unsigned long long starttime) {
  * does not touch. */
 void ct_linux_inline_exec_arm_retire(void)
     __attribute__((visibility("default")));
-void ct_linux_inline_exec_arm_retire(void) {
+__attribute__((noinline)) void ct_linux_inline_exec_arm_retire(void) { CT_SHIM_CALLER_ONLY();
   if (__atomic_load_n(&ct_inline_loss_frame_len, __ATOMIC_ACQUIRE) <= 0)
     return;
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
@@ -3025,12 +3116,12 @@ void ct_linux_inline_exec_arm_retire(void) {
  * queue empty cannot retract while a claimed event has no record yet. */
 void ct_linux_inline_classify_begin(void)
     __attribute__((visibility("default")));
-void ct_linux_inline_classify_begin(void) {
+__attribute__((noinline)) void ct_linux_inline_classify_begin(void) { CT_SHIM_CALLER_ONLY();
   __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
 }
 void ct_linux_inline_classify_end(void)
     __attribute__((visibility("default")));
-void ct_linux_inline_classify_end(void) {
+__attribute__((noinline)) void ct_linux_inline_classify_end(void) { CT_SHIM_CALLER_ONLY();
   __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
 }
 
@@ -3106,7 +3197,7 @@ static int ct_linux_inline_events_unclassified(int pid);
  * concurrent trap. Hidden: only the shim's drain may retract a loss. */
 void ct_linux_retract_inline_loss_if_drained(void)
     __attribute__((visibility("hidden")));
-void ct_linux_retract_inline_loss_if_drained(void) {
+__attribute__((noinline)) void ct_linux_retract_inline_loss_if_drained(void) { CT_SHIM_CALLER_ONLY();
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   unsigned long word = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
   unsigned long epoch = word & CT_INLINE_ARMED_EPOCH_MASK;
@@ -3236,7 +3327,7 @@ static int ct_linux_raw_syscall_events_pending(int pid);
 int ct_linux_raw_current_pid(void);
 typedef void (*ct_inline_drain_fn)(void);
 static ct_inline_drain_fn ct_inline_drain_observer = NULL;
-void ct_linux_preload_register_inline_drain(ct_inline_drain_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_inline_drain(ct_inline_drain_fn observer) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_inline_drain_observer, observer, __ATOMIC_RELEASE);
 }
 
@@ -3467,7 +3558,7 @@ static int ct_inline_syscall_site_index(unsigned long address) {
  * grade them, so only the shim's own initialisation may call it. A program
  * that could call it would drop its own trapped reads without a loss. */
 void ct_linux_inline_syscall_reset(void) __attribute__((visibility("hidden")));
-void ct_linux_inline_syscall_reset(void) {
+__attribute__((noinline)) void ct_linux_inline_syscall_reset(void) { CT_SHIM_CALLER_ONLY();
   ct_inline_syscall_site_count_value = 0;
   ct_inline_syscall_trap_count_value = 0;
   ct_inline_syscall_failure_count_value = 0;
@@ -4669,7 +4760,7 @@ static int ct_env_contains_shim(const char *entry, const char *shim) {
   return strstr(value, shim) != NULL;
 }
 
-void ct_linux_preload_set_shim_env_name(const char *name) {
+__attribute__((noinline)) void ct_linux_preload_set_shim_env_name(const char *name) { CT_SHIM_CALLER_ONLY();
   ct_linux_preload_shim_env_name = name;
 }
 
@@ -4828,7 +4919,13 @@ void ct_linux_preload_snapshot_route_seeds(void) {
   if (ct_route_seed_snapshot_taken) return;
   for (size_t i = 0; i < 7; ++i) {
     const char *v = getenv(ct_capture_seed_names[i]);
-    ct_route_seed_snapshot[i] = v != NULL ? strdup(v) : NULL;
+    char *copy = NULL;
+    if (v != NULL) {
+      size_t n = strlen(v) + 1;
+      copy = (char *)malloc(n); /* the shim's own heap (--wrap=malloc) */
+      if (copy != NULL) memcpy(copy, v, n);
+    }
+    ct_route_seed_snapshot[i] = copy;
   }
   ct_route_seed_snapshot_taken = 1;
 }
@@ -5115,64 +5212,64 @@ char **ct_linux_preload_exec_env_prepare(char *const envp[], long nextGen) {
   return prepared;
 }
 
-void ct_linux_preload_register_open_hook(ct_open_hook_fn hook) { ct_open_hook = hook; }
-void ct_linux_preload_register_open64_hook(ct_open_hook_fn hook) { ct_open64_hook = hook; }
-void ct_linux_preload_register_openat_hook(ct_openat_hook_fn hook) { ct_openat_hook = hook; }
-void ct_linux_preload_register_openat64_hook(ct_openat_hook_fn hook) { ct_openat64_hook = hook; }
-void ct_linux_preload_register_close_hook(ct_close_hook_fn hook) { ct_close_hook = hook; }
-void ct_linux_preload_register_read_hook(ct_read_hook_fn hook) { ct_read_hook = hook; }
-void ct_linux_preload_register_pread_hook(ct_pread_hook_fn hook) { ct_pread_hook = hook; }
-void ct_linux_preload_register_readv_hook(ct_readv_hook_fn hook) { ct_readv_hook = hook; }
-void ct_linux_preload_register_preadv_hook(ct_preadv_hook_fn hook) { ct_preadv_hook = hook; }
-void ct_linux_preload_register_write_hook(ct_write_hook_fn hook) { ct_write_hook = hook; }
-void ct_linux_preload_register_stat_hook(ct_stat_hook_fn hook) { ct_stat_hook = hook; }
-void ct_linux_preload_register_lstat_hook(ct_stat_hook_fn hook) { ct_lstat_hook = hook; }
-void ct_linux_preload_register_opendir_hook(ct_opendir_hook_fn hook) { ct_opendir_hook = hook; }
-void ct_linux_preload_register_readdir_hook(ct_readdir_hook_fn hook) { ct_readdir_hook = hook; }
-void ct_linux_preload_register_closedir_hook(ct_closedir_hook_fn hook) { ct_closedir_hook = hook; }
-void ct_linux_preload_register_fopen_hook(ct_fopen_hook_fn hook) { ct_fopen_hook = hook; }
-void ct_linux_preload_register_fopen64_hook(ct_fopen_hook_fn hook) { ct_fopen64_hook = hook; }
-void ct_linux_preload_register_fread_hook(ct_fread_hook_fn hook) { ct_fread_hook = hook; }
-void ct_linux_preload_register_fclose_hook(ct_fclose_hook_fn hook) { ct_fclose_hook = hook; }
-void ct_linux_preload_register_connect_hook(ct_connect_hook_fn hook) { ct_connect_hook = hook; }
-void ct_linux_preload_register_pipe_hook(ct_pipe_hook_fn hook) { ct_pipe_hook = hook; }
-void ct_linux_preload_register_pipe2_hook(ct_pipe2_hook_fn hook) { ct_pipe2_hook = hook; }
-void ct_linux_preload_register_socketpair_hook(ct_socketpair_hook_fn hook) { ct_socketpair_hook = hook; }
-void ct_linux_preload_register_sendfile_hook(ct_sendfile_hook_fn hook) { ct_sendfile_hook = hook; }
-void ct_linux_preload_register_copy_file_range_hook(ct_copy_file_range_hook_fn hook) { ct_copy_file_range_hook = hook; }
-void ct_linux_preload_register_splice_hook(ct_splice_hook_fn hook) { ct_splice_hook = hook; }
-void ct_linux_preload_register_link_hook(ct_link_hook_fn hook) { ct_link_hook = hook; }
-void ct_linux_preload_register_linkat_hook(ct_linkat_hook_fn hook) { ct_linkat_hook = hook; }
-void ct_linux_preload_register_rename_hook(ct_rename_hook_fn hook) { ct_rename_hook = hook; }
-void ct_linux_preload_register_renameat_hook(ct_renameat_hook_fn hook) { ct_renameat_hook = hook; }
-void ct_linux_preload_register_renameat2_hook(ct_renameat2_hook_fn hook) { ct_renameat2_hook = hook; }
-void ct_linux_preload_register_dlopen_hook(ct_dlopen_hook_fn hook) { ct_dlopen_hook = hook; }
-void ct_linux_preload_register_dlmopen_hook(ct_dlmopen_hook_fn hook) { ct_dlmopen_hook = hook; }
-void ct_linux_preload_register_dlsym_hook(ct_dlsym_hook_fn hook) { ct_dlsym_hook = hook; }
-void ct_linux_preload_register_mmap_hook(ct_mmap_hook_fn hook) { ct_mmap_hook = hook; }
-void ct_linux_preload_register_mprotect_hook(ct_mprotect_hook_fn hook) { ct_mprotect_hook = hook; }
-void ct_linux_preload_register_munmap_hook(ct_munmap_hook_fn hook) { ct_munmap_hook = hook; }
-void ct_linux_preload_register_mremap_hook(ct_mremap_hook_fn hook) { ct_mremap_hook = hook; }
-void ct_linux_preload_register_getenv_hook(ct_getenv_hook_fn hook) { ct_getenv_hook = hook; }
-void ct_linux_preload_register_uname_hook(ct_uname_hook_fn hook) { ct_uname_hook = hook; }
-void ct_linux_preload_register_sysconf_hook(ct_sysconf_hook_fn hook) { ct_sysconf_hook = hook; }
-void ct_linux_preload_register_clock_gettime_hook(ct_clock_gettime_hook_fn hook) { ct_clock_gettime_hook = hook; }
-void ct_linux_preload_register_gettimeofday_hook(ct_gettimeofday_hook_fn hook) { ct_gettimeofday_hook = hook; }
-void ct_linux_preload_register_time_hook(ct_time_hook_fn hook) { ct_time_hook = hook; }
-void ct_linux_preload_register_getrandom_hook(ct_getrandom_hook_fn hook) { ct_getrandom_hook = hook; }
-void ct_linux_preload_register_getentropy_hook(ct_getentropy_hook_fn hook) { ct_getentropy_hook = hook; }
-void ct_linux_preload_register_arc4random_hook(ct_arc4random_hook_fn hook) { ct_arc4random_hook = hook; }
-void ct_linux_preload_register_arc4random_buf_hook(ct_arc4random_buf_hook_fn hook) { ct_arc4random_buf_hook = hook; }
-void ct_linux_preload_register_arc4random_uniform_hook(ct_arc4random_uniform_hook_fn hook) { ct_arc4random_uniform_hook = hook; }
-void ct_linux_preload_register_fork_hook(ct_fork_hook_fn hook) { ct_fork_hook = hook; }
-void ct_linux_preload_register_execve_hook(ct_execve_hook_fn hook) { ct_execve_hook = hook; }
-void ct_linux_preload_register_posix_spawn_hook(ct_posix_spawn_hook_fn hook) { ct_posix_spawn_hook = hook; }
-void ct_linux_preload_register_posix_spawnp_hook(ct_posix_spawn_hook_fn hook) { ct_posix_spawnp_hook = hook; }
-void ct_linux_preload_register_pidfd_spawn_hook(ct_posix_spawn_hook_fn hook) { ct_pidfd_spawn_hook = hook; }
-void ct_linux_preload_register_pidfd_spawnp_hook(ct_posix_spawn_hook_fn hook) { ct_pidfd_spawnp_hook = hook; }
-void ct_linux_preload_register_wordexp_hook(ct_wordexp_hook_fn hook) { ct_wordexp_hook = hook; }
-void ct_linux_preload_register_exit_hook(ct_exit_hook_fn hook) { ct_exit_hook = hook; }
-void ct_linux_preload_register_raw_syscall_hook(ct_raw_syscall_hook_fn hook) {
+__attribute__((noinline)) void ct_linux_preload_register_open_hook(ct_open_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_open_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_open64_hook(ct_open_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_open64_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_openat_hook(ct_openat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_openat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_openat64_hook(ct_openat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_openat64_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_close_hook(ct_close_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_close_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_read_hook(ct_read_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_read_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pread_hook(ct_pread_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pread_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_readv_hook(ct_readv_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_readv_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_preadv_hook(ct_preadv_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_preadv_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_write_hook(ct_write_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_write_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_stat_hook(ct_stat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_stat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_lstat_hook(ct_stat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_lstat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_opendir_hook(ct_opendir_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_opendir_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_readdir_hook(ct_readdir_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_readdir_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_closedir_hook(ct_closedir_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_closedir_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fopen_hook(ct_fopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fopen_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fopen64_hook(ct_fopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fopen64_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fread_hook(ct_fread_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fread_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fclose_hook(ct_fclose_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fclose_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_connect_hook(ct_connect_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_connect_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pipe_hook(ct_pipe_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pipe_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pipe2_hook(ct_pipe2_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pipe2_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_socketpair_hook(ct_socketpair_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_socketpair_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_sendfile_hook(ct_sendfile_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_sendfile_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_copy_file_range_hook(ct_copy_file_range_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_copy_file_range_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_splice_hook(ct_splice_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_splice_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_link_hook(ct_link_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_link_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_linkat_hook(ct_linkat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_linkat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_rename_hook(ct_rename_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_rename_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_renameat_hook(ct_renameat_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_renameat_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_renameat2_hook(ct_renameat2_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_renameat2_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_dlopen_hook(ct_dlopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_dlopen_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_dlmopen_hook(ct_dlmopen_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_dlmopen_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_dlsym_hook(ct_dlsym_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_dlsym_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_mmap_hook(ct_mmap_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_mmap_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_mprotect_hook(ct_mprotect_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_mprotect_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_munmap_hook(ct_munmap_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_munmap_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_mremap_hook(ct_mremap_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_mremap_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_getenv_hook(ct_getenv_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_getenv_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_uname_hook(ct_uname_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_uname_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_sysconf_hook(ct_sysconf_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_sysconf_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_clock_gettime_hook(ct_clock_gettime_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_clock_gettime_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_gettimeofday_hook(ct_gettimeofday_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_gettimeofday_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_time_hook(ct_time_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_time_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_getrandom_hook(ct_getrandom_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_getrandom_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_getentropy_hook(ct_getentropy_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_getentropy_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_arc4random_hook(ct_arc4random_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_arc4random_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_arc4random_buf_hook(ct_arc4random_buf_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_arc4random_buf_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_arc4random_uniform_hook(ct_arc4random_uniform_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_arc4random_uniform_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_fork_hook(ct_fork_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_fork_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_execve_hook(ct_execve_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_execve_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_posix_spawn_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_posix_spawn_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_posix_spawnp_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_posix_spawnp_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pidfd_spawn_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pidfd_spawn_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_pidfd_spawnp_hook(ct_posix_spawn_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_pidfd_spawnp_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_wordexp_hook(ct_wordexp_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_wordexp_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_exit_hook(ct_exit_hook_fn hook) { CT_SHIM_CALLER_ONLY(); ct_exit_hook = hook; }
+__attribute__((noinline)) void ct_linux_preload_register_raw_syscall_hook(ct_raw_syscall_hook_fn hook) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_raw_user_hook, hook, __ATOMIC_RELEASE);
   __atomic_store_n(&ct_raw_syscall_hook, hook != NULL ? ct_raw_dispatch : NULL,
                     __ATOMIC_RELEASE);
@@ -5330,7 +5427,7 @@ static void ct_raw_subscribers_unlock(void) {
                         FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
 }
 
-int ct_linux_preload_raw_owner_prepare(void) {
+__attribute__((noinline)) int ct_linux_preload_raw_owner_prepare(void) { CT_SHIM_CALLER_ONLY(0);
   if (__atomic_load_n(&ct_raw_self_handle, __ATOMIC_ACQUIRE) != NULL) return 1;
   Dl_info self;
   if (!dladdr((void *)ct_linux_preload_syscall_replacement, &self)) return 0;
@@ -5348,7 +5445,7 @@ int ct_linux_preload_raw_owner_prepare(void) {
   return 1;
 }
 
-void ct_linux_preload_raw_owner_commit(void *target) {
+__attribute__((noinline)) void ct_linux_preload_raw_owner_commit(void *target) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_raw_owner_target, target, __ATOMIC_RELEASE);
 }
 
@@ -5429,7 +5526,7 @@ void ct_linux_preload_library_scan_owner(const char *reason) {
   }
   errno = saved_errno;
 }
-void ct_linux_preload_library_scan_register(ct_library_scan_fn scan) {
+__attribute__((noinline)) void ct_linux_preload_library_scan_register(ct_library_scan_fn scan) { CT_SHIM_CALLER_ONLY();
   __atomic_store_n(&ct_library_scan, scan, __ATOMIC_RELEASE);
 }
 void ct_linux_preload_library_scan_all(const char *reason) {
@@ -8022,8 +8119,8 @@ static ct_mprotect_observer_fn ct_mprotect_observer = NULL;
 typedef void (*ct_resolution_observer_fn)(int dirfd, const char *path,
                                           int follow_final);
 static ct_resolution_observer_fn ct_resolution_observer = NULL;
-void ct_linux_preload_register_resolution_observer(
-    ct_resolution_observer_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_resolution_observer(
+    ct_resolution_observer_fn observer) { CT_SHIM_CALLER_ONLY();
   ct_resolution_observer = observer;
 }
 
@@ -8043,11 +8140,11 @@ long ct_linux_preload_real_readlink(const char *path, char *buf, size_t size) {
   return (long)real_readlink_ptr(path, buf, size);
 }
 
-void ct_linux_preload_register_observers(ct_probe_observer_fn probe,
+__attribute__((noinline)) void ct_linux_preload_register_observers(ct_probe_observer_fn probe,
                                          ct_enumerate_observer_fn enumerate,
                                          ct_fdopendir_observer_fn fdopendir_fn,
                                          ct_mprotect_observer_fn mprotect_fn,
-                                         ct_localfd_create_observer_fn create_fn) {
+                                         ct_localfd_create_observer_fn create_fn) { CT_SHIM_CALLER_ONLY();
   ct_localfd_create_observer = create_fn;
   ct_probe_observer = probe;
   ct_enumerate_observer = enumerate;
@@ -8236,8 +8333,8 @@ int ct_scandir64_impl(const char *dir, void *namelist, void *filter,
 typedef void (*ct_glob_scan_observer_fn)(const char *path,
                                          const char *pattern);
 static ct_glob_scan_observer_fn ct_glob_scan_observer = NULL;
-void ct_linux_preload_register_glob_scan_observer(
-    ct_glob_scan_observer_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_glob_scan_observer(
+    ct_glob_scan_observer_fn observer) { CT_SHIM_CALLER_ONLY();
   ct_glob_scan_observer = observer;
 }
 
@@ -8578,8 +8675,8 @@ int ct_fstatat64_impl(int dirfd, const char *path, void *buf, int flags) {
 typedef void (*ct_mutation_observer_fn)(int op, int dirfd, const char *path,
                                         const char *target, long arg, int rc);
 static ct_mutation_observer_fn ct_mutation_observer = NULL;
-void ct_linux_preload_register_mutation_observer(
-    ct_mutation_observer_fn observer) {
+__attribute__((noinline)) void ct_linux_preload_register_mutation_observer(
+    ct_mutation_observer_fn observer) { CT_SHIM_CALLER_ONLY();
   ct_mutation_observer = observer;
 }
 
@@ -8793,9 +8890,9 @@ static ct_readdir_observer_fn ct_readdir_observer = NULL;
 static ct_mmap_observer_fn ct_mmap_observer = NULL;
 static ct_fd_io_observer_fn ct_fd_io_observer = NULL;
 static ct_time_read_observer_fn ct_time_read_observer = NULL;
-void ct_linux_preload_register_ilp32_observers(
+__attribute__((noinline)) void ct_linux_preload_register_ilp32_observers(
     ct_readdir_observer_fn readdir_fn, ct_mmap_observer_fn mmap_fn,
-    ct_fd_io_observer_fn fd_io_fn, ct_time_read_observer_fn time_read_fn) {
+    ct_fd_io_observer_fn fd_io_fn, ct_time_read_observer_fn time_read_fn) { CT_SHIM_CALLER_ONLY();
   ct_readdir_observer = readdir_fn;
   ct_mmap_observer = mmap_fn;
   ct_fd_io_observer = fd_io_fn;
@@ -9235,8 +9332,8 @@ typedef char **(*ct_exec_env_for_fn)(char *const envp[]);
 typedef void (*ct_exec_env_release_fn)(char **prepared, char *const envp[]);
 static ct_exec_env_for_fn ct_exec_env_for = NULL;
 static ct_exec_env_release_fn ct_exec_env_release = NULL;
-void ct_linux_preload_register_exec_env(ct_exec_env_for_fn prepare,
-                                        ct_exec_env_release_fn release) {
+__attribute__((noinline)) void ct_linux_preload_register_exec_env(ct_exec_env_for_fn prepare,
+                                        ct_exec_env_release_fn release) { CT_SHIM_CALLER_ONLY();
   ct_exec_env_for = prepare;
   ct_exec_env_release = release;
 }
@@ -10827,6 +10924,22 @@ proc snapshotRouteSeeds*() {.
     importc: "ct_linux_preload_snapshot_route_seeds", cdecl, raises: [].}
   ## Take this image's capture settings as its environment held them at init
   ## (`ct_route_seed`), before any program code can change them.
+
+proc cArmForeignCallLossReport(frame: pointer; frameLen: clong;
+                               pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_foreign_call_loss_report", nodecl,
+    raises: [].}
+
+proc armForeignCallLossReport*(frame: openArray[byte];
+                               pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes when a
+  ## shim-internal function is called from outside the shim
+  ## (`CT_SHIM_CALLER_ONLY`).
+  if frame.len == 0:
+    return false
+  cArmForeignCallLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
 
 proc noteForkChild*() {.raises: [].} =
   ## The fork-child check of `ct_linux_note_fork_child`: call first in the

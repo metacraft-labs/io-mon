@@ -42,7 +42,8 @@ suite "io-mon Linux fragment descriptor reuse":
     checkpoint(cli.output)
     check cli.code == 0
 
-    let shimLib = buildPrivateLinuxShim(repoRoot)
+    # With its symbol table: the probe locates the signal-safe flush in it.
+    let shimLib = buildPrivateLinuxShimWithSymbols(repoRoot)
 
     let probe = buildC(work, "fragment_fd_reuse_probe", """
 #define _GNU_SOURCE

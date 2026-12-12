@@ -61,7 +61,8 @@ suite "Linux distinct preload image ownership":
   test "both preload orders preserve initialization, lookup and host I/O":
     let work = createTempDir("io-mon-distinct-preloads-", "")
     defer: removeDir(work)
-    let original = buildPrivateLinuxShim(repoRoot)
+    # With its symbol table: the host locates an internal helper in it.
+    let original = buildPrivateLinuxShimWithSymbols(repoRoot)
     var shims: array[2, string]
     for i in 0 .. 1:
       let dir = work / $i

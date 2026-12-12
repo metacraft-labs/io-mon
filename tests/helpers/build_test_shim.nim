@@ -82,6 +82,16 @@ proc buildPrivateLinuxShimInEnv*(repoRoot: string;
   ## inherits are the experiment.
   buildPrivateShimInEnv(repoRoot, "librepro_monitor_shim.so", "", [], env)
 
+proc buildPrivateLinuxShimWithSymbols*(repoRoot: string;
+    flags: openArray[string] = []): string =
+  ## The production Linux shim built with its static symbol table kept
+  ## (`IO_MON_SHIM_KEEP_SYMBOLS=1`; `scripts/build_shim.sh` strips it
+  ## otherwise), for a test that locates a shim function that is not
+  ## exported (`tests/helpers/shim_local_symbol.h`). Otherwise the same image.
+  var env = currentEnv()
+  env["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
+  buildPrivateShimInEnv(repoRoot, "librepro_monitor_shim.so", "", flags, env)
+
 proc buildPrivateLinuxShimWithFlags*(repoRoot: string;
                                      flags: openArray[string]): string =
   ## The production Linux shim built with extra compiler flags; see

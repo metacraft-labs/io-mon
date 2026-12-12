@@ -81,8 +81,17 @@ proc baseEnv(): StringTableRef =
   ## `unmonitored_env`). Monitored arms set `REPRO_MONITOR_SHIM_LIB` themselves.
   unmonitoredEnv()
 
+proc symbolsEnv(): StringTableRef =
+  ## This process's environment, with the shim's symbol table kept: the
+  ## hosts locate a private-heap function that is not exported
+  ## (`tests/helpers/shim_local_symbol.h`).
+  result = newStringTable(modeCaseSensitive)
+  for key, value in envPairs(): result[key] = value
+  result["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
+
 proc ensureShim(): string =
-  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"])
+  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"],
+    symbolsEnv())
   checkpoint(built.output)
   check built.code == 0
   findShimLibrary()
@@ -90,6 +99,7 @@ proc ensureShim(): string =
 proc ensureReleaseShim(work: string): string =
   var env = baseEnv()
   env["IO_MON_BUILD_MODE"] = "release"
+  env["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
   env["IO_MON_SHIM_OUT_DIR"] = work / "release-lib"
   env["IO_MON_SHIM_NIMCACHE_DIR"] = work / "release-nimcache"
   let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"], env)

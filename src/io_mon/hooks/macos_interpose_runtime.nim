@@ -1601,6 +1601,50 @@ static const char *repro_macos_capture_seed_names[] = {
  *     DYLD_INSERT_LIBRARIES so the child's shim is the last shim image (winning
  *     dyld's __DATA,__interpose binding and activating in the constructor).
  */
+/* THIS PROCESS'S ROUTE, AS IT STARTED (the Linux shim's
+ * `ct_linux_preload_snapshot_route_seeds`). The capture settings as this
+ * image's environment held them when the shim initialised, before any
+ * program code ran: the launcher's values. The program can change its own
+ * environment afterwards, so the live value is not the route's. */
+static char *repro_macos_route_seed_snapshot[7];
+static int repro_macos_route_seed_snapshot_taken = 0;
+__attribute__((visibility("hidden")))
+void repro_macos_snapshot_route_seeds(void) {
+  if (repro_macos_route_seed_snapshot_taken) return;
+  for (size_t i = 0; i < 7; i++) {
+    const char *v = repro_macos_env_value(environ,
+                                          repro_macos_capture_seed_names[i]);
+    char *copy = NULL;
+    if (v != NULL) {
+      size_t n = strlen(v) + 1;
+      copy = (char *)malloc(n); /* the shim's own heap (-Dmalloc=...) */
+      if (copy != NULL) memcpy(copy, v, n);
+    }
+    repro_macos_route_seed_snapshot[i] = copy;
+  }
+  repro_macos_route_seed_snapshot_taken = 1;
+}
+
+/* Defined by the shim (macos_interpose.nim): records the event loss for a
+ * child environment that changed a capture setting of this route. */
+extern void repro_macos_note_route_narrowed(void) __attribute__((weak));
+
+/* Whether `name=value` is a capture setting (seed 2..6) whose value differs
+ * from this route's, in a child environment that names this route. */
+static int repro_macos_same_route_seed_overridden(const char *entry,
+                                                  int same_route) {
+  if (!same_route) return 0;
+  for (size_t i = 2; i < 7; i++) {
+    const char *name = repro_macos_capture_seed_names[i];
+    size_t n = strlen(name);
+    if (strncmp(entry, name, n) == 0 && entry[n] == '=') {
+      const char *mine = repro_macos_route_seed_snapshot[i];
+      return mine != NULL && strcmp(entry + n + 1, mine) != 0;
+    }
+  }
+  return 0;
+}
+
 static char **repro_macos_env_with_preload(char **envp) {
   const char *parent_shim =
     (repro_captured_shim_lib[0] != '\0')
@@ -1613,6 +1657,25 @@ static char **repro_macos_env_with_preload(char **envp) {
   int has_complete_child_route =
     child_fragment != NULL && child_fragment[0] != '\0' &&
     child_session != NULL && child_session[0] != '\0';
+  /* A child environment that names THIS route (its fragment directory and
+   * session) is not a new capture: its capture settings are this route's,
+   * which the launcher chose. Each one it changed (REPRO_MONITOR_INTEREST,
+   * the evidence scope, the dependency set, the shim, the collection scope)
+   * is replaced by this route's value, and the attempt is an event loss. A
+   * new nested capture has its own session and is left alone. */
+  int same_route = has_complete_child_route &&
+    repro_macos_route_seed_snapshot_taken &&
+    repro_macos_route_seed_snapshot[0] != NULL &&
+    repro_macos_route_seed_snapshot[1] != NULL &&
+    strcmp(child_fragment, repro_macos_route_seed_snapshot[0]) == 0 &&
+    strcmp(child_session, repro_macos_route_seed_snapshot[1]) == 0;
+  int route_overridden = 0;
+  if (same_route) {
+    for (char **it = source; it && *it; it++)
+      if (repro_macos_same_route_seed_overridden(*it, 1)) route_overridden = 1;
+    if (route_overridden && repro_macos_route_seed_snapshot[2] != NULL)
+      child_shim = repro_macos_route_seed_snapshot[2];
+  }
 
   const char *primary_shim = parent_shim;
   const char *secondary_shim = NULL;
@@ -1645,6 +1708,24 @@ static char **repro_macos_env_with_preload(char **envp) {
   }
   char *seeds[7] = {0};
   size_t seed_count = 0;
+  if (route_overridden) {
+    for (size_t i = 2; i < 7; i++) {
+      const char *name = repro_macos_capture_seed_names[i];
+      const char *child = repro_macos_env_value(source, name);
+      const char *mine = repro_macos_route_seed_snapshot[i];
+      if (child == NULL || mine == NULL || strcmp(child, mine) == 0) continue;
+      size_t sz = strlen(name) + 1 + strlen(mine) + 1;
+      seeds[seed_count] = (char *)malloc(sz);
+      if (!seeds[seed_count]) {
+        for (size_t j = 0; j < seed_count; j++) free(seeds[j]);
+        return envp;
+      }
+      snprintf(seeds[seed_count], sz, "%s=%s", name, mine);
+      seed_count++;
+    }
+    if (repro_macos_note_route_narrowed != NULL)
+      repro_macos_note_route_narrowed();
+  }
   if (inherit_seeds) {
     for (size_t i = 0; i < 7; i++) {
       const char *name = repro_macos_capture_seed_names[i];
@@ -1693,6 +1774,9 @@ static char **repro_macos_env_with_preload(char **envp) {
     if (want_sandbox &&
         strncmp(source[i], "CT_SANDBOX_TOOLS_DIR=", 21) == 0) {
       continue;
+    }
+    if (repro_macos_same_route_seed_overridden(source[i], route_overridden)) {
+      continue; /* replaced by this route's value, added with the seeds */
     }
     result[slot++] = source[i];
   }
