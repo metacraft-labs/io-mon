@@ -694,6 +694,7 @@ when defined(ioMonInlineWindowTest):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
@@ -12073,6 +12074,484 @@ proc installRawSyscallWrapperPatch*(): RawSyscallPatchStatus {.raises: [].} =
 proc rawSyscallWrapperPatchStatus*(): RawSyscallPatchStatus {.raises: [].} =
   rawSyscallPatchStatus
 
+{.emit: """
+/* IMAGE IDENTITY (SEC-747). Which images the raw-syscall scan leaves alone is
+ * decided by what the image IS, never by its name or directory, which the
+ * program chooses: the C runtime the loader resolved for this process, and
+ * the objects the launcher listed (`linux_mapping_policy.nim`,
+ * `MappingExemption`). These helpers answer it with raw system calls and the
+ * loader's own tables, never through an interposer. */
+
+/* THE MAPPED FILE. Which file a mapping maps is what /proc/self/maps says
+ * for it, its device and inode, taken from the mapping itself; the path it
+ * displays is only where to look. A descriptor opened at that path is THE
+ * mapped file only when its inode is the mapping's and its device is too,
+ * or, where the two device numbers legitimately differ (btrfs reports the
+ * subvolume's device, an overlay without xino a pseudo device of its own),
+ * when the descriptor's file system is one of those and every byte of the
+ * mapping equals the file's at the mapping's offset. A deleted or
+ * unopenable path, or any mismatch, is not the mapped file. Raw system calls
+ * only (statx and fstatfs read by offset), no allocation. */
+#define CT_BTRFS_SUPER_MAGIC 0x9123683EUL
+#define CT_OVERLAYFS_SUPER_MAGIC 0x794C7630UL
+
+struct ct_file_stat {
+  unsigned int major, minor, mode;
+  unsigned long long ino, size;
+  long long ctime_sec;
+  unsigned int ctime_nsec;
+};
+
+static int ct_fd_statx(long fd, struct ct_file_stat *st) {
+#ifdef SYS_statx
+  unsigned char buf[256];
+  memset(buf, 0, sizeof(buf));
+  if (ct_raw_syscall6(SYS_statx, fd, (long)"", 0x1000 /* AT_EMPTY_PATH */,
+                      0x1 | 0x100 | 0x200 | 0x80 /* TYPE INO SIZE CTIME */,
+                      (long)buf, 0) != 0)
+    return 0;
+  unsigned short mode;
+  memcpy(&mode, buf + 28, sizeof(mode));
+  st->mode = mode;
+  memcpy(&st->ino, buf + 32, sizeof(st->ino));
+  memcpy(&st->size, buf + 40, sizeof(st->size));
+  memcpy(&st->ctime_sec, buf + 96, sizeof(st->ctime_sec));
+  memcpy(&st->ctime_nsec, buf + 104, sizeof(st->ctime_nsec));
+  memcpy(&st->major, buf + 136, sizeof(st->major));
+  memcpy(&st->minor, buf + 140, sizeof(st->minor));
+  return 1;
+#else
+  (void)fd; (void)st;
+  return 0;
+#endif
+}
+
+static int ct_mapping_bytes_equal_file(long fd, unsigned long start,
+                                       unsigned long stop,
+                                       unsigned long offset) {
+  unsigned char chunk[16384];
+  for (unsigned long at = start; at < stop;) {
+    unsigned long want = stop - at < sizeof(chunk) ? stop - at : sizeof(chunk);
+    long got = ct_raw_syscall6(SYS_pread64, fd, (long)chunk, (long)want,
+                               (long)(offset + (at - start)), 0, 0);
+    if (got <= 0) return 0;
+    if (memcmp(chunk, (const void *)at, (size_t)got) != 0) return 0;
+    at += (unsigned long)got;
+  }
+  return 1;
+}
+
+/* Open the file a mapping displays and keep it only if it is THE mapped
+ * file (above). The descriptor, with `st` filled, or -1. */
+static long ct_open_mapped_file(const char *path, unsigned int maps_major,
+                                unsigned int maps_minor,
+                                unsigned long long maps_ino,
+                                unsigned long start, unsigned long stop,
+                                unsigned long offset,
+                                struct ct_file_stat *st) {
+  if (path == NULL || path[0] != '/' || maps_ino == 0) return -1;
+  size_t n = strlen(path);
+  if (n >= 10 && strcmp(path + n - 10, " (deleted)") == 0) return -1;
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return -1;
+  int ok = ct_fd_statx(fd, st) && (st->mode & 0170000) == 0100000 &&
+           st->ino == maps_ino;
+  if (ok && (st->major != maps_major || st->minor != maps_minor)) {
+    unsigned long fs[16];   /* struct statfs: f_type first */
+    memset(fs, 0, sizeof(fs));
+    ok = ct_raw_syscall6(SYS_fstatfs, fd, (long)fs, 0, 0, 0, 0) == 0 &&
+         ((fs[0] & 0xffffffffUL) == CT_BTRFS_SUPER_MAGIC ||
+          (fs[0] & 0xffffffffUL) == CT_OVERLAYFS_SUPER_MAGIC) &&
+         ct_mapping_bytes_equal_file(fd, start, stop, offset);
+  }
+  if (!ok) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return -1;
+  }
+  return fd;
+}
+
+/* The stat identity of the file a mapping maps (above); 1 when it is
+ * proven, 0 otherwise. */
+int ct_linux_mapped_file_identity(char *path, unsigned int maps_major,
+                                  unsigned int maps_minor,
+                                  unsigned long long maps_ino,
+                                  unsigned long start, unsigned long stop,
+                                  unsigned long offset, unsigned int *major,
+                                  unsigned int *minor, unsigned long long *size,
+                                  long long *ctime_sec,
+                                  unsigned int *ctime_nsec) {
+  struct ct_file_stat st;
+  long fd = ct_open_mapped_file(path, maps_major, maps_minor, maps_ino, start,
+                                stop, offset, &st);
+  if (fd < 0) return 0;
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  *major = st.major;
+  *minor = st.minor;
+  *size = st.size;
+  *ctime_sec = st.ctime_sec;
+  *ctime_nsec = st.ctime_nsec;
+  return 1;
+}
+
+/* THE C RUNTIME, FROM RELOCATION. The loader is the object at the kernel's
+ * AT_BASE. libc is located by the address the loader bound, while relocating
+ * this image, into its own GOT for `getpid`, a libc function this image does
+ * not define: the shim is linked -z now -z relro, so that binding was made
+ * before any constructor ran and is read-only since. The program can still
+ * make it point elsewhere (its executable, or a library of its own, that
+ * defines `getpid`, or a libc.so.6 of its own), so the address only LOCATES
+ * the candidate: it is the C runtime only when its image is not the main
+ * executable and the file mapped there defines `getpid` at exactly that
+ * address, and it counts as covered only when the launcher listed that file
+ * (`linux_mapping_policy.nim`). Nothing here reads the loader's link map,
+ * which is program-writable memory. */
+void *ct_linux_c_runtime_anchor(void) { return (void *)&getpid; }
+
+unsigned long ct_linux_auxv_value(unsigned long type) {
+  return getauxval(type);
+}
+
+/* 1 when the file mapped at [start, stop) from `offset` (proven THE mapped
+ * file, as above) is an ELF object whose dynamic symbol table defines `name`
+ * as a function at exactly `address` in this process. */
+int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
+                                unsigned int maps_minor,
+                                unsigned long long maps_ino,
+                                unsigned long start, unsigned long stop,
+                                unsigned long offset, char *name,
+                                unsigned long address) {
+  struct ct_file_stat st;
+  long fd = ct_open_mapped_file(path, maps_major, maps_minor, maps_ino, start,
+                                stop, offset, &st);
+  if (fd < 0) return 0;
+  int found = 0;
+  ElfW(Ehdr) eh;
+  unsigned long page = getauxval(AT_PAGESZ);
+  if (page == 0) page = 4096;
+  if (ct_raw_syscall6(SYS_pread64, fd, (long)&eh, sizeof eh, 0, 0, 0) !=
+          (long)sizeof eh ||
+      memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+      eh.e_phentsize != sizeof(ElfW(Phdr)) ||
+      eh.e_shentsize != sizeof(ElfW(Shdr)))
+    goto done;
+  /* The load bias, from the PT_LOAD this mapping maps. */
+  unsigned long bias = 0;
+  int have_bias = 0;
+  for (unsigned i = 0; i < eh.e_phnum && !have_bias; ++i) {
+    ElfW(Phdr) ph;
+    if (ct_raw_syscall6(SYS_pread64, fd, (long)&ph, sizeof ph,
+                        (long)(eh.e_phoff + i * sizeof ph), 0, 0) !=
+        (long)sizeof ph)
+      goto done;
+    if (ph.p_type == PT_LOAD && (ph.p_offset & ~(page - 1)) == offset) {
+      bias = start - (ph.p_vaddr & ~(page - 1));
+      have_bias = 1;
+    }
+  }
+  if (!have_bias) goto done;
+  for (unsigned i = 0; i < eh.e_shnum && !found; ++i) {
+    ElfW(Shdr) sh, strsh;
+    if (ct_raw_syscall6(SYS_pread64, fd, (long)&sh, sizeof sh,
+                        (long)(eh.e_shoff + i * sizeof sh), 0, 0) !=
+        (long)sizeof sh)
+      goto done;
+    if (sh.sh_type != SHT_DYNSYM || sh.sh_entsize != sizeof(ElfW(Sym)))
+      continue;
+    if (ct_raw_syscall6(SYS_pread64, fd, (long)&strsh, sizeof strsh,
+                        (long)(eh.e_shoff + sh.sh_link * sizeof strsh), 0,
+                        0) != (long)sizeof strsh)
+      goto done;
+    size_t want = strlen(name);
+    unsigned long count = sh.sh_size / sizeof(ElfW(Sym));
+    ElfW(Sym) syms[128];
+    for (unsigned long k = 0; k < count && !found;) {
+      unsigned long batch = count - k < 128 ? count - k : 128;
+      long got = ct_raw_syscall6(SYS_pread64, fd, (long)syms,
+                                 (long)(batch * sizeof(ElfW(Sym))),
+                                 (long)(sh.sh_offset + k * sizeof(ElfW(Sym))),
+                                 0, 0);
+      if (got != (long)(batch * sizeof(ElfW(Sym)))) goto done;
+      for (unsigned long b = 0; b < batch; ++b) {
+        ElfW(Sym) *sym = &syms[b];
+        int type = sym->st_info & 0xf;  /* ELF_ST_TYPE, either class */
+        if (sym->st_shndx == SHN_UNDEF ||
+            (type != STT_FUNC && type != STT_GNU_IFUNC) ||
+            bias + sym->st_value != address || sym->st_name >= strsh.sh_size)
+          continue;
+        char text[64];
+        size_t len = want + 1 < sizeof text ? want + 1 : sizeof text;
+        if (ct_raw_syscall6(SYS_pread64, fd, (long)text, (long)len,
+                            (long)(strsh.sh_offset + sym->st_name), 0, 0) ==
+                (long)len &&
+            memcmp(text, name, want) == 0 && text[want] == '\0')
+          found = 1;
+      }
+      k += batch;
+    }
+  }
+done:
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  return found;
+}
+""".}
+
+proc linuxMappedFileIdentity(path: cstring; mapsMajor, mapsMinor: cuint;
+                             mapsIno: culonglong; start, stop, offset: culong;
+                             major, minor: ptr cuint; size: ptr culonglong;
+                             ctimeSec: ptr clonglong; ctimeNsec: ptr cuint): cint
+  {.importc: "ct_linux_mapped_file_identity", cdecl, raises: [].}
+proc linuxCRuntimeAnchor(): pointer
+  {.importc: "ct_linux_c_runtime_anchor", cdecl, raises: [].}
+proc linuxAuxvValue(kind: culong): culong
+  {.importc: "ct_linux_auxv_value", cdecl, raises: [].}
+proc linuxMappedElfDefines(path: cstring; mapsMajor, mapsMinor: cuint;
+                           mapsIno: culonglong; start, stop, offset: culong;
+                           name: cstring; address: culong): cint
+  {.importc: "ct_linux_mapped_elf_defines", cdecl, raises: [].}
+
+const
+  MaxExemptImages = 128
+  AtPhdr = 3.culong
+  AtBase = 7.culong
+  CRuntimeAnchorSymbol = "getpid"
+    ## The libc function whose relocation-time binding in this image locates
+    ## the C runtime (C note "THE C RUNTIME, FROM RELOCATION").
+
+type
+  ImageIdentity* = object
+    ## A file by its stat identity (device, inode, size, change time), as the
+    ## launcher lists it and as the file proven to be mapped answers it
+    ## (C note "THE MAPPED FILE"); a listed one also carries the launcher's
+    ## sha256 of its bytes. Plain old data
+    ## (`tests/linux/test_io_mon_shim_globals_are_static`).
+    major*, minor*: uint32
+    inode*: uint64
+    size*: uint64
+    ctimeSec*: int64
+    ctimeNsec*: uint32
+    sha256*: array[64, char]
+  MapsIdentity = object
+    ## A mapping's file as /proc/self/maps names it: the device and inode of
+    ## the mapping itself, never of the path it displays.
+    major, minor: uint32
+    inode: uint64
+
+  CRuntimeState = enum
+    crsUnknown          ## not looked for yet
+    crsFound            ## located and checked: left unpatched
+    crsUnidentifiable   ## the anchor did not lead to a C runtime: no scan
+
+var
+  loaderImage: MapsIdentity
+  loaderKnown = false
+  cRuntimeState = crsUnknown
+  cRuntimeImage: MapsIdentity
+  cRuntimeFile: ImageIdentity
+  cRuntimeFileKnown = false
+  cRuntimeCoverageReported = false
+  cRuntimeUnidentifiableReported = false
+  listedImages: array[MaxExemptImages, ImageIdentity]
+  listedImageCount = 0
+  listPresent = false
+    ## The launcher's list (`setListedImages`); `listPresent` once a list was
+    ## supplied at all, even an empty one.
+  exemptionsSeen: array[MaxExemptImages, ImageIdentity]
+  exemptionsSeenCount = 0
+  exemptionsReported = 0
+    ## Each image exempted so far, once, for the in-band report
+    ## (`nextExemptionToReport`).
+
+proc hexDigitValue(c: char): int {.raises: [].} =
+  case c
+  of '0'..'9': ord(c) - ord('0')
+  of 'a'..'f': ord(c) - ord('a') + 10
+  of 'A'..'F': ord(c) - ord('A') + 10
+  else: -1
+
+proc mapsIdentity(mapping: LinuxExecutableMapping; id: var MapsIdentity): bool
+    {.raises: [].} =
+  ## The mapping's own device (`major:minor` in hex, as maps prints it) and
+  ## inode.
+  if mapping.inode == 0:
+    return false
+  let colon = mapping.device.find(':')
+  if colon <= 0 or colon == mapping.device.len - 1:
+    return false
+  var major, minor = 0'u32
+  for k in 0 ..< colon:
+    let d = hexDigitValue(mapping.device[k])
+    if d < 0: return false
+    major = major * 16 + uint32(d)
+  for k in colon + 1 ..< mapping.device.len:
+    let d = hexDigitValue(mapping.device[k])
+    if d < 0: return false
+    minor = minor * 16 + uint32(d)
+  id = MapsIdentity(major: major, minor: minor, inode: mapping.inode)
+  true
+
+proc sameMaps(a, b: MapsIdentity): bool {.raises: [].} =
+  a.major == b.major and a.minor == b.minor and a.inode == b.inode
+
+proc mappedFileIdentity(mapping: LinuxExecutableMapping; m: MapsIdentity;
+                        id: var ImageIdentity): bool {.raises: [].} =
+  ## The stat identity of the file proven to be the one `mapping` maps.
+  var major, minor, nsec: cuint
+  var size: culonglong
+  var sec: clonglong
+  if linuxMappedFileIdentity(cstring(mapping.path), cuint(m.major),
+      cuint(m.minor), culonglong(m.inode), culong(mapping.start),
+      culong(mapping.stop), culong(mapping.offset), addr major, addr minor,
+      addr size, addr sec, addr nsec) == 0:
+    return false
+  id = ImageIdentity(major: uint32(major), minor: uint32(minor),
+    inode: m.inode, size: uint64(size), ctimeSec: int64(sec),
+    ctimeNsec: uint32(nsec))
+  true
+
+proc sameFile(a, b: ImageIdentity): bool {.raises: [].} =
+  a.major == b.major and a.minor == b.minor and a.inode == b.inode and
+    a.size == b.size and a.ctimeSec == b.ctimeSec and a.ctimeNsec == b.ctimeNsec
+
+proc isListed(id: ImageIdentity; listed: var ImageIdentity): bool
+    {.raises: [].} =
+  for i in 0 ..< listedImageCount:
+    if sameFile(listedImages[i], id):
+      listed = listedImages[i]
+      return true
+  false
+
+proc noteExemption(id: ImageIdentity) {.raises: [].} =
+  for i in 0 ..< exemptionsSeenCount:
+    if sameFile(exemptionsSeen[i], id):
+      return
+  if exemptionsSeenCount < MaxExemptImages:
+    exemptionsSeen[exemptionsSeenCount] = id
+    inc exemptionsSeenCount
+
+proc mappingContaining(mappings: openArray[LinuxExecutableMapping];
+                       address: uint): int {.raises: [].} =
+  for i, mapping in mappings:
+    if address >= mapping.start and address < mapping.stop:
+      return i
+  -1
+
+proc noteCRuntimeImages*(mappings: openArray[LinuxExecutableMapping])
+    {.raises: [].} =
+  ## Locate, once, the loader (the object at AT_BASE) and the C runtime (C
+  ## note "THE C RUNTIME, FROM RELOCATION"): the image holding this image's
+  ## relocation-time binding of `CRuntimeAnchorSymbol`, accepted only when it
+  ## is not the main executable and its file defines the symbol at exactly
+  ## that address. Anything else leaves the C runtime unidentified, and then
+  ## no site of this process is patched (`cRuntimeUnidentifiable`).
+  if cRuntimeState != crsUnknown:
+    return
+  let base = linuxAuxvValue(AtBase)
+  if base != 0:
+    let at = mappingContaining(mappings, uint(base))
+    if at >= 0 and mapsIdentity(mappings[at], loaderImage):
+      loaderKnown = true
+  var exe: MapsIdentity
+  var exeKnown = false
+  let phdr = linuxAuxvValue(AtPhdr)
+  if phdr != 0:
+    let at = mappingContaining(mappings, uint(phdr))
+    exeKnown = at >= 0 and mapsIdentity(mappings[at], exe)
+  cRuntimeState = crsUnidentifiable
+  let anchor = cast[uint](linuxCRuntimeAnchor())
+  let at = mappingContaining(mappings, anchor)
+  if at < 0:
+    return
+  let mapping = mappings[at]
+  var image: MapsIdentity
+  if not mapsIdentity(mapping, image) or not exeKnown or sameMaps(image, exe):
+    return
+  if linuxMappedElfDefines(cstring(mapping.path), cuint(image.major),
+      cuint(image.minor), culonglong(image.inode), culong(mapping.start),
+      culong(mapping.stop), culong(mapping.offset),
+      cstring(CRuntimeAnchorSymbol), culong(anchor)) == 0:
+    return
+  cRuntimeImage = image
+  cRuntimeFileKnown = mappedFileIdentity(mapping, image, cRuntimeFile)
+  cRuntimeState = crsFound
+
+proc cRuntimeUnidentifiable*(): bool {.raises: [].} =
+  ## The C runtime could not be told (`noteCRuntimeImages`): no raw-syscall
+  ## site of this process may be patched, since patching the real C runtime,
+  ## through which the shim's own calls reach the kernel, would break them.
+  cRuntimeState == crsUnidentifiable
+
+proc takeCRuntimeUnidentifiableReport*(): bool {.raises: [].} =
+  ## True once, when the C runtime could not be told: for the loss.
+  if cRuntimeState == crsUnidentifiable and not cRuntimeUnidentifiableReported:
+    cRuntimeUnidentifiableReported = true
+    return true
+  false
+
+proc mappingExemption*(mapping: LinuxExecutableMapping): MappingExemption
+    {.raises: [].} =
+  ## The exemption class of `mapping` by identity (`MappingExemption`): the
+  ## loader and the located C runtime by the mapping's own device and inode,
+  ## a listed image only when the file proven to be mapped has the listed
+  ## stat identity. Decided per mapping, at each scan.
+  var m: MapsIdentity
+  if not mapsIdentity(mapping, m):
+    return meNone
+  if loaderKnown and sameMaps(m, loaderImage):
+    return meCRuntime
+  if cRuntimeState == crsFound and sameMaps(m, cRuntimeImage):
+    return meCRuntime
+  var inodeListed = false
+  for i in 0 ..< listedImageCount:
+    inodeListed = inodeListed or listedImages[i].inode == m.inode
+  if not inodeListed:
+    return meNone
+  var id: ImageIdentity
+  if not mappedFileIdentity(mapping, m, id):
+    return meNone
+  var listed: ImageIdentity
+  if not isListed(id, listed):
+    return meNone
+  noteExemption(listed)
+  meListed
+
+proc setListedImages*(entries: openArray[ImageIdentity]) {.raises: [].} =
+  ## The launcher's list, read once at initialisation.
+  listPresent = true
+  listedImageCount = 0
+  for entry in entries:
+    if listedImageCount < MaxExemptImages:
+      listedImages[listedImageCount] = entry
+      inc listedImageCount
+
+proc listedImagesPresent*(): bool {.raises: [].} = listPresent
+
+proc takeUnlistedCRuntimeReport*(id: var ImageIdentity): bool {.raises: [].} =
+  ## Once, when the launcher supplied a list: the located C runtime, when the
+  ## file it maps is not on it (or could not be proven). It stays unpatched,
+  ## the shim's own calls reach the kernel through it, but it is not covered.
+  if not listPresent or cRuntimeState != crsFound or cRuntimeCoverageReported:
+    return false
+  cRuntimeCoverageReported = true
+  var listed: ImageIdentity
+  if cRuntimeFileKnown and isListed(cRuntimeFile, listed):
+    # Covered: reported in-band like any exemption, so the merge checks the
+    # entry against the launcher's own copy of the list.
+    noteExemption(listed)
+    return false
+  id = cRuntimeFile
+  true
+
+proc nextExemptionToReport*(id: var ImageIdentity): bool {.raises: [].} =
+  ## The next listed image exempted since the last call, for the in-band
+  ## report the consumer checks against its own copy of the list.
+  if exemptionsReported >= exemptionsSeenCount:
+    return false
+  id = exemptionsSeen[exemptionsReported]
+  inc exemptionsReported
+  true
+
 proc currentExecutablePath(): string {.raises: [].} =
   try:
     result = expandSymlink("/proc/self/exe")
@@ -12484,8 +12963,10 @@ proc scanExcludedImages(status: var InlineSyscallPatchStatus) {.raises: [].} =
     status.scanDiagnostic = mappings.diagnostic
     return
   let own = runtimeOwnImageOf(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings)
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if shouldTrapExcludedImageMapping(mapping, executablePath, own):
+    if shouldTrapExcludedImageMapping(mapping, executablePath, own,
+                                      mappingExemption(mapping)):
       scanExcludedImage(mapping, status)
 
 proc otherThreadBlockingTrapSignal(): cint {.raises: [].} =
@@ -12771,9 +13252,17 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     return status
 
   let own = runtimeOwnImage(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings)
+  if cRuntimeUnidentifiable():
+    # Patching the real C runtime would break the shim's own calls, and it
+    # cannot be told from the program's images: patch nothing; the shim
+    # reports the loss (`takeCRuntimeUnidentifiableReport`).
+    inlineSyscallPatchStatus = status
+    return status
   inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
+    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
+                                           mappingExemption(mapping)):
       continue
     patchInlineSyscallMapping(mapping, status, librarySite =
       isLibraryImageMapping(mapping, executablePath))
@@ -12833,9 +13322,17 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
     inlineSyscallPatchStatus = status
     return status
   let own = runtimeOwnImage(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings)
+  if cRuntimeUnidentifiable():
+    # Patching the real C runtime would break the shim's own calls, and it
+    # cannot be told from the program's images: patch nothing; the shim
+    # reports the loss (`takeCRuntimeUnidentifiableReport`).
+    inlineSyscallPatchStatus = status
+    return status
   inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
+    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
+                                           mappingExemption(mapping)):
       continue
     patchInlineSyscallMapping(mapping, status, librarySite =
       isLibraryImageMapping(mapping, executablePath))
