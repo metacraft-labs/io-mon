@@ -29,6 +29,9 @@
 ## A test cannot write there, so this test process moves into a private user
 ## and mount namespace and mounts an overlay over `/usr` whose upper layer is
 ## a tmpfs; every program, the unmonitored control included, runs inside it.
+## `/usr/lib` is given its own copy in the upper layer first: where it exists
+## below (every distribution but NixOS) it belongs to the host's root, whom
+## the namespace does not map, and nothing could be created in it.
 ## Where the host refuses an unprivileged user namespace or those mounts,
 ## every case reports an explicit skip, and a run that sets
 ## `IO_MON_TEST_REQUIRE_USERNS=1` (CI does) fails them instead
@@ -445,6 +448,27 @@ proc enterExcludedPrefix(work, library: string): tuple[ok: bool; why: string] =
     return (false, "cannot mount a tmpfs: " & $strerror(errno))
   createDir(upper / "u")
   createDir(upper / "w")
+  # Give each directory between `/usr` and `excludedDir` that already exists
+  # under `/usr` (`/usr/lib` on a conventional distribution; NixOS has none)
+  # its own copy in the upper layer, with the same permissions. An overlay
+  # directory that exists only in the lower layer carries the lower one's
+  # owner, here the host's root, which this user namespace does not map, so
+  # creating an entry in it is refused (EACCES) even to the namespace's root:
+  # its capabilities apply only to inodes whose owner the namespace maps
+  # (capabilities(7), "Interaction with user namespaces";
+  # https://man7.org/linux/man-pages/man7/user_namespaces.7.html). A
+  # directory present in the upper layer is owned by this namespace's root,
+  # and the overlay still shows the lower directory's entries through it
+  # (https://docs.kernel.org/filesystems/overlayfs.html, "Directories").
+  # The overlay root itself is the upper layer's root, so `/usr` needs none.
+  var below = ""
+  for part in parentDir(excludedDir).relativePath("/usr").split('/'):
+    below = below / part
+    let lower = "/usr" / below
+    if not dirExists(lower):
+      break
+    createDir(upper / "u" / below)
+    setFilePermissions(upper / "u" / below, getFilePermissions(lower))
   let options = "lowerdir=/usr,upperdir=" & upper / "u" & ",workdir=" &
     upper / "w" & ",xino=off"
   if mount("overlay", "/usr", "overlay", 0, cstring(options)) != 0:
