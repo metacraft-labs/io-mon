@@ -18,7 +18,8 @@ import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, strutils, unittest]
 import ../../src/io_mon/[fs_snoop, types, writer]
-import ../helpers/[capture_control_fixtures, build_test_shim]
+import ../helpers/[capture_control_fixtures, build_test_shim, userns_requirement,
+                   monitor_image_list]
 
 let work = captureFixtureDirectory()
 let compiler = findExe("gcc")
@@ -394,6 +395,65 @@ when defined(amd64):
     "-Wl,-rpath," & work / "plaindir")
 let loader = work / "loader"
 compile("-O1", work / "loader.c", "-o", loader, "-ldl")
+# `selfbind <lib>`: mount `<lib>` over this program's own path (it runs in a
+# user and mount namespace of its own), then dlopen that path: a library at
+# the executable's path, which must not be taken for the executable.
+writeFile(work / "selfbind.c", """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <sys/mount.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  char self[4096];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+  if (argc != 2 || n <= 0) return 2;
+  self[n] = '\\0';
+  if (mount(argv[1], self, NULL, MS_BIND, NULL) != 0) return 90;
+  if (dlopen(self, RTLD_NOW) == NULL) {
+    fprintf(stderr, "dlopen: %s\\n", dlerror());
+    return 3;
+  }
+  return 0;
+}
+""")
+let selfbind = work / "selfbind"
+compile("-O1", work / "selfbind.c", "-o", selfbind, "-ldl")
+# `stress <lib>...`: eight threads each dlopen and dlclose the libraries in
+# turn: the shim's scans of concurrent loader calls read their own views.
+writeFile(work / "stress.c", """
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
+static char **libs;
+static int nlibs;
+static void *worker(void *arg) {
+  long id = (long)arg;
+  for (int k = 0; k < 100; ++k) {
+    void *h = dlopen(libs[(id + k) % nlibs], RTLD_NOW);
+    if (h == NULL) return (void *)1;
+    dlclose(h);
+  }
+  return NULL;
+}
+int main(int argc, char **argv) {
+  libs = argv + 1;
+  nlibs = argc - 1;
+  if (nlibs < 1) return 2;
+  pthread_t t[8];
+  for (long i = 0; i < 8; ++i) pthread_create(&t[i], NULL, worker, (void *)i);
+  long bad = 0;
+  for (int i = 0; i < 8; ++i) {
+    void *r;
+    pthread_join(t[i], &r);
+    bad += (long)r;
+  }
+  printf("stress=%ld\\n", bad);
+  return bad != 0 ? 4 : 0;
+}
+""")
+let stress = work / "stress"
+compile("-O1", work / "stress.c", "-o", stress, "-lpthread", "-ldl")
 # The initializer runs at start-up: a DT_NEEDED library, found by RUNPATH.
 let startup = work / "startup"
 compile("-O1", work / "startup.c", "-o", startup, "-L" & work / "startupdir",
@@ -435,11 +495,13 @@ type Run = object
   records: seq[MonitorRecord]
 
 var runs = 0
-proc monitored(command: seq[string]; env: seq[(string, string)]): Run =
+proc monitored(command: seq[string]; env: seq[(string, string)];
+               exempt: seq[string] = @[]): Run =
   inc runs
   var request: FsSnoopRequest
   request.command = command
   request.env = env
+  request.exemptImages = exempt
   request.depFilePath = work / ("run-" & $runs & ".iomon")
   request.streamMode = fsoNone
   let observed = runMonitored(request)
@@ -644,6 +706,101 @@ suite "a library initializer's reads are recorded or graded incomplete":
       check run.exitCode == 0
       check run.mentions(input) or run.completeness == mcIncomplete
       check run.losses(LateSitesLoss) == 1
+
+    # Which objects' initializers are weighed is decided by identity, never
+    # by path (SEC-747): the launcher-vouched runtime (the loader and C
+    # runtime, the monitor shims, the listed objects) is left out, and every
+    # other object is weighed wherever it lies.
+    test "a dlopen'd constructor's raw syscalls, the library under a system prefix: incomplete":
+      # The program puts the library under /usr/lib (an overlay over /usr,
+      # in a user and mount namespace of its own) and loads it from there:
+      # a directory no longer exempts anything.
+      let refusal = usernsRefusal(["--mount"])
+      if refusal.len > 0:
+        skipOrRequireUserns(refusal)
+      else:
+        let upper = work / "usr-upper"
+        let scratch = work / "usr-work"
+        createDir(upper)
+        createDir(scratch)
+        let planted = "/usr/lib/io-mon-sec747-test/" & rawLib.extractFilename
+        let run = monitored(@["unshare", "--user", "--map-root-user", "--mount",
+          "sh", "-c", "mount -t overlay overlay -o lowerdir=/usr,upperdir=" &
+          quoteShell(upper) & ",workdir=" & quoteShell(scratch) &
+          " /usr || exit 90; mkdir -p " & quoteShell(planted.parentDir) &
+          " && cp " & quoteShell(rawLib) & " " & quoteShell(planted) &
+          " && exec " & quoteShell(loader) & " dlopen " & quoteShell(planted)],
+          @[(InputEnv, input)])
+        if run.exitCode == 90:
+          skipOrRequireUserns("the namespace refused an overlay over /usr")
+        else:
+          check run.exitCode == 0
+          # The planted library's own loss, by its path (the shells and tools
+          # the setup runs are not what this case is about).
+          check run.records.anyIt(it.kind == mrEventLoss and
+            LateSitesLoss in it.detail and "io-mon-sec747-test" in it.detail)
+          check run.completeness == mcIncomplete
+
+    test "a library mounted at the executable's own path is weighed as a library":
+      # The executable is told by its file's identity (the mapping at
+      # AT_PHDR), never by its path: a library bind-mounted over that path
+      # and loaded from it is a library, and its constructor's raw syscalls
+      # make the loss.
+      let refusal = usernsRefusal(["--mount"])
+      if refusal.len > 0:
+        skipOrRequireUserns(refusal)
+      else:
+        let run = monitored(@["unshare", "--user", "--map-root-user", "--mount",
+          selfbind, rawLib], @[(InputEnv, input)])
+        if run.exitCode == 90:
+          skipOrRequireUserns("the namespace refused a bind mount over the program")
+        else:
+          check run.exitCode == 0
+          check run.records.anyIt(it.kind == mrEventLoss and
+            LateSitesLoss in it.detail and "selfbind" in it.detail)
+          check run.completeness == mcIncomplete
+
+    test "concurrent dlopens from eight threads: the process completes":
+      # Each scan reads the view it verified itself (no shared one), so
+      # concurrent loader calls cannot corrupt the monitored process's heap.
+      var copies: seq[string]
+      for k in 0 ..< 4:
+        let dir = work / ("stressdir" & $k)
+        createDir(dir)
+        copyFile(plainRawLib, dir / "librawplain.so")
+        copies.add dir / "librawplain.so"
+      let run = monitored(@[stress] & copies, @[])
+      check run.exitCode == 0
+
+    # The other direction, where it can tell: the cross case below is a loss
+    # because a constructor of `crossLib` (which has no site) may run the
+    # start-up library's sites before they are patched. Vouched for by the
+    # launcher, `crossLib`'s initializers are not weighed.
+    test "another library's constructor reaching raw sites, that library LISTED: no late-sites loss":
+      let env = @[(InputEnv, input)]
+      let run = monitored(@[startupCross], env, @[crossLib])
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 0
+
+    test "another library's constructor reaching raw sites, that library a monitor shim: no late-sites loss":
+      # Only a launcher marks a monitor shim; a list re-marked by the program
+      # is caught by the merge (its token differs), but in the process the
+      # mark decides how the shim classifies the image, which is what this
+      # case looks at.
+      let env = @[(InputEnv, input)]
+      let text = listTextFor(crossLib)
+      let nl = text.find('\n')
+      let marked = text[0 .. nl] & MonitorShimListPrefix & text[nl + 1 .. ^1]
+      let script = work / "mark-cross.sh"
+      writeFile(script, "#!/bin/sh\nL=\"$REPRO_MONITOR_FRAGMENT_DIR/" &
+        ListedImagesFileName & "\"\nrm -f \"$L\"\nprintf '%s\\n' " &
+        quoteShell(marked) & " > \"$L\"\nexec " & quoteShell(startupCross) &
+        "\n")
+      setFilePermissions(script, {fpUserRead, fpUserWrite, fpUserExec})
+      let run = monitored(@[script], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 0
+      check run.losses("launcher did not list") >= 1
 
     # Raw sites patched after initializers ran are a loss only when one of
     # those initializers may have reached them: one the toolchain did not
