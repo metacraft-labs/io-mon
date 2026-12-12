@@ -3291,9 +3291,9 @@ const
     "image; the call was refused"
   ShellRouteLossDetail =
     "linux child capture route invalid (a shell started by system, popen " &
-    "or wordexp would have inherited an environment that changed a capture " &
-    "setting of this route, such as REPRO_MONITOR_INTEREST; the shell was " &
-    "given this route's own values)"
+    "or wordexp would have inherited an environment that changed this " &
+    "route or one of its capture settings, such as REPRO_MONITOR_SESSION " &
+    "or REPRO_MONITOR_INTEREST; the shell was given this route's own values)"
   SubscriberAttachedLossDetail =
     "an image attached itself as a raw-syscall subscriber of the shim: its " &
     "callbacks run inside the shim's hooks, where the calls they make are " &

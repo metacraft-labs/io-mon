@@ -5711,9 +5711,7 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
 
 {.emit: """
 #include <mach-o/dyld.h>
-#include <mach-o/getsect.h>
 #include <mach-o/loader.h>
-#include <string.h>
 #include <mach/mach.h>
 #include <servers/bootstrap.h>
 #include <xpc/xpc.h>
@@ -5726,20 +5724,9 @@ int repro_macos_shim_is_constructed(void) {
   return repro_macos_this_shim_constructed;
 }
 
-/* Whether image `mh` carries exactly the code of image `self_mh`: the same
- * __TEXT,__text bytes. Another copy of this shim build does; a library that
- * only defines the shim's exported names does not, and is not waited for. */
-static int repro_macos_same_shim_code(const struct mach_header *self_mh,
-                                      const struct mach_header *mh) {
-  if (self_mh == NULL || mh == NULL) return 0;
-  unsigned long a_size = 0, b_size = 0;
-  const uint8_t *a = getsectiondata((const struct mach_header_64 *)self_mh,
-                                    "__TEXT", "__text", &a_size);
-  const uint8_t *b = getsectiondata((const struct mach_header_64 *)mh,
-                                    "__TEXT", "__text", &b_size);
-  return a != NULL && b != NULL && a_size != 0 && a_size == b_size &&
-         memcmp(a, b, a_size) == 0;
-}
+/* Defined in macos_interpose_runtime.nim: whether the route placed the
+ * image at `path` as an io-mon shim. */
+extern int repro_macos_path_is_route_shim(const char *path);
 
 static int repro_macos_later_shim_is_pending(void) {
   Dl_info self_di;
@@ -5755,7 +5742,7 @@ static int repro_macos_later_shim_is_pending(void) {
       NSLOOKUPSYMBOLINIMAGE_OPTION_BIND |
       NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
     if (!sym) continue;
-    if (!repro_macos_same_shim_code(self_mh, mh)) continue;
+    if (!repro_macos_path_is_route_shim(_dyld_get_image_name(i))) continue;
     int (*fn)(void) = (int (*)(void))NSAddressOfSymbol(sym);
     if (fn && fn != &repro_macos_shim_is_constructed && !fn()) return 1;
   }

@@ -225,9 +225,13 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   test-only builds (`-exported_symbol` in `src/io_mon/shim/macos_interpose.nim.cfg`,
   checked by
   `tests/macos/test_io_mon_macos_shim_exports_only_reviewed_symbols.nim`).
-  An image is taken for a copy of the macOS shim (its load is not an input,
-  and its constructor is waited for) only when its `__TEXT,__text` bytes are
-  the shim's own; a library that defines the same names is an input like any
+  An image is taken for an io-mon shim on macOS (its load is not an input,
+  and its constructor is waited for) only when the route placed it: its path
+  is the launcher's `REPRO_MONITOR_SHIM_LIB` or is listed in
+  `REPRO_MONITOR_SHIM_CHAIN`, which the parent's exec and spawn hooks write
+  for the shims they insert. Two different builds of the shim recognise each
+  other this way (`tests/macos/test_io_mon_macos_nested_capture.nim` nests
+  two builds); a library that defines the same names is an input like any
   other (`tests/macos/test_io_mon_macos_lookalike_library_is_an_input.nim`).
   The Windows DLL exports its control ABI, the injector's
   `repro_runtime_init`, the hook-install audit and the `repro_hook_*`
@@ -235,8 +239,9 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   (`tests/windows/test_io_mon_windows_shim_exports_only_reviewed_symbols.nim`).
 
   The capture settings come from the launcher. The shim keeps them as one
-  record taken at init, before any program code could change its
-  environment (`ct_route_settings` and its single source,
+  record taken from its environment when its init runs, before the
+  program's own code (its `main` and the constructors of the executable)
+  starts (`ct_route_settings` and its single source,
   `ct_route_settings_load`, in `linux_preload_runtime.nim`, called first
   thing in `repro_monitor_shim_init`); the exec and
   spawn hooks read the record, never the live environment. A child

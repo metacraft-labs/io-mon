@@ -1235,21 +1235,36 @@ static int repro_macos_same_shim_path(const char *a, size_t a_len,
   return strcmp(a_canon, b_canon) == 0;
 }
 
-/* Whether image `mh` carries exactly this shim's code: its __TEXT,__text
- * section has the same size and bytes as this image's. A second copy of
- * this build (as a nested capture or a distinct shim path loads) matches;
- * a library that merely defines the shim's exported names does not, and its
- * load stays an input like any other library's. */
-static int repro_macos_image_has_this_shims_code(const struct mach_header *mh) {
-  if (repro_shim_mach_header == NULL || mh == NULL) return 0;
-  unsigned long mine_size = 0, theirs_size = 0;
-  const uint8_t *mine = getsectiondata(
-      (const struct mach_header_64 *)repro_shim_mach_header, "__TEXT",
-      "__text", &mine_size);
-  const uint8_t *theirs = getsectiondata((const struct mach_header_64 *)mh,
-                                         "__TEXT", "__text", &theirs_size);
-  return mine != NULL && theirs != NULL && mine_size != 0 &&
-         mine_size == theirs_size && memcmp(mine, theirs, mine_size) == 0;
+/* WHICH IMAGES ARE io-mon SHIMS. An image is taken for a shim (its load is
+ * not an input, and the constructor's "later shim pending" wait applies to
+ * it) only when the route placed it: its path is this process's
+ * REPRO_MONITOR_SHIM_LIB (the launcher's shim) or is listed in
+ * REPRO_MONITOR_SHIM_CHAIN, the shim images the parent's exec and spawn hooks
+ * put into DYLD_INSERT_LIBRARIES (repro_macos_env_with_preload). Two
+ * different io-mon builds (a development build outside, an installed one
+ * inside) recognise each other this way; a library that merely defines the
+ * shim's exported names, linked by the program or inserted by it, is not in
+ * either and stays an input. Read from this image's environment at load,
+ * before the shim's init. Hidden; also called by the constructor in
+ * macos_interpose.nim. */
+__attribute__((visibility("hidden")))
+int repro_macos_path_is_route_shim(const char *path) {
+  if (path == NULL || path[0] == '\0') return 0;
+  size_t path_len = strlen(path);
+  const char *lib = repro_macos_env_value(environ, "REPRO_MONITOR_SHIM_LIB");
+  if (lib != NULL && lib[0] != '\0' &&
+      repro_macos_same_shim_path(path, path_len, lib, strlen(lib)))
+    return 1;
+  const char *chain = repro_macos_env_value(environ, "REPRO_MONITOR_SHIM_CHAIN");
+  for (const char *p = chain; p != NULL && *p;) {
+    const char *end = strchr(p, ':');
+    size_t len = end ? (size_t)(end - p) : strlen(p);
+    if (len != 0 && repro_macos_same_shim_path(path, path_len, p, len))
+      return 1;
+    if (!end) break;
+    p = end + 1;
+  }
+  return 0;
 }
 
 void repro_macos_capture_shim_image(void) {
@@ -1292,9 +1307,9 @@ void repro_macos_capture_shim_image(void) {
     const struct mach_header *mh = _dyld_get_image_header(i);
     if (mh == NULL || repro_macos_is_recorded_shim_header(mh)) continue;
     /* A candidate defines the two names the shim exports (its control ABI
-     * and this query; see macos_interpose.nim.cfg) and carries this shim's
-     * own code (repro_macos_image_has_this_shims_code); only then is its
-     * load left out of the inputs. */
+     * and this query; see macos_interpose.nim.cfg) and the route placed it
+     * (repro_macos_path_is_route_shim); only then is its load left out of
+     * the inputs. */
     NSSymbol s1 = NSLookupSymbolInImage(mh, "_repro_macos_shim_is_constructed",
       NSLOOKUPSYMBOLINIMAGE_OPTION_BIND |
       NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
@@ -1303,7 +1318,7 @@ void repro_macos_capture_shim_image(void) {
       NSLOOKUPSYMBOLINIMAGE_OPTION_BIND |
       NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
     if (!s2) continue;
-    if (!repro_macos_image_has_this_shims_code(mh)) continue;
+    if (!repro_macos_path_is_route_shim(_dyld_get_image_name(i))) continue;
     repro_macos_record_shim_header(mh, _dyld_get_image_name(i));
   }
 }
@@ -1621,8 +1636,8 @@ static const char *repro_macos_capture_seed_names[] = {
  */
 /* THIS PROCESS'S ROUTE, AS IT STARTED (the Linux shim's
  * `ct_linux_preload_snapshot_route_seeds`). The capture settings as this
- * image's environment held them when the shim initialised, before any
- * program code ran: the launcher's values. The program can change its own
+ * image's environment held them when the shim initialised, before the
+ * executable's own initializers and 'main'. The program can change its own
  * environment afterwards, so the live value is not the route's. */
 static char *repro_macos_route_seed_snapshot[7];
 static int repro_macos_route_seed_snapshot_taken = 0;
@@ -1796,8 +1811,9 @@ static char **repro_macos_env_with_preload(char **envp) {
   size_t count = 0;
   while (source && source[count]) count++;
 
-  /* Worst case: every source entry kept + seeds + our two overrides + NULL. */
-  char **result = (char **)calloc(count + seed_count + 3, sizeof(char *));
+  /* Worst case: every source entry kept + seeds + our three overrides +
+   * NULL. */
+  char **result = (char **)calloc(count + seed_count + 4, sizeof(char *));
   if (!result) {
     for (size_t j = 0; j < seed_count; j++) free(seeds[j]);
     return envp;
@@ -1808,6 +1824,10 @@ static char **repro_macos_env_with_preload(char **envp) {
     if (want_dyld &&
         strncmp(source[i], "DYLD_INSERT_LIBRARIES=", 22) == 0) {
       continue; /* dropped; re-added as the override below */
+    }
+    if (want_dyld &&
+        strncmp(source[i], "REPRO_MONITOR_SHIM_CHAIN=", 25) == 0) {
+      continue; /* written below from the shims placed here */
     }
     if (want_sandbox &&
         strncmp(source[i], "CT_SANDBOX_TOOLS_DIR=", 21) == 0) {
@@ -1862,6 +1882,20 @@ static char **repro_macos_env_with_preload(char **envp) {
       memcpy(value + used, secondary_shim, secondary_len);
       used += secondary_len;
     }
+    /* Everything so far is a shim this hook placed; the child's shims take
+     * exactly these for io-mon images (repro_macos_path_is_route_shim). */
+    size_t shims_len = used - strlen(prefix);
+    const char *chain_prefix = "REPRO_MONITOR_SHIM_CHAIN=";
+    char *chain = (char *)malloc(strlen(chain_prefix) + shims_len + 1);
+    if (!chain) {
+      for (size_t j = 0; j < seed_count; j++) free(seeds[j]);
+      free(value);
+      free(result);
+      return envp;
+    }
+    memcpy(chain, chain_prefix, strlen(chain_prefix));
+    memcpy(chain + strlen(chain_prefix), value + strlen(prefix), shims_len);
+    chain[strlen(chain_prefix) + shims_len] = '\0';
     for (const char *p = existing_dyld; p && *p;) {
       const char *end = strchr(p, ':');
       size_t len = end ? (size_t)(end - p) : strlen(p);
@@ -1879,6 +1913,7 @@ static char **repro_macos_env_with_preload(char **envp) {
     }
     value[used] = '\0';
     result[slot++] = value;
+    result[slot++] = chain;
   }
   if (want_sandbox) {
     const char *prefix = "CT_SANDBOX_TOOLS_DIR=";

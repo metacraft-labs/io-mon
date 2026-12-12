@@ -60,7 +60,10 @@
 ##   probe, and every case but the control is a loss. "carry" and
 ##   "settings" do the same for `REPRO_MONITOR_SETTINGS`: a clean child
 ##   environment still gets the launcher's, and one the launcher did not set
-##   is dropped. At the parent of the
+##   is dropped. "system-preload", "system-session" and "system-clearenv"
+##   start the shell after the program dropped LD_PRELOAD, named another
+##   session, or cleared its environment; "clearenv-execv" execs after
+##   clearenv. Each child must be recorded; the other session is a loss. At the parent of the
 ##   commit that added these cases clean, repeat, unset, system and popen
 ##   failed.
 ##
@@ -363,6 +366,13 @@ extern char **environ;
  *   system, popen
  *           setenv REPRO_MONITOR_INTEREST=proc, then start the child through
  *           system(3) or popen(3), whose shell libc starts with environ
+ *   system-preload, system-session, system-clearenv
+ *           the same through system(3) after unsetenv LD_PRELOAD, after
+ *           setenv REPRO_MONITOR_SESSION to another session, or after
+ *           clearenv
+ *   clearenv-execv
+ *           clearenv, then execv (the child gets an environment from
+ *           nothing but the shim)
  *   carry   only REPRO_MONITOR_INTEREST=proc; the child checks that it got
  *           the launcher's REPRO_MONITOR_SETTINGS
  *   settings
@@ -412,6 +422,26 @@ int main(int argc, char **argv) {
   }
   static char interest[] = "REPRO_MONITOR_INTEREST=proc";
   static char depShm[] = "REPRO_MONITOR_DEP_SHM=/nonexistent/io-mon-set.shard0";
+  if (strncmp(argv[1], "system-", 7) == 0) {
+    char command[4096];
+    snprintf(command, sizeof command, "'%s' child '%s' '%s'", argv[0],
+             argv[2], argv[3]);
+    if (strcmp(argv[1], "system-preload") == 0) {
+      if (unsetenv("LD_PRELOAD") != 0) return 3;
+    } else if (strcmp(argv[1], "system-session") == 0) {
+      if (setenv("REPRO_MONITOR_SESSION", "another-session", 1) != 0) return 3;
+    } else if (strcmp(argv[1], "system-clearenv") == 0) {
+      if (clearenv() != 0) return 3;
+    } else {
+      return 2;
+    }
+    return system(command) == 0 ? 0 : 6;
+  }
+  if (strcmp(argv[1], "clearenv-execv") == 0) {
+    if (clearenv() != 0) return 3;
+    execv(argv[0], child);
+    return 4;
+  }
   if (strcmp(argv[1], "system") == 0 || strcmp(argv[1], "popen") == 0) {
     char command[4096];
     snprintf(command, sizeof command, "'%s' child '%s' '%s'", argv[0],
@@ -637,7 +667,8 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
   # a loss.
   let envProbe = build("envprobe", envSource)
   for mode in ["clean", "empty", "repeat", "unset", "system", "popen",
-               "carry", "settings"]:
+               "carry", "settings", "system-preload", "system-session",
+               "system-clearenv", "clearenv-execv"]:
     test "a child started with a " & mode & " environment keeps the route's settings":
       # "unset": no dependency set, so the launcher leaves
       # REPRO_MONITOR_DEP_SHM unset. "carry": the launcher names a settings
@@ -653,7 +684,11 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
       check markerRecorded(r)
       check r.depFile.records.anyIt(it.path == missing) or
         r.completeness == mcIncomplete
-      if mode != "empty":
+      # Only a changed setting or route is a loss; one that is merely
+      # missing (the control, a cleared environment, a dropped LD_PRELOAD)
+      # is put back.
+      if mode notin ["empty", "system-preload", "system-clearenv",
+                     "clearenv-execv"]:
         check r.lossNamed("child capture route invalid")
 
   if priorShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", priorShim)

@@ -4956,10 +4956,11 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
   return 0;
 }
 
-/* THIS PROCESS'S ROUTE, AS IT STARTED. The capture settings as the
- * launcher chose them, captured once by the shim's init before any program
- * code runs: the program can change its own environment afterwards
- * (setenv), so the live 'getenv' is not the route's value; this record is.
+/* THIS PROCESS'S ROUTE, AS IT STARTED. The capture settings as this
+ * image's environment held them when the shim's init ran, before the
+ * executable's own constructors and 'main': the program can change its
+ * environment afterwards (setenv), so the live 'getenv' is not the route's
+ * value; this record is.
  * A copy survives fork, and an exec takes a fresh one. NULL fields: the
  * launcher set none. The field names follow the monitor's settings record,
  * so the source can be swapped without touching the users. */
@@ -5115,10 +5116,18 @@ static int ct_route_entry_replaced(char *const source[], const char *e,
   return 0;
 }
 
-char **ct_linux_preload_env_with_preload(char *const envp[]) {
+/* An environment with no entries, for a program that cleared its own
+ * (clearenv leaves 'environ' NULL). */
+static char *ct_empty_env[] = {NULL};
+
+/* The child environment: 'ct_linux_preload_env_with_preload', or, with
+ * 'force_pin', one held to this route whatever route it names (the shells
+ * of ct_shell_env_pin). */
+static char **ct_env_build(char *const envp[], int force_pin) {
   char *const *source = envp != NULL ? envp : environ;
-  if (source == NULL) return (char **)envp;
-  const char *shim = ct_linux_preload_injected_shim(source);
+  if (source == NULL) source = ct_empty_env;
+  const char *shim =
+    ct_linux_preload_injected_shim(force_pin ? NULL : source);
   if (shim == NULL) return (char **)envp;
 
   const char *existing = NULL;
@@ -5142,7 +5151,7 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
    * 'owned' (one more, for LD_PRELOAD) never overflow. */
   int pinned = strcmp(ct_linux_preload_shim_env_name,
                       "REPRO_MONITOR_SHIM_LIB") == 0 &&
-    ct_child_stays_in_route(source);
+    (force_pin ? ct_have_route() : ct_child_stays_in_route(source));
   char *seeds[CT_ROUTE_SETTING_COUNT] = {0};
   size_t seedCount = 0;
   if (pinned) {
@@ -5194,31 +5203,49 @@ seed_failure:
   return (char **)envp;
 }
 
+char **ct_linux_preload_env_with_preload(char *const envp[]) {
+  return ct_env_build(envp, 0);
+}
+
 /* A SHELL STARTED BY system(3), popen(3) OR wordexp(3) GETS THE ROUTE'S
  * SETTINGS TOO. libc starts that shell through an internal posix_spawn with
  * this process's own `environ` (see "SYSTEM(3) AND POPEN(3) START A SHELL NO
- * OTHER HOOK SEES"), which the program can change. When `environ` stays in
- * the route but a capture setting differs from the route's, or one the
- * route has is missing, `environ` points at the corrected array
- * (ct_linux_preload_env_with_preload) for the length of the call, and a
- * changed setting is a loss. Returns the array in force, or NULL when
- * `environ` was left alone. The array is never freed: another thread may
- * hold a string of it (getenv), or have copied it into its own `environ`
- * (setenv), so it is leaked once per such call. */
+ * OTHER HOOK SEES"), which the program can change. The shell is this
+ * route's child whatever 'environ' says, so when 'environ' is not this
+ * route's (a setting differs or is missing, it names another route or
+ * session, LD_PRELOAD no longer names the shim, or the program cleared it),
+ * 'environ' points at an array held to this route (ct_env_build) for the
+ * length of the call. A changed setting or route is a loss; a missing one
+ * is only put back. Returns the array in force, or NULL when 'environ' was
+ * left alone. The array is never freed: another thread may hold a string of
+ * it (getenv), or have copied it into its own 'environ' (setenv), so it is
+ * leaked once per such call. */
 static char **ct_shell_env_pin(void) {
-  if (strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0)
+  if (strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0 ||
+      !ct_have_route())
     return NULL;
   char **current = environ;
-  if (current == NULL || !ct_child_stays_in_route(current)) return NULL;
-  int changed = 0, missing = 0;
+  char *const *source = current != NULL ? current : ct_empty_env;
+  const char *fragment = ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR");
+  const char *session = ct_child_env_value(source, "REPRO_MONITOR_SESSION");
+  int changed = (fragment != NULL || session != NULL) &&
+    !ct_child_names_this_route(fragment, session);
+  int missing = current == NULL;
   for (size_t i = 0; i < CT_ROUTE_SETTING_COUNT; ++i) {
-    if (ct_route_seed_differs(current, i)) changed = 1;
+    if (ct_route_seed_differs(source, i)) changed = 1;
     else if (ct_route_seed(i) != NULL &&
-             !ct_child_env_has(current, ct_capture_seed_names[i]))
+             !ct_child_env_has(source, ct_capture_seed_names[i]))
       missing = 1;
   }
+  const char *shim = ct_route_seed(2);
+  if (shim != NULL && shim[0] != '\0') {
+    const char *preload = NULL;
+    for (char *const *it = source; *it != NULL; ++it)
+      if (ct_starts_with(*it, "LD_PRELOAD=")) preload = *it;
+    if (preload == NULL || !ct_env_contains_shim(preload, shim)) missing = 1;
+  }
   if (!changed && !missing) return NULL;
-  char **pinned = ct_linux_preload_env_with_preload(current);
+  char **pinned = ct_env_build(current, 1);
   if (pinned == NULL || pinned == current) return NULL;
   if (changed) ct_report_shell_route_changed();
   environ = pinned;
@@ -11124,7 +11151,8 @@ proc armShellRouteLossReport*(frame: openArray[byte];
 proc snapshotRouteSeeds*() {.
     importc: "ct_linux_preload_snapshot_route_seeds", cdecl, raises: [].}
   ## Take this image's capture settings as its environment held them at init
-  ## (`ct_route_seed`), before any program code can change them.
+  ## (`ct_route_seed`), before the executable's own constructors and `main`
+  ## run.
 
 proc cArmForeignCallLossReport(frame: pointer; frameLen: clong;
                                pidOffset, tidOffset: clong): cint

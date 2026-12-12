@@ -6,13 +6,15 @@
 ## names the shim exports; any library that defined the same two names was
 ## taken for a shim.
 ##
-## THE FIX GRADED HERE. An image is taken for a copy of the shim only when
-## its code is the shim's own: its __TEXT,__text section has the same bytes
-## (`repro_macos_image_has_this_shims_code` in the runtime,
-## `repro_macos_same_shim_code` in the constructor). A program linked against
-## a library that defines both names, with a "not constructed yet" answer,
-## must still be recorded: its read of a marker file, and the library itself
-## as a library-load input.
+## THE FIX GRADED HERE. An image is taken for an io-mon shim only when the
+## route placed it: its path is the launcher's `REPRO_MONITOR_SHIM_LIB`, or
+## is listed in `REPRO_MONITOR_SHIM_CHAIN`, which the parent's exec and spawn
+## hooks write for the shims they insert (`repro_macos_path_is_route_shim`).
+## A program linked against a library that defines both names, with a "not
+## constructed yet" answer, must still be recorded: its read of a marker
+## file, and the library itself as a library-load input. Two different
+## builds of the shim still recognise each other
+## (`tests/macos/test_io_mon_macos_nested_capture.nim`).
 ##
 ## Written on a Linux host and type-checked there; it runs on a macOS host.
 ##
