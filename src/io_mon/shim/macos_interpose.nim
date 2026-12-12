@@ -2492,6 +2492,18 @@ when defined(ioMonPrivateHeapSelftest):
   # in a shipped shim (it is not in the export list of macos_interpose.nim.cfg).
   {.passL: "-Wl,-exported_symbol,_repro_macos_private_heap_selftest".}
 
+when defined(ioMonShimMuteTest):
+  # Test-only (`-d:ioMonShimMuteTest`), never in a shipped shim: leave the
+  # calling thread in the state of one inside the shim's own muted region, so
+  # a test can make a write the capture does not see (the breakaway report
+  # forgery fixture). Exported only because the build's `repro_test_*`
+  # export pattern matches it.
+  proc repro_test_shim_mute_current_thread() {.exportc, cdecl, dynlib.} =
+    inc disabled
+  proc repro_test_shim_unmute_current_thread() {.exportc, cdecl, dynlib.} =
+    if disabled > 0:
+      dec disabled
+
 # NO ENTRY POINT TURNS RECORDING OFF. The shim used to export
 # `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`;
 # any monitored program could look them up and call them, and the shim then

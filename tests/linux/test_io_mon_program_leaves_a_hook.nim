@@ -29,6 +29,11 @@
 ## (`tests/helpers/expected_failure.nim`): it reports the defect while it is
 ## present and fails the suite once it is fixed.
 ##
+## The checks also cover the shim's own mute depth: "a jump out of a muted
+## region" and "a fork made in a muted region" run a private shim built with
+## the test-only define `-d:ioMonShimMuteTest`, whose
+## `repro_test_shim_mute_current_thread` puts the thread in that state.
+##
 ## Control: the same interrupted read, with a handler that only returns, then
 ## a read on the main path: recorded, `mcComplete`.
 ##
@@ -46,6 +51,7 @@ const
 
 const probeSource = """
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -91,6 +97,29 @@ int main(int argc, char **argv) {
   if (argc != 3) return 2;
   mode = argv[1];
   marker = argv[2];
+  /* muted-jump / muted-fork (a shim built with -d:ioMonShimMuteTest): the
+   * thread is put in the state of one inside a muted region of the shim,
+   * then jumps out of it or forks, as a handler that interrupted one would. */
+  if (strncmp(mode, "muted-", 6) == 0) {
+    void (*mute)(void) = (void (*)(void))dlsym(
+        RTLD_DEFAULT, "repro_test_shim_mute_current_thread");
+    if (mute == NULL) return 9;
+    if (strcmp(mode, "muted-jump") == 0) {
+      if (sigsetjmp(env, 1) == 0) {
+        mute();
+        siglongjmp(env, 1);
+      }
+      return read_marker() ? 0 : 8;
+    }
+    mute();
+    pid_t child = fork();
+    if (child == 0) _exit(read_marker() ? 0 : 3);
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child ||
+        !WIFEXITED(status) || WEXITSTATUS(status) != 0)
+      return 10;
+    return 0;
+  }
   int p[2];
   if (pipe(p) != 0) return 6;
   struct sigaction sa;
@@ -120,18 +149,25 @@ suite "io-mon Linux: program code that leaves a hook":
   let probe = work / "probe"
   writeFile(probe & ".c", probeSource)
   let built = execCmdEx(quoteShellCommand(@[getEnv("CC", "cc"), "-O1",
-    probe & ".c", "-o", probe]))
+    probe & ".c", "-ldl", "-o", probe]))
   doAssert built.exitCode == 0, built.output
   let marker = work / "marker.txt"
   writeFile(marker, "marker\n")
 
+  # The mute half of the checks (`ct_shim_mute_depth`): a private shim with
+  # the test-only mute entry, used by the muted-* cases only.
+  let muteShim = buildPrivateLinuxShimWithFlags(repoRoot,
+    ["-d:ioMonShimMuteTest"])
+
   proc capture(mode: string): MonitorResult =
+    let useShim = if mode.startsWith("muted-"): muteShim else: shim
+    putEnv("REPRO_MONITOR_SHIM_LIB", useShim)
     var req: FsSnoopRequest
     req.command = @[probe, mode, marker]
     req.depFilePath = work / (mode & ".iomon")
     req.streamMode = fsoNone
     for key, value in unmonitoredEnv().pairs: req.env.add (key, value)
-    req.env.add ("REPRO_MONITOR_SHIM_LIB", shim)
+    req.env.add ("REPRO_MONITOR_SHIM_LIB", useShim)
     result = runMonitored(req)
     checkpoint(mode & ": exit=" & $result.exitCode & " completeness=" &
       $result.completeness)
@@ -172,6 +208,20 @@ suite "io-mon Linux: program code that leaves a hook":
     let r = capture("fork")
     check r.exitCode == 0
     check markerRecorded(r) or r.completeness == mcIncomplete
+    check hookEscapeReported(r)
+
+  # The mute-depth half: a jump or fork made while the shim's mute depth is
+  # raised (and the hook depth is not). On every CPU for the fork; for the
+  # jump where the longjmp family is interposed.
+  when defined(amd64) or defined(arm):
+    test "a jump out of a muted region is a loss":
+      let r = capture("muted-jump")
+      check r.exitCode == 0
+      check hookEscapeReported(r)
+
+  test "a fork made in a muted region is a loss":
+    let r = capture("muted-fork")
+    check r.exitCode == 0
     check hookEscapeReported(r)
 
   expectedFailure "a handler that interrupts a hook and returns is recorded":

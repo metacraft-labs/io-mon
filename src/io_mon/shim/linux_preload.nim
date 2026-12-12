@@ -3288,6 +3288,10 @@ const
     "uninjectable image: an exec or spawn entered an image the loader will " &
     "not inject the shim into, where the shim could not record it by name " &
     "(inside a hook, or a fork child skipping bookkeeping)"
+  SubscriberAttachedLossDetail =
+    "an image attached itself as a raw-syscall subscriber of the shim: its " &
+    "callbacks run inside the shim's hooks, where the calls they make are " &
+    "not recorded"
   HookEscapeLossDetail =
     "program code left a hook of the shim without returning (a longjmp out " &
     "of a signal handler or callback that ran inside the hook, or a fork " &
@@ -3328,6 +3332,7 @@ var
   uninjectableExecReportArmed = true
   vmProcessReportArmed = true
   hookEscapeReportArmed = true
+  subscriberReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -3377,6 +3382,18 @@ proc armUninjectableExecReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(UninjectableExecUnrecordedDetail)
     result = armUninjectableExecLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armSubscriberReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame the runtime writes when a raw-syscall
+  ## subscriber attaches (`ct_report_subscriber_attached`).
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(SubscriberAttachedLossDetail)
+    result = armSubscriberLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -3487,6 +3504,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   if initialized:
     return 0
   withShimMuted:
+    # This route's capture settings as the launcher left them, before program
+    # code can change the environment; exec hooks hand them to children.
+    snapshotRouteSeeds()
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
@@ -3615,6 +3635,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
     hookEscapeReportArmed = inlineLossReportArmed and armHookEscapeReport()
+    subscriberReportArmed = inlineLossReportArmed and armSubscriberReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -3690,6 +3711,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   if not hookEscapeReportArmed:
     # Likewise, program code leaving a hook without returning.
     emitEventLoss("hook-escape loss report unavailable")
+  if not subscriberReportArmed:
+    # Likewise, a raw-syscall subscriber attaching.
+    emitEventLoss("subscriber loss report unavailable")
   let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
   if collection.len > 0 and collection != "full:" & runId:
     emitEventLoss("invalid internal collection scope for active capture route")
@@ -3798,6 +3822,12 @@ when defined(ioMonShimMuteTest):
     ## own muted regions, where a host signal handler can run, so a test can
     ## drive the shim's "cannot record here" paths deterministically.
     inc disabled
+  proc repro_test_shim_unmute_current_thread()
+      {.exportc, cdecl, dynlib, raises: [].} =
+    ## Test-only (`-d:ioMonShimMuteTest`): undo one
+    ## `repro_test_shim_mute_current_thread`.
+    if disabled > 0:
+      dec disabled
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib, raises: [].} =
   "repro_monitor_shim_m11"
 
@@ -6254,6 +6284,14 @@ proc ct_linux_preload_register_exec_env(prepare, release: pointer)
 ct_linux_preload_register_exec_env(cast[pointer](repro_linux_exec_env_for),
   cast[pointer](repro_linux_exec_env_release))
 
+proc routeStatusExplanation(code: cint): string {.raises: [].} =
+  ## Words for a route status a reader of the loss needs explained.
+  if code == 7:
+    " (the child's environment changed a capture setting of this route, " &
+      "such as REPRO_MONITOR_INTEREST or REPRO_MONITOR_EVIDENCE; the child " &
+      "was given this route's own values)"
+  else: ""
+
 proc emitExecAttempt(path: cstring; envp: cstringArray) {.raises: [].} =
   ## The exec record, and a loss when the child's capture route is invalid.
   ## A proc of its own so that everything it allocates is freed before the
@@ -6277,7 +6315,8 @@ proc emitExecAttempt(path: cstring; envp: cstringArray) {.raises: [].} =
     emitEventLoss("uninjectable image: exec: " & uninjectable)
   let routeStatus = childCaptureRouteStatus(envp)
   if routeStatus != 0:
-    emitEventLoss("linux child capture route invalid code=" & $routeStatus)
+    emitEventLoss("linux child capture route invalid code=" & $routeStatus &
+      routeStatusExplanation(routeStatus))
 
 proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   sampleKillDiag("execve-enter")
@@ -6367,7 +6406,8 @@ proc recordPosixSpawn(ctx: var PosixSpawnContext; usePath: bool;
   ensureInitializedPreservingErrno()
   let routeStatus = childCaptureRouteStatus(ctx.envp)
   if routeStatus != 0:
-    emitEventLoss("linux child capture route invalid code=" & $routeStatus)
+    emitEventLoss("linux child capture route invalid code=" & $routeStatus &
+      routeStatusExplanation(routeStatus))
   # Classified before the spawn so the file inspected is the one about to
   # run; reported only if the spawn succeeded. glibc reports a failed exec
   # of the child as posix_spawn's result, so, unlike an execve, an image that

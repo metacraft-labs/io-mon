@@ -114,8 +114,8 @@ after a task exception.
 `repro build .#test-monitor-isolation --write-report=build/monitor-isolation-repeat.json`
 reruns the programs whose fixture must own its monitor environment. Their
 compilation stays monitored and their execution stays uncached. CI requires
-all selected programs to launch and succeed on the repeat: 60 on macOS
-(every `tests/macos` program plus nine named ones), 39 on Linux and twelve
+all selected programs to launch and succeed on the repeat: 61 on macOS
+(every `tests/macos` program plus nine named ones), 40 on Linux and twelve
 on Windows. Update that explicit inventory when adding an isolated program,
 including a new `tests/macos` program, which is isolated by directory; keep
 the complete report among failure artifacts.

@@ -1274,7 +1274,11 @@ void repro_macos_capture_shim_image(void) {
        i++) {
     const struct mach_header *mh = _dyld_get_image_header(i);
     if (mh == NULL || repro_macos_is_recorded_shim_header(mh)) continue;
-    NSSymbol s1 = NSLookupSymbolInImage(mh, "_repro_hook_open",
+    /* Recognised by two names the shim exports (the dylib exports only its
+     * control ABI and this query; see macos_interpose.nim.cfg). An image
+     * loaded at start-up that defines both is taken for an io-mon shim and
+     * its own load is not recorded as an input. */
+    NSSymbol s1 = NSLookupSymbolInImage(mh, "_repro_macos_shim_is_constructed",
       NSLOOKUPSYMBOLINIMAGE_OPTION_BIND |
       NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR);
     if (!s1) continue;

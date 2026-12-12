@@ -65,8 +65,13 @@ proc stopFixtureDaemon*(p: Process) =
   except CatchableError:
     discard
 
-template breakawayAuthLiveSuite*(repoRoot, shimLib: string;
+template breakawayAuthLiveSuite*(repoRoot, shimLib, muteShimLib: string;
                                  ccFlags: seq[string]) =
+  ## `muteShimLib`: the same shim built with the test-only define
+  ## `-d:ioMonShimMuteTest`, used only by the v1raw row, whose client mutes
+  ## its thread through `repro_test_shim_mute_current_thread` to write the
+  ## forged file out of the capture's sight. A shipped shim exports no such
+  ## switch (`test_io_mon_program_cannot_disable_recording`).
   # Short: a unix socket path has room for 103 bytes on macOS.
   let work = "/tmp" / ("iomon-bra-t-" & $getCurrentProcessId())
   removeDir(work)
@@ -84,6 +89,7 @@ template breakawayAuthLiveSuite*(repoRoot, shimLib: string;
   checkpoint("nim c io_mon_snoop: " & cliBuild.output)
   require cliBuild.code == 0
   require shimLib.len > 0
+  require muteShimLib.len > 0
 
   let daemonBin = work / "daemon"
   let clientBin = work / "client"
@@ -117,7 +123,8 @@ template breakawayAuthLiveSuite*(repoRoot, shimLib: string;
       let depfile = work / (tag & ".iomon")
       removeFile(depfile)
       var env = unmonitoredEnv()
-      env["REPRO_MONITOR_SHIM_LIB"] = shimLib
+      env["REPRO_MONITOR_SHIM_LIB"] =
+        if mode == "v1raw": muteShimLib else: shimLib
       if daemons.len > 0:
         env["IO_MON_BREAKAWAY_DAEMONS"] = daemons
       else:

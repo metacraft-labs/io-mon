@@ -32,6 +32,25 @@
 ## that must drive the shim's "cannot record here" paths; the shim built
 ## here is the shipped one and must not carry it either.
 ##
+## TWO MORE WAYS THE PROGRAM COULD CHANGE WHAT IS RECORDED.
+## - "a subscriber the program attaches by address is a loss": the raw-syscall
+##   owner protocol of nested shims ran a subscriber's callbacks inside the
+##   shim's hooks, where their calls are not recorded, and it was exported.
+##   It is hidden now; the program here finds it in `.symtab`, attaches
+##   callbacks from a library of its own (exit 0 proves the attach), and a
+##   callback reads the marker inside the hook. The read must be recorded or
+##   the capture `mcIncomplete`, with a loss naming the attachment. (x86-64
+##   and 32-bit ARM, where the owner patch exists.) At the parent of the
+##   commit that added this case the attach succeeded, no loss was recorded,
+##   and the capture was `mcComplete` without the read.
+## - "a child environment cannot narrow REPRO_MONITOR_INTEREST / _EVIDENCE":
+##   the program sets the variable to a narrower value and execs a child that
+##   reads the marker and probes a missing path. The child must record both
+##   (it is given the route's own value back) and the attempt is a loss
+##   ("changed a capture setting of this route"). At the parent of the
+##   commit that added these cases the child recorded neither the read
+##   (`proc`) nor the probe (`reads-only`), and the capture was `mcComplete`.
+##
 ## Not covered here: program code that runs inside a hook (a signal handler
 ## that interrupts one) and leaves it with a longjmp; that is reported as a
 ## loss, not prevented (`test_io_mon_program_leaves_a_hook`, and
@@ -177,6 +196,118 @@ int main(int argc, char **argv) {
 }
 """
 
+const subscriberLibrarySource = """
+#include <fcntl.h>
+#include <stdio.h>
+#include <unistd.h>
+
+/* The callbacks a program attaches as a raw-syscall subscriber. They must
+ * all lie in one loaded image the owner can pin (a shared library). */
+const char *subscriber_marker;
+static int done;
+long subscriber_on_event(long nr, long a1, long a2, long a3, long a4, long a5,
+                         long a6, long result, int source) {
+  (void)nr; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+  (void)source;
+  if (!done && subscriber_marker != NULL) {
+    done = 1;
+    char buf[16];
+    int fd = open(subscriber_marker, O_RDONLY);
+    if (fd >= 0) {
+      if (read(fd, buf, sizeof buf) > 0) fprintf(stderr, "callback-read\n");
+      close(fd);
+    }
+  }
+  return result;
+}
+void subscriber_on_enqueue(long nr, const long *args, long result, int source,
+                           unsigned long address) {
+  (void)nr; (void)args; (void)result; (void)source; (void)address;
+}
+void subscriber_on_flush(void) {}
+void subscriber_on_scan(const char *reason) { (void)reason; }
+"""
+
+const attachSource = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#include "shim_local_symbol.h"
+
+/* attach LIBRARY MARKER: attach the callbacks of LIBRARY as a raw-syscall
+ * subscriber of the shim, locating the (unexported) owner protocol in the
+ * shim's .symtab, then call syscall(2) so a callback runs inside the shim's
+ * hook and reads MARKER there. Prints attach=<rc>; exit 0 when the call
+ * returned 1 (attached). */
+int main(int argc, char **argv) {
+  if (argc != 3) return 2;
+  int (*subscribe)(unsigned long long, void *, void *, void *, void *, void *,
+                   void *) =
+      (int (*)(unsigned long long, void *, void *, void *, void *, void *,
+               void *))shim_local_symbol(NULL,
+          "ct_linux_preload_raw_owner_subscribe_v2");
+  void *replacement =
+      shim_local_symbol(NULL, "ct_linux_preload_syscall_replacement");
+  printf("dlsym=%d\n",
+         dlsym(RTLD_DEFAULT, "ct_linux_preload_raw_owner_subscribe_v2") != NULL);
+  if (subscribe == NULL || replacement == NULL) return 3;
+  void *lib = dlopen(argv[1], RTLD_NOW);
+  if (lib == NULL) return 5;
+  const char **marker = (const char **)dlsym(lib, "subscriber_marker");
+  void *on_event = dlsym(lib, "subscriber_on_event");
+  void *on_enqueue = dlsym(lib, "subscriber_on_enqueue");
+  void *on_flush = dlsym(lib, "subscriber_on_flush");
+  void *on_scan = dlsym(lib, "subscriber_on_scan");
+  if (!marker || !on_event || !on_enqueue || !on_flush || !on_scan) return 6;
+  void *libc = dlopen("libc.so.6", RTLD_NOW | RTLD_NOLOAD);
+  void *targets[3] = {libc ? dlsym(libc, "syscall") : NULL,
+                      dlsym(RTLD_DEFAULT, "syscall"),
+                      dlsym(RTLD_NEXT, "syscall")};
+  int rc = -99;
+  for (int i = 0; i < 3 && rc != 1; i++) {
+    if (targets[i] == NULL) continue;
+    rc = subscribe(0x4354524157303032ULL, targets[i], replacement, on_event,
+                   on_enqueue, on_flush, on_scan);
+  }
+  printf("attach=%d\n", rc);
+  fflush(stdout);
+  *marker = argv[2];
+  syscall(SYS_getpid);
+  return rc == 1 ? 0 : 4;
+}
+"""
+
+const narrowSource = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* narrow VARIABLE VALUE MARKER MISSING: set VARIABLE=VALUE and exec this
+ * program as "child", which reads MARKER and stats MISSING (a failed
+ * existence lookup, which `REPRO_MONITOR_EVIDENCE=reads-only` would drop). */
+int main(int argc, char **argv) {
+  if (argc == 4 && strcmp(argv[1], "child") == 0) {
+    char buf[16];
+    int fd = open(argv[2], O_RDONLY);
+    if (fd < 0 || read(fd, buf, sizeof buf) <= 0) return 5;
+    close(fd);
+    struct stat st;
+    (void)stat(argv[3], &st);
+    return 0;
+  }
+  if (argc != 5) return 2;
+  if (setenv(argv[1], argv[2], 1) != 0) return 3;
+  char *child[] = {argv[0], "child", argv[3], argv[4], NULL};
+  execv("/proc/self/exe", child);
+  return 4;
+}
+"""
+
 suite "io-mon Linux: a monitored program cannot turn recording off":
   let work = createTempDir("io-mon-cannot-disable-", "")
   let shim = buildPrivateLinuxShim(repoRoot)
@@ -239,6 +370,65 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
     # Whatever a future design leaves callable, never a complete capture
     # without the read.
     check markerRecorded(r) or r.completeness == mcIncomplete
+
+  proc build(name, source: string): string =
+    result = work / name
+    writeFile(result & ".c", source)
+    let built = execCmdEx(quoteShellCommand(@[getEnv("CC", "cc"), "-O1",
+      "-I" & (repoRoot / "tests" / "helpers"), result & ".c", "-ldl", "-o",
+      result]))
+    doAssert built.exitCode == 0, built.output
+
+  proc run(argv: seq[string]; tag: string): MonitorResult =
+    var req: FsSnoopRequest
+    req.command = argv
+    req.depFilePath = work / (tag & ".iomon")
+    req.streamMode = fsoNone
+    for key, value in unmonitoredEnv().pairs: req.env.add (key, value)
+    req.env.add ("REPRO_MONITOR_SHIM_LIB", shim)
+    result = runMonitored(req)
+    checkpoint(tag & ": exit=" & $result.exitCode & " completeness=" &
+      $result.completeness)
+    for r in result.depFile.records:
+      if r.kind == mrEventLoss:
+        checkpoint("  loss: " & r.detail)
+
+  proc lossNamed(r: MonitorResult; text: string): bool =
+    r.depFile.records.anyIt(it.kind == mrEventLoss and text in it.detail)
+
+  # A raw-syscall subscriber runs its callbacks inside the shim's hooks. The
+  # owner protocol is no longer exported, so a program can attach only by
+  # finding it by address (here through .symtab); attaching is then a loss.
+  # The owner patch exists where the inline-syscall substrate is built.
+  when defined(amd64) or defined(arm):
+    test "a subscriber the program attaches by address is a loss":
+      let attach = build("attach", attachSource)
+      let library = work / "libsubscriber.so"
+      writeFile(library & ".c", subscriberLibrarySource)
+      let lib = execCmdEx(quoteShellCommand(@[getEnv("CC", "cc"), "-O1",
+        "-shared", "-fPIC", library & ".c", "-o", library]))
+      require lib.exitCode == 0
+      let r = run(@[attach, library, marker], "attach")
+      # Anti-vacuity: the callbacks really attached (exit 0: attach=1).
+      check r.exitCode == 0
+      check markerRecorded(r) or r.completeness == mcIncomplete
+      check r.lossNamed("attached itself as a raw-syscall subscriber")
+
+  let narrow = build("narrow", narrowSource)
+  let missing = work / "missing-input"
+  for (variable, value) in [("REPRO_MONITOR_INTEREST", "proc"),
+                            ("REPRO_MONITOR_EVIDENCE", "reads-only")]:
+    test "a child environment cannot narrow " & variable:
+      # The child is given this route's own value back, and the attempt is a
+      # loss: the read and the failed lookup are recorded.
+      let r = run(@[narrow, variable, value, marker, missing],
+        "narrow-" & value)
+      check r.exitCode == 0
+      check markerRecorded(r) or r.completeness == mcIncomplete
+      check r.depFile.records.anyIt(it.path == missing) or
+        r.completeness == mcIncomplete
+      check r.lossNamed("changed a capture setting of this route")
+      check markerRecorded(r)
 
   if priorShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", priorShim)
   else: delEnv("REPRO_MONITOR_SHIM_LIB")

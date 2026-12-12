@@ -6,8 +6,9 @@
 ## which made every interposed call forward without recording, and the
 ## private heap's self-test, which takes and reclaims the heap's locks. The
 ## build now exports only the names `macos_interpose.nim.cfg` lists with
-## `-exported_symbol`: the control ABI `repro_monitor_shim_*`, and the
-## `repro_test_*` entries of test-only builds. Interposition needs no exports
+## `-exported_symbol`: the control ABI `repro_monitor_shim_*`, the
+## shim-image query `repro_macos_shim_is_constructed` that a second shim image
+## reads by name, and the `repro_test_*` entries of test-only builds. Interposition needs no exports
 ## (the `__DATA,__interpose` tuples and the body patches hold addresses).
 ##
 ## WHAT THIS GRADES. The production shim built here (`build_shim.sh`, as a
@@ -17,9 +18,9 @@
 ## `LinkerProvided` names are allowed but not required: symbols the linker
 ## itself may define in a dylib.
 ##
-## The list was written from the build flags, not read from a built dylib:
-## this change was made on a Linux host. The first macOS run is the
-## measurement; if the linker adds a name not listed here, review it.
+## Measured on a macOS arm64 host at the commit that introduced the list
+## (exactly the four `repro_monitor_shim_*` names then); the two names added
+## since are the breakaway connection nonce and the shim-image query.
 ##
 ## macOS-only; a no-op pass elsewhere. Mocks: none.
 
@@ -37,6 +38,14 @@ const Reviewed = [
     # The exit flush of the calling thread's buffered records. Drops nothing.
   "repro_monitor_shim_version",
     # A constant string.
+  "repro_monitor_shim_connection_nonce",
+    # Copies the nonce the shim recorded for a connection on `fd` into the
+    # caller's buffer (breakaway report authentication). Reads only.
+  "repro_macos_shim_is_constructed",
+    # Reads one flag: whether this image's constructor has run. A second
+    # shim image looks it up by name (`repro_macos_later_shim_is_pending`),
+    # and it marks an image as an io-mon shim (`repro_macos_capture_shim_
+    # image`); hiding it broke the nested-capture and distinct-image tests.
 ]
 
 const LinkerProvided = ["_mh_dylib_header"]

@@ -8,7 +8,10 @@
 ## `ct_linux_inline_syscall_reset` with `ct_linux_retract_inline_loss_if_drained`
 ## (forget trapped raw-syscall reads and withdraw their loss), the
 ## `ct_linux_preload_real_*` entry points (the real libc call, unrecorded), the
-## hook-registration and code-patching functions. The version script
+## hook-registration and code-patching functions, and the raw-syscall owner
+## protocol of nested shims (`ct_linux_preload_raw_owner_subscribe_v2`: a
+## program could attach its own callbacks, which the shim then runs inside
+## its hooks, unrecorded). The version script
 ## (`src/io_mon/hooks/linux_preload_versions.map`) now keeps the internals
 ## local. It cannot use `local: *` with an explicit `global:` list: a symbol
 ## listed in a named version node is bound to that version, and the
@@ -21,11 +24,16 @@
 ##   export, or one that disappears, fails this case until the list is
 ##   updated, in review, with a reason for each non-libc name.
 ## - "every reviewed non-libc export leaves the capture whole": a monitored
-##   program calls each of them, between two reads; both reads must be
-##   recorded and the capture complete.
+##   program looks each of them up with `dlsym` and calls it with the
+##   arguments its API allows, between two reads; both reads must be recorded
+##   and the capture complete. It also checks that none of the internals
+##   above can be found by name. (The libc interposers are exercised by every
+##   other live test.)
 ##
 ## The lists are per CPU; they were read from the shim built for x86-64 and
-## for AArch64. A CPU without a list fails, naming the names to review.
+## for AArch64. 32-bit ARM (armhf) has NO reviewed list: no CI leg runs this
+## test there, and the test fails on any CPU without a list, naming the
+## names to review, rather than pass unreviewed.
 ##
 ## Mocks: none. The real shim, `nm`, a real C program and `runMonitored`.
 
@@ -105,16 +113,9 @@ const ReviewedNonLibc = [
     # Reads whether this image records the process.
   "repro_linux_monitor_shim_restores_default_disposition",
     # Reads the saved signal table for the host. Async-signal-safe, no write.
-  "ct_linux_preload_syscall_replacement",
-    # The `syscall(2)` replacement itself: calling it is calling syscall(2),
-    # which it records.
-  "ct_linux_preload_raw_owner_subscribe_v2",
-    # The cross-image owner protocol of nested shims: adds a subscriber that
-    # receives raw-syscall events too, after checking the live patch and that
-    # every callback lies in one loaded image. It never removes the owner's
-    # own recording.
-  "ct_linux_preload_library_scan_owner",
-    # Runs the owner's and subscribers' library scans: adds evidence only.
+  "repro_monitor_shim_connection_nonce",
+    # Copies the nonce the shim recorded for a connection on `fd` into the
+    # caller's buffer (breakaway report authentication). Reads only.
 ]
 
 
@@ -148,7 +149,7 @@ const probeSource = """
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
-#include <sys/syscall.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 static int read_file(const char *path) {
@@ -160,48 +161,55 @@ static int read_file(const char *path) {
   return n > 0;
 }
 
-static void ignore_reason(const char *reason) { (void)reason; }
-static long ignore_event(long nr, long a1, long a2, long a3, long a4,
-                         long a5, long a6, long result, int source) {
-  (void)nr; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
-  (void)source;
-  return result;
-}
-
 #define LOOKUP(name) dlsym(RTLD_DEFAULT, name)
 
-/* probe BEFORE AFTER: read BEFORE, call every reviewed non-libc export,
- * read AFTER. Exit 10 + i when export i is missing. */
+/* Internals that used to be exported and could change what is recorded:
+ * none may be found by name. */
+static const char *const hidden[] = {
+  "ct_linux_preload_raw_owner_subscribe_v2",
+  "ct_linux_preload_syscall_replacement",
+  "ct_linux_preload_library_scan_owner",
+  "stackable_linux_preload_enter_hook",
+  "ct_linux_inline_syscall_reset",
+  "ct_linux_retract_inline_loss_if_drained",
+  "ct_linux_preload_real_open",
+  "repro_monitor_shim_disable_current_thread",
+};
+
+/* probe BEFORE AFTER: read BEFORE, call every reviewed non-libc export with
+ * the arguments its API allows, read AFTER. Exit 10 + i when export i is
+ * missing, 40 + i when hidden name i is found. */
 int main(int argc, char **argv) {
   if (argc != 3) return 2;
   if (!read_file(argv[1])) return 3;
+  for (unsigned i = 0; i < sizeof hidden / sizeof hidden[0]; i++)
+    if (LOOKUP(hidden[i]) != NULL) return 40 + (int)i;
   const char *(*version)(void) = LOOKUP("repro_monitor_shim_version");
   int (*init)(const char *) = LOOKUP("repro_monitor_shim_init");
   int (*flush)(void) = LOOKUP("repro_monitor_shim_flush");
   int (*shutdown)(void) = LOOKUP("repro_monitor_shim_shutdown");
+  int (*nonce)(int, char *, size_t) =
+      LOOKUP("repro_monitor_shim_connection_nonce");
   void (*marker)(void) = LOOKUP("repro_linux_monitor_shim_image_marker");
   int (*active)(void) = LOOKUP("repro_linux_monitor_shim_is_active");
   int (*restores)(int) =
       LOOKUP("repro_linux_monitor_shim_restores_default_disposition");
-  long (*replacement)(long, long, long, long, long, long, long) =
-      LOOKUP("ct_linux_preload_syscall_replacement");
-  int (*subscribe)(unsigned long long, void *, void *, void *, void *, void *,
-                   void *) = LOOKUP("ct_linux_preload_raw_owner_subscribe_v2");
-  void (*scan)(const char *) = LOOKUP("ct_linux_preload_library_scan_owner");
-  void *all[] = {version, init, flush, shutdown, marker, active, restores,
-                 replacement, subscribe, scan};
+  void *all[] = {version, init, flush, shutdown, nonce, marker, active,
+                 restores};
   for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++)
     if (all[i] == NULL) return 10 + (int)i;
   printf("%s %d %d\n", version(), active(), restores(SIGTERM));
   marker();
   init(NULL);
+  init("/nonexistent/io-mon-config");
+  int pair[2];
+  char buf[64];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return 30;
+  printf("nonce=%d %d\n", nonce(pair[0], buf, sizeof buf),
+         nonce(-1, buf, sizeof buf));
+  close(pair[0]);
+  close(pair[1]);
   flush();
-  if (replacement(SYS_getpid, 0, 0, 0, 0, 0, 0) != getpid()) return 30;
-  /* The owner ABI tag, with no live patch: refused, nothing attached. */
-  printf("subscribe=%d\n", subscribe(0x4354524157303032ULL, NULL, NULL,
-         (void *)ignore_event, (void *)ignore_event, (void *)ignore_reason,
-         (void *)ignore_reason));
-  scan("export-probe");
   shutdown();
   if (!read_file(argv[2])) return 4;
   return 0;

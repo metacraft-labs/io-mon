@@ -2506,9 +2506,17 @@ int ct_linux_preload_arm_hook_escape_loss_report(
                            pid_offset, tid_offset);
 }
 
-/* The shim's mute depth (`disabled` in linux_preload.nim). Weak, so this
- * runtime still links where no shim defines it. */
+/* The shim's mute depth (`disabled` in linux_preload.nim). Weak, as every
+ * symbol the runtime reaches only when the shim is present: a hook library
+ * built on the runtime alone must still load
+ * (tests/linux/test_io_mon_linux_preload_runtime_without_shim.nim). A rename
+ * on the shim's side would leave it NULL and skip the mute half of the
+ * checks below; the "muted" cases of
+ * tests/linux/test_io_mon_program_leaves_a_hook.nim fail if that happens. */
 extern int repro_linux_shim_mute_depth(void) __attribute__((weak));
+static int ct_shim_mute_depth(void) {
+  return repro_linux_shim_mute_depth != NULL ? repro_linux_shim_mute_depth() : 0;
+}
 
 static void ct_report_hook_escape(void) {
   long frame_len = __atomic_load_n(&ct_hook_escape_loss.len, __ATOMIC_ACQUIRE);
@@ -2528,6 +2536,42 @@ static void ct_report_hook_escape(void) {
   errno = saved_errno;
 }
 
+/* A RAW-SYSCALL SUBSCRIBER THAT ATTACHES IS EVENT-LOSS. The owner protocol
+ * of nested shims (`ct_linux_preload_raw_owner_subscribe_v2`) runs each
+ * subscriber's callbacks inside the owner's hooks, where every call they make
+ * is forwarded unrecorded. Its functions are not exported, so no image can
+ * find them by name; one that attaches anyway located them by address, and
+ * nothing it does inside a hook can be trusted to be recorded. Reported once
+ * per process, through a pre-encoded frame (raw system calls, no lock). */
+static ct_fork_loss_frame ct_subscriber_loss;
+static int ct_subscriber_reported_pid = 0;
+int ct_linux_preload_arm_subscriber_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_subscriber_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) {
+  return ct_arm_loss_frame(&ct_subscriber_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static void ct_report_subscriber_attached(void) {
+  long frame_len = __atomic_load_n(&ct_subscriber_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_subscriber_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_subscriber_loss.bytes, frame_len,
+                            ct_subscriber_loss.pid_offset,
+                            ct_subscriber_loss.tid_offset,
+                            "-subscriber-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_subscriber_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
 /* Called by every longjmp-family interposer (linux_trap_signal.c) before it
  * jumps. The shim itself never jumps, so a jump made while the hook or mute
  * depth is raised is program code leaving a hook. A program that jumps
@@ -2536,8 +2580,7 @@ static void ct_report_hook_escape(void) {
  * complete. Async-signal-safe. */
 void ct_linux_note_jump(void) __attribute__((visibility("hidden")));
 void ct_linux_note_jump(void) {
-  int muted = repro_linux_shim_mute_depth != NULL ?
-      repro_linux_shim_mute_depth() : 0;
+  int muted = ct_shim_mute_depth();
   if (stackable_linux_preload_current_depth() > 0 || muted > 0)
     ct_report_hook_escape();
 }
@@ -2551,8 +2594,7 @@ static __thread int ct_fork_entry_depth = -1;
  * child with that raised depth until it execs. */
 void ct_linux_note_fork_child(void) __attribute__((visibility("hidden")));
 void ct_linux_note_fork_child(void) {
-  int muted = repro_linux_shim_mute_depth != NULL ?
-      repro_linux_shim_mute_depth() : 0;
+  int muted = ct_shim_mute_depth();
   if (ct_fork_entry_depth > 0 || muted > 0) ct_report_hook_escape();
 }
 
@@ -4719,6 +4761,10 @@ static const char *ct_linux_preload_injected_shim(char *const source[]) {
   return own;
 }
 
+static int ct_child_names_this_route(const char *fragment,
+                                     const char *session);
+static const char *ct_route_seed(size_t i);
+
 /* Report malformed routing to the active parent; application syscalls still
  * execute. Complete child routes are left to the existing nested handoff. */
 int ct_linux_preload_child_capture_route_status(char *const envp[]) {
@@ -4741,6 +4787,22 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
   if (counts[0] != 0) {
     if (values[0][0] == '\0' || values[1][0] == '\0') return 3;
     if (strpbrk(values[1], " \t\r\n") != NULL) return 4;
+    /* The child names THIS process's route (its own fragment directory and
+     * session, as an inherited environment does): it is not a new capture,
+     * so its capture settings are this route's, which the launcher chose.
+     * A child environment that changes one (REPRO_MONITOR_INTEREST=proc,
+     * another evidence scope, another set or shim) would make the child's
+     * shim record less than the launcher asked for. The exec hooks put this
+     * route's values back (`ct_same_route_seed_overrides`), and this status
+     * makes the attempt an event loss. A new nested capture has its own
+     * session and is left to the nested handoff. */
+    if (ct_child_names_this_route(values[0], values[1])) {
+      for (size_t i = 2; i < 7; ++i) {
+        const char *parent = ct_route_seed(i);
+        if (counts[i] != 0 && parent != NULL && strcmp(values[i], parent) != 0)
+          return 7;
+      }
+    }
   } else {
     const char *fragment = getenv("REPRO_MONITOR_FRAGMENT_DIR");
     const char *session = getenv("REPRO_MONITOR_SESSION");
@@ -4752,6 +4814,55 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
         const char *parent = getenv(ct_capture_seed_names[i]);
         if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0)) return 6;
       }
+    }
+  }
+  return 0;
+}
+
+/* THIS PROCESS'S ROUTE, AS IT STARTED. The capture settings (the seed
+ * variables) as this image's environment held them when the shim
+ * initialised, before any program code ran: the launcher's values, carried
+ * here by the exec hooks of the ancestors. The program can change its own
+ * environment afterwards (setenv), so the live `getenv` is not this route's
+ * value; the snapshot is. Taken once by the shim's init; a copy survives
+ * fork, and an exec takes a fresh one. NULL entries: unset at start. */
+static char *ct_route_seed_snapshot[7];
+static int ct_route_seed_snapshot_taken = 0;
+void ct_linux_preload_snapshot_route_seeds(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_preload_snapshot_route_seeds(void) {
+  if (ct_route_seed_snapshot_taken) return;
+  for (size_t i = 0; i < 7; ++i) {
+    const char *v = getenv(ct_capture_seed_names[i]);
+    ct_route_seed_snapshot[i] = v != NULL ? strdup(v) : NULL;
+  }
+  ct_route_seed_snapshot_taken = 1;
+}
+static const char *ct_route_seed(size_t i) {
+  return ct_route_seed_snapshot_taken ? ct_route_seed_snapshot[i]
+                                      : getenv(ct_capture_seed_names[i]);
+}
+
+/* Whether a child route (`fragment`, `session`) is this process's own. */
+static int ct_child_names_this_route(const char *fragment,
+                                     const char *session) {
+  const char *own_fragment = ct_route_seed(0);
+  const char *own_session = ct_route_seed(1);
+  return own_fragment != NULL && own_session != NULL && own_session[0] != '\0' &&
+         fragment != NULL && session != NULL &&
+         strcmp(fragment, own_fragment) == 0 && strcmp(session, own_session) == 0;
+}
+
+/* Whether entry `e` is a capture setting (seed 2..6) whose value differs
+ * from this process's, in a child environment that names this process's
+ * route. Such an entry is replaced by this process's value. */
+static int ct_same_route_seed_overridden(const char *e, int same_route) {
+  if (!same_route) return 0;
+  for (size_t i = 2; i < 7; ++i) {
+    size_t n = strlen(ct_capture_seed_names[i]);
+    if (strncmp(e, ct_capture_seed_names[i], n) == 0 && e[n] == '=') {
+      const char *parent = ct_route_seed(i);
+      return parent != NULL && strcmp(e + n + 1, parent) != 0;
     }
   }
   return 0;
@@ -4784,6 +4895,34 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
     inherit = fragment != NULL && fragment[0] != '\0' &&
               session != NULL && session[0] != '\0';
   }
+  /* A child environment that names this process's own route keeps this
+   * route's capture settings: each one it changed is replaced by this
+   * process's value (the launcher's), so the child records what the
+   * launcher asked for. The exec record reports the attempt as a loss
+   * (`ct_linux_preload_child_capture_route_status`, code 7). */
+  int same_route = strcmp(ct_linux_preload_shim_env_name,
+                          "REPRO_MONITOR_SHIM_LIB") == 0 &&
+    ct_child_names_this_route(ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR"),
+                              ct_child_env_value(source, "REPRO_MONITOR_SESSION"));
+  size_t overridden = 0;
+  if (same_route) {
+    for (char *const *it = source; *it != NULL; ++it) {
+      if (!ct_same_route_seed_overridden(*it, 1)) continue;
+      size_t eq = (size_t)(strchr(*it, '=') - *it);
+      for (size_t i = 2; i < 7; ++i) {
+        if (strlen(ct_capture_seed_names[i]) != eq ||
+            strncmp(*it, ct_capture_seed_names[i], eq) != 0) continue;
+        const char *value = ct_route_seed(i);
+        size_t size = eq + strlen(value) + 2;
+        seeds[seedCount] = (char *)malloc(size);
+        if (seeds[seedCount] == NULL) goto seed_failure;
+        snprintf(seeds[seedCount], size, "%s=%s", ct_capture_seed_names[i],
+                 value);
+        ++seedCount;
+        ++overridden;
+      }
+    }
+  }
   if (inherit) {
     for (size_t i = 0; i < 7; ++i) {
       const char *name = ct_capture_seed_names[i];
@@ -4798,6 +4937,7 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
   }
   if (existing != NULL && ct_env_contains_shim(existing, shim) &&
       seedCount == 0) return (char **)envp;
+  (void)overridden;
   const char *existingValue = existing != NULL ? existing + 11 : "";
   int already = existing != NULL && ct_env_contains_shim(existing, shim);
   size_t size = already ? strlen(existing) + 1 :
@@ -4815,7 +4955,9 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
   for (size_t i = 0; i < seedCount; ++i) owner->owned[owner->ownedCount++] = seeds[i];
   size_t index = 0;
   for (char *const *it = source; *it != NULL; ++it)
-    if (!ct_starts_with(*it, "LD_PRELOAD=")) result[index++] = *it;
+    if (!ct_starts_with(*it, "LD_PRELOAD=") &&
+        !ct_same_route_seed_overridden(*it, same_route))
+      result[index++] = *it;
   result[index++] = entry;
   for (size_t i = 0; i < seedCount; ++i) result[index++] = seeds[i];
   result[index] = NULL;
@@ -5275,6 +5417,7 @@ int ct_linux_preload_raw_owner_subscribe_v2(unsigned long long abi,
   }
   ct_raw_subscribers_unlock();
   if (!published) dlclose(pin);
+  if (published) ct_report_subscriber_attached();
   return attached;
 }
 
@@ -9884,6 +10027,10 @@ proc cArmHookEscapeLossReport(frame: pointer; frameLen: clong;
                               pidOffset, tidOffset: clong): cint
   {.importc: "ct_linux_preload_arm_hook_escape_loss_report", nodecl,
     raises: [].}
+proc cArmSubscriberLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_subscriber_loss_report", nodecl,
+    raises: [].}
 proc cNoteForkChild()
   {.importc: "ct_linux_note_fork_child", nodecl, raises: [].}
 proc cRegisterUninjectableExec(observer: pointer)
@@ -10671,6 +10818,21 @@ proc armHookEscapeLossReport*(frame: openArray[byte];
     return false
   cArmHookEscapeLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
+
+proc armSubscriberLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes when a
+  ## raw-syscall subscriber attaches (`ct_report_subscriber_attached`).
+  if frame.len == 0:
+    return false
+  cArmSubscriberLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc snapshotRouteSeeds*() {.
+    importc: "ct_linux_preload_snapshot_route_seeds", cdecl, raises: [].}
+  ## Take this image's capture settings as its environment held them at init
+  ## (`ct_route_seed`), before any program code can change them.
 
 proc noteForkChild*() {.raises: [].} =
   ## The fork-child check of `ct_linux_note_fork_child`: call first in the
