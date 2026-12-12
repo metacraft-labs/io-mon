@@ -1247,6 +1247,7 @@ static int repro_macos_same_shim_path(const char *a, size_t a_len,
  * either and stays an input. Read from this image's environment at load,
  * before the shim's init. Hidden; also called by the constructor in
  * macos_interpose.nim. */
+static const char *repro_macos_env_value(char **envp, const char *name);
 __attribute__((visibility("hidden")))
 int repro_macos_path_is_route_shim(const char *path) {
   if (path == NULL || path[0] == '\0') return 0;
