@@ -2477,6 +2477,85 @@ void ct_linux_report_uninjectable_exec_frame(void) {
   errno = saved_errno;
 }
 
+/* PROGRAM CODE THAT LEAVES A HOOK WITHOUT RETURNING IS EVENT-LOSS.
+ *
+ * While a hook runs, the thread's hook depth is above zero (and, inside the
+ * shim's own muted regions, so is the shim's mute depth); every interposed
+ * call the thread makes then forwards unrecorded. Program code can run in
+ * that state: a signal handler that interrupts a hook (for example SIGALRM
+ * during a blocking read, the classic timeout), or a fault handler. If that
+ * code leaves with longjmp / siglongjmp, or forks, the hook never unwinds:
+ * the thread (or the fork child) keeps the raised depth, and every later call
+ * it makes is forwarded unrecorded, with no loss. The shim cannot safely
+ * lower the depth again: the abandoned hook may hold one of its locks, and
+ * the next record on this thread would then wait on itself for ever. So the
+ * escape is reported instead, once per process, through a pre-encoded loss
+ * frame written with raw system calls (async-signal-safe, no lock), and the
+ * capture is graded incomplete. Restoring the depth and recording what
+ * follows is an open item: issues/2026-12-12-linux-signal-handler-inside-a-
+ * hook-runs-unrecorded.md. */
+static ct_fork_loss_frame ct_hook_escape_loss;
+static int ct_hook_escape_reported_pid = 0;
+int ct_linux_preload_arm_hook_escape_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_hook_escape_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) {
+  return ct_arm_loss_frame(&ct_hook_escape_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+
+/* The shim's mute depth (`disabled` in linux_preload.nim). Weak, so this
+ * runtime still links where no shim defines it. */
+extern int repro_linux_shim_mute_depth(void) __attribute__((weak));
+
+static void ct_report_hook_escape(void) {
+  long frame_len = __atomic_load_n(&ct_hook_escape_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_hook_escape_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_hook_escape_loss.bytes, frame_len,
+                            ct_hook_escape_loss.pid_offset,
+                            ct_hook_escape_loss.tid_offset,
+                            "-hook-escape-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_hook_escape_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
+/* Called by every longjmp-family interposer (linux_trap_signal.c) before it
+ * jumps. The shim itself never jumps, so a jump made while the hook or mute
+ * depth is raised is program code leaving a hook. A program that jumps
+ * within code that itself runs inside a hook (both its setjmp and its
+ * longjmp there) is graded incomplete too: conservative, never a false
+ * complete. Async-signal-safe. */
+void ct_linux_note_jump(void) __attribute__((visibility("hidden")));
+void ct_linux_note_jump(void) {
+  int muted = repro_linux_shim_mute_depth != NULL ?
+      repro_linux_shim_mute_depth() : 0;
+  if (stackable_linux_preload_current_depth() > 0 || muted > 0)
+    ct_report_hook_escape();
+}
+
+/* The hook depth at the entry of the `fork` interposer on this thread, or
+ * -1 outside it; read by the fork-child handler (`ct_linux_note_fork_child`). */
+static __thread int ct_fork_entry_depth = -1;
+
+/* Called first thing in the fork child (the atfork child handler). A fork
+ * made while this thread was inside a hook or a muted region leaves the
+ * child with that raised depth until it execs. */
+void ct_linux_note_fork_child(void) __attribute__((visibility("hidden")));
+void ct_linux_note_fork_child(void) {
+  int muted = repro_linux_shim_mute_depth != NULL ?
+      repro_linux_shim_mute_depth() : 0;
+  if (ct_fork_entry_depth > 0 || muted > 0) ct_report_hook_escape();
+}
+
 /* Record that `entry` is about to start the uninjectable image `detail`
  * describes: through the shim when this thread is not inside a hook (the
  * recorder takes the shim's locks), else through the frame. */
@@ -2988,9 +3067,9 @@ static int ct_linux_inline_events_unclassified(int pid);
 /* Retract this process's armed loss when a drain left nothing pending and no
  * trapped call or drain is in flight. Called after every drain.
  * Async-signal-safe; see "AN ARMED LOSS" for why it cannot strand a
- * concurrent trap. */
+ * concurrent trap. Hidden: only the shim's drain may retract a loss. */
 void ct_linux_retract_inline_loss_if_drained(void)
-    __attribute__((visibility("default")));
+    __attribute__((visibility("hidden")));
 void ct_linux_retract_inline_loss_if_drained(void) {
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   unsigned long word = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
@@ -3348,6 +3427,10 @@ static int ct_inline_syscall_site_index(unsigned long address) {
   return -1;
 }
 
+/* Hidden: it forgets every queued trapped event and every count that would
+ * grade them, so only the shim's own initialisation may call it. A program
+ * that could call it would drop its own trapped reads without a loss. */
+void ct_linux_inline_syscall_reset(void) __attribute__((visibility("hidden")));
 void ct_linux_inline_syscall_reset(void) {
   ct_inline_syscall_site_count_value = 0;
   ct_inline_syscall_trap_count_value = 0;
@@ -8903,9 +8986,15 @@ unsigned int arc4random_uniform(unsigned int upper) {
 
 pid_t fork(void) __attribute__((visibility("default")));
 pid_t fork(void) {
+  int outer_entry_depth = ct_fork_entry_depth;
+  ct_fork_entry_depth = stackable_linux_preload_current_depth();
+  pid_t pid;
   if (CT_BYPASS() || ct_fork_hook == NULL)
-    return ct_linux_preload_real_fork();
-  return CT_CALL_HOOK(ct_fork_hook());
+    pid = ct_linux_preload_real_fork();
+  else
+    pid = CT_CALL_HOOK(ct_fork_hook());
+  ct_fork_entry_depth = outer_entry_depth;
+  return pid;
 }
 
 static int ct_linux_preload_dispatch_execve(const char *path,
@@ -9791,6 +9880,12 @@ proc cArmUninjectableExecLossReport(frame: pointer; frameLen: clong;
                                     pidOffset, tidOffset: clong): cint
   {.importc: "ct_linux_preload_arm_uninjectable_exec_loss_report", nodecl,
     raises: [].}
+proc cArmHookEscapeLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_hook_escape_loss_report", nodecl,
+    raises: [].}
+proc cNoteForkChild()
+  {.importc: "ct_linux_note_fork_child", nodecl, raises: [].}
 proc cRegisterUninjectableExec(observer: pointer)
   {.importc: "ct_linux_preload_register_uninjectable_exec", nodecl,
     raises: [].}
@@ -10564,6 +10659,23 @@ proc reportVmProcessLedgerWriteFailed*(nsUnknown: bool) {.raises: [].} =
   ## `armVmProcessLedgerLossReport`). Raw syscalls only; touches no
   ## thread-local state, errno included.
   cReportVmProcessLedgerWriteFailed(cint(nsUnknown))
+
+proc armHookEscapeLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes, with raw
+  ## syscalls, when program code leaves a hook without returning (a longjmp
+  ## out of it, or a fork child made inside it; `ct_report_hook_escape`).
+  ## Call after `armInlineLossReport`, whose fragment directory it shares.
+  if frame.len == 0:
+    return false
+  cArmHookEscapeLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc noteForkChild*() {.raises: [].} =
+  ## The fork-child check of `ct_linux_note_fork_child`: call first in the
+  ## child handler, before anything raises the mute depth.
+  cNoteForkChild()
 
 proc armUninjectableExecLossReport*(frame: openArray[byte];
                                     pidOffset, tidOffset: int): bool

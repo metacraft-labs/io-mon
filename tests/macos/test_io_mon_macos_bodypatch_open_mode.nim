@@ -43,10 +43,10 @@ const
 when defined(macosx):
   import macos_backend_toggle  # applyMacosBackendToggle (A/B → debug toggles)
 
-  from build_test_shim import buildPrivateMacosShim
+  from build_test_shim import buildPrivateMacosShimWithDebugSwitches
 
   proc buildShim(): string =
-    buildPrivateMacosShim(repoRoot)
+    buildPrivateMacosShimWithDebugSwitches(repoRoot)
 
   proc compileModeProbe(work: string): string =
     ## Compile a tiny C program that exercises BOTH the libsystem-internal

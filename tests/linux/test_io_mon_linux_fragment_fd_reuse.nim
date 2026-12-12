@@ -22,7 +22,8 @@ proc buildC(work, name, source: string): string =
   result = work / name
   let sourcePath = work / (name & ".c")
   writeFile(sourcePath, source)
-  let built = run(getEnv("CC", "cc"), @[sourcePath, "-o", result])
+  let built = run(getEnv("CC", "cc"), @["-I" & (repoRoot / "tests" /
+    "helpers"), sourcePath, "-o", result])
   checkpoint(built.output)
   check built.code == 0
   check fileExists(result)
@@ -44,6 +45,7 @@ suite "io-mon Linux fragment descriptor reuse":
     let shimLib = buildPrivateLinuxShim(repoRoot)
 
     let probe = buildC(work, "fragment_fd_reuse_probe", """
+#define _GNU_SOURCE
 #include <errno.h>
 #include <dlfcn.h>
 #include <dirent.h>
@@ -54,6 +56,7 @@ suite "io-mon Linux fragment descriptor reuse":
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "shim_local_symbol.h"
 
 static int read_one(const char *path) {
   char byte;
@@ -104,7 +107,9 @@ int main(int argc, char **argv) {
   if (dup2(channel[1], monitor_fd) != monitor_fd) return 8;
   if (channel[1] != monitor_fd) close(channel[1]);
   if (fcntl(channel[0], F_SETFL, O_NONBLOCK) != 0) return 9;
-  void (*flush_monitor)(void) = dlsym(RTLD_DEFAULT,
+  /* Not exported (the shim keeps its internals out of the dynamic symbol
+   * table); found in the shim's .symtab instead. */
+  void (*flush_monitor)(void) = (void (*)(void))shim_local_symbol(NULL,
       "repro_linux_sig_safe_flush");
   if (flush_monitor == NULL) return 10;
   flush_monitor();

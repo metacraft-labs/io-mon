@@ -1,4 +1,4 @@
-## A monitored program cannot turn the shim's recording off.
+## A monitored program cannot turn the shim's recording off through a symbol.
 ##
 ## THE DEFECT THIS PINS: the shim exported
 ## `repro_monitor_shim_disable_current_thread` (and its `_enable_` twin) to
@@ -31,6 +31,13 @@
 ## built with the test-only define `-d:ioMonShimMuteTest` exports for tests
 ## that must drive the shim's "cannot record here" paths; the shim built
 ## here is the shipped one and must not carry it either.
+##
+## Not covered here: program code that runs inside a hook (a signal handler
+## that interrupts one) and leaves it with a longjmp; that is reported as a
+## loss, not prevented (`test_io_mon_program_leaves_a_hook`, and
+## issues/2026-12-12-linux-signal-handler-inside-a-hook-runs-unrecorded.md).
+## The rest of the export table is reviewed by
+## `test_io_mon_shim_exports_only_reviewed_symbols`.
 ##
 ## Not covered, by design: a program that writes the shim's per-thread
 ## counter directly (its address can be worked out from `.symtab` and the

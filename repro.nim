@@ -415,6 +415,12 @@ package io_mon:
           # objects and reads that shim's symbol tables; an outer shim of
           # the same name would be loaded beside it and could be found first.
           "test_io_mon_program_cannot_disable_recording.nim",
+          # Reads its private shim's export table and calls the exports through
+          # `dlsym(RTLD_DEFAULT)`; an outer shim would answer those lookups.
+          "test_io_mon_shim_exports_only_reviewed_symbols.nim",
+          # Grades the loss its private shim reports when a signal handler
+          # leaves a hook; an outer shim would hook the same calls first.
+          "test_io_mon_program_leaves_a_hook.nim",
           "test_io_mon_linux_fragment_fd_reuse.nim",
           # This suite builds and selects a private current shim. The same
           # fixture exits 139 with an enclosing shim and passes all 39 cases

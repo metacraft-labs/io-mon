@@ -741,8 +741,12 @@ var
 var
   disabled {.threadvar.}: int
     ## Above zero while this thread is inside one of the shim's own muted
-    ## regions; nothing outside the shim can raise it ("NO ENTRY POINT TURNS
-    ## RECORDING OFF", above `repro_monitor_shim_version`).
+    ## regions. No exported function raises it ("NO ENTRY POINT TURNS
+    ## RECORDING OFF", above `repro_monitor_shim_version`). Program code can
+    ## still run while it is raised (a signal handler that interrupts a
+    ## muted region) and can leave it raised by jumping out; that is
+    ## reported, not undone: issues/2026-12-12-linux-signal-handler-inside-
+    ## a-hook-runs-unrecorded.md.
   inDeferredDrain {.threadvar.}: bool
     ## This thread is classifying deferred inline raw-syscall events
     ## (`drainInlineRawSyscallEvents`). Those events were made by whatever
@@ -2093,6 +2097,10 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   ## Reset the child's inherited slot + registry so it never
   ## replays the parent's buffered frames or writes through the COW-shared
   ## fd. Muted so no record is emitted during the reset.
+  # First, before this handler raises the mute depth itself: a fork made
+  # inside a hook or a muted region (from a signal handler) leaves the child
+  # with that depth, and the child reports it (`ct_linux_note_fork_child`).
+  noteForkChild()
   # The child has a fresh pid/ppid/tid; drop the inherited (COW) caches
   # so `baseRecord` re-fetches them for the child's records. Runs inside fork()
   # in the child before fork() returns, so every child record sees fresh values.
@@ -3280,6 +3288,11 @@ const
     "uninjectable image: an exec or spawn entered an image the loader will " &
     "not inject the shim into, where the shim could not record it by name " &
     "(inside a hook, or a fork child skipping bookkeeping)"
+  HookEscapeLossDetail =
+    "program code left a hook of the shim without returning (a longjmp out " &
+    "of a signal handler or callback that ran inside the hook, or a fork " &
+    "made there): the thread or the fork child keeps the hook's depth and " &
+    "its later calls are forwarded unrecorded"
   VmProcessLossDetail =
     "linux CLONE_VM process (not a thread or vfork child): it shares its " &
     "creator's memory and thread state, which the shim cannot keep apart, " &
@@ -3314,6 +3327,7 @@ var
   forkSkipLossReportArmed = true
   uninjectableExecReportArmed = true
   vmProcessReportArmed = true
+  hookEscapeReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -3363,6 +3377,19 @@ proc armUninjectableExecReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(UninjectableExecUnrecordedDetail)
     result = armUninjectableExecLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armHookEscapeReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame the runtime writes when program code
+  ## leaves a hook without returning (`ct_report_hook_escape`). False when it
+  ## could not be armed; the caller reports that.
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(HookEscapeLossDetail)
+    result = armHookEscapeLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -3587,6 +3614,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     uninjectableExecReportArmed =
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
+    hookEscapeReportArmed = inlineLossReportArmed and armHookEscapeReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -3659,6 +3687,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   if not vmProcessReportArmed:
     # Likewise, the creation of a CLONE_VM process could not be reported.
     emitEventLoss("CLONE_VM process loss report unavailable")
+  if not hookEscapeReportArmed:
+    # Likewise, program code leaving a hook without returning.
+    emitEventLoss("hook-escape loss report unavailable")
   let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
   if collection.len > 0 and collection != "full:" & runId:
     emitEventLoss("invalid internal collection scope for active capture route")
@@ -3747,8 +3778,18 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
 # to mute it, so the entry points are gone, not hidden: a hidden function
 # can still be found in the shim's `.symtab` and called. `disabled` is raised
 # only by the shim's own muted regions (`withShimMuted`, the fork-child
-# ledger write), each of which lowers it again before it returns. Tests:
-# `tests/linux/test_io_mon_program_cannot_disable_recording.nim`.
+# ledger write), each of which lowers it again when it returns normally; a
+# signal handler that jumps out of one is reported as a loss instead
+# (`ct_linux_note_jump`). The version script keeps the shim's other
+# internals out of the dynamic symbol table
+# (`src/io_mon/hooks/linux_preload_versions.map`). Tests:
+# `tests/linux/test_io_mon_program_cannot_disable_recording.nim`,
+# `tests/linux/test_io_mon_shim_exports_only_reviewed_symbols.nim`.
+proc repro_linux_shim_mute_depth(): cint {.exportc, cdecl, raises: [].} =
+  ## This thread's mute depth, for the runtime's check of a jump or fork
+  ## that leaves a hook (`ct_linux_note_jump`). Not exported: the version
+  ## script keeps it out of the dynamic symbol table.
+  cint(disabled)
 when defined(ioMonShimMuteTest):
   proc repro_test_shim_mute_current_thread()
       {.exportc, cdecl, dynlib, raises: [].} =

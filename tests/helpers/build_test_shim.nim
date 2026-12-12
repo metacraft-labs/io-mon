@@ -96,6 +96,17 @@ proc buildPrivateMacosShimWithFlags*(repoRoot: string;
   buildPrivateShimWithFlags(repoRoot, "librepro_monitor_shim.dylib",
     builtToolsDir, flags)
 
+proc buildPrivateMacosShimWithDebugSwitches*(repoRoot: string;
+    flags: openArray[string] = [];
+    builtToolsDir = getEnv("STACKABLE_HOOKS_BUILT_TOOLS_DIR")): string =
+  ## The macOS shim built with `-d:ioMonDebugEnvSwitches` (plus `flags`): the
+  ## only build that reads the `IO_MON_DEBUG_DISABLE_*` / `IO_MON_DEBUG_SKIP`
+  ## diagnostic toggles (`tests/helpers/macos_backend_toggle.nim`). A shipped
+  ## shim, debug or release, ignores them, so a test that sets one needs this
+  ## build. Without a toggle set it records exactly as the shipped shim does.
+  buildPrivateShimWithFlags(repoRoot, "librepro_monitor_shim.dylib",
+    builtToolsDir, @flags & @["-d:ioMonDebugEnvSwitches"])
+
 proc copyMacosShimAsDistinctImage*(shim, dest: string) =
   ## Copy `shim` to `dest` as a second, separately identified shim image, the
   ## way two monitors meet in production (a development build outside, an

@@ -2426,6 +2426,12 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib.} =
   withShimMuted:
     closeFragmentSlot()
   result = 0
+when defined(ioMonPrivateHeapSelftest):
+  # Test-only: export the private heap's self-test, which takes and reclaims
+  # the heap's locks the way a fork child would, and so must never be callable
+  # in a shipped shim (it is not in the export list of macos_interpose.nim.cfg).
+  {.passL: "-Wl,-exported_symbol,_repro_macos_private_heap_selftest".}
+
 # NO ENTRY POINT TURNS RECORDING OFF. The shim used to export
 # `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`;
 # any monitored program could look them up and call them, and the shim then
@@ -5221,11 +5227,14 @@ proc reproRuntimeInit(envp: ptr cstring) {.exportc, raises: [].} =
 #   * interpose disabled              — body-patch only.
 #   * both disabled                   — monitoring effectively off.
 #
-# RELEASE-vs-DEBUG GATING: every `IO_MON_DEBUG_*` env read is wrapped in
-# `when not defined(release)`. In a RELEASE build the reads are not compiled in,
-# the toggles are hard-wired off, and BOTH mechanisms are always on — so the
-# diagnostic knobs can never weaken a production capture. Adding a future
-# mechanism's toggle is a one-liner via `debugToggleEnabled` below.
+# DEFINE GATING: every `IO_MON_DEBUG_*` disable read is wrapped in
+# `when defined(ioMonDebugEnvSwitches)`. In every other build, debug or
+# release, the reads are not compiled in, the toggles are hard-wired off, and
+# BOTH mechanisms are always on. Release-vs-debug is not the gate: a debug
+# shim is shipped too (the flake package builds one), and the monitored
+# program writes its children's environment, so a toggle it could set would
+# let it switch monitoring off for them. Adding a future mechanism's toggle
+# is a one-liner via `debugToggleEnabled` below.
 
 type BodypatchHookSpec = object
   names: seq[string]   ## libsystem symbol variants that share this ABI
@@ -5277,10 +5286,15 @@ proc debugToggleEnabled(name: string): bool {.raises: [].} =
   ## its env var is exactly "1". Single source of truth for every `IO_MON_DEBUG_*`
   ## switch so adding a future mechanism's toggle is one call.
   ##
-  ## RELEASE GATING: in a `-d:release` build the env read is NOT compiled in and
-  ## this ALWAYS returns false — both mechanisms stay on, the diagnostic knobs
-  ## have no effect, and a typo can never weaken a production capture.
-  when not defined(release):
+  ## DEFINE GATING: the env read is compiled in ONLY with the explicit
+  ## `-d:ioMonDebugEnvSwitches`; every other build, debug or release, ALWAYS
+  ## returns false, so both mechanisms stay on. It must not follow
+  ## release-vs-debug: a debug shim is a shipped shim too (the flake package
+  ## builds one), and the monitored program sets its children's environment,
+  ## so a toggle read there would let the program turn monitoring off for its
+  ## children. Tests that need the toggles build a private shim with the
+  ## define (`buildPrivateMacosShimWithDebugSwitches`).
+  when defined(ioMonDebugEnvSwitches):
     var value = ""
     withShimMuted:
       value = getEnv(name)
@@ -5535,12 +5549,13 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
   # target names to SKIP installing (e.g. "posix_spawn,posix_spawnp,fork"). It
   # exists for root-causing host-specific body-patch faults; an empty/unset value
   # installs everything. Like the other IO_MON_DEBUG_* knobs it is honoured ONLY
-  # in NON-release builds (the read is compiled out under -d:release), so it can
-  # never relax a production capture. Even in debug it never relaxes safety
+  # in a build with `-d:ioMonDebugEnvSwitches` (the read is compiled out of
+  # every other build, debug or release), so it can never relax a shipped
+  # capture. Even in debug it never relaxes safety
   # (skipping only REDUCES capture, which degrades to a fail-safe re-run, never a
   # false skip).
   var debugSkip = ""
-  when not defined(release):
+  when defined(ioMonDebugEnvSwitches):
     withShimMuted:
       debugSkip = getEnv("IO_MON_DEBUG_SKIP", "")
   proc skipped(name: string): bool =
@@ -5581,14 +5596,14 @@ proc installBodypatchHooks(envp: ptr cstring) {.exportc: "repro_monitor_install_
       cast[pointer](repro_hook_posix_spawnp), cstring(BodypatchExcludeImage),
       addr bodypatchPosixSpawnpTramp, addr installed, addr failed, addr absent)
 
-  # In NON-release builds, if interpose has been disabled for diagnosis
+  # In a `-d:ioMonDebugEnvSwitches` build, if interpose has been disabled for diagnosis
   # (IO_MON_DEBUG_DISABLE_INTERPOSE), append a clear note so the A/B state is
   # visible in the banner. The static `__interpose` section stays linked; the
   # note means its `repro_wrap_*` thunks forward to the named entry WITHOUT
-  # recording (body-patch records instead). In release builds the toggle is a
-  # no-op and this note never appears.
+  # recording (body-patch records instead). In every other build the toggle is
+  # a no-op and this note never appears.
   var interposeNote = ""
-  when not defined(release):
+  when defined(ioMonDebugEnvSwitches):
     if debugToggleEnabled("IO_MON_DEBUG_DISABLE_INTERPOSE"):
       interposeNote = " [debug] interpose disabled"
 
@@ -5724,6 +5739,11 @@ extern int repro_macos_real_ccrandom_call(void *bytes, size_t count);
 static int repro_interpose_disabled = 0;
 static __thread int repro_wrap_reentry = 0;
 
+/* Hidden: setting the flag makes every `repro_wrap_*` thunk forward without
+ * recording, so it must not be in the dylib's export table, where the
+ * monitored program could look it up and call it. Only the constructor sets
+ * it, from the `-d:ioMonDebugEnvSwitches` toggle. */
+__attribute__((visibility("hidden")))
 void repro_macos_set_interpose_disabled(int value) {
   repro_interpose_disabled = value ? 1 : 0;
 }

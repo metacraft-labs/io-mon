@@ -40,10 +40,10 @@ when defined(macosx):
   # via stdio (fopen → open$NOCANCEL inside libsystem_c).
   const internalTarget = "/etc/services"
 
-  from build_test_shim import buildPrivateMacosShim
+  from build_test_shim import buildPrivateMacosShimWithDebugSwitches
 
   proc buildShim(): string =
-    buildPrivateMacosShim(repoRoot)
+    buildPrivateMacosShimWithDebugSwitches(repoRoot)
 
   proc compileProbe(work: string): string =
     ## Compile a tiny C program that fopen()s the internal target. fopen's

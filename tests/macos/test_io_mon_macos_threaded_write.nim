@@ -44,10 +44,10 @@ when defined(macosx):
   import io_mon/writer
   import macos_backend_toggle  # applyMacosBackendToggle (A/B → debug toggles)
 
-  from build_test_shim import buildPrivateMacosShim
+  from build_test_shim import buildPrivateMacosShimWithDebugSwitches
 
   proc buildShim(): string =
-    buildPrivateMacosShim(repoRoot)
+    buildPrivateMacosShimWithDebugSwitches(repoRoot)
 
   proc compileThreadedProbe(work: string): tuple[bin, parentOut, childOut: string] =
     ## Compile a probe that writes a tagged file from the main thread and another
