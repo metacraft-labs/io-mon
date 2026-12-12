@@ -224,19 +224,37 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   (a flag a second shim image reads by name), and `repro_test_*` in
   test-only builds (`-exported_symbol` in `src/io_mon/shim/macos_interpose.nim.cfg`,
   checked by
-  `tests/macos/test_io_mon_macos_shim_exports_only_reviewed_symbols.nim`),
-  and the Windows shim exports neither switch name.
+  `tests/macos/test_io_mon_macos_shim_exports_only_reviewed_symbols.nim`).
+  An image is taken for a copy of the macOS shim (its load is not an input,
+  and its constructor is waited for) only when its `__TEXT,__text` bytes are
+  the shim's own; a library that defines the same names is an input like any
+  other (`tests/macos/test_io_mon_macos_lookalike_library_is_an_input.nim`).
+  The Windows DLL exports its control ABI, the injector's
+  `repro_runtime_init`, the hook-install audit and the `repro_hook_*`
+  parity stubs, and not the Nim runtime's `NimMain` or `NimDestroyGlobals`
+  (`tests/windows/test_io_mon_windows_shim_exports_only_reviewed_symbols.nim`).
 
-  The capture settings come from the launcher. A child environment that
-  names its parent's own route (the inherited fragment directory and
-  session) but changes one of its capture settings
-  (`REPRO_MONITOR_INTEREST`, `REPRO_MONITOR_EVIDENCE`, the dependency set,
-  the shim, the collection scope) would make the child's shim record less
-  than the launcher asked for. The exec and spawn hooks give the child the
-  route's own values back (as the parent's shim read them at init, before
-  any program code could change its environment), and the attempt is an
-  event loss ("linux child capture route invalid code=7"). A new nested
-  capture has its own session and is left to the nested handoff. The macOS
+  The capture settings come from the launcher. The shim keeps them as one
+  record taken at init, before any program code could change its
+  environment (`ct_route_settings` and its single source,
+  `ct_route_settings_load`, in `linux_preload_runtime.nim`); the exec and
+  spawn hooks read the record, never the live environment. A child
+  environment that stays in the route (it names the parent's own fragment
+  directory and session, or names no route at all, as a clean environment
+  does) but differs in a capture setting (`REPRO_MONITOR_INTEREST`,
+  `REPRO_MONITOR_EVIDENCE`, the dependency set, the shim, the collection
+  scope) would make the child's shim record less than the launcher asked
+  for. A differing setting is a different value, one the launcher did not
+  set, or a repeated name; the hooks keep at most one entry per setting,
+  the route's value, or none when the launcher set none, and add the
+  settings the child lacks. The attempt is an event loss ("linux child
+  capture route invalid", code 7 for a child that names the route, 6 for one
+  that names none, 1 for a repeated name). The shell that `system(3)`,
+  `popen(3)` and `wordexp(3)` start is spawned by libc with the program's own
+  `environ`, so for the length of those calls `environ` points at the
+  corrected array when it differs (`ct_shell_env_pin`), with the same loss.
+  A new nested capture has its own session and is left to the nested
+  handoff. The macOS
   shim does the same (`repro_macos_env_with_preload`,
   `tests/macos/test_io_mon_macos_child_cannot_narrow_the_route.nim`).
 

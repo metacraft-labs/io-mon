@@ -7245,3 +7245,17 @@ proc repro_hook_posix_spawn*(pid: ptr PidT; path: cstring;
   result = -1
 
 {.pop.}
+
+# The Nim runtime entry points the compiler generates for a library
+# (`NimMain`, `NimDestroyGlobals`) are for the DLL's own `DllMain` only, so
+# they are not exported: nothing outside the shim may start or tear down its
+# runtime. The compiler places this text after the module's prototypes, which
+# carry each export above, and before the runtime entry points, which then
+# lose `__declspec(dllexport)`. The DLL's export table is checked against a
+# reviewed list by
+# tests/windows/test_io_mon_windows_shim_exports_only_reviewed_symbols.nim.
+when appType == "lib":
+  {.emit: """
+#undef N_LIB_EXPORT
+#define N_LIB_EXPORT NIM_EXTERNC
+""".}

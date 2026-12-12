@@ -2626,6 +2626,38 @@ static void ct_report_subscriber_attached(void) {
   errno = saved_errno;
 }
 
+/* The loss for a shell (system, popen, wordexp) started while this
+ * process's own environment differs from the route's capture settings
+ * (ct_shell_env_pin), once per process, through a pre-encoded frame. */
+static ct_fork_loss_frame ct_shell_route_loss;
+static int ct_shell_route_reported_pid = 0;
+int ct_linux_preload_arm_shell_route_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+__attribute__((noinline)) int ct_linux_preload_arm_shell_route_loss_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) { CT_SHIM_CALLER_ONLY(0);
+  return ct_arm_loss_frame(&ct_shell_route_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static void ct_report_shell_route_changed(void) {
+  long frame_len = __atomic_load_n(&ct_shell_route_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_shell_route_reported_pid, __ATOMIC_ACQUIRE) !=
+      (int)pid) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    if (ct_write_loss_frame(ct_shell_route_loss.bytes, frame_len,
+                            ct_shell_route_loss.pid_offset,
+                            ct_shell_route_loss.tid_offset,
+                            "-shell-route-loss.iomon-frag", pid, tid))
+      __atomic_store_n(&ct_shell_route_reported_pid, (int)pid,
+                       __ATOMIC_RELEASE);
+  }
+  errno = saved_errno;
+}
+
 /* The loss for a call to a shim-internal function from outside the shim
  * (CT_SHIM_CALLER_ONLY), once per process, through a pre-encoded frame. */
 static ct_fork_loss_frame ct_foreign_call_loss;
@@ -2655,6 +2687,13 @@ static void ct_report_foreign_internal_call(void) {
                        __ATOMIC_RELEASE);
   }
   errno = saved_errno;
+}
+
+/* nim-stackable-hooks' own-image check (its hook-depth guard and patch
+ * bookkeeping) reports a refused foreign call here, as the same loss. */
+void stackable_linux_on_foreign_call(void) __attribute__((visibility("hidden")));
+void stackable_linux_on_foreign_call(void) {
+  ct_report_foreign_internal_call();
 }
 
 /* Called by every longjmp-family interposer (linux_trap_signal.c) before it
@@ -4799,6 +4838,8 @@ static const char *ct_capture_seed_names[] = {
   "REPRO_MONITOR_EVIDENCE", "REPRO_MONITOR_DEP_SHM",
   "REPRO_MONITOR_COLLECTION_EVIDENCE"
 };
+/* This route's setting 'i' as the launcher chose it (the snapshot below). */
+static const char *ct_route_seed(size_t i);
 
 static int ct_child_env_has(char *const source[], const char *name) {
   size_t n = strlen(name);
@@ -4829,7 +4870,11 @@ static const char *ct_child_env_value(char *const source[], const char *name) {
 static const char *ct_linux_preload_injected_shim(char *const source[]) {
   if (ct_linux_preload_shim_env_name == NULL ||
       ct_linux_preload_shim_env_name[0] == '\0') return NULL;
-  const char *own = getenv(ct_linux_preload_shim_env_name);
+  /* The monitor's own shim comes from the route's snapshot: the program can
+   * change REPRO_MONITOR_SHIM_LIB in its own environment. */
+  const char *own =
+    strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") == 0
+      ? ct_route_seed(2) : getenv(ct_linux_preload_shim_env_name);
   if (own == NULL || own[0] == '\0') return NULL;
   if (source == NULL ||
       strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0)
@@ -4837,7 +4882,7 @@ static const char *ct_linux_preload_injected_shim(char *const source[]) {
   const char *fragment = ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR");
   const char *session = ct_child_env_value(source, "REPRO_MONITOR_SESSION");
   const char *requested = ct_child_env_value(source, "REPRO_MONITOR_SHIM_LIB");
-  const char *own_session = getenv("REPRO_MONITOR_SESSION");
+  const char *own_session = ct_route_seed(1);
   if (fragment != NULL && fragment[0] != '\0' &&
       session != NULL && session[0] != '\0' &&
       (own_session == NULL || strcmp(session, own_session) != 0) &&
@@ -4848,7 +4893,6 @@ static const char *ct_linux_preload_injected_shim(char *const source[]) {
 
 static int ct_child_names_this_route(const char *fragment,
                                      const char *session);
-static const char *ct_route_seed(size_t i);
 
 /* Report malformed routing to the active parent; application syscalls still
  * execute. Complete child routes are left to the existing nested handoff. */
@@ -4878,25 +4922,25 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
      * A child environment that changes one (REPRO_MONITOR_INTEREST=proc,
      * another evidence scope, another set or shim) would make the child's
      * shim record less than the launcher asked for. The exec hooks put this
-     * route's values back (`ct_same_route_seed_overrides`), and this status
+     * route's values back ('ct_route_entry_replaced'), and this status
      * makes the attempt an event loss. A new nested capture has its own
      * session and is left to the nested handoff. */
     if (ct_child_names_this_route(values[0], values[1])) {
       for (size_t i = 2; i < 7; ++i) {
         const char *parent = ct_route_seed(i);
-        if (counts[i] != 0 && parent != NULL && strcmp(values[i], parent) != 0)
+        if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0))
           return 7;
       }
     }
   } else {
-    const char *fragment = getenv("REPRO_MONITOR_FRAGMENT_DIR");
-    const char *session = getenv("REPRO_MONITOR_SESSION");
+    const char *fragment = ct_route_seed(0);
+    const char *session = ct_route_seed(1);
     int hasFragment = fragment != NULL && fragment[0] != '\0';
     int hasSession = session != NULL && session[0] != '\0';
     if (hasFragment != hasSession) return 5;
     if (hasFragment && hasSession) {
       for (size_t i = 2; i < 7; ++i) {
-        const char *parent = getenv(ct_capture_seed_names[i]);
+        const char *parent = ct_route_seed(i);
         if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0)) return 6;
       }
     }
@@ -4904,34 +4948,75 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
   return 0;
 }
 
-/* THIS PROCESS'S ROUTE, AS IT STARTED. The capture settings (the seed
- * variables) as this image's environment held them when the shim
- * initialised, before any program code ran: the launcher's values, carried
- * here by the exec hooks of the ancestors. The program can change its own
- * environment afterwards (setenv), so the live `getenv` is not this route's
- * value; the snapshot is. Taken once by the shim's init; a copy survives
- * fork, and an exec takes a fresh one. NULL entries: unset at start. */
-static char *ct_route_seed_snapshot[7];
-static int ct_route_seed_snapshot_taken = 0;
+/* THIS PROCESS'S ROUTE, AS IT STARTED. The capture settings as the
+ * launcher chose them, captured once by the shim's init before any program
+ * code runs: the program can change its own environment afterwards
+ * (setenv), so the live 'getenv' is not the route's value; this record is.
+ * A copy survives fork, and an exec takes a fresh one. NULL fields: the
+ * launcher set none. The field names follow the monitor's settings record,
+ * so the source can be swapped without touching the users. */
+typedef struct ct_route_settings {
+  char *fragmentDir;        /* REPRO_MONITOR_FRAGMENT_DIR */
+  char *runId;              /* REPRO_MONITOR_SESSION */
+  char *shimLib;            /* REPRO_MONITOR_SHIM_LIB */
+  char *interest;           /* REPRO_MONITOR_INTEREST */
+  char *evidence;           /* REPRO_MONITOR_EVIDENCE */
+  char *depShm;             /* REPRO_MONITOR_DEP_SHM */
+  char *collectionEvidence; /* REPRO_MONITOR_COLLECTION_EVIDENCE */
+} ct_route_settings;
+static ct_route_settings ct_route_settings_record;
+static int ct_route_settings_taken = 0;
+
+static char *ct_route_settings_copy(const char *v) {
+  if (v == NULL) return NULL;
+  size_t n = strlen(v) + 1;
+  char *copy = (char *)malloc(n); /* the shim's own heap (--wrap=malloc) */
+  if (copy != NULL) memcpy(copy, v, n);
+  return copy;
+}
+
+/* THE ONE SOURCE OF THE ROUTE'S SETTINGS. Today: this image's environment
+ * at the shim's init. This is the only function to change if the settings
+ * come from elsewhere (a launcher-written settings record). */
+static void ct_route_settings_load(ct_route_settings *out) {
+  out->fragmentDir = ct_route_settings_copy(getenv("REPRO_MONITOR_FRAGMENT_DIR"));
+  out->runId = ct_route_settings_copy(getenv("REPRO_MONITOR_SESSION"));
+  out->shimLib = ct_route_settings_copy(getenv("REPRO_MONITOR_SHIM_LIB"));
+  out->interest = ct_route_settings_copy(getenv("REPRO_MONITOR_INTEREST"));
+  out->evidence = ct_route_settings_copy(getenv("REPRO_MONITOR_EVIDENCE"));
+  out->depShm = ct_route_settings_copy(getenv("REPRO_MONITOR_DEP_SHM"));
+  out->collectionEvidence =
+    ct_route_settings_copy(getenv("REPRO_MONITOR_COLLECTION_EVIDENCE"));
+}
+
 void ct_linux_preload_snapshot_route_seeds(void)
     __attribute__((visibility("hidden")));
 void ct_linux_preload_snapshot_route_seeds(void) {
-  if (ct_route_seed_snapshot_taken) return;
-  for (size_t i = 0; i < 7; ++i) {
-    const char *v = getenv(ct_capture_seed_names[i]);
-    char *copy = NULL;
-    if (v != NULL) {
-      size_t n = strlen(v) + 1;
-      copy = (char *)malloc(n); /* the shim's own heap (--wrap=malloc) */
-      if (copy != NULL) memcpy(copy, v, n);
-    }
-    ct_route_seed_snapshot[i] = copy;
-  }
-  ct_route_seed_snapshot_taken = 1;
+  if (ct_route_settings_taken) return;
+  ct_route_settings_load(&ct_route_settings_record);
+  ct_route_settings_taken = 1;
 }
+
+/* The route's settings: the record taken at the shim's init (a hook
+ * library built without the shim takes it at its first use). */
+static const ct_route_settings *ct_route_settings_snapshot(void) {
+  if (!ct_route_settings_taken) ct_linux_preload_snapshot_route_seeds();
+  return &ct_route_settings_record;
+}
+
+/* Setting 'i' in 'ct_capture_seed_names' order. */
 static const char *ct_route_seed(size_t i) {
-  return ct_route_seed_snapshot_taken ? ct_route_seed_snapshot[i]
-                                      : getenv(ct_capture_seed_names[i]);
+  const ct_route_settings *r = ct_route_settings_snapshot();
+  switch (i) {
+  case 0: return r->fragmentDir;
+  case 1: return r->runId;
+  case 2: return r->shimLib;
+  case 3: return r->interest;
+  case 4: return r->evidence;
+  case 5: return r->depShm;
+  case 6: return r->collectionEvidence;
+  default: return NULL;
+  }
 }
 
 /* Whether a child route (`fragment`, `session`) is this process's own. */
@@ -4944,17 +5029,58 @@ static int ct_child_names_this_route(const char *fragment,
          strcmp(fragment, own_fragment) == 0 && strcmp(session, own_session) == 0;
 }
 
-/* Whether entry `e` is a capture setting (seed 2..6) whose value differs
- * from this process's, in a child environment that names this process's
- * route. Such an entry is replaced by this process's value. */
-static int ct_same_route_seed_overridden(const char *e, int same_route) {
-  if (!same_route) return 0;
-  for (size_t i = 2; i < 7; ++i) {
-    size_t n = strlen(ct_capture_seed_names[i]);
-    if (strncmp(e, ct_capture_seed_names[i], n) == 0 && e[n] == '=') {
-      const char *parent = ct_route_seed(i);
-      return parent != NULL && strcmp(e + n + 1, parent) != 0;
+/* Whether this process has a route of its own (its launcher named a
+ * fragment directory and a session). */
+static int ct_have_route(void) {
+  const char *f = ct_route_seed(0), *s = ct_route_seed(1);
+  return f != NULL && f[0] != '\0' && s != NULL && s[0] != '\0';
+}
+
+/* Whether a child environment stays in this process's route, so that its
+ * capture settings must be this route's: it names this route (the
+ * inherited fragment directory and session), or it names no route at all
+ * (a clean or partial environment, which the exec hooks complete from this
+ * route). A child that names another session is a new capture (an inner
+ * host's) and keeps its own settings. */
+static int ct_child_stays_in_route(char *const source[]) {
+  if (!ct_have_route()) return 0;
+  const char *f = ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR");
+  const char *s = ct_child_env_value(source, "REPRO_MONITOR_SESSION");
+  if (f == NULL && s == NULL) return 1;
+  return ct_child_names_this_route(f, s);
+}
+
+/* Whether the child environment's entries for setting 'i' differ from this
+ * route's value: one entry with exactly that value, or none when the route
+ * has none, is the only match; a different value, a value the route never
+ * set, or more than one entry differ. */
+static int ct_route_seed_differs(char *const source[], size_t i) {
+  const char *name = ct_capture_seed_names[i];
+  size_t n = strlen(name);
+  const char *mine = ct_route_seed(i);
+  unsigned count = 0;
+  int equal = 0;
+  for (char *const *it = source; *it != NULL; ++it) {
+    if (strncmp(*it, name, n) == 0 && (*it)[n] == '=') {
+      ++count;
+      equal = mine != NULL && strcmp(*it + n + 1, mine) == 0;
     }
+  }
+  if (count == 0) return 0; /* absent: completed from the route, or none */
+  return count > 1 || !equal;
+}
+
+/* Whether entry 'e' is a capture setting the exec hooks replace with this
+ * route's value ('pinned': the child stays in this route): every entry of a
+ * setting whose entries differ from the route's is dropped, and the route's
+ * value, if it has one, is added once. */
+static int ct_route_entry_replaced(char *const source[], const char *e,
+                                   int pinned) {
+  if (!pinned) return 0;
+  for (size_t i = 0; i < 7; ++i) {
+    size_t n = strlen(ct_capture_seed_names[i]);
+    if (strncmp(e, ct_capture_seed_names[i], n) == 0 && e[n] == '=')
+      return ct_route_seed_differs(source, i);
   }
   return 0;
 }
@@ -4972,53 +5098,30 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
     else ++count;
   }
   /* This helper also serves other shim families; only the monitor's declared
-   * constructor may propagate its capture controls. An explicit route, even
-   * partial, stays untouched and must pass the actual capture protocol. */
-  int inherit = strcmp(ct_linux_preload_shim_env_name,
-                       "REPRO_MONITOR_SHIM_LIB") == 0 &&
-    !ct_child_env_has(source, "REPRO_MONITOR_FRAGMENT_DIR") &&
-    !ct_child_env_has(source, "REPRO_MONITOR_SESSION");
+   * constructor propagates its capture controls. A child environment that
+   * stays in this route (it names this route, or none) gets this route's
+   * settings: each setting whose entries differ from the route's (a
+   * different value, one the route never set, or a repeated name) is
+   * replaced by the route's value or dropped when the route has none, and a
+   * setting the child lacks is added from the route. The exec record reports
+   * a changed setting as a loss ('ct_linux_preload_child_capture_route_status').
+   * The values come from the route's snapshot, never from this process's
+   * live environment, which the program can change. A child that names
+   * another session is a new capture and keeps its own settings. At most one
+   * seed per setting, so 'seeds' (7) and the owner's 'owned' (8, with
+   * LD_PRELOAD) never overflow. */
+  int pinned = strcmp(ct_linux_preload_shim_env_name,
+                      "REPRO_MONITOR_SHIM_LIB") == 0 &&
+    ct_child_stays_in_route(source);
   char *seeds[7] = {0};
   size_t seedCount = 0;
-  if (inherit) {
-    const char *fragment = getenv("REPRO_MONITOR_FRAGMENT_DIR");
-    const char *session = getenv("REPRO_MONITOR_SESSION");
-    inherit = fragment != NULL && fragment[0] != '\0' &&
-              session != NULL && session[0] != '\0';
-  }
-  /* A child environment that names this process's own route keeps this
-   * route's capture settings: each one it changed is replaced by this
-   * process's value (the launcher's), so the child records what the
-   * launcher asked for. The exec record reports the attempt as a loss
-   * (`ct_linux_preload_child_capture_route_status`, code 7). */
-  int same_route = strcmp(ct_linux_preload_shim_env_name,
-                          "REPRO_MONITOR_SHIM_LIB") == 0 &&
-    ct_child_names_this_route(ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR"),
-                              ct_child_env_value(source, "REPRO_MONITOR_SESSION"));
-  size_t overridden = 0;
-  if (same_route) {
-    for (char *const *it = source; *it != NULL; ++it) {
-      if (!ct_same_route_seed_overridden(*it, 1)) continue;
-      size_t eq = (size_t)(strchr(*it, '=') - *it);
-      for (size_t i = 2; i < 7; ++i) {
-        if (strlen(ct_capture_seed_names[i]) != eq ||
-            strncmp(*it, ct_capture_seed_names[i], eq) != 0) continue;
-        const char *value = ct_route_seed(i);
-        size_t size = eq + strlen(value) + 2;
-        seeds[seedCount] = (char *)malloc(size);
-        if (seeds[seedCount] == NULL) goto seed_failure;
-        snprintf(seeds[seedCount], size, "%s=%s", ct_capture_seed_names[i],
-                 value);
-        ++seedCount;
-        ++overridden;
-      }
-    }
-  }
-  if (inherit) {
+  if (pinned) {
     for (size_t i = 0; i < 7; ++i) {
       const char *name = ct_capture_seed_names[i];
-      const char *value = getenv(name);
-      if (ct_child_env_has(source, name) || value == NULL) continue;
+      const char *value = ct_route_seed(i);
+      if (value == NULL) continue;
+      if (ct_child_env_has(source, name) && !ct_route_seed_differs(source, i))
+        continue; /* the child already carries exactly the route's value */
       size_t size = strlen(name) + strlen(value) + 2;
       seeds[seedCount] = (char *)malloc(size);
       if (seeds[seedCount] == NULL) goto seed_failure;
@@ -5026,9 +5129,12 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
       ++seedCount;
     }
   }
+  int dropped = 0;
+  if (pinned)
+    for (char *const *it = source; *it != NULL; ++it)
+      if (ct_route_entry_replaced(source, *it, 1)) { dropped = 1; break; }
   if (existing != NULL && ct_env_contains_shim(existing, shim) &&
-      seedCount == 0) return (char **)envp;
-  (void)overridden;
+      seedCount == 0 && !dropped) return (char **)envp;
   const char *existingValue = existing != NULL ? existing + 11 : "";
   int already = existing != NULL && ct_env_contains_shim(existing, shim);
   size_t size = already ? strlen(existing) + 1 :
@@ -5047,7 +5153,7 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
   size_t index = 0;
   for (char *const *it = source; *it != NULL; ++it)
     if (!ct_starts_with(*it, "LD_PRELOAD=") &&
-        !ct_same_route_seed_overridden(*it, same_route))
+        !ct_route_entry_replaced(source, *it, pinned))
       result[index++] = *it;
   result[index++] = entry;
   for (size_t i = 0; i < seedCount; ++i) result[index++] = seeds[i];
@@ -5056,6 +5162,43 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
 seed_failure:
   for (size_t i = 0; i < seedCount; ++i) free(seeds[i]);
   return (char **)envp;
+}
+
+/* A SHELL STARTED BY system(3), popen(3) OR wordexp(3) GETS THE ROUTE'S
+ * SETTINGS TOO. libc starts that shell through an internal posix_spawn with
+ * this process's own `environ` (see "SYSTEM(3) AND POPEN(3) START A SHELL NO
+ * OTHER HOOK SEES"), which the program can change. When `environ` stays in
+ * the route but a capture setting differs from the route's, or one the
+ * route has is missing, `environ` points at the corrected array
+ * (ct_linux_preload_env_with_preload) for the length of the call, and a
+ * changed setting is a loss. Returns the array in force, or NULL when
+ * `environ` was left alone. The array is never freed: another thread may
+ * hold a string of it (getenv), or have copied it into its own `environ`
+ * (setenv), so it is leaked once per such call. */
+static char **ct_shell_env_pin(void) {
+  if (strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0)
+    return NULL;
+  char **current = environ;
+  if (current == NULL || !ct_child_stays_in_route(current)) return NULL;
+  int changed = 0, missing = 0;
+  for (size_t i = 0; i < 7; ++i) {
+    if (ct_route_seed_differs(current, i)) changed = 1;
+    else if (ct_route_seed(i) != NULL &&
+             !ct_child_env_has(current, ct_capture_seed_names[i]))
+      missing = 1;
+  }
+  if (!changed && !missing) return NULL;
+  char **pinned = ct_linux_preload_env_with_preload(current);
+  if (pinned == NULL || pinned == current) return NULL;
+  if (changed) ct_report_shell_route_changed();
+  environ = pinned;
+  return pinned;
+}
+
+/* Put back the program's `environ` after the shell started, unless the
+ * program replaced it meanwhile (a setenv on another thread). */
+static void ct_shell_env_unpin(char **pinned, char **prior) {
+  if (pinned != NULL && environ == pinned) environ = prior;
 }
 
 /* Exec-generation identity — build the
@@ -5098,7 +5241,7 @@ char **ct_linux_preload_env_with_exec_gen(char *const envp[], long nextGen) {
       child_generation = *it + strlen("REPRO_MONITOR_EXEC_GEN="); ++generation_count;
     }
   }
-  const char *parent_session = getenv("REPRO_MONITOR_SESSION");
+  const char *parent_session = ct_route_seed(1);
   if (ct_linux_preload_shim_env_name != NULL &&
       strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") == 0 &&
       fragment_count == 1 && child_fragment[0] != '\0' &&
@@ -9606,7 +9749,13 @@ int wordexp(const char *words, void *pwordexp, int flags)
 int wordexp(const char *words, void *pwordexp, int flags) {
   if (CT_BYPASS() || ct_wordexp_hook == NULL)
     return ct_linux_preload_real_wordexp((char *)words, pwordexp, flags);
-  return CT_CALL_HOOK(ct_wordexp_hook((char *)words, pwordexp, flags));
+  char **prior = environ;
+  char **pinned = ct_shell_env_pin();
+  int result = CT_CALL_HOOK(ct_wordexp_hook((char *)words, pwordexp, flags));
+  int saved_errno = errno;
+  ct_shell_env_unpin(pinned, prior);
+  errno = saved_errno;
+  return result;
 }
 
 /* system(3) and popen(3): see "SYSTEM(3) AND POPEN(3) START A SHELL NO OTHER
@@ -9629,11 +9778,14 @@ int system(const char *command) {
   /* The shell gets the program's virtual block of the trap signal: see
    * ct_trapsig_shell_prepare. */
   int trap_blocked = ct_trapsig_shell_prepare();
+  char **prior = environ;
+  char **pinned = ct_shell_env_pin();
   int status;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
   status = real_system_ptr(command);
   pthread_cleanup_pop(0);
   int saved_errno = errno;
+  ct_shell_env_unpin(pinned, prior);
   ct_trapsig_shell_done(trap_blocked);
   errno = saved_errno;
   return status;
@@ -9647,12 +9799,15 @@ FILE *popen(const char *command, const char *mode) {
   if (real_popen_ptr == NULL) { errno = ENOSYS; return NULL; }
   int reportable = ct_shell_entry_reportable();
   int trap_blocked = ct_trapsig_shell_prepare();
+  char **prior = environ;
+  char **pinned = ct_shell_env_pin();
   FILE *stream;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
   stream = real_popen_ptr(command, mode);
   pthread_cleanup_pop(0);
   {
     int saved_errno = errno;
+    ct_shell_env_unpin(pinned, prior);
     ct_trapsig_shell_done(trap_blocked);
     errno = saved_errno;
   }
@@ -10918,6 +11073,22 @@ proc armSubscriberLossReport*(frame: openArray[byte];
   if frame.len == 0:
     return false
   cArmSubscriberLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc cArmShellRouteLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_shell_route_loss_report", nodecl,
+    raises: [].}
+
+proc armShellRouteLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## Hand the runtime the pre-encoded event-loss frame it writes when a shell
+  ## (system, popen, wordexp) starts while this process's environment
+  ## differs from the route's capture settings (`ct_shell_env_pin`).
+  if frame.len == 0:
+    return false
+  cArmShellRouteLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
 
 proc snapshotRouteSeeds*() {.

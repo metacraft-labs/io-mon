@@ -3289,6 +3289,11 @@ const
   ForeignCallLossDetail =
     "a function internal to the shim was called from outside the shim " &
     "image; the call was refused"
+  ShellRouteLossDetail =
+    "linux child capture route invalid (a shell started by system, popen " &
+    "or wordexp would have inherited an environment that changed a capture " &
+    "setting of this route, such as REPRO_MONITOR_INTEREST; the shell was " &
+    "given this route's own values)"
   SubscriberAttachedLossDetail =
     "an image attached itself as a raw-syscall subscriber of the shim: its " &
     "callbacks run inside the shim's hooks, where the calls they make are " &
@@ -3335,6 +3340,7 @@ var
   hookEscapeReportArmed = true
   subscriberReportArmed = true
   foreignCallReportArmed = true
+  shellRouteReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -3396,6 +3402,18 @@ proc armForeignCallReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(ForeignCallLossDetail)
     result = armForeignCallLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armShellRouteReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame the runtime writes when a shell starts
+  ## with a changed capture setting (`ct_report_shell_route_changed`).
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(ShellRouteLossDetail)
+    result = armShellRouteLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -3651,6 +3669,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     hookEscapeReportArmed = inlineLossReportArmed and armHookEscapeReport()
     subscriberReportArmed = inlineLossReportArmed and armSubscriberReport()
     foreignCallReportArmed = inlineLossReportArmed and armForeignCallReport()
+    shellRouteReportArmed = inlineLossReportArmed and armShellRouteReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -3732,6 +3751,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   if not foreignCallReportArmed:
     # Likewise, a shim-internal function called from outside the shim.
     emitEventLoss("foreign-call loss report unavailable")
+  if not shellRouteReportArmed:
+    # Likewise, a shell started with a changed capture setting.
+    emitEventLoss("shell-route loss report unavailable")
   let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
   if collection.len > 0 and collection != "full:" & runId:
     emitEventLoss("invalid internal collection scope for active capture route")
@@ -6302,7 +6324,14 @@ ct_linux_preload_register_exec_env(cast[pointer](repro_linux_exec_env_for),
 
 proc routeStatusExplanation(code: cint): string {.raises: [].} =
   ## Words for a route status a reader of the loss needs explained.
-  if code == 7:
+  if code == 6:
+    " (the child's environment names no route but sets a capture setting " &
+      "other than this route's, such as REPRO_MONITOR_INTEREST; the child " &
+      "was given this route's own values)"
+  elif code == 1:
+    " (the child's environment repeats a capture setting; the child was " &
+      "given this route's own values)"
+  elif code == 7:
     " (the child's environment changed a capture setting of this route, " &
       "such as REPRO_MONITOR_INTEREST or REPRO_MONITOR_EVIDENCE; the child " &
       "was given this route's own values)"

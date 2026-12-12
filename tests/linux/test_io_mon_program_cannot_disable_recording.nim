@@ -48,6 +48,18 @@
 ##   ("changed a capture setting of this route"). At the parent of the
 ##   commit that added these cases the child recorded neither the read
 ##   (`proc`) nor the probe (`reads-only`), and the capture was `mcComplete`.
+## - "a child started with a clean / empty / repeat / unset environment": the
+##   same rule on the other child paths. The program execs with an
+##   environment that names no route but sets `REPRO_MONITOR_INTEREST=proc`
+##   (clean), with none at all (empty, the control: nothing changed, no
+##   loss), with `REPRO_MONITOR_INTEREST=proc` twelve times (repeat: more
+##   entries than there are settings), and with `REPRO_MONITOR_DEP_SHM` when
+##   the launcher set none (unset), and through system(3) and popen(3) after
+##   a setenv of `REPRO_MONITOR_INTEREST=proc` (libc starts their shell with
+##   the program's own environ). The child must record the read and the
+##   probe, and every case but the control is a loss. At the parent of the
+##   commit that added these cases clean, repeat, unset, system and popen
+##   failed.
 ##
 ## SHIM INTERNALS.
 ## - "the published shim has no static symbol table": `scripts/build_shim.sh`
@@ -58,9 +70,14 @@
 ## - "a shim-internal function called from outside the shim is refused": the
 ##   functions that register the hooks, arm or withdraw a loss, or reset the
 ##   raw-syscall queue check that their caller lies in the shim image
-##   (`CT_SHIM_CALLER_ONLY`). A program that finds them in a test build's
-##   symbol table and calls them to unregister the open hooks gets nothing
-##   changed and a loss, and its later read is recorded.
+##   (`CT_SHIM_CALLER_ONLY`), and so does the hook-depth guard of
+##   nim-stackable-hooks that the shim links in. A program that finds them in
+##   a test build's symbol table and calls them (to unregister the open hooks
+##   and raise its hook depth) gets nothing changed and a loss, and its later
+##   read is recorded.
+## - "the hook-depth guard called from outside the shim is refused": the
+##   same with only nim-stackable-hooks' guard called, so the loss can come
+##   only from the guard's report to the shim.
 ##
 ## The rest of the export table is reviewed by
 ## `test_io_mon_shim_exports_only_reviewed_symbols`. Code that calls shim
@@ -288,12 +305,13 @@ const internalCallSource = """
 #include <unistd.h>
 #include "shim_local_symbol.h"
 
-/* internal MARKER: call shim-internal functions that change what is
- * recorded, found in the shim's symbol table (a test build keeps one),
+/* internal MARKER [enter]: call shim-internal functions that change what
+ * is recorded, found in the shim's symbol table (a test build keeps one),
  * with the arguments that would turn recording of open(2) off, then read
- * MARKER. Exit 3 when a function is not found. */
+ * MARKER. With "enter", call only the hook-depth guard. Exit 3 when a
+ * function is not found. */
 int main(int argc, char **argv) {
-  if (argc != 2) return 2;
+  if (argc != 2 && argc != 3) return 2;
   void (*set_open)(void *) = (void (*)(void *))shim_local_symbol(NULL,
       "ct_linux_preload_register_open_hook");
   void (*set_open64)(void *) = (void (*)(void *))shim_local_symbol(NULL,
@@ -302,16 +320,92 @@ int main(int argc, char **argv) {
       "ct_linux_preload_register_openat_hook");
   void (*reset)(void) = (void (*)(void))shim_local_symbol(NULL,
       "ct_linux_inline_syscall_reset");
-  if (!set_open || !set_open64 || !set_openat || !reset) return 3;
-  set_open(NULL);
-  set_open64(NULL);
-  set_openat(NULL);
-  reset();
+  void (*enter)(void) = (void (*)(void))shim_local_symbol(NULL,
+      "stackable_linux_preload_enter_hook");
+  if (!set_open || !set_open64 || !set_openat || !reset || !enter) return 3;
+  if (argc == 2) {
+    set_open(NULL);
+    set_open64(NULL);
+    set_openat(NULL);
+    reset();
+  }
+  enter();
   char buf[16];
   int fd = open(argv[1], O_RDONLY);
   if (fd < 0 || read(fd, buf, sizeof buf) <= 0) return 4;
   close(fd);
   return 0;
+}
+"""
+
+const envSource = r"""
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern char **environ;
+
+/* env MODE MARKER MISSING: exec this program as "child" (which reads MARKER
+ * and stats MISSING) with an environment shaped by MODE:
+ *   clean   only REPRO_MONITOR_INTEREST=proc
+ *   empty   nothing at all
+ *   repeat  this environment plus REPRO_MONITOR_INTEREST=proc twelve times
+ *           (more entries than there are capture settings)
+ *   unset   this environment plus REPRO_MONITOR_DEP_SHM, which the launcher
+ *           did not set
+ *   system, popen
+ *           setenv REPRO_MONITOR_INTEREST=proc, then start the child through
+ *           system(3) or popen(3), whose shell libc starts with environ */
+int main(int argc, char **argv) {
+  if (argc == 4 && strcmp(argv[1], "child") == 0) {
+    char buf[16];
+    int fd = open(argv[2], O_RDONLY);
+    if (fd < 0 || read(fd, buf, sizeof buf) <= 0) return 5;
+    close(fd);
+    struct stat st;
+    (void)stat(argv[3], &st);
+    return 0;
+  }
+  if (argc != 4) return 2;
+  char *child[] = {argv[0], "child", argv[2], argv[3], NULL};
+  static char interest[] = "REPRO_MONITOR_INTEREST=proc";
+  static char depShm[] = "REPRO_MONITOR_DEP_SHM=/nonexistent/io-mon-set.shard0";
+  if (strcmp(argv[1], "system") == 0 || strcmp(argv[1], "popen") == 0) {
+    char command[4096];
+    snprintf(command, sizeof command, "'%s' child '%s' '%s'", argv[0],
+             argv[2], argv[3]);
+    if (setenv("REPRO_MONITOR_INTEREST", "proc", 1) != 0) return 3;
+    if (argv[1][0] == 's') return system(command) == 0 ? 0 : 6;
+    FILE *f = popen(command, "r");
+    if (f == NULL) return 6;
+    return pclose(f) == 0 ? 0 : 6;
+  }
+  if (strcmp(argv[1], "clean") == 0) {
+    char *env[] = {interest, NULL};
+    execve("/proc/self/exe", child, env);
+  } else if (strcmp(argv[1], "empty") == 0) {
+    char *env[] = {NULL};
+    execve("/proc/self/exe", child, env);
+  } else {
+    size_t n = 0;
+    while (environ[n] != NULL) ++n;
+    char **env = calloc(n + 13, sizeof(char *));
+    if (env == NULL) return 3;
+    for (size_t i = 0; i < n; ++i) env[i] = environ[i];
+    if (strcmp(argv[1], "repeat") == 0) {
+      for (size_t i = 0; i < 12; ++i) env[n + i] = interest;
+    } else if (strcmp(argv[1], "unset") == 0) {
+      env[n] = depShm;
+    } else {
+      return 2;
+    }
+    execve("/proc/self/exe", child, env);
+  }
+  return 4;
 }
 """
 
@@ -420,7 +514,8 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
       result]))
     doAssert built.exitCode == 0, built.output
 
-  proc run(argv: seq[string]; tag: string; useShim = shim): MonitorResult =
+  proc run(argv: seq[string]; tag: string; useShim = shim;
+           extra: seq[(string, string)] = @[]): MonitorResult =
     putEnv("REPRO_MONITOR_SHIM_LIB", useShim)
     var req: FsSnoopRequest
     req.command = argv
@@ -428,6 +523,7 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
     req.streamMode = fsoNone
     for key, value in unmonitoredEnv().pairs: req.env.add (key, value)
     req.env.add ("REPRO_MONITOR_SHIM_LIB", useShim)
+    for kv in extra: req.env.add kv
     result = runMonitored(req)
     checkpoint(tag & ": exit=" & $result.exitCode & " completeness=" &
       $result.completeness)
@@ -471,6 +567,16 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
     check markerRecorded(r)
     check r.lossNamed("called from outside the shim image")
 
+  test "the hook-depth guard called from outside the shim is refused":
+    # Raising the hook depth would make the shim's hooks pass every call
+    # through unrecorded. The guard is nim-stackable-hooks' and reports the
+    # foreign call to the shim, which records the loss.
+    let internal = build("internal", internalCallSource)
+    let r = run(@[internal, marker, "enter"], "internal-enter", symShim)
+    check r.exitCode == 0
+    check markerRecorded(r)
+    check r.lossNamed("called from outside the shim image")
+
   let narrow = build("narrow", narrowSource)
   let missing = work / "missing-input"
   for (variable, value) in [("REPRO_MONITOR_INTEREST", "proc"),
@@ -486,6 +592,27 @@ suite "io-mon Linux: a monitored program cannot turn recording off":
         r.completeness == mcIncomplete
       check r.lossNamed("changed a capture setting of this route")
       check markerRecorded(r)
+
+  # The same rule on the other child paths: an environment that names no
+  # route (a clean one), a repeated setting, and a setting the launcher did
+  # not set. Each child must record its read and probe; a changed setting is
+  # a loss.
+  let envProbe = build("envprobe", envSource)
+  for mode in ["clean", "empty", "repeat", "unset", "system", "popen"]:
+    test "a child started with a " & mode & " environment keeps the route's settings":
+      # "unset": no dependency set, so the launcher leaves
+      # REPRO_MONITOR_DEP_SHM unset.
+      let extra =
+        if mode == "unset": @[("REPRO_MONITOR_DEP_SHM_DISABLE", "1")]
+        else: newSeq[(string, string)]()
+      let r = run(@[envProbe, mode, marker, missing], "env-" & mode,
+        extra = extra)
+      check r.exitCode == 0
+      check markerRecorded(r)
+      check r.depFile.records.anyIt(it.path == missing) or
+        r.completeness == mcIncomplete
+      if mode != "empty":
+        check r.lossNamed("child capture route invalid")
 
   if priorShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", priorShim)
   else: delEnv("REPRO_MONITOR_SHIM_LIB")
