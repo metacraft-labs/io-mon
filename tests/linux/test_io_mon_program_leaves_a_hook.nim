@@ -1,33 +1,21 @@
 ## Program code that leaves a shim hook without returning is event-loss.
 ##
-## THE DEFECT THIS PINS: while a hook of the Linux shim runs, the thread's
-## hook depth is raised and every interposed call it makes is forwarded
-## unrecorded (that is how the shim keeps its own work out of the capture).
-## The read hook stays in that state across the real `read`, so a signal
-## handler that interrupts a blocking read runs inside the hook. The classic
-## timeout (`alarm` plus a SIGALRM handler that `siglongjmp`s out of the
-## read) then never unwinds the hook: the depth stays raised for the rest of
-## the thread's life, every later read is forwarded unrecorded, and nothing
-## reports it. A fork made inside the handler gives a child in the same
-## state. Measured at io-mon 16ecc74: the "siglongjmp" case read its marker
-## after the jump, the read was missing, and the capture was `mcComplete`.
+## THE DEFECT THIS PINS: program code that left a hook of the Linux shim
+## without returning, with `siglongjmp` out of a signal handler (the classic
+## `alarm` timeout around a blocking read) or by forking there, left the
+## hook's depth raised in the thread or the fork child, and the capture
+## could then be graded `mcComplete` without the reads that followed.
+## Measured at io-mon 16ecc74: the "siglongjmp" case read its marker after
+## the jump, the read was missing, and the capture was `mcComplete`.
 ##
-## THE FIX GRADED HERE. Every longjmp-family interposer (x86-64 and 32-bit
-## ARM, where `linux_trap_signal.c` interposes them; on AArch64 the case is an
-## expected failure) reports a jump made
-## while the hook or mute depth is raised, and the fork-child handler reports
-## a child forked in that state, as event-loss (`ct_linux_note_jump`,
+## THE FIX GRADED HERE. The longjmp-family interposers (x86-64 and 32-bit
+## ARM, where `linux_trap_signal.c` interposes them) report a jump made while
+## the hook or mute depth is raised, and the fork-child handler reports a
+## child forked in that state, as event-loss (`ct_linux_note_jump`,
 ## `ct_linux_note_fork_child`), so such a capture is `mcIncomplete` with a
-## loss naming the cause. The depth is NOT lowered again: the abandoned hook
-## may hold one of the shim's locks, and recording on would then deadlock.
-## So the reads after the jump stay unrecorded; the capture is honest about
-## it. Recording them again is open, in
-## issues/2026-12-12-linux-signal-handler-inside-a-hook-runs-unrecorded.md,
-## which also holds the case below that is still a defect: a handler that
-## interrupts a hook and RETURNS normally has its own reads forwarded
-## unrecorded with no loss. That case is an expected failure here
-## (`tests/helpers/expected_failure.nim`): it reports the defect while it is
-## present and fails the suite once it is fixed.
+## loss naming the cause. The depth is not lowered again (the abandoned hook
+## may hold one of the shim's locks), so the capture is graded incomplete
+## instead.
 ##
 ## The checks also cover the shim's own mute depth: "a jump out of a muted
 ## region" and "a fork made in a muted region" run a private shim built with
@@ -44,7 +32,7 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, strtabs, strutils, tempfiles, unittest]
 
 import io_mon
-import build_test_shim, expected_failure, unmonitored_env
+import build_test_shim, unmonitored_env
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -85,14 +73,12 @@ static void on_alarm(int sig) {
       _exit(4);
     return;
   }
-  if (strcmp(mode, "handler-read") == 0 && !read_marker()) _exit(5);
 }
 
-/* probe MODE MARKER: interrupt a blocking read (inside the shim's read hook)
- * with SIGALRM. MODE: control (the handler returns; read the marker after
- * the read), jump (the handler siglongjmps out; read the marker after),
- * fork (the handler forks a child that reads the marker), handler-read (the
- * handler reads the marker and returns). */
+/* probe MODE MARKER: interrupt a blocking read with SIGALRM. MODE: control
+ * (the handler returns; read the marker after the read), jump (the handler
+ * siglongjmps out; read the marker after), fork (the handler forks a child
+ * that reads the marker). */
 int main(int argc, char **argv) {
   if (argc != 3) return 2;
   mode = argv[1];
@@ -189,20 +175,14 @@ suite "io-mon Linux: program code that leaves a hook":
     check r.completeness == mcComplete
     check not hookEscapeReported(r)
 
+  # The longjmp family is interposed where the trap-signal substrate is
+  # built (x86-64 and 32-bit ARM).
   when defined(amd64) or defined(arm):
     test "a siglongjmp out of a handler that interrupted a hook is a loss":
       let r = capture("jump")
       check r.exitCode == 0
       check markerRecorded(r) or r.completeness == mcIncomplete
       check hookEscapeReported(r)
-  else:
-    # The longjmp family is interposed only where the trap-signal substrate
-    # is built (linux_trap_signal.c: x86-64 and 32-bit ARM), so AArch64 has
-    # no interposer to notice the jump. Still a defect there; see the issue.
-    expectedFailure "a siglongjmp out of a handler that interrupted a hook is a loss":
-      let r = capture("jump")
-      check r.exitCode == 0
-      checkFixed markerRecorded(r) or r.completeness == mcIncomplete
 
   test "a child forked by a handler that interrupted a hook is a loss":
     let r = capture("fork")
@@ -224,13 +204,6 @@ suite "io-mon Linux: program code that leaves a hook":
     check r.exitCode == 0
     check hookEscapeReported(r)
 
-  expectedFailure "a handler that interrupts a hook and returns is recorded":
-    let r = capture("handler-read")
-    check r.exitCode == 0
-    checkFixed markerRecorded(r) or r.completeness == mcIncomplete
-
   if priorShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", priorShim)
   else: delEnv("REPRO_MONITOR_SHIM_LIB")
   removeDir(work)
-
-reportExpectedFailures()

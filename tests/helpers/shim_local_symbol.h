@@ -5,8 +5,8 @@
  * table, so a monitored program cannot reach them through `dlsym`
  * (src/io_mon/hooks/linux_preload_versions.map). A few tests still call one
  * of them on purpose, to drive a path the shim normally takes itself. They
- * find it here instead: in the shim file's own `.symtab` (the shim is built
- * unstripped), relocated by the load address `dl_iterate_phdr` reports.
+ * find it here instead, in the shim file's own symbol table, relocated by
+ * the load address `dl_iterate_phdr` reports.
  *
  * shim_local_symbol(image, name): `image` is the path the shim was loaded
  * from, as the loader reports it, or NULL for the first loaded object whose

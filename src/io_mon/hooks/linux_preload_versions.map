@@ -20,8 +20,8 @@
 # The other `local:` patterns keep the shim's internals out of the dynamic
 # symbol table too. Anything exported can be found with `dlsym` and called by
 # the monitored program, and several internals would let it hide its own
-# reads: the hook-depth guard (`stackable_linux_preload_enter_hook` mutes the
-# thread), the raw-syscall event reset and loss retraction, the `*_real_*`
+# reads: the hook-depth guard, the raw-syscall event reset and loss
+# retraction, the `*_real_*`
 # entry points (the real libc call, unrecorded), the hook registration and
 # code-patching functions, and the raw-syscall owner protocol of nested shims,
 # whose subscriber callbacks run inside the shim's hooks. The shim calls all

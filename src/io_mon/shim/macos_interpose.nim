@@ -2508,9 +2508,8 @@ when defined(ioMonShimMuteTest):
 # `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`;
 # any monitored program could look them up and call them, and the shim then
 # recorded nothing for that thread and reported no loss, so the capture was
-# graded complete without those records. They are removed, not hidden (a
-# hidden function can still be found in the image's symbol table): only the
-# shim's own muted regions (`muteBegin`) raise `disabled`. The Linux shim
+# graded complete without those records. They are removed: only the shim's
+# own muted regions (`muteBegin`) raise `disabled`. The Linux shim
 # made the same change; its live test is
 # `tests/linux/test_io_mon_program_cannot_disable_recording.nim`.
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib.} =

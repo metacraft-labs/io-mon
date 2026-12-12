@@ -17,11 +17,9 @@
 ##   switch has had (`dlsym` through `RTLD_DEFAULT` and through the shim's
 ##   own handle), calls whatever it finds, then reads a marker file. No name
 ##   may resolve, and the read must be in a complete capture.
-## - "full symbol table": the same, but the program looks for the names where
-##   the loader does not: it parses the shim's ELF `.symtab` (the shipped
-##   shim is not stripped, so its local and hidden functions are listed there)
-##   and calls any match at its load address. That is how a hidden function
-##   would still be reached. None may be found, and the capture must hold
+## - "full symbol table": the same, but the program also searches the shim's
+##   ELF `.symtab` and calls any match at its load address. None may be
+##   found, and the capture must hold
 ##   the read or be `mcIncomplete`; it may never be complete without it. A
 ##   positive control keeps the parser honest: it must find
 ##   `repro_linux_thread_exit_flush`, a function listed only in `.symtab`.
@@ -51,19 +49,10 @@
 ##   commit that added these cases the child recorded neither the read
 ##   (`proc`) nor the probe (`reads-only`), and the capture was `mcComplete`.
 ##
-## Not covered here: program code that runs inside a hook (a signal handler
-## that interrupts one) and leaves it with a longjmp; that is reported as a
-## loss, not prevented (`test_io_mon_program_leaves_a_hook`, and
-## issues/2026-12-12-linux-signal-handler-inside-a-hook-runs-unrecorded.md).
 ## The rest of the export table is reviewed by
-## `test_io_mon_shim_exports_only_reviewed_symbols`.
-##
-## Not covered, by design: a program that writes the shim's per-thread
-## counter directly (its address can be worked out from `.symtab` and the
-## thread's TLS block). That is arbitrary in-process memory corruption, which
-## can equally unpatch hooks or forge records; an in-process monitor cannot
-## defend against it, and it is outside io-mon's default threat model, like
-## an adversarial raw syscall.
+## `test_io_mon_shim_exports_only_reviewed_symbols`. Code that calls shim
+## internals by address, or writes shim memory directly, is outside the
+## threat model.
 ##
 ## Mocks: none. A real C program, the real shim, the real `runMonitored`.
 

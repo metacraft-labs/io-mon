@@ -4,7 +4,7 @@
 ## `dlsym` and called by the program the shim monitors. The shim used to
 ## export about 450 of them, and several let a program hide its own reads
 ## with no loss: `repro_monitor_shim_disable_current_thread` (removed),
-## `stackable_linux_preload_enter_hook` (mutes the calling thread),
+## the hook-depth guard,
 ## `ct_linux_inline_syscall_reset` with `ct_linux_retract_inline_loss_if_drained`
 ## (forget trapped raw-syscall reads and withdraw their loss), the
 ## `ct_linux_preload_real_*` entry points (the real libc call, unrecorded), the
@@ -163,8 +163,7 @@ static int read_file(const char *path) {
 
 #define LOOKUP(name) dlsym(RTLD_DEFAULT, name)
 
-/* Internals that used to be exported and could change what is recorded:
- * none may be found by name. */
+/* Internal names that must not be exported. */
 static const char *const hidden[] = {
   "ct_linux_preload_raw_owner_subscribe_v2",
   "ct_linux_preload_syscall_replacement",

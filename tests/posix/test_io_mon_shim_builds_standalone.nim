@@ -121,7 +121,6 @@ suite "io-mon shim standalone relocation":
       when defined(linux):
         # The hook substrate is linked in, but is no longer exported: the
         # version script keeps it out of the dynamic symbol table, because
-        # a monitored program could call it (`stackable_linux_preload_enter_hook`
-        # alone mutes the calling thread). The reviewed export list is
+        # a monitored program could call it. The reviewed export list is
         # `tests/linux/test_io_mon_shim_exports_only_reviewed_symbols.nim`.
         check not syms.contains("stackable_linux_")

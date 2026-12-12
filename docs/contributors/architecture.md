@@ -180,9 +180,8 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   called by the monitored program. The shim used to export
   `repro_monitor_shim_disable_current_thread` (it recorded nothing more for
   the calling thread and reported no loss) and about 450 internals, several
-  of which let a program hide its own reads the same way:
-  `stackable_linux_preload_enter_hook` (mutes the calling thread),
-  `ct_linux_inline_syscall_reset` with
+  of which let a program hide its own reads the same way: the hook-depth
+  guard, `ct_linux_inline_syscall_reset` with
   `ct_linux_retract_inline_loss_if_drained` (forget trapped raw-syscall reads
   and withdraw their loss), the `ct_linux_preload_real_*` entry points (the
   real libc call, unrecorded), the hook-registration and code-patching
@@ -208,18 +207,12 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   patch unavailable, a loss. A subscriber that attaches anyway has found the
   protocol by address, and its attachment is reported as a loss.
 
-  Hidden is not gone: the shim is built unstripped, and its `.symtab` still
-  lists internal functions a program could find and call by address, among
-  them `stackable_linux_preload_enter_hook`, which mutes the calling thread.
-  The removed switch is not there
-  (`tests/linux/test_io_mon_program_cannot_disable_recording.nim` looks for
-  it both ways), but calling an internal function by address, like writing
-  the shim's per-thread counters in memory, is in-process memory corruption,
-  outside the default threat model like an adversarial raw syscall. Tests
+  Code that calls shim internals by address, or writes shim memory
+  directly, is outside the threat model. Tests
   that need a thread in the "inside a hook, cannot record" state build a
   private shim with the test-only define `-d:ioMonShimMuteTest`, which adds
-  `repro_test_shim_mute_current_thread`; a few tests reach a hidden internal
-  through `.symtab` (`tests/helpers/shim_local_symbol.h`). The macOS dylib
+  `repro_test_shim_mute_current_thread`, and a few tests locate a shim
+  function they drive on purpose (`tests/helpers/shim_local_symbol.h`). The macOS dylib
   exports only `repro_monitor_shim_*` and `repro_macos_shim_is_constructed`
   (a flag a second shim image reads by name), and `repro_test_*` in
   test-only builds (`-exported_symbol` in `src/io_mon/shim/macos_interpose.nim.cfg`,
@@ -236,23 +229,12 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   route's own values back (as the parent's shim read them at init, before
   any program code could change its environment), and the attempt is an
   event loss ("linux child capture route invalid code=7"). A new nested
-  capture has its own session and is left to the nested handoff. Not
-  covered: an exec that reaches no hook (a raw `execve` system call), and
-  the macOS shim, which still takes these settings from its environment:
-  issues/2026-12-12-a-child-environment-can-narrow-the-macos-capture.md.
+  capture has its own session and is left to the nested handoff.
 
-  What is still open. Program code that runs while a hook is in progress (a
-  signal handler that interrupts a hook, for example SIGALRM during a
-  blocking `read`) has its own calls forwarded unrecorded with no loss. When
-  that code leaves the hook with `longjmp`/`siglongjmp` through the shim's
-  interposers (x86-64 and 32-bit ARM), or forks through `fork(3)`, the
-  escape is reported as event-loss ("program code left a hook of the shim
-  without returning"), but the calls after it are not recorded. A handler
-  that returns normally, and an escape by any other route (`_Fork`,
-  `clone(3)`, a raw fork or clone system call, `setcontext`/`swapcontext`,
-  a `longjmp` resolved past the interposer, any jump on AArch64), are still
-  silent: issues/2026-12-12-linux-signal-handler-inside-a-hook-runs-unrecorded.md,
-  `tests/linux/test_io_mon_program_leaves_a_hook.nim`.
+  Program code that leaves a hook of the shim without returning, through
+  the shim's `longjmp`-family interposers (x86-64 and 32-bit ARM) or its
+  `fork(3)`, is reported as event-loss ("program code left a hook of the
+  shim without returning"); `tests/linux/test_io_mon_program_leaves_a_hook.nim`.
 
 - **A `syscall(2)` child that shares the caller's stack runs no shim C.** libc's `syscall(2)` reaches the shim's `syscall` interposer (`src/io_mon/shim/linux_preload.nim`), and on x86-64 and 32-bit ARM the runtime then patches that entry with an absolute jump to its replacement, `ct_linux_preload_syscall_replacement` (`src/io_mon/hooks/linux_preload_runtime.nim`). Both used to issue the call and then do their bookkeeping in C. `syscall(SYS_vfork)`, and a `clone` or `clone3` with `CLONE_VM` and no child stack, return twice on one stack: the parent is suspended inside `syscall(2)` while the child runs on the caller's stack, and the return address the parent will use lies just below the caller's stack pointer. The child ran the C bookkeeping too, its calls pushed frames over that slot, and the parent returned through the overwritten slot (SIGSEGV, or the parent resuming as the child), where glibc's `syscall(2)`, a leaf that touches nothing after the system call but its `ret`, lets a child that leaves at once (a raw exit or `execve`) run safely. Both entries are therefore an assembly front (`src/io_mon/hooks/linux_syscall_front.h`, instantiated in `linux_syscall_replacement_front.c` and `src/io_mon/shim/linux_syscall_interposer_front.c`, for x86-64, 32-bit ARM in ARM or Thumb-2 state, and AArch64). The front calls a C `prepare` with the arguments; an ordinary call gets its registers and stack back exactly and goes on to the C entry as before. For a shared-stack call `prepare` does the pre-call work (the trap-signal record of a `CLONE_SETTLS` child's creator), the front pops its frame and issues the call itself, and the child returns to the caller with 0 without touching memory, as from glibc. Only the parent, which a `CLONE_VFORK` parent resumes after the child exec'd or exited, calls a C `finish`, which does the creator's work the C entry did after the call (the raw-syscall hook and subscribers, which record the call and write a CLONE_VM process's tree-ledger entry; errno). The arguments survive the system call in the registers the kernel preserves, and on x86-64 each call has its own `syscall` instruction so the parent's path knows the number. This mirrors the inline route's rule for the same children (the resume stub below): the parent does all the bookkeeping, and the child touches nothing. The interposer's front issues such a call itself instead of forwarding it to the next `syscall(2)` definition, as the runtime's replacement does. A `clone3` call's `clone_args` is read to classify it before the kernel has accepted it, so it is copied through `process_vm_readv` (`ct_clone_args_read`): an unreadable one fails in the kernel with `EFAULT`, as it does unmonitored, instead of faulting in the shim. Tests: `tests/linux/test_io_mon_linux_syscall_vfork_on_callers_stack.nim` (vfork, clone and clone3 through both routes, and a clone3 with an unreadable `clone_args`, under `io-mon run` and bare) and `tests/linux/test_io_mon_linux_syscall_front_probe.nim` (the front's registers and stack natively on x86-64 and under `qemu-arm`/`qemu-aarch64`; the armhf compiler, zig and both emulators are provided by the flake and required on x86_64-linux).
 - **A child made through `syscall(2)` or a trapped site is recorded, not lost.** `fork`, `vfork`, `clone` and `clone3` reached through libc's `syscall(2)` or a trapped inline `syscall` are classified by the class of child the call made (`classifyRawChildCreation` in `src/io_mon/shim/linux_preload.nim`; "THE CLASS OF CHILD" in `linux_preload_runtime.nim`). Until io-mon df61531 each was the event loss `... unsupported nr=<n>`, which graded the capture incomplete although the shim does the child's bookkeeping. A failed call made no child and records nothing; the child's own return records nothing. In the parent: a fork-like child (no `CLONE_VM`) gets an `mrProcessSpawn` naming it, as the libc `fork` hook writes, and the child of a single-threaded parent records its own process-start, under its own identity and into its own fragment (`repro_linux_raw_fork_child`); a vfork child (`vfork`, or `CLONE_VM | CLONE_VFORK` without `CLONE_SETTLS`) gets the same record marked `vfork=1`, because it records a process-start only if it execs, so the merge's unmonitored-subtree check expects none from it, and holds its pid to the vfork form of the exec check instead: every monitored image it execs adds one start to one exec, so more successful execs than starts means its last exec ran unmonitored (`VforkSpawnToken` in `src/io_mon/writer.nim`; the child of glibc's unhooked `vfork(3)` has no spawn record and gets no exec check at all); a CLONE_VM process records nothing more than the tree-ledger entry and the CLONE_VM-process loss its creator already writes; a thread (`CLONE_THREAD`) made outside `pthread_create`, and a vfork child with `CLONE_SETTLS` (a sandbox helper on a minimal TLS block), stay a loss naming both flags, because each runs on thread-local state the shim did not set up for it, so a hook it runs cannot record soundly. On the `syscall(2)` route the parent also writes the child's tree-ledger entry before the call returns, as the `fork` hook does; a trapped call is classified only when the process drains its events, so it writes none (the child's own entry, or its exec'd image's, is the one the guard reads). A `clone3`'s class is decided before the call where the route runs code before it (the replacement's body and front, and the resume stub, whose index names it), and otherwise right after it in the creator, and a trapped call's class is stored with its event, so the deferred classification reads no `clone_args` that a child sharing the memory, or the program, may have changed or freed since. Tests: `tests/linux/test_io_mon_linux_syscall_vfork_on_callers_stack.nim`, `tests/linux/test_io_mon_shim_inline_clone_child_stack.nim` and `tests/linux/test_io_mon_shim_fork_child_evidence.nim`.

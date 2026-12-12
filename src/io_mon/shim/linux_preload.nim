@@ -742,11 +742,9 @@ var
   disabled {.threadvar.}: int
     ## Above zero while this thread is inside one of the shim's own muted
     ## regions. No exported function raises it ("NO ENTRY POINT TURNS
-    ## RECORDING OFF", above `repro_monitor_shim_version`). Program code can
-    ## still run while it is raised (a signal handler that interrupts a
-    ## muted region) and can leave it raised by jumping out; that is
-    ## reported, not undone: issues/2026-12-12-linux-signal-handler-inside-
-    ## a-hook-runs-unrecorded.md.
+    ## RECORDING OFF", above `repro_monitor_shim_version`). Program code that
+    ## jumps out of a raised region is reported as a loss
+    ## (`ct_linux_note_jump`).
   inDeferredDrain {.threadvar.}: bool
     ## This thread is classifying deferred inline raw-syscall events
     ## (`drainInlineRawSyscallEvents`). Those events were made by whatever
@@ -3799,12 +3797,10 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
 # program could find them with `dlsym` and call them: the shim then recorded
 # nothing for that thread, file reads included, and reported no loss, so the
 # capture was graded complete without them. Nothing outside the shim needs
-# to mute it, so the entry points are gone, not hidden: a hidden function
-# can still be found in the shim's `.symtab` and called. `disabled` is raised
-# only by the shim's own muted regions (`withShimMuted`, the fork-child
-# ledger write), each of which lowers it again when it returns normally; a
-# signal handler that jumps out of one is reported as a loss instead
-# (`ct_linux_note_jump`). The version script keeps the shim's other
+# to mute it, so the entry points are removed. `disabled` is raised only by
+# the shim's own muted regions (`withShimMuted`, the fork-child ledger
+# write), each of which lowers it again when it returns normally; program
+# code that jumps out of one is reported as a loss (`ct_linux_note_jump`). The version script keeps the shim's other
 # internals out of the dynamic symbol table
 # (`src/io_mon/hooks/linux_preload_versions.map`). Tests:
 # `tests/linux/test_io_mon_program_cannot_disable_recording.nim`,

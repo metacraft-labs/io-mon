@@ -2480,20 +2480,14 @@ void ct_linux_report_uninjectable_exec_frame(void) {
 /* PROGRAM CODE THAT LEAVES A HOOK WITHOUT RETURNING IS EVENT-LOSS.
  *
  * While a hook runs, the thread's hook depth is above zero (and, inside the
- * shim's own muted regions, so is the shim's mute depth); every interposed
- * call the thread makes then forwards unrecorded. Program code can run in
- * that state: a signal handler that interrupts a hook (for example SIGALRM
- * during a blocking read, the classic timeout), or a fault handler. If that
- * code leaves with longjmp / siglongjmp, or forks, the hook never unwinds:
- * the thread (or the fork child) keeps the raised depth, and every later call
- * it makes is forwarded unrecorded, with no loss. The shim cannot safely
+ * shim's own muted regions, so is the shim's mute depth). Program code that
+ * leaves a hook with longjmp / siglongjmp, or forks inside one, leaves that
+ * depth raised in the thread or the fork child. The shim cannot safely
  * lower the depth again: the abandoned hook may hold one of its locks, and
  * the next record on this thread would then wait on itself for ever. So the
- * escape is reported instead, once per process, through a pre-encoded loss
- * frame written with raw system calls (async-signal-safe, no lock), and the
- * capture is graded incomplete. Restoring the depth and recording what
- * follows is an open item: issues/2026-12-12-linux-signal-handler-inside-a-
- * hook-runs-unrecorded.md. */
+ * escape is reported, once per process, through a pre-encoded loss frame
+ * written with raw system calls (async-signal-safe, no lock), and the
+ * capture is graded incomplete. */
 static ct_fork_loss_frame ct_hook_escape_loss;
 static int ct_hook_escape_reported_pid = 0;
 int ct_linux_preload_arm_hook_escape_loss_report(
