@@ -851,6 +851,16 @@ type
       ## reaches the child, and whatever the child reads from it is an input
       ## nobody recorded. Executable resolution is unaffected (see `env`
       ## above), so pass an absolute `command[0]`.
+    exemptImages*: seq[string]
+      ## Linux: files of the build's declared, hash-pinned toolchain closure
+      ## whose raw syscalls the shim may leave untrapped (SEC-747). The host
+      ## lists each by (device, inode) and GNU build-id in a 0400 file in the
+      ## run's fragment directory before the tree starts, and keeps its own
+      ## copy: the shim exempts an object only when both match, reports each
+      ## exemption in-band, and the merge grades any exemption not on the
+      ## host's copy as a loss. Nothing else is exempt by name or directory;
+      ## only the C runtime the loader resolved for each process is, and with
+      ## a list given, a C runtime object it does not name is a loss.
     inlineSiteTables*: string
       ## Linux x86-64: a path this host can open (normally
       ## `/proc/<pid>/fd/<n>`) naming a SEALED inline site table file produced

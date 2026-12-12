@@ -79,7 +79,7 @@ suite "io-mon's command line is clispec's":
       let runPage = run(cli, @["run", "--help"]).stdout
       for flag in ["--depfile", "--events", "--format", "--event-stream",
                    "--interest", "--evidence", "--inline-site-tables",
-                   "--capture-stdio", "--capture-stdio-path"]:
+                   "--exempt-image", "--capture-stdio", "--capture-stdio-path"]:
         checkpoint("flag: " & flag)
         check flag in runPage
 
@@ -111,6 +111,8 @@ suite "io-mon's command line is clispec's":
     let flags = @["--depfile", "d.iomon", "--events", "jsonl",
                   "--event-stream", "e.jsonl", "--interest", "file-reads,proc",
                   "--evidence", "reads-only", "--inline-site-tables", "t.bin",
+                  "--exempt-image", "/nix/store/a-cc/bin/cc",
+                  "--exempt-image", "/nix/store/b-libc/lib/libc.so.6",
                   "--capture-stdio-path", "s.txt"]
     let command = @["--", "cc", "-c", "--", "x.c"]
     let viaRun = parseFsSnoopArgs(@["run"] & flags & command)
@@ -124,6 +126,8 @@ suite "io-mon's command line is clispec's":
       check parsed.request.interest == {ecFileReads, ecProcessTree}
       check parsed.request.evidenceScope == esReadsOnly
       check parsed.request.inlineSiteTables == "t.bin"
+      check parsed.request.exemptImages ==
+        @["/nix/store/a-cc/bin/cc", "/nix/store/b-libc/lib/libc.so.6"]
       check parsed.request.captureChildStdio
       check parsed.request.captureStdioPath == "s.txt"
       # Every word after the first `--`, a later `--` included.

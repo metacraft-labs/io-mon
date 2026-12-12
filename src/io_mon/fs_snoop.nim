@@ -5,6 +5,7 @@ import io_mon/reader
 import io_mon/render
 import io_mon/types
 import io_mon/writer
+import io_mon/elf_build_id
 import io_mon/shm/dep_queue
 import io_mon/shim_discovery
 import io_mon/blessed_daemon
@@ -1917,6 +1918,9 @@ type
       siteTableFd: cint        ## This host's descriptor of the sealed inline
                                ## site table it names to the tree, -1 (or 0
                                ## in a default handle, never opened) when none.
+      listedImageTokens: seq[string] ## The image list this host wrote
+                               ## (`writeListedImages`), as `exemptImageToken`s:
+                               ## the merge accepts no other exemption.
       siteTableIdentity: string ## `<dev>:<ino>` of that table: the only table
                                ## whose served-records the merge accepts.
       rootUninjectable: bool   ## The root image is one the loader will not
@@ -2241,6 +2245,50 @@ proc `=destroy`*(h: MonitorHandle) =
   for name, value in fieldPairs(self[]):
     `=destroy`(value)
 
+when defined(linux):
+  proc gnuDevMajor(dev: Dev): cuint
+    {.importc: "gnu_dev_major", header: "<sys/sysmacros.h>".}
+  proc gnuDevMinor(dev: Dev): cuint
+    {.importc: "gnu_dev_minor", header: "<sys/sysmacros.h>".}
+  var ONoFollowFlag {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+  proc writeListedImages(fragmentDir: string; paths: seq[string]):
+      seq[string] =
+    ## Write the image list (`ListedImagesFileName`) for `paths` into the
+    ## run's fragment directory, mode 0400, and return the host's own copy
+    ## as `exemptImageToken`s. A path that cannot be stat'ed or read is left
+    ## out (its object is then scanned like any other).
+    var lines = ""
+    for path in paths:
+      var st: Stat
+      if stat(cstring(path), st) != 0:
+        continue
+      var buildId = ""
+      try:
+        buildId = elfBuildIdHex(path)
+      except IOError, OSError:
+        continue
+      if buildId.len == 0:
+        continue
+      let token = exemptImageToken(uint32(gnuDevMajor(st.st_dev)),
+        uint32(gnuDevMinor(st.st_dev)), uint64(st.st_ino), buildId)
+      result.add token
+      lines.add $gnuDevMajor(st.st_dev) & " " & $gnuDevMinor(st.st_dev) &
+        " " & $st.st_ino & " " & buildId & " " & path & "\n"
+    let file = fragmentDir / ListedImagesFileName
+    let fd = posix.open(cstring(file), O_WRONLY or O_CREAT or O_EXCL or
+                        O_CLOEXEC or ONoFollowFlag, 0o400)
+    if fd < 0:
+      raise newException(OSError, "cannot create " & file)
+    var at = 0
+    while at < lines.len:
+      let n = posix.write(fd, unsafeAddr lines[at], lines.len - at)
+      if n <= 0:
+        discard posix.close(fd)
+        raise newException(OSError, "cannot write " & file)
+      at += n
+    discard posix.close(fd)
+
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
   when defined(macosx):
@@ -2448,6 +2496,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
               "/proc/" & $getCurrentProcessId() & "/fd/" & $fd)
           else:
             discard posix.close(fd)
+    if request.exemptImages.len > 0:
+      h.listedImageTokens = writeListedImages(h.fragmentDir,
+                                              request.exemptImages)
     let spawnEnv = childEnv(request, injected)
     if not h.depSetLive:
       # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
@@ -2788,6 +2839,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
       acceptedSiteTable = h.siteTableIdentity,
+      listedImages = h.listedImageTokens,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
       expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))

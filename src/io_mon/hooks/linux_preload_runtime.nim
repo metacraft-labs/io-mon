@@ -694,6 +694,7 @@ when defined(ioMonInlineWindowTest):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
@@ -11120,6 +11121,313 @@ proc installRawSyscallWrapperPatch*(): RawSyscallPatchStatus {.raises: [].} =
 proc rawSyscallWrapperPatchStatus*(): RawSyscallPatchStatus {.raises: [].} =
   rawSyscallPatchStatus
 
+{.emit: """
+/* IMAGE IDENTITY (SEC-747). Which images the raw-syscall scan leaves alone is
+ * decided by what the image IS, never by its name or directory, which the
+ * program chooses: the C runtime the loader resolved for this process, and
+ * the objects the launcher listed (`linux_mapping_policy.nim`,
+ * `MappingExemption`). These helpers answer it with raw system calls and the
+ * loader's own tables, never through an interposer. */
+
+/* (device, inode) of `path`, required to be the inode the mapping shows:
+ * a path replaced since it was mapped is not the mapped file. statx through
+ * the raw call, its ABI read by offset (stx_ino at 32, stx_dev_major/minor at
+ * 136/140). 1 on success. */
+int ct_linux_mapping_identity(char *path, unsigned long long inode,
+                              unsigned int *dev_major, unsigned int *dev_minor) {
+#ifdef SYS_statx
+  unsigned char buf[256];
+  memset(buf, 0, sizeof(buf));
+  long r = ct_raw_syscall6(SYS_statx, AT_FDCWD, (long)path, 0,
+                           0x100 /* STATX_INO */, (long)buf, 0);
+  if (r != 0) return 0;
+  unsigned long long ino;
+  memcpy(&ino, buf + 32, sizeof(ino));
+  if (inode != 0 && ino != inode) return 0;
+  memcpy(dev_major, buf + 136, sizeof(*dev_major));
+  memcpy(dev_minor, buf + 140, sizeof(*dev_minor));
+  return 1;
+#else
+  (void)path; (void)inode; (void)dev_major; (void)dev_minor;
+  return 0;
+#endif
+}
+
+struct ct_build_id_query {
+  unsigned long address;
+  unsigned char *out;
+  int cap;
+  int len;
+  int found_object;
+};
+
+static int ct_build_id_visit(struct dl_phdr_info *info, size_t size,
+                             void *data) {
+  (void)size;
+  struct ct_build_id_query *q = (struct ct_build_id_query *)data;
+  int contains = 0;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_LOAD) continue;
+    unsigned long lo = (unsigned long)info->dlpi_addr + ph->p_vaddr;
+    if (q->address >= lo && q->address < lo + ph->p_memsz) contains = 1;
+  }
+  if (!contains) return 0;
+  q->found_object = 1;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type != PT_NOTE) continue;
+    const unsigned char *at =
+        (const unsigned char *)(info->dlpi_addr + ph->p_vaddr);
+    const unsigned char *end = at + ph->p_memsz;
+    while (at + sizeof(ElfW(Nhdr)) <= end) {
+      const ElfW(Nhdr) *n = (const ElfW(Nhdr) *)at;
+      const unsigned char *name = at + sizeof(ElfW(Nhdr));
+      const unsigned char *desc = name + ((n->n_namesz + 3) & ~3u);
+      const unsigned char *next = desc + ((n->n_descsz + 3) & ~3u);
+      if (next > end || next <= at) break;
+      if (n->n_type == 3 /* NT_GNU_BUILD_ID */ && n->n_namesz == 4 &&
+          memcmp(name, "GNU", 4) == 0) {
+        int len = (int)n->n_descsz < q->cap ? (int)n->n_descsz : q->cap;
+        memcpy(q->out, desc, (size_t)len);
+        q->len = len;
+        return 1;
+      }
+      at = next;
+    }
+  }
+  return 1;
+}
+
+/* The GNU build-id of the loaded object containing `address`, into `out`;
+ * its length, 0 when the object has none, -1 when no loaded object contains
+ * the address. The callback runs under the loader's lock and only copies. */
+int ct_linux_loaded_build_id(unsigned long address, unsigned char *out,
+                             int cap) {
+  struct ct_build_id_query q = {address, out, cap, 0, 0};
+  dl_iterate_phdr(ct_build_id_visit, &q);
+  return q.found_object ? q.len : -1;
+}
+
+struct ct_exec_address_query {
+  unsigned long base;
+  const char *name;
+  unsigned long found;
+};
+
+static int ct_exec_address_visit(struct dl_phdr_info *info, size_t size,
+                                  void *data) {
+  (void)size;
+  struct ct_exec_address_query *q = (struct ct_exec_address_query *)data;
+  int match = q->name != NULL
+      ? (info->dlpi_name != NULL && strcmp(info->dlpi_name, q->name) == 0 &&
+         (unsigned long)info->dlpi_addr == q->base)
+      : (unsigned long)info->dlpi_addr == q->base;
+  if (!match) return 0;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X)) {
+      q->found = (unsigned long)info->dlpi_addr + ph->p_vaddr;
+      return 1;
+    }
+  }
+  return 1;
+}
+
+/* An address inside the executable segment of the loaded object whose load
+ * base is `base` (and whose name is `name`, when given); 0 when there is
+ * none. */
+static unsigned long ct_exec_address_of(unsigned long base, const char *name) {
+  struct ct_exec_address_query q = {base, name, 0};
+  dl_iterate_phdr(ct_exec_address_visit, &q);
+  return q.found;
+}
+
+/* An executable address of this process's dynamic loader: the object loaded
+ * at the kernel-provided AT_BASE. */
+unsigned long ct_linux_loader_exec_address(void) {
+  unsigned long base = getauxval(AT_BASE);
+  return base == 0 ? 0 : ct_exec_address_of(base, NULL);
+}
+
+/* An executable address of the object the loader resolved for `soname` in
+ * this process, without loading anything; 0 when none is loaded. */
+unsigned long ct_linux_soname_exec_address(char *soname) {
+  void *handle = ct_linux_preload_real_dlopen((char *)soname,
+                                              RTLD_LAZY | RTLD_NOLOAD);
+  if (handle == NULL) return 0;
+  struct link_map *lm = NULL;
+  unsigned long found = 0;
+  if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) == 0 && lm != NULL)
+    found = ct_exec_address_of((unsigned long)lm->l_addr, lm->l_name);
+  dlclose(handle);
+  return found;
+}
+""".}
+
+proc linuxMappingIdentity(path: cstring; inode: culonglong;
+                          major, minor: ptr cuint): cint
+  {.importc: "ct_linux_mapping_identity", cdecl, raises: [].}
+proc linuxLoadedBuildId(address: culong; output: ptr uint8; cap: cint): cint
+  {.importc: "ct_linux_loaded_build_id", cdecl, raises: [].}
+proc linuxLoaderExecAddress(): culong
+  {.importc: "ct_linux_loader_exec_address", cdecl, raises: [].}
+proc linuxSonameExecAddress(soname: cstring): culong
+  {.importc: "ct_linux_soname_exec_address", cdecl, raises: [].}
+
+const
+  MaxExemptImages = 128
+  MaxBuildIdBytes = 40
+  CRuntimeSonames = ["libc.so.6", "libm.so.6", "libmvec.so.1",
+    "libpthread.so.0", "libdl.so.2", "librt.so.1", "libresolv.so.2",
+    "libanl.so.1", "libutil.so.1", "libBrokenLocale.so.1",
+    "libthread_db.so.1"]
+    ## The glibc objects that make up the C runtime, by soname: an object is
+    ## the C runtime only when it is the one the loader resolved for one of
+    ## these names in this process, wherever it lives and whatever its file
+    ## is called.
+
+type
+  ImageIdentity* = object
+    ## An image by what it is: (device, inode) from statx, and, for a listed
+    ## image, its GNU build-id. Plain old data
+    ## (`tests/linux/test_io_mon_shim_globals_are_static`).
+    major*, minor*: uint32
+    inode*: uint64
+    buildIdLen*: int32
+    buildId*: array[MaxBuildIdBytes, uint8]
+
+var
+  cRuntimeImages: array[16, ImageIdentity]
+  cRuntimeImageCount = 0
+    ## The loader and the C runtime objects of this process (`noteCRuntimeImages`).
+  listedImages: array[MaxExemptImages, ImageIdentity]
+  listedImageCount = 0
+  listPresent = false
+    ## The launcher's list (`setListedImages`); `listPresent` once a list was
+    ## supplied at all, even an empty one.
+  exemptionsSeen: array[MaxExemptImages, ImageIdentity]
+  exemptionsSeenCount = 0
+  exemptionsReported = 0
+    ## Each image exempted so far, once, for the in-band report
+    ## (`nextExemptionToReport`).
+
+proc sameFile(a, b: ImageIdentity): bool {.raises: [].} =
+  a.major == b.major and a.minor == b.minor and a.inode == b.inode
+
+proc mappingFileIdentity(mapping: LinuxExecutableMapping;
+                         id: var ImageIdentity): bool {.raises: [].} =
+  if mapping.path.len == 0 or mapping.path[0] != '/' or mapping.inode == 0:
+    return false
+  var major, minor: cuint
+  if linuxMappingIdentity(cstring(mapping.path), culonglong(mapping.inode),
+                          addr major, addr minor) == 0:
+    return false
+  id.major = uint32(major)
+  id.minor = uint32(minor)
+  id.inode = mapping.inode
+  true
+
+proc noteExemption(id: ImageIdentity) {.raises: [].} =
+  for i in 0 ..< exemptionsSeenCount:
+    if sameFile(exemptionsSeen[i], id):
+      return
+  if exemptionsSeenCount < MaxExemptImages:
+    exemptionsSeen[exemptionsSeenCount] = id
+    inc exemptionsSeenCount
+
+proc mappingExemption*(mapping: LinuxExecutableMapping): MappingExemption
+    {.raises: [].} =
+  ## The exemption class of `mapping` by identity (`MappingExemption`).
+  var id: ImageIdentity
+  if not mappingFileIdentity(mapping, id):
+    return meNone
+  for i in 0 ..< cRuntimeImageCount:
+    if sameFile(cRuntimeImages[i], id):
+      return meCRuntime
+  for i in 0 ..< listedImageCount:
+    if sameFile(listedImages[i], id):
+      # Listed by file; exempt only when the loaded object is the build the
+      # launcher listed.
+      var loaded: array[MaxBuildIdBytes, uint8]
+      let n = linuxLoadedBuildId(culong(mapping.start), addr loaded[0],
+                                 cint(MaxBuildIdBytes))
+      if n <= 0 or n != listedImages[i].buildIdLen:
+        return meNone
+      for j in 0 ..< n:
+        if loaded[j] != listedImages[i].buildId[j]:
+          return meNone
+      var exempt = listedImages[i]
+      exempt.major = id.major
+      exempt.minor = id.minor
+      noteExemption(exempt)
+      return meListed
+  meNone
+
+proc noteCRuntimeImages*(mappings: openArray[LinuxExecutableMapping])
+    {.raises: [].} =
+  ## Record the identities of this process's loader (the object at AT_BASE)
+  ## and of the C runtime objects the loader resolved for `CRuntimeSonames`.
+  cRuntimeImageCount = 0
+  var addresses: seq[culong]
+  addresses.add linuxLoaderExecAddress()
+  for soname in CRuntimeSonames:
+    addresses.add linuxSonameExecAddress(cstring(soname))
+  for address in addresses:
+    if address == 0 or cRuntimeImageCount >= cRuntimeImages.len:
+      continue
+    for mapping in mappings:
+      if uint(address) >= mapping.start and uint(address) < mapping.stop:
+        var id: ImageIdentity
+        if mappingFileIdentity(mapping, id):
+          var known = false
+          for i in 0 ..< cRuntimeImageCount:
+            known = known or sameFile(cRuntimeImages[i], id)
+          if not known:
+            cRuntimeImages[cRuntimeImageCount] = id
+            inc cRuntimeImageCount
+        break
+
+proc setListedImages*(entries: openArray[ImageIdentity]) {.raises: [].} =
+  ## The launcher's list, read once at initialisation.
+  listPresent = true
+  listedImageCount = 0
+  for entry in entries:
+    if listedImageCount < MaxExemptImages:
+      listedImages[listedImageCount] = entry
+      inc listedImageCount
+
+proc listedImagesPresent*(): bool {.raises: [].} = listPresent
+
+var cRuntimeUnlistedReported = 0'u32
+  ## Bit i: the i-th C runtime object was already reported as not listed.
+
+proc nextUnlistedCRuntimeImage*(id: var ImageIdentity): bool {.raises: [].} =
+  ## With a list supplied, the next C runtime object it does not name that
+  ## has not been reported yet.
+  if not listPresent:
+    return false
+  for i in 0 ..< cRuntimeImageCount:
+    if (cRuntimeUnlistedReported and (1'u32 shl i)) != 0:
+      continue
+    var listed = false
+    for j in 0 ..< listedImageCount:
+      listed = listed or sameFile(cRuntimeImages[i], listedImages[j])
+    if not listed:
+      cRuntimeUnlistedReported = cRuntimeUnlistedReported or (1'u32 shl i)
+      id = cRuntimeImages[i]
+      return true
+  false
+
+proc nextExemptionToReport*(id: var ImageIdentity): bool {.raises: [].} =
+  ## The next listed image exempted since the last call, for the in-band
+  ## report the consumer checks against its own copy of the list.
+  if exemptionsReported >= exemptionsSeenCount:
+    return false
+  id = exemptionsSeen[exemptionsReported]
+  inc exemptionsReported
+  true
+
 proc currentExecutablePath(): string {.raises: [].} =
   try:
     result = expandSymlink("/proc/self/exe")
@@ -11531,8 +11839,10 @@ proc scanExcludedImages(status: var InlineSyscallPatchStatus) {.raises: [].} =
     status.scanDiagnostic = mappings.diagnostic
     return
   let own = runtimeOwnImageOf(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings)
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if shouldTrapExcludedImageMapping(mapping, executablePath, own):
+    if shouldTrapExcludedImageMapping(mapping, executablePath, own,
+                                      mappingExemption(mapping)):
       scanExcludedImage(mapping, status)
 
 proc otherThreadBlockingTrapSignal(): cint {.raises: [].} =
@@ -11818,9 +12128,11 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     return status
 
   let own = runtimeOwnImage(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings)
   inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
+    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
+                                           mappingExemption(mapping)):
       continue
     patchInlineSyscallMapping(mapping, status, librarySite =
       isLibraryImageMapping(mapping, executablePath))
@@ -11880,9 +12192,11 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
     inlineSyscallPatchStatus = status
     return status
   let own = runtimeOwnImage(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings)
   inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
+    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
+                                           mappingExemption(mapping)):
       continue
     patchInlineSyscallMapping(mapping, status, librarySite =
       isLibraryImageMapping(mapping, executablePath))
