@@ -70,6 +70,8 @@ proc runParams(visibility: string): NimNode {.compileTime.} =
       help = "The run's byte budget for everything the capture writes (default 8 GiB); past it the capture stops and is graded incomplete"
     flag inlineSiteTables is string, visibility = `vis`,
       help = "Linux x86-64: a sealed table of inline syscall sites, produced by an unmonitored caller, that spares the monitored processes the scan of the images it covers"
+    flag exemptImage is seq[string], repeated = true, visibility = `vis`,
+      help = "Linux: a file of the build's declared toolchain whose raw system calls may go untrapped; listed by identity and build-id, repeatable"
     boolFlag captureStdio is bool, visibility = `vis`,
       help = "Capture the command's merged standard output and error instead of passing them through"
     flag captureStdioPath is Option[string], visibility = `vis`,
