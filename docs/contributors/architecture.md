@@ -226,20 +226,23 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   checked by
   `tests/macos/test_io_mon_macos_shim_exports_only_reviewed_symbols.nim`).
   An image is taken for an io-mon shim on macOS (its load is not an input,
-  and its constructor is waited for) only when the route placed it: the file
-  it was mapped from is the launcher's `REPRO_MONITOR_SHIM_LIB`, or is one
-  listed in `REPRO_MONITOR_SHIM_CHAIN`. The parent's exec and spawn hooks
-  write that list, and the shim entries of `DYLD_INSERT_LIBRARIES`, from
-  the canonical path and file identity (device, inode) they resolved, never
-  from the caller's string, and the child compares the identity of the file
-  it mapped, so a path that names another file by then does not match. A
-  process that no parent hook started (no list at all) takes the images its
-  launcher inserted through `DYLD_INSERT_LIBRARIES`. Shims keep the names
-  the route gave them in `DYLD_INSERT_LIBRARIES`, so a child finds its own
-  `REPRO_MONITOR_SHIM_LIB` there by name. Two different builds of the shim recognise each
-  other this way (`tests/macos/test_io_mon_macos_nested_capture.nim` nests
-  two builds); a library that defines the same names is an input like any
-  other (`tests/macos/test_io_mon_macos_lookalike_library_is_an_input.nim`).
+  and its constructor is waited for) only when the route placed it. The
+  parent's exec and spawn hooks insert each shim into
+  `DYLD_INSERT_LIBRARIES` under the name the route gave it (this process's
+  `REPRO_MONITOR_SHIM_LIB`, a new capture's, or the name an already loaded
+  shim was loaded by), so a child finds its own `REPRO_MONITOR_SHIM_LIB`
+  there by name. For each shim they also write the canonical path and file
+  identity (device, inode) they resolved into `REPRO_MONITOR_SHIM_CHAIN`;
+  an entry of the caller's own list is resolved once and written from the
+  shim it matched. The child takes an image for a shim when the file it
+  was mapped from has an identity listed there, or is its
+  `REPRO_MONITOR_SHIM_LIB`. A process that no parent hook started (no
+  `REPRO_MONITOR_SHIM_CHAIN` at all) takes the images its launcher inserted
+  through `DYLD_INSERT_LIBRARIES`, compared by the identity of the mapped
+  file. Two different builds of the shim recognise each other this way
+  (`tests/macos/test_io_mon_macos_nested_capture.nim` nests two builds); a
+  library that defines the same names is an input like any other
+  (`tests/macos/test_io_mon_macos_lookalike_library_is_an_input.nim`).
   The Windows DLL exports its control ABI, the injector's
   `repro_runtime_init`, the hook-install audit and the `repro_hook_*`
   parity stubs, and not the Nim runtime's `NimMain` or `NimDestroyGlobals`

@@ -1235,18 +1235,19 @@ static int repro_macos_same_shim_path(const char *a, size_t a_len,
 
 /* WHICH IMAGES ARE io-mon SHIMS. An image is taken for a shim (its load is
  * not an input, and the constructor's "later shim pending" wait applies to
- * it) only when the route placed it: the file it was mapped from
- * (repro_macos_image_identity) is the launcher's REPRO_MONITOR_SHIM_LIB, or
- * is one of the files listed in REPRO_MONITOR_SHIM_CHAIN. The parent's exec
- * and spawn hooks write that list for the shims they insert, as
- * "<dev>,<inode>,<canonical path>" entries resolved when they wrote it
- * (repro_macos_env_with_preload), so a path that names another file by the
- * time the child loads it (a swapped symlink or a replaced file) does not
- * match. A process no parent hook started (no list at all) takes the images
- * its launcher inserted through DYLD_INSERT_LIBRARIES. Two different io-mon builds (a development build outside, an
- * installed one inside) recognise each other this way; a library that
- * merely defines the shim's exported names, linked by the program or
- * inserted by it, is not listed and stays an input. Read from this image's
+ * it) only when the route placed it. The parent's exec and spawn hooks
+ * (repro_macos_env_with_preload) insert each shim into DYLD_INSERT_LIBRARIES
+ * under the name the route gave it, and list its canonical path and file
+ * identity, resolved when they wrote it, in REPRO_MONITOR_SHIM_CHAIN as
+ * "<dev>,<inode>,<canonical path>" entries. Here the file an image was
+ * mapped from (repro_macos_image_identity) must have an identity listed
+ * there, or be this process's REPRO_MONITOR_SHIM_LIB. A process no parent
+ * hook started (no REPRO_MONITOR_SHIM_CHAIN at all) takes the images its
+ * launcher inserted through DYLD_INSERT_LIBRARIES, compared by the identity
+ * of the mapped file. Two different io-mon builds (a development build
+ * outside, an installed one inside) recognise each other this way; a
+ * library that merely defines the shim's exported names, linked by the
+ * program, is not listed and stays an input. Read from this image's
  * environment at load, before the shim's init. Hidden; also called by the
  * constructor in macos_interpose.nim. */
 static const char *repro_macos_env_value(char **envp, const char *name);
@@ -1299,11 +1300,11 @@ int repro_macos_image_is_route_shim(const struct mach_header *mh) {
   return 0;
 }
 
-/* The canonical path and file identity to write for shim path 'p' (of
- * 'len' bytes): a shim image loaded in this process gives the path and
- * identity recorded when it was taken for a shim; any other path is
- * resolved now (realpath, stat). The caller's string itself is never
- * written. 0 when it cannot be resolved. */
+/* The canonical path and file identity to list in REPRO_MONITOR_SHIM_CHAIN
+ * for this process's shim or a new capture's, named 'p' (of 'len' bytes): a
+ * shim image loaded in this process gives the path and identity recorded
+ * when it was taken for a shim; any other path is resolved now (realpath,
+ * stat). 0 when it cannot be resolved. */
 static int repro_macos_shim_entry(const char *p, size_t len, char *canon,
                                   size_t canon_cap, unsigned long long *dev,
                                   unsigned long long *ino) {
@@ -1341,9 +1342,11 @@ static int repro_macos_shim_entry(const char *p, size_t len, char *canon,
 }
 
 /* The shim record (repro_macos_record_shim_header) that caller path 'p' (of
- * 'len' bytes) names, resolved ONCE here, or -1. A kept DYLD entry is
- * written only from the record this returns (its canonical path and
- * identity), never from another resolution of the caller's string. */
+ * 'len' bytes) names, resolved ONCE here, or -1. A kept entry is written
+ * only from the record this returns (the name dyld loaded it by into
+ * DYLD_INSERT_LIBRARIES, its canonical path and identity into
+ * REPRO_MONITOR_SHIM_CHAIN), never from another resolution of the caller's
+ * string. */
 static int repro_macos_loaded_shim_record(const char *p, size_t len) {
   if (p == NULL || len == 0 || len >= 1024) return -1;
   char raw[1024];
