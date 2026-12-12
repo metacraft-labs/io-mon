@@ -36,6 +36,18 @@
 ## breakaway report from these records (`AuthorshipObservations`), so the gate
 ## publishes them under every interest, exactly as it does the lifecycle kinds.
 ##
+## SPAWN AND EXEC TOO. The fixture alone neither forks nor execs, so the
+## first case sees only `mrProcessStart`: a gate that exempted that one kind
+## would pass it. The second case runs the same fixture through a launcher
+## (`tests/fixtures/spawn_exec/spawn_exec.c`) that forks a child which execs
+## it, and requires, under the narrowed value, the launcher's `mrProcessSpawn`
+## naming the child (`childOsPid`), the child's `mrProcessExec`, and the
+## exec'd image's `mrProcessStart`.
+##
+## ISOLATED: the children get `unmonitoredEnv()`, and this file is in
+## `repro.nim`'s `isolatesMonitor` list, so no outer monitor's shim or
+## `REPRO_MONITOR_*` settings reach the shim under test.
+##
 ## LINUX-ONLY: the macOS shim asks the same predicate at `emitRecord`, but the
 ## direct-injection path used here is the Linux preload's.
 ##
@@ -51,10 +63,12 @@ import std/[options, os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
 import build_test_shim
+import unmonitored_env
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
   fixtureC = repoRoot / "tests" / "fixtures" / "fs_snoop_tool" / "fs_snoop_tool.c"
+  launcherC = repoRoot / "tests" / "fixtures" / "spawn_exec" / "spawn_exec.c"
   RootGuardLoss = "spawn child missing process-start"
     ## The detail of the loss the root guard reports for a root with no
     ## `mrProcessStart`.
@@ -87,34 +101,46 @@ suite "io-mon lifecycle records pass the Linux shim's interest gate":
     checkpoint("cc fixture: " & ccRes.output)
     require ccRes.code == 0
 
+    let launcher = work / "spawn-exec"
+    let ccLauncher = run(getEnv("CC", "cc"), @[launcherC, "-o", launcher])
+    checkpoint("cc launcher: " & ccLauncher.output)
+    require ccLauncher.code == 0
+
     let inputPath = work / "input.txt"
     writeFile(inputPath, "io-mon lifecycle shim gate fixture\n")
 
-    proc captureThroughShimOnly(tag, interestValue: string):
-        tuple[dep: MonitorDepFile, rootPid: uint64] =
+    proc captureThroughShimOnly(tag, interestValue: string;
+                                throughLauncher = false):
+        tuple[dep: MonitorDepFile, rootPid: uint64, output: string] =
       ## Run the fixture under the shim with NO io-mon host, the interest value
       ## set by hand (`""`: not set at all), and merge what the shim wrote with
-      ## the root's pid as `expectedRootPid`.
+      ## the root's pid as `expectedRootPid`. With `throughLauncher`, the root
+      ## is the spawn/exec launcher and the fixture runs as its exec'd child.
       let fragmentDir = work / ("frag-" & tag)
       removeDir(fragmentDir)
       createDir(fragmentDir)
       let outputPath = work / (tag & ".out")
       removeFile(outputPath)
 
-      var env = newStringTable(modeCaseSensitive)
-      for k, v in envPairs(): env[k] = v
+      # `unmonitoredEnv` drops LD_PRELOAD and every REPRO_MONITOR_* variable,
+      # so the shim under test is the only one, nothing makes this a nested
+      # capture, and there is no REPRO_MONITOR_DEP_SHM: with no host there is
+      # no set, and the shim takes the file transport.
+      var env = unmonitoredEnv()
       env["LD_PRELOAD"] = shimLib
       env["REPRO_MONITOR_SHIM_LIB"] = shimLib
       env["REPRO_MONITOR_FRAGMENT_DIR"] = fragmentDir
-      # No REPRO_MONITOR_DEP_SHM: with no host there is no set, and the shim
-      # takes the file transport.
-      env.del("REPRO_MONITOR_DEP_SHM")
+      # A complete capture route: an exec'd child whose environment names a
+      # fragment directory without a session reports a malformed route (a
+      # loss), as a host's child never would.
+      env["REPRO_MONITOR_SESSION"] = "lifecycle-shim-gate-" & tag
       if interestValue.len > 0:
         env["REPRO_MONITOR_INTEREST"] = interestValue
-      else:
-        env.del("REPRO_MONITOR_INTEREST")
 
-      let p = startProcess(tool, args = @[inputPath, outputPath], env = env,
+      let (cmd, args) =
+        if throughLauncher: (launcher, @[tool, inputPath, outputPath])
+        else: (tool, @[inputPath, outputPath])
+      let p = startProcess(cmd, args = args, env = env,
         options = {poStdErrToStdOut})
       let rootPid = uint64(p.processID)
       let output = p.outputStream.readAll()
@@ -129,12 +155,29 @@ suite "io-mon lifecycle records pass the Linux shim's interest gate":
       # No interest argument and no host filter: what the result holds is what
       # the shim published.
       discard mergeFragments(fragmentDir, depfile, expectedRootPid = rootPid)
-      result = (readMonitorDepFile(depfile), rootPid)
+      result = (readMonitorDepFile(depfile), rootPid, output)
       echo "  ", tag, ": completeness=", result.dep.completeness,
         " records=", result.dep.records.len, lossSummary(result.dep)
 
-    template hasRootStart(c: tuple[dep: MonitorDepFile, rootPid: uint64]): bool =
+    template hasRootStart(c: untyped): bool =
       c.dep.records.anyIt(it.kind == mrProcessStart and it.osPid == c.rootPid)
+
+    proc launchedChild(output: string): uint64 =
+      ## The child pid the launcher printed ("child=<pid>"), 0 when absent.
+      for line in output.splitLines:
+        if line.startsWith("child="):
+          return uint64(parseInt(line["child=".len .. ^1].strip))
+      0
+
+    template spawnedChild(c: untyped; child: uint64): bool =
+      c.dep.records.anyIt(it.kind == mrProcessSpawn and
+        it.osPid == c.rootPid and it.childOsPid == child)
+
+    template childExeced(dep: MonitorDepFile; child: uint64): bool =
+      dep.records.anyIt(it.kind == mrProcessExec and it.osPid == child)
+
+    template childStarted(dep: MonitorDepFile; child: uint64): bool =
+      dep.records.anyIt(it.kind == mrProcessStart and it.osPid == child)
 
     template rootGuardFired(dep: MonitorDepFile): bool =
       dep.records.anyIt(it.kind == mrEventLoss and RootGuardLoss in it.detail)
@@ -167,6 +210,37 @@ suite "io-mon lifecycle records pass the Linux shim's interest gate":
 
       # THE GATE: `proc` is not in the value, and the root's start is there.
       check hasRootStart(narrow)
+      check not rootGuardFired(narrow.dep)
+      check full.dep.completeness == mcComplete
+      check narrow.dep.completeness == full.dep.completeness
+
+    test "t_a_value_without_proc_still_publishes_spawn_exec_and_the_childs_start":
+      let full = captureThroughShimOnly("launch-full", "",
+        throughLauncher = true)
+      let narrow = captureThroughShimOnly("launch-file-reads", "file-reads",
+        throughLauncher = true)
+      let fullChild = launchedChild(full.output)
+      let narrowChild = launchedChild(narrow.output)
+      require fullChild != 0
+      require narrowChild != 0
+
+      # Anti-vacuity: the full arm carries each lifecycle record of the
+      # launch, and the narrowed arm's library loads are gone, so the shim
+      # read the narrowed value.
+      check spawnedChild(full, fullChild)
+      check childExeced(full.dep, fullChild)
+      check childStarted(full.dep, fullChild)
+      check full.dep.completeness == mcComplete
+      check libraryRecords(full.dep) > 0
+      check libraryRecords(narrow.dep) == 0
+
+      # THE GATE, for every LIFECYCLE kind: `proc` is not in the value, and the
+      # launcher's spawn naming the child, the child's exec and the exec'd
+      # image's start are all there.
+      check hasRootStart(narrow)
+      check spawnedChild(narrow, narrowChild)
+      check childExeced(narrow.dep, narrowChild)
+      check childStarted(narrow.dep, narrowChild)
       check not rootGuardFired(narrow.dep)
       check narrow.dep.completeness == full.dep.completeness
 
