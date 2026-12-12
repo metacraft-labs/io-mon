@@ -889,13 +889,17 @@ type
     # by the HOST, not the child, so they are unaffected by this field —
     # pass them absolute if the host's cwd may differ.
     cwd*: string
-    # The observation categories this consumer wants. io-mon skips the work
-    # (record build + gset publish, and where cheap the hook install) for the
-    # categories NOT in this set, except the process lifecycle records
-    # (`LifecycleKinds`): those are always captured and graded, and left out of
-    # the depfile afterwards when `ecProcessTree` is not in the set. Without
-    # `ecFileWrites`, breakaway reports are not folded (`mergeFragments`). See
-    # docs/contributors/event-interest-filter.md.
+    # The observation categories this consumer wants. The shims do not
+    # publish records of the categories NOT in this set (the record is built
+    # first, then gated at the one emit funnel; no hook install is gated),
+    # except the process lifecycle records (`LifecycleKinds`) and the file
+    # write records the breakaway report authorship check reads
+    # (`AuthorshipObservations`): those are always published, and the host
+    # filter leaves them out of the depfile afterwards when their category is
+    # not in the set. While a breakaway report directory is set, the host also
+    # tells its shims `ecFileReads` and `ecFileWrites` (fs_snoop's
+    # `toldInterest`), so breakaway reports are judged the same at every
+    # interest. See docs/contributors/event-interest-filter.md.
     # The empty set is normalised to `FullInterest` on ingest, so an unset field
     # captures everything (the safe, back-compatible default) rather than
     # silently disabling all observation. META/loss records are never gated.

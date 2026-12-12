@@ -18,8 +18,8 @@
 ## second gap: the shim publishes those kinds under every interest, and `proc`
 ## only narrows the depfile after the merge; see
 ## docs/contributors/event-interest-filter.md §1.2.) A ledger entry is written
-## synchronously, before the code that creates or becomes the process returns
-## to the program.
+## synchronously and ungated by the event interest, before the code that
+## creates or becomes the process returns to the program.
 ##
 ## WHO WRITES AN ENTRY (macOS shim, `shim/macos_interpose`; the Linux shim,
 ## `shim/linux_preload`, at the same four points):
