@@ -46,6 +46,7 @@ when defined(linux) or defined(windows) or defined(macosx):
 
 when defined(linux):
   import std/[algorithm, monotimes, posix, sequtils]
+  import io_mon/sha256
   import io_mon/tree_ledger
   import io_mon/inline_site_table
   from io_mon/proc_start_time import predatesRoot
@@ -1917,6 +1918,9 @@ type
       siteTableFd: cint        ## This host's descriptor of the sealed inline
                                ## site table it names to the tree, -1 (or 0
                                ## in a default handle, never opened) when none.
+      listedImageTokens: seq[string] ## The image list this host wrote
+                               ## (`writeListedImages`), as `exemptImageToken`s:
+                               ## the merge accepts no other exemption.
       siteTableIdentity: string ## `<dev>:<ino>` of that table: the only table
                                ## whose served-records the merge accepts.
       rootUninjectable: bool   ## The root image is one the loader will not
@@ -2241,6 +2245,277 @@ proc `=destroy`*(h: MonitorHandle) =
   for name, value in fieldPairs(self[]):
     `=destroy`(value)
 
+when defined(linux):
+  proc gnuDevMajor(dev: Dev): cuint
+    {.importc: "gnu_dev_major", header: "<sys/sysmacros.h>".}
+  proc gnuDevMinor(dev: Dev): cuint
+    {.importc: "gnu_dev_minor", header: "<sys/sysmacros.h>".}
+  var ONoFollowFlag {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+  proc dladdrFile(address: pointer): string =
+    type DlInfo {.importc: "Dl_info", header: "<dlfcn.h>".} = object
+      dli_fname: cstring
+      dli_fbase: pointer
+      dli_sname: cstring
+      dli_saddr: pointer
+    proc dladdr(address: pointer; info: ptr DlInfo): cint
+      {.importc, header: "<dlfcn.h>".}
+    var info: DlInfo
+    if dladdr(address, addr info) != 0 and info.dli_fname != nil:
+      result = $info.dli_fname
+
+  proc c_getpid(): Pid {.importc: "getpid", header: "<unistd.h>".}
+  proc c_getauxval(kind: culong): culong
+    {.importc: "getauxval", header: "<sys/auxv.h>".}
+
+  const HostCRuntimePaths = [
+    "/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib64/libc.so.6", "/usr/lib64/libc.so.6",
+    "/lib/aarch64-linux-gnu/libc.so.6", "/usr/lib/aarch64-linux-gnu/libc.so.6",
+    "/lib/arm-linux-gnueabihf/libc.so.6",
+    "/usr/lib/arm-linux-gnueabihf/libc.so.6",
+    "/usr/lib/libc.so.6", "/lib/libc.so.6",
+    "/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib64/ld-linux-x86-64.so.2",
+    "/lib/ld-linux-aarch64.so.1", "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+    "/usr/lib/ld-linux-aarch64.so.1",
+    "/lib/ld-linux-armhf.so.3", "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+    "/usr/lib/ld-linux-x86-64.so.2"]
+    ## The host system's C runtime and loader at the places the major
+    ## distributions install them, listed by default (each only if present)
+    ## so that host programs (a /usr/bin tool on a distribution host) run on
+    ## a listed C runtime.
+
+  proc elfInterpreter(path: string): string =
+    ## The program interpreter (PT_INTERP) an ELF executable names, or "".
+    var f: File
+    if not open(f, path, fmRead):
+      return
+    defer: f.close()
+    try:
+      var ident: array[64, byte]
+      if f.readBytes(ident, 0, 64) != 64 or ident[0] != 0x7f'u8 or
+          ident[1] != byte('E') or ident[2] != byte('L') or ident[3] != byte('F'):
+        return
+      let is64 = ident[4] == 2
+      if ident[5] != 1: return                       # little-endian only
+      proc u16(b: openArray[byte]; at: int): int = int(b[at]) or (int(b[at+1]) shl 8)
+      proc u32(b: openArray[byte]; at: int): int64 =
+        int64(b[at]) or (int64(b[at+1]) shl 8) or (int64(b[at+2]) shl 16) or
+          (int64(b[at+3]) shl 24)
+      proc u64(b: openArray[byte]; at: int): int64 =
+        u32(b, at) or (u32(b, at + 4) shl 32)
+      let phoff = if is64: u64(ident, 32) else: u32(ident, 28)
+      let phentsize = if is64: u16(ident, 54) else: u16(ident, 42)
+      let phnum = if is64: u16(ident, 56) else: u16(ident, 44)
+      if phentsize < (if is64: 56 else: 32) or phnum > 512: return
+      var ph = newSeq[byte](phentsize)
+      for i in 0 ..< phnum:
+        f.setFilePos(phoff + int64(i * phentsize))
+        if f.readBytes(ph, 0, phentsize) != phentsize: return
+        if u32(ph, 0) != 3: continue               # PT_INTERP
+        let off = if is64: u64(ph, 8) else: u32(ph, 4)
+        let size = if is64: u64(ph, 32) else: u32(ph, 16)
+        if size <= 1 or size > 4096: return
+        var text = newString(int(size))
+        f.setFilePos(off)
+        if f.readChars(toOpenArray(text, 0, text.len - 1)) != text.len: return
+        return $cstring(text)
+    except IOError, OSError:
+      return
+
+  proc rootOwnedChain(path: string): bool =
+    ## `path` and every directory above it, along the path as given and
+    ## along its symlinks resolved, are owned by root and writable by no one
+    ## else (the one group-writable directory allowed is /nix/store, sticky,
+    ## whose entries the Nix daemon creates root-owned): a file only the
+    ## system can have put there.
+    var real = ""
+    try:
+      real = expandFilename(path)
+    except OSError:
+      return false
+    for chain in [path, real]:
+      var at = chain
+      var first = true
+      while at.len > 0:
+        var st: Stat
+        if lstat(cstring(at), st) != 0 or st.st_uid != 0:
+          return false
+        let mode = int(st.st_mode)
+        if not S_ISLNK(st.st_mode):
+          if (mode and 0o002) != 0:
+            return false
+          if (mode and 0o020) != 0 and
+              (first or (mode and 0o1000) == 0 or at != "/nix/store"):
+            return false
+        first = false
+        if at == "/":
+          break
+        at = at.parentDir
+        if at.len == 0: at = "/"
+    true
+
+  proc defaultListedImages(): seq[string] =
+    ## The C runtimes and loaders this launcher trusts, never one derived
+    ## from the command it launches (the program chooses that): the C
+    ## runtime and loader it runs on itself; the host system's at the places
+    ## distributions install them; and those the system's own /bin/sh and
+    ## /usr/bin/env name (PT_INTERP, and the libc.so.6 beside it), only when
+    ## the program, the interpreter and the libc are root-owned all the way
+    ## up (`rootOwnedChain`), as on a NixOS host whose system C runtime lives
+    ## in the Nix store. Any other runtime, a build's toolchain C runtime
+    ## included, is listed by its launcher (`FsSnoopRequest.exemptImages`).
+    let own = dladdrFile(cast[pointer](c_getpid))
+    if own.len > 0: result.add own
+    let base = c_getauxval(7) # AT_BASE
+    if base != 0:
+      let loader = dladdrFile(cast[pointer](base))
+      if loader.len > 0: result.add loader
+    for path in HostCRuntimePaths:
+      if fileExists(path): result.add path
+    for program in ["/bin/sh", "/usr/bin/env"]:
+      if not rootOwnedChain(program):
+        continue
+      let interp = elfInterpreter(program)
+      if interp.len == 0 or not rootOwnedChain(interp):
+        continue
+      result.add interp
+      let libc = interp.parentDir / "libc.so.6"
+      if fileExists(libc) and rootOwnedChain(libc):
+        result.add libc
+
+  proc listedImageLine(path: string): tuple[token, line: string] =
+    ## One listed file, from ONE descriptor: fstat, sha256 of the bytes read
+    ## through it, fstat again; a file that changed meanwhile, or that cannot
+    ## be read, is not listed (its object is then scanned like any other).
+    let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+    if fd < 0:
+      return
+    defer: discard posix.close(fd)
+    var before, after: Stat
+    if fstat(fd, before) != 0 or not S_ISREG(before.st_mode):
+      return
+    var state = initSha256()
+    var buf = newSeq[byte](1 shl 20)
+    while true:
+      let n = posix.read(fd, addr buf[0], buf.len)
+      if n < 0:
+        return
+      if n == 0:
+        break
+      state.update(buf.toOpenArray(0, n - 1))
+    if fstat(fd, after) != 0:
+      return
+    for (a, b) in [(int64(before.st_dev), int64(after.st_dev)),
+                   (int64(before.st_ino), int64(after.st_ino)),
+                   (int64(before.st_size), int64(after.st_size)),
+                   (int64(before.st_mtim.tv_sec), int64(after.st_mtim.tv_sec)),
+                   (int64(before.st_mtim.tv_nsec), int64(after.st_mtim.tv_nsec)),
+                   (int64(before.st_ctim.tv_sec), int64(after.st_ctim.tv_sec)),
+                   (int64(before.st_ctim.tv_nsec), int64(after.st_ctim.tv_nsec))]:
+      if a != b:
+        return
+    let sha = sha256Hex(state.finish())
+    # The device and inode /proc/self/maps names for a mapping of this very
+    # descriptor: what the shim compares a mapping's own identity with
+    # (btrfs and an overlay without xino name another device there).
+    if after.st_size <= 0:
+      return
+    let mapped = mmap(nil, 1, PROT_READ, MAP_PRIVATE, fd, 0)
+    if mapped == MAP_FAILED:
+      return
+    var mapsMajor, mapsMinor = -1
+    var displayed = ""
+    try:
+      let at = cast[uint](mapped)
+      for line in lines("/proc/self/maps"):
+        let fields = line.splitWhitespace()
+        if fields.len < 5: continue
+        let range = fields[0].split('-')
+        if range.len != 2: continue
+        if at >= uint(parseHexInt(range[0])) and at < uint(parseHexInt(range[1])):
+          let dev = fields[3].split(':')
+          if dev.len == 2 and parseBiggestUInt(fields[4]) == uint64(after.st_ino):
+            mapsMajor = parseHexInt(dev[0])
+            mapsMinor = parseHexInt(dev[1])
+            # The path this line displays: the rest after the inode column.
+            var at = 0
+            for _ in 0 ..< 5:
+              while at < line.len and line[at] in Whitespace: inc at
+              while at < line.len and line[at] notin Whitespace: inc at
+            while at < line.len and line[at] in Whitespace: inc at
+            displayed = line[at .. ^1]
+          break
+    except CatchableError:
+      discard
+    discard munmap(mapped, 1)
+    # The path is the one maps displays (symlinks resolved): a shared-device
+    # entry matches only a mapping displaying exactly it.
+    if mapsMajor < 0 or not displayed.startsWith("/") or
+        displayed.endsWith(" (deleted)") or '\n' in displayed:
+      return
+    let major = uint32(gnuDevMajor(after.st_dev))
+    let minor = uint32(gnuDevMinor(after.st_dev))
+    let ctimeSec = int64(after.st_ctim.tv_sec)
+    let ctimeNsec = uint32(after.st_ctim.tv_nsec)
+    result.token = exemptImageToken(major, minor, uint64(after.st_ino),
+      exemptImageIdentity(sha, uint64(after.st_size), ctimeSec, ctimeNsec,
+        uint32(mapsMajor), uint32(mapsMinor)))
+    result.line = $major & " " & $minor & " " & $after.st_ino & " " &
+      $after.st_size & " " & $after.st_mtim.tv_sec.int64 & "." &
+      $after.st_mtim.tv_nsec.int64 & " " & $ctimeSec & "." & $ctimeNsec &
+      " " & $mapsMajor & ":" & $mapsMinor & " " & sha & " " & displayed
+
+  proc writeListedImages(fragmentDir: string; paths: seq[string]):
+      seq[string] =
+    ## Write the image list (`ListedImagesFileName`) into the run's fragment
+    ## directory, mode 0400: the files the request names and the default C
+    ## runtimes (`defaultListedImages`), each by stat identity and content
+    ## (`listedImageLine`); return the host's own copy as
+    ## `exemptImageToken`s, against which the merge checks every exemption
+    ## reported in-band.
+    # The mount namespace the identities were recorded in: an entry whose
+    # maps device differs from its stat device is honoured only there.
+    var lines = ""
+    try:
+      let ns = expandSymlink("/proc/self/ns/mnt")
+      let open = ns.find('[')
+      if open >= 0 and ns.endsWith("]"):
+        lines.add "mnt-namespace " & ns[open + 1 .. ^2] & "\n"
+    except OSError:
+      discard
+    var seen: seq[string]
+    for path in paths & defaultListedImages():
+      let entry = listedImageLine(path)
+      if entry.token.len == 0 or entry.token in seen:
+        continue
+      seen.add entry.token
+      result.add entry.token
+      lines.add entry.line & "\n"
+    let file = fragmentDir / ListedImagesFileName
+    let fd = posix.open(cstring(file), O_WRONLY or O_CREAT or O_EXCL or
+                        O_CLOEXEC or ONoFollowFlag, 0o400)
+    if fd < 0:
+      raise newException(OSError, "cannot create " & file)
+    var at = 0
+    while at < lines.len:
+      let n = posix.write(fd, unsafeAddr lines[at], lines.len - at)
+      if n <= 0:
+        discard posix.close(fd)
+        raise newException(OSError, "cannot write " & file)
+      at += n
+    discard posix.close(fd)
+
+  proc writeMonitorImageList*(fragmentDir: string;
+                              paths: seq[string] = @[]): seq[string] =
+    ## For a host that sets up a monitored run itself (the launcher does this
+    ## in `startMonitor`): write the run's image list (`writeListedImages`). A run without
+    ## one is graded incomplete (SEC-747); pass the returned tokens to
+    ## `mergeFragments` (`listedImages`).
+    writeListedImages(fragmentDir, paths)
+
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
   when defined(macosx):
@@ -2448,6 +2723,10 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
               "/proc/" & $getCurrentProcessId() & "/fd/" & $fd)
           else:
             discard posix.close(fd)
+    # Always: the list carries the default C runtimes, which the shim leaves
+    # untrapped and counts as covered only when listed.
+    h.listedImageTokens = writeListedImages(h.fragmentDir,
+                                            request.exemptImages)
     let spawnEnv = childEnv(request, injected)
     if not h.depSetLive:
       # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
@@ -2788,6 +3067,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
       acceptedSiteTable = h.siteTableIdentity,
+      listedImages = h.listedImageTokens,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
       expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
