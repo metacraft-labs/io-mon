@@ -315,7 +315,7 @@ jobs:
         env:
           # The explicit inventory of `isolatesMonitor` in repro.nim. macOS:
           # every tests/macos program (54) plus the 9 named portable/POSIX
-          # programs. Linux: the 40 named programs. Kept independent of the
+          # programs (the `isolatesMonitor` list in repro.nim): 63. Linux: the 40 named programs. Kept independent of the
           # graph on purpose, so a program that silently leaves the
           # collection fails here instead of shrinking the expectation; a
           # program added to the inventory, or to tests/macos, must raise

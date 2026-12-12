@@ -1242,7 +1242,8 @@ static int repro_macos_same_shim_path(const char *a, size_t a_len,
  * "<dev>,<inode>,<canonical path>" entries resolved when they wrote it
  * (repro_macos_env_with_preload), so a path that names another file by the
  * time the child loads it (a swapped symlink or a replaced file) does not
- * match. Two different io-mon builds (a development build outside, an
+ * match. A process no parent hook started (no list at all) takes the images
+ * its launcher inserted through DYLD_INSERT_LIBRARIES. Two different io-mon builds (a development build outside, an
  * installed one inside) recognise each other this way; a library that
  * merely defines the shim's exported names, linked by the program or
  * inserted by it, is not listed and stays an input. Read from this image's
@@ -1260,6 +1261,29 @@ int repro_macos_image_is_route_shim(const struct mach_header *mh) {
       (unsigned long long)st.st_ino == ino)
     return 1;
   const char *chain = repro_macos_env_value(environ, "REPRO_MONITOR_SHIM_CHAIN");
+  if (chain == NULL) {
+    /* No parent hook wrote the list: this process was started directly by
+     * a launcher, which chose DYLD_INSERT_LIBRARIES itself. Its entries are
+     * the launcher's, so an inserted image is taken for a shim (a library
+     * the program links is not inserted, and stays an input). */
+    const char *dyld = repro_macos_env_value(environ, "DYLD_INSERT_LIBRARIES");
+    for (const char *p = dyld; p != NULL && *p;) {
+      const char *end = strchr(p, ':');
+      size_t len = end ? (size_t)(end - p) : strlen(p);
+      if (len != 0 && len < 1024) {
+        char entry[1024];
+        memcpy(entry, p, len);
+        entry[len] = '\0';
+        if (stat(entry, &st) == 0 &&
+            (unsigned long long)(uint32_t)st.st_dev == dev &&
+            (unsigned long long)st.st_ino == ino)
+          return 1;
+      }
+      if (!end) break;
+      p = end + 1;
+    }
+    return 0;
+  }
   for (const char *p = chain; p != NULL && *p;) {
     const char *end = strchr(p, ':');
     char *rest = NULL;
@@ -1916,64 +1940,48 @@ static char **repro_macos_env_with_preload(char **envp) {
   }
 
   if (want_dyld) {
-    /* The shims go first, each as the canonical path resolved here (or
-     * recorded when this process took it for a shim), never the caller's
-     * string, with the file identity the child checks
-     * (REPRO_MONITOR_SHIM_CHAIN, repro_macos_image_is_route_shim): the
-     * shim images already loaded here that the caller kept, then this
-     * process's shim, then a new capture's. Then every other library the
-     * caller asked to insert, as it wrote it. */
+    /* The shims go first, then every other library the caller asked to
+     * insert, as it wrote it: the shim images already loaded here that the
+     * caller kept, then this process's shim, then a new capture's. A shim
+     * is written into DYLD_INSERT_LIBRARIES under the name the route gave
+     * it (this process's REPRO_MONITOR_SHIM_LIB, the new capture's, or the
+     * name dyld loaded a kept image by), so the child finds its own shim
+     * there by name, and each is listed in REPRO_MONITOR_SHIM_CHAIN with
+     * the canonical path and file identity resolved here, which the child
+     * compares with the file it mapped (repro_macos_image_is_route_shim).
+     * A kept entry is resolved once and written only from the record it
+     * matched, never from another resolution of the caller's string. */
     enum { REPRO_SHIM_ENTRY_CAP = REPRO_SHIM_HEADER_CAP + 2 };
     char (*canon)[1024] = (char (*)[1024])malloc(REPRO_SHIM_ENTRY_CAP * 1024);
-    if (canon == NULL) {
-      for (size_t j = 0; j < seed_count; j++) free(seeds[j]);
-      free(result);
-      return envp;
-    }
-    int last_ok = 0;
-    unsigned long long devs[REPRO_SHIM_ENTRY_CAP], inos[REPRO_SHIM_ENTRY_CAP];
-    int has_id[REPRO_SHIM_ENTRY_CAP];
-    const char *shim_text[REPRO_SHIM_ENTRY_CAP];
-    size_t shim_count = 0;
-    size_t primary_len = strlen(primary_shim);
-    size_t secondary_len = secondary_shim ? strlen(secondary_shim) : 0;
-#define REPRO_ADD_SHIM(P, LEN) do {                                         \
-      if (shim_count < REPRO_SHIM_ENTRY_CAP) {                             \
-        has_id[shim_count] = repro_macos_shim_entry((P), (LEN),            \
-            canon[shim_count], sizeof(canon[shim_count]),                   \
-            &devs[shim_count], &inos[shim_count]);                          \
-        last_ok = has_id[shim_count];                                       \
-        if (has_id[shim_count]) {                                           \
-          int dup = 0;                                                      \
-          for (size_t k = 0; k < shim_count; k++)                           \
-            if (devs[k] == devs[shim_count] &&                              \
-                inos[k] == inos[shim_count]) dup = 1;                       \
-          if (!dup) {                                                       \
-            shim_text[shim_count] = canon[shim_count];                      \
-            shim_count++;                                                   \
-          }                                                                 \
-        }                                                                   \
-      } else {                                                              \
-        last_ok = 0;                                                        \
-      }                                                                     \
-    } while (0)
-    /* One pass over the caller's list, each entry resolved once: an entry
-     * that names a shim image loaded here is written from that image's
-     * record; every other entry is kept as the caller wrote it, after the
-     * shims, as a plain library. */
     size_t other_cap = 1;
     for (const char *q = existing_dyld; q && *q; q++) if (*q == ':') other_cap++;
     const char **other_p = (const char **)malloc(other_cap * sizeof(char *));
     size_t *other_len = (size_t *)malloc(other_cap * sizeof(size_t));
-    size_t other_count = 0;
-    if (other_p == NULL || other_len == NULL) {
+    if (canon == NULL || other_p == NULL || other_len == NULL) {
+      free(canon);
       free(other_p);
       free(other_len);
-      free(canon);
       for (size_t j = 0; j < seed_count; j++) free(seeds[j]);
       free(result);
       return envp;
     }
+    unsigned long long devs[REPRO_SHIM_ENTRY_CAP], inos[REPRO_SHIM_ENTRY_CAP];
+    int has_id[REPRO_SHIM_ENTRY_CAP];
+    const char *dyld_text[REPRO_SHIM_ENTRY_CAP];
+    size_t dyld_len[REPRO_SHIM_ENTRY_CAP];
+    size_t shim_count = 0;
+    size_t other_count = 0;
+    size_t primary_len = strlen(primary_shim);
+    size_t secondary_len = secondary_shim ? strlen(secondary_shim) : 0;
+    /* This process's shim and a new capture's, resolved here. */
+    unsigned long long p_dev = 0, p_ino = 0, s_dev = 0, s_ino = 0;
+    char p_canon[1024], s_canon[1024];
+    int p_ok = repro_macos_shim_entry(primary_shim, primary_len, p_canon,
+                                      sizeof(p_canon), &p_dev, &p_ino);
+    int s_ok = secondary_shim && secondary_len > 0 &&
+      repro_macos_shim_entry(secondary_shim, secondary_len, s_canon,
+                             sizeof(s_canon), &s_dev, &s_ino);
+    /* One pass over the caller's list. */
     for (const char *p = existing_dyld; p && *p;) {
       const char *end = strchr(p, ':');
       size_t len = end ? (size_t)(end - p) : strlen(p);
@@ -1983,20 +1991,23 @@ static char **repro_macos_env_with_preload(char **envp) {
       if (len && !is_primary && !is_secondary) {
         int rec = repro_macos_loaded_shim_record(p, len);
         if (rec >= 0) {
-          if (shim_count < REPRO_SHIM_ENTRY_CAP) {
-            int dup = 0;
-            for (size_t k = 0; k < shim_count; k++)
-              if (devs[k] == repro_shim_header_dev[rec] &&
-                  inos[k] == repro_shim_header_ino[rec]) dup = 1;
-            if (!dup) {
-              size_t n = strlen(repro_shim_header_real_paths[rec]);
-              memcpy(canon[shim_count], repro_shim_header_real_paths[rec], n + 1);
-              devs[shim_count] = repro_shim_header_dev[rec];
-              inos[shim_count] = repro_shim_header_ino[rec];
-              has_id[shim_count] = 1;
-              shim_text[shim_count] = canon[shim_count];
-              shim_count++;
-            }
+          unsigned long long d = repro_shim_header_dev[rec];
+          unsigned long long n = repro_shim_header_ino[rec];
+          int dup = (p_ok && d == p_dev && n == p_ino) ||
+                    (s_ok && d == s_dev && n == s_ino);
+          for (size_t k = 0; k < shim_count; k++)
+            if (devs[k] == d && inos[k] == n) dup = 1;
+          if (!dup && shim_count < REPRO_SHIM_HEADER_CAP) {
+            const char *named = repro_shim_header_paths[rec][0] != '\0'
+              ? repro_shim_header_paths[rec] : repro_shim_header_real_paths[rec];
+            size_t cn = strlen(repro_shim_header_real_paths[rec]);
+            memcpy(canon[shim_count], repro_shim_header_real_paths[rec], cn + 1);
+            devs[shim_count] = d;
+            inos[shim_count] = n;
+            has_id[shim_count] = 1;
+            dyld_text[shim_count] = named;
+            dyld_len[shim_count] = strlen(named);
+            shim_count++;
           }
         } else {
           other_p[other_count] = p;
@@ -2007,20 +2018,37 @@ static char **repro_macos_env_with_preload(char **envp) {
       if (!end) break;
       p = end + 1;
     }
-    REPRO_ADD_SHIM(primary_shim, primary_len);
-    int primary_resolved = last_ok;
-    if (secondary_shim && secondary_len > 0)
-      REPRO_ADD_SHIM(secondary_shim, secondary_len);
-#undef REPRO_ADD_SHIM
+    /* This process's shim: always inserted under its own name; listed when
+     * it resolved. */
+    dyld_text[shim_count] = primary_shim;
+    dyld_len[shim_count] = primary_len;
+    has_id[shim_count] = p_ok;
+    if (p_ok) {
+      memcpy(canon[shim_count], p_canon, strlen(p_canon) + 1);
+      devs[shim_count] = p_dev;
+      inos[shim_count] = p_ino;
+    }
+    shim_count++;
+    if (secondary_shim && secondary_len > 0 &&
+        !(s_ok && p_ok && s_dev == p_dev && s_ino == p_ino)) {
+      dyld_text[shim_count] = secondary_shim;
+      dyld_len[shim_count] = secondary_len;
+      has_id[shim_count] = s_ok;
+      if (s_ok) {
+        memcpy(canon[shim_count], s_canon, strlen(s_canon) + 1);
+        devs[shim_count] = s_dev;
+        inos[shim_count] = s_ino;
+      }
+      shim_count++;
+    }
     const char *prefix = "DYLD_INSERT_LIBRARIES=";
     const char *chain_prefix = "REPRO_MONITOR_SHIM_CHAIN=";
     size_t value_len = strlen(prefix) + 1 +
-      (existing_dyld ? strlen(existing_dyld) + 1 : 0) +
-      (primary_resolved ? 0 : primary_len + 1);
+      (existing_dyld ? strlen(existing_dyld) + 1 : 0);
     size_t chain_len = strlen(chain_prefix) + 1;
     for (size_t k = 0; k < shim_count; k++) {
-      value_len += strlen(shim_text[k]) + 1;
-      chain_len += strlen(shim_text[k]) + 2 * 21 + 3;
+      value_len += dyld_len[k] + 1;
+      if (has_id[k]) chain_len += strlen(canon[k]) + 2 * 21 + 3;
     }
     char *value = (char *)malloc(value_len);
     char *chain = (char *)malloc(chain_len);
@@ -2036,23 +2064,18 @@ static char **repro_macos_env_with_preload(char **envp) {
     }
     size_t used = (size_t)snprintf(value, value_len, "%s", prefix);
     size_t cused = (size_t)snprintf(chain, chain_len, "%s", chain_prefix);
-    int any_emitted = 0;
-    if (!primary_resolved) {
-      /* This process's shim could not be resolved; insert it as named so
-       * the child is still injected, but list nothing for it. */
-      memcpy(value + used, primary_shim, primary_len);
-      used += primary_len;
-      any_emitted = 1;
-    }
+    int any_emitted = 0, any_listed = 0;
     for (size_t k = 0; k < shim_count; k++) {
       if (any_emitted) value[used++] = ':';
-      size_t n = strlen(shim_text[k]);
-      memcpy(value + used, shim_text[k], n);
-      used += n;
+      memcpy(value + used, dyld_text[k], dyld_len[k]);
+      used += dyld_len[k];
       any_emitted = 1;
-      cused += (size_t)snprintf(chain + cused, chain_len - cused, "%s%llu,%llu,%s",
-                                k == 0 ? "" : ":", devs[k], inos[k],
-                                shim_text[k]);
+      if (has_id[k]) {
+        cused += (size_t)snprintf(chain + cused, chain_len - cused,
+                                  "%s%llu,%llu,%s", any_listed ? ":" : "",
+                                  devs[k], inos[k], canon[k]);
+        any_listed = 1;
+      }
     }
     for (size_t k = 0; k < other_count; k++) {
       if (any_emitted) value[used++] = ':';

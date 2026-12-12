@@ -232,7 +232,11 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   write that list, and the shim entries of `DYLD_INSERT_LIBRARIES`, from
   the canonical path and file identity (device, inode) they resolved, never
   from the caller's string, and the child compares the identity of the file
-  it mapped, so a path that names another file by then does not match. Two different builds of the shim recognise each
+  it mapped, so a path that names another file by then does not match. A
+  process that no parent hook started (no list at all) takes the images its
+  launcher inserted through `DYLD_INSERT_LIBRARIES`. Shims keep the names
+  the route gave them in `DYLD_INSERT_LIBRARIES`, so a child finds its own
+  `REPRO_MONITOR_SHIM_LIB` there by name. Two different builds of the shim recognise each
   other this way (`tests/macos/test_io_mon_macos_nested_capture.nim` nests
   two builds); a library that defines the same names is an input like any
   other (`tests/macos/test_io_mon_macos_lookalike_library_is_an_input.nim`).
