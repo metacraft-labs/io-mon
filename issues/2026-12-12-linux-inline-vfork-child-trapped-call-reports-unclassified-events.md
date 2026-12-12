@@ -2,7 +2,7 @@
 
 |             |                                                                                               |
 | ----------- | --------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                          |
+| Status | in-progress (nixos-ci-bare-001:fix-linux-inline-vfork-child-trapped-call-re)                                                                                          |
 | Recorded    | 2026-12-12                                                                                    |
 | Observed in | io-mon `d6dc37f` plus the CLONE_CLEAR_SIGHAND inline clone3 fix; x86_64 Linux 6.18            |
 | Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (inline-syscall trap handler, armed inline loss) |
