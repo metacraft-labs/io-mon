@@ -185,6 +185,15 @@ proc shouldPatchInlineSyscallMapping*(mapping: LinuxExecutableMapping;
     return true
   normalized.endsWith(".so") or normalized.contains(".so.")
 
+proc isLibraryImageMapping*(mapping: LinuxExecutableMapping;
+                            executablePath: string): bool {.raises: [].} =
+  ## Whether `mapping` is of a file-backed image other than the executable: a
+  ## shared object, whose initializers the loader runs before the shim can
+  ## scan its code (every startup object is initialised before the shim,
+  ## every `dlopen`'d one before its hook returns).
+  mapping.path.len > 0 and mapping.path[0] == '/' and
+    normalizeMappingPath(mapping.path) != executablePath
+
 proc shouldTrapExcludedImageMapping*(mapping: LinuxExecutableMapping;
                                      executablePath: string;
                                      own: OwnImage): bool {.raises: [].} =
