@@ -12,6 +12,8 @@
 ##
 ## Synthetic records belong to this fixture, even under an outer monitor.
 
+import foreign_preload_isolation
+
 import std/[os, sets, strutils, unittest]
 
 import io_mon

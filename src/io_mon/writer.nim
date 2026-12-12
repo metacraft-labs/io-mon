@@ -3408,14 +3408,18 @@ proc breakawayAuthContext*(records: openArray[MonitorRecord]):
     else: discard
 
 proc v1BreakawayReportFiles*(reportDir: string): seq[string] =
-  ## Every version 1 report file (`*.io-mon-report`) in `reportDir`, sorted.
-  ## Anything named like one counts, whatever it holds: the merge reads none of
-  ## them, it only says they were there.
+  ## Every version 1 report file (`*.io-mon-report`) in `reportDir`, sorted,
+  ## each as `reportDir / <name>`. Anything named like one counts, whatever it
+  ## holds: the merge reads none of them, it only says they were there.
+  ##
+  ## The directory is listed through its `extendedPath`, but each file is
+  ## named under `reportDir` as given: the path goes into an event loss's
+  ## detail, and on Windows a `\\?\` path is not the one the caller wrote.
   if reportDir.len == 0 or not dirExists(extendedPath(reportDir)):
     return
-  for kind, path in walkDir(extendedPath(reportDir)):
-    if kind != pcDir and path.endsWith(BreakawayReportExt):
-      result.add path
+  for kind, name in walkDir(extendedPath(reportDir), relative = true):
+    if kind != pcDir and name.endsWith(BreakawayReportExt):
+      result.add reportDir / name
   result.sort()
 
 proc v1BreakawayReportKey(path: string): string =
