@@ -1671,8 +1671,8 @@ static long ct_ts_win_rt_sigaction(int sig,
  * recorded: an unblocked one is what a fresh TLS already reads.
  *
  * pthread_create's own clone never reaches this table: it is issued inside
- * libc.so.6, which the inline scan never patches (isSystemRuntimeMappingPath
- * in linux_mapping_policy.nim), and through libc's internal entry, not the
+ * the C runtime, which the inline scan never patches (`meCRuntime` in
+ * linux_mapping_policy.nim), and through libc's internal entry, not the
  * `clone` symbol the shim interposes. So an attribute mask that unblocks the
  * trap signal under a blocked creator is not overridden by an entry here.
  *
