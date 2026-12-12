@@ -53,6 +53,7 @@ const
     "cRuntimeImages", "cRuntimeImageCount", "listedImages",
     "listedImageCount", "listPresent", "exemptionsSeen",
     "exemptionsSeenCount", "exemptionsReported", "cRuntimeUnlistedReported",
+    "shimImages", "shimImageCount",
     # Raw-syscall sites patched in shared objects (SEC-742).
     "librarySitesPatched"]
 

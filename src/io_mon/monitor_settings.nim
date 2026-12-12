@@ -34,6 +34,15 @@ const
     ## (no file was named) or `settings=invalid` (named but not usable).
   SettingsNone* = "none"
   SettingsInvalid* = "invalid"
+  NestedAnnounceSymbol* = "repro_monitor_shim_announce_nested"
+    ## The shim export a launcher calls, before it spawns a tree of its own
+    ## inside a monitored run, to announce that tree's settings digest. It
+    ## is accepted only in a verified launcher (`launcherImages`), and every
+    ## later spawn record the announcing thread makes carries
+    ## `nested=<digest>` of its most recent announcement.
+  NestedToken* = "nested"
+  LauncherToken* = "launcher"
+    ## `launcher=verified` in the process-start of a verified launcher.
   MonitorSettingsMagic = "io-mon-settings 1"
 
 type
@@ -54,11 +63,24 @@ type
     appId*: string
     shimLib*: string
     shimIdentity*: string
-      ## `<dev major> <dev minor> <inode> <build-id hex>` of the shim file the
-      ## launcher preloads: a shim whose own image is another file reports
-      ## the settings invalid, so a path string never stands for the shim.
+      ## `<dev major> <dev minor> <inode> <id>` of the shim file the
+      ## launcher preloads, `<id>` its GNU build-id or, for a file without
+      ## one, `c<ctime sec>.<ctime nsec>z<size>`: a shim whose own image is
+      ## another file reports the settings invalid, so a path string never
+      ## stands for the shim.
     siteTables*: string
     exemptImages*: seq[ExemptImageEntry]
+    monitorShims*: seq[ExemptImageEntry]
+      ## Other io-mon shim files that may be loaded in this tree, by
+      ## identity: the shim of the run that encloses this one, when the
+      ## launcher itself runs under a monitor. Like this run's own shim
+      ## (`shimIdentity`), no raw-syscall scan patches them: their raw system
+      ## calls are the monitor's own, not the program's.
+    launcherImages*: seq[ExemptImageEntry]
+      ## The io-mon launcher executables that may host a nested capture in
+      ## this run, by device, inode and GNU build-id: only a process running
+      ## one of them, with no preload but the shim, may announce a nested
+      ## capture's settings (`NestedAnnounceSymbol`).
 
   SettingsParse* = object
     ok*: bool
@@ -96,6 +118,13 @@ proc encodeMonitorSettings*(s: MonitorSettings): tuple[text, digest: string] =
   if s.shimIdentity.len > 0:
     add("shim-identity", s.shimIdentity)
   add("site-tables", s.siteTables)
+  for (key, list) in [("launcher-image", s.launcherImages),
+                      ("monitor-shim", s.monitorShims)]:
+    for e in list:
+      if ' ' in e.buildIdHex or e.buildIdHex.len == 0:
+        raise newException(ValueError, key & " without an identity: " & e.path)
+      add(key, $e.major & " " & $e.minor & " " & $e.inode & " " &
+        e.buildIdHex & " " & e.path)
   for e in s.exemptImages:
     if ' ' in e.buildIdHex or e.buildIdHex.len == 0:
       raise newException(ValueError, "exempt image without a build-id: " &
@@ -130,7 +159,7 @@ proc parseMonitorSettings*(text: string): SettingsParse =
       return fail("malformed line: " & line.escape)
     let key = line[0 ..< space]
     let value = line[space + 1 .. ^1]
-    if key != "exempt-image":
+    if key notin ["exempt-image", "launcher-image", "monitor-shim"]:
       if key in seen:
         return fail("duplicate key: " & key)
       seen.add key
@@ -146,16 +175,20 @@ proc parseMonitorSettings*(text: string): SettingsParse =
     of "shim-lib": s.shimLib = value
     of "shim-identity": s.shimIdentity = value
     of "site-tables": s.siteTables = value
-    of "exempt-image":
+    of "exempt-image", "launcher-image", "monitor-shim":
       let f = value.split(' ', 4)
       if f.len != 5:
-        return fail("malformed exempt-image: " & value.escape)
+        return fail("malformed " & key & ": " & value.escape)
+      var entry: ExemptImageEntry
       try:
-        s.exemptImages.add ExemptImageEntry(
+        entry = ExemptImageEntry(
           major: uint32(parseUInt(f[0])), minor: uint32(parseUInt(f[1])),
           inode: uint64(parseBiggestUInt(f[2])), buildIdHex: f[3], path: f[4])
       except ValueError:
-        return fail("malformed exempt-image: " & value.escape)
+        return fail("malformed " & key & ": " & value.escape)
+      if key == "exempt-image": s.exemptImages.add entry
+      elif key == "launcher-image": s.launcherImages.add entry
+      else: s.monitorShims.add entry
     else:
       return fail("unknown key: " & key)
   SettingsParse(ok: true, settings: s, digest: digest)

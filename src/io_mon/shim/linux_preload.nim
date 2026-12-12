@@ -689,6 +689,10 @@ var
   gSettingsLoss: string
     ## Why a named settings file could not be used, reported once the shim
     ## records.
+  gLauncherVerified: bool
+    ## This process runs a launcher the settings name (`launcherImages`), by
+    ## its executable's identity, with no preload but this shim: it may
+    ## announce a nested capture (`repro_monitor_shim_announce_nested`).
   gBlessedPinStampBare: string
     ## `gBlessedPinStamp` without its leading space: an elision's detail.
     ## Set with it, once, so an elision allocates nothing to carry it.
@@ -1766,8 +1770,8 @@ static void repro_linux_capture_settings(void) {
 
 /* This image's own file, by identity: device and inode through a raw statx
  * of the path the loader has for it (dladdr on this image's own code), and
- * its loaded GNU build-id. The build-id's length, or 0 when the identity
- * cannot be established. */
+ * its loaded GNU build-id. The build-id's length (1 when the file has none),
+ * or 0 when the identity cannot be established. */
 extern int ct_linux_mapping_identity(char *path, unsigned long long inode,
                                      unsigned int *dev_major,
                                      unsigned int *dev_minor);
@@ -1796,7 +1800,115 @@ int repro_linux_own_identity(unsigned int *major, unsigned int *minor,
 #endif
   int n = ct_linux_loaded_build_id((unsigned long)repro_linux_own_identity,
                                    build_id, cap);
-  return n > 0 ? n : 0;
+  return n > 0 ? n : 1;   /* identified; a file without a build-id too */
+}
+
+/* Whether every LD_PRELOAD entry of the environment this image was started
+ * with (/proc/self/environ) is this shim's file, by identity: a launcher
+ * with any other preload does not count as verified. */
+__attribute__((visibility("hidden")))
+int repro_linux_preload_only_self(void) {
+  static char value[4096];
+  unsigned int self_major, self_minor;
+  unsigned long long self_ino;
+  unsigned char id[40];
+  if (repro_linux_own_identity(&self_major, &self_minor, &self_ino, id,
+                               (int)sizeof(id)) <= 0)
+    return 0;
+  if (!repro_linux_initial_env_value("LD_PRELOAD=", value, sizeof(value)))
+    return 0;
+  int seen = 0;
+  const char *at = value;
+  while (*at != '\0') {
+    while (*at == ':' || *at == ' ') ++at;
+    const char *end = at;
+    while (*end != '\0' && *end != ':' && *end != ' ') ++end;
+    if (end > at) {
+      char entry[4096];
+      size_t len = (size_t)(end - at);
+      if (len >= sizeof(entry)) return 0;
+      memcpy(entry, at, len);
+      entry[len] = '\0';
+#ifdef SYS_statx
+      unsigned char sx[256];
+      memset(sx, 0, sizeof(sx));
+      if (repro_raw_syscall6(SYS_statx, AT_FDCWD, (long)entry, 0,
+                             0x100 /* STATX_INO */, (long)sx, 0) != 0)
+        return 0;
+      unsigned long long ino;
+      unsigned int major, minor;
+      memcpy(&ino, sx + 32, sizeof(ino));
+      memcpy(&major, sx + 136, sizeof(major));
+      memcpy(&minor, sx + 140, sizeof(minor));
+      if (ino != self_ino || major != self_major || minor != self_minor)
+        return 0;
+      seen = 1;
+#else
+      return 0;
+#endif
+    }
+    at = end;
+  }
+  return seen;
+}
+
+/* `<dev major> <dev minor> <inode> <id>` of this image's own file (which =
+ * 0) or of this process's executable (which = 1), into `out`; `<id>` is the
+ * loaded GNU build-id in hex, or, for a file without one, `c<ctime sec>.<ctime
+ * nsec>z<size>` from the same raw statx: an identity a program cannot give
+ * another file by renaming it, and that changes with the file's contents.
+ * The launcher writes the same text (fs_snoop.nim, `fileIdentityEntry`).
+ * 1 on success. */
+__attribute__((visibility("hidden")))
+int repro_linux_identity_text(int which, char *out, int cap) {
+  const char *path = "/proc/self/exe";
+  unsigned long address = getauxval(AT_ENTRY);
+  Dl_info info;
+  if (which == 0) {
+    if (!dladdr((void *)repro_linux_identity_text, &info) ||
+        info.dli_fname == NULL)
+      return 0;
+    path = info.dli_fname;
+    address = (unsigned long)repro_linux_identity_text;
+  }
+#ifdef SYS_statx
+  unsigned char sx[256];
+  memset(sx, 0, sizeof(sx));
+  if (repro_raw_syscall6(SYS_statx, AT_FDCWD, (long)path, 0,
+                         0x100 | 0x200 | 0x80 /* INO, SIZE, CTIME */,
+                         (long)sx, 0) != 0)
+    return 0;
+  unsigned long long ino, size;
+  long long ctime_sec;
+  unsigned int ctime_nsec, major, minor;
+  memcpy(&ino, sx + 32, sizeof(ino));
+  memcpy(&size, sx + 40, sizeof(size));
+  memcpy(&ctime_sec, sx + 96, sizeof(ctime_sec));
+  memcpy(&ctime_nsec, sx + 104, sizeof(ctime_nsec));
+  memcpy(&major, sx + 136, sizeof(major));
+  memcpy(&minor, sx + 140, sizeof(minor));
+  unsigned char id[40];
+  int n = address != 0 ? ct_linux_loaded_build_id(address, id, (int)sizeof(id))
+                       : 0;
+  int at = snprintf(out, (size_t)cap, "%u %u %llu ", major, minor, ino);
+  if (at <= 0 || at >= cap) return 0;
+  if (n > 0) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < n && at + 2 < cap; ++i) {
+      out[at++] = hex[id[i] >> 4];
+      out[at++] = hex[id[i] & 15];
+    }
+    out[at] = '\0';
+  } else {
+    int more = snprintf(out + at, (size_t)(cap - at), "c%lld.%uz%llu",
+                        ctime_sec, ctime_nsec, size);
+    if (more <= 0 || at + more >= cap) return 0;
+  }
+  return 1;
+#else
+  (void)path; (void)address; (void)out; (void)cap;
+  return 0;
+#endif
 }
 
 /* For the Nim side: 1 no variable, 2 bytes held (`*bytes`, `*len`), 3
@@ -1865,6 +1977,30 @@ void ct_linux_preload_defer_unarmed_key(int kind, const char *name,
   call->kind = kind;
   call->number = number;
   __atomic_store_n(&call->ready, 1, __ATOMIC_RELEASE);
+}
+
+/* The nested capture this THREAD announced last (` nested=<digest>`, or
+ * empty), carried by every spawn record the thread makes afterwards: a
+ * launcher announces a tree's settings and spawns that tree on one thread,
+ * so a launcher running several monitors at once stamps each tree with its
+ * own announcement (repro_monitor_shim_announce_nested). Plain thread-local
+ * storage, not a Nim threadvar (docs/contributors/shim-build-policy.md). */
+static __thread char repro_linux_nested_stamp[96];
+
+__attribute__((visibility("hidden")))
+void repro_linux_set_nested_stamp(char *digest) {
+  static const char prefix[] = " nested=";
+  size_t at = 0;
+  for (size_t i = 0; prefix[i] != '\0'; ++i)
+    repro_linux_nested_stamp[at++] = prefix[i];
+  for (size_t i = 0; digest[i] != '\0' && at + 1 < sizeof(repro_linux_nested_stamp); ++i)
+    repro_linux_nested_stamp[at++] = digest[i];
+  repro_linux_nested_stamp[at] = '\0';
+}
+
+__attribute__((visibility("hidden")))
+char *repro_linux_nested_stamp_text(void) {
+  return repro_linux_nested_stamp;
 }
 
 __attribute__((visibility("hidden")))
@@ -2712,6 +2848,16 @@ proc sampleKillDiagArgvOnce() {.raises: [].} =
     cast[ptr UncheckedArray[byte]](unsafeAddr content[0])
   setKillDiagDeepArgv(bufPtr, content.len)
 
+proc reproLinuxSetNestedStamp(digest: cstring)
+  {.importc: "repro_linux_set_nested_stamp", cdecl, raises: [].}
+proc reproLinuxNestedStampText(): cstring
+  {.importc: "repro_linux_nested_stamp_text", cdecl, raises: [].}
+
+proc nestedStamp(): string {.inline, raises: [].} =
+  ## This thread's last nested-capture announcement as a spawn-record token
+  ## (` nested=<digest>`), or "" (the C note on `repro_linux_nested_stamp`).
+  $reproLinuxNestedStampText()
+
 proc baseRecord(kind: MonitorRecordKind;
                 observationKind: MonitorObservationKind): MonitorRecord =
   result = MonitorRecord(
@@ -3081,6 +3227,8 @@ proc recordProcessStart() {.raises: [].} =
   var record = baseRecord(mrProcessStart, moProcessStart)
   record.detail = "linux-preload-hooks" & gBlessedPinToken & gBlessedPinStamp &
     gSettingsToken
+  if gLauncherVerified:
+    record.detail.add " " & LauncherToken & "=verified"
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -3094,6 +3242,8 @@ proc recordProcessStart() {.raises: [].} =
   if selfImagePath.len == 0:
     record.detail.add " image=unresolved"
   emitRecord(record)
+
+proc emitEventLoss(detail: string; result: int64 = 0) {.raises: [].}
 
 proc emitEventLoss(detail: string; result: int64 = 0) {.raises: [].} =
   var record = baseRecord(mrEventLoss, moEventLoss)
@@ -3399,26 +3549,25 @@ proc hexBytes(bytes: openArray[uint8]): string {.raises: [].} =
     result.add digits[int(b shr 4)]
     result.add digits[int(b and 15)]
 
-proc reproLinuxOwnIdentity(major, minor: ptr cuint; inode: ptr culonglong;
-                           buildId: ptr uint8; cap: cint): cint
-  {.importc: "repro_linux_own_identity", cdecl, raises: [].}
+proc reproLinuxIdentityText(which: cint; output: cstring; cap: cint): cint
+  {.importc: "repro_linux_identity_text", cdecl, raises: [].}
+proc reproLinuxPreloadOnlySelf(): cint
+  {.importc: "repro_linux_preload_only_self", cdecl, raises: [].}
+
+proc identityText(which: cint): string {.raises: [].} =
+  var buf: array[256, char]
+  if reproLinuxIdentityText(which, cast[cstring](addr buf[0]),
+                            cint(buf.len)) == 0:
+    return ""
+  $cast[cstring](addr buf[0])
 
 proc ownShimIdentity(): string {.raises: [].} =
-  ## `<dev major> <dev minor> <inode> <build-id hex>` of this image's own
-  ## file, "" when it cannot be established.
-  var major, minor: cuint
-  var inode: culonglong
-  var id: array[40, uint8]
-  let n = reproLinuxOwnIdentity(addr major, addr minor, addr inode,
-                                addr id[0], cint(id.len))
-  if n <= 0:
-    return ""
-  const digits = "0123456789abcdef"
-  var hex = ""
-  for k in 0 ..< int(n):
-    hex.add digits[int(id[k] shr 4)]
-    hex.add digits[int(id[k] and 15)]
-  $major & " " & $minor & " " & $inode & " " & hex
+  ## This image's own file, by identity (`repro_linux_identity_text`).
+  identityText(0)
+
+proc exeIdentity(): string {.raises: [].} =
+  ## This process's executable, by identity (`repro_linux_identity_text`).
+  identityText(1)
 
 proc reproLinuxCapturedSettings(bytes: ptr cstring; len: ptr clong;
                                 why: ptr cstring; path: ptr cstring): cint
@@ -3461,6 +3610,12 @@ proc applyMonitorSettings() {.raises: [].} =
       "shim file than this one"
     return
   gSettingsToken = " " & SettingsToken & "=" & parsed.digest
+  if st.launcherImages.len > 0 and reproLinuxPreloadOnlySelf() != 0:
+    let exe = exeIdentity()
+    for e in st.launcherImages:
+      if exe.len > 0 and exe == $e.major & " " & $e.minor & " " & $e.inode &
+          " " & e.buildIdHex:
+        gLauncherVerified = true
   for (name, value) in [("REPRO_MONITOR_SETTINGS", $path),
       ("REPRO_MONITOR_SESSION", st.runId),
       ("REPRO_MONITOR_FRAGMENT_DIR", st.fragmentDir),
@@ -3497,6 +3652,47 @@ proc applyMonitorSettings() {.raises: [].} =
     listed.add id
   if st.exemptImages.len > 0:
     setListedImages(listed)
+  # This run's shim and the enclosing run's, by identity: never patched.
+  var shims: seq[ImageIdentity]
+  var texts = @[st.shimIdentity]
+  for e in st.monitorShims:
+    texts.add $e.major & " " & $e.minor & " " & $e.inode
+  for text in texts:
+    let f = text.split(' ')
+    if f.len < 3:
+      continue
+    try:
+      shims.add ImageIdentity(major: uint32(parseUInt(f[0])),
+        minor: uint32(parseUInt(f[1])), inode: uint64(parseBiggestUInt(f[2])))
+    except ValueError:
+      discard
+  setShimImages(shims)
+
+proc repro_monitor_shim_announce_nested*(digest: cstring): cint
+    {.exportc, dynlib, raises: [].} =
+  ## A launcher running inside this monitored run announces the settings
+  ## digest of a tree it is about to spawn (io_mon/monitor_settings.nim,
+  ## `NestedAnnounceSymbol`). Accepted only in a verified launcher
+  ## (`gLauncherVerified`): the announcement is recorded as an input read of
+  ## the launcher's executable with its identity, and every spawn record the
+  ## calling thread makes from now on carries this digest (until its next
+  ## announcement), which is how the merge accepts those settings in that tree
+  ## and nowhere else. An exec'd image starts unverified until its own
+  ## executable is checked. 1 when accepted.
+  if not initialized or not gLauncherVerified or digest == nil:
+    return 0
+  let d = $digest
+  if d.len != 64 or not d.allCharsInSet(HexDigits):
+    return 0
+  var record = baseRecord(mrFileRead, moFileRead)
+  record.path = selfImagePath
+  record.detail = "nested-monitor-host " & SettingsToken & "=" & d &
+    " identity=" & exeIdentity().replace(' ', ':')
+  emitRecord(record)
+  # This thread's spawns from now on carry this digest, and only this one:
+  # a later announcement replaces it.
+  reproLinuxSetNestedStamp(cstring(d))
+  1
 
 proc reportSettingsLoss() {.raises: [].} =
   if gSettingsLoss.len > 0:
@@ -5091,6 +5287,7 @@ proc classifyRawChildCreation(number, callResult: clong;
     record.detail = rawChildCreationName(number) & " route=" & route
     if childClass == rccVfork:
       record.detail.add " " & VforkSpawnToken & "=1"
+    record.detail.add nestedStamp()
     emitRecord(record)
     true
   of rccVmProcess:
@@ -6712,7 +6909,7 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
     var record = baseRecord(mrProcessSpawn, moExecute)
     record.childOsPid = uint64(ctx.result)
     record.result = ctx.result.int64
-    record.detail = "fork"
+    record.detail = "fork" & nestedStamp()
     emitRecord(record)
   elif ctx.result == 0:
     let locksFree = forkChildLocksFree
@@ -7029,7 +7226,7 @@ proc recordPosixSpawn(ctx: var PosixSpawnContext; usePath: bool;
     record.result = ctx.result.int64
     if ctx.path != nil:
       record.path = $ctx.path
-    record.detail = spawnEntryName(usePath, pidfd)
+    record.detail = spawnEntryName(usePath, pidfd) & nestedStamp()
     emitRecord(record)
   # Not inside the branch above: the child's pid may be unknown (a pidfd that
   # could not be read), and the child it started is just as unobserved.

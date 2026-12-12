@@ -851,6 +851,12 @@ type
       ## reaches the child, and whatever the child reads from it is an input
       ## nobody recorded. Executable resolution is unaffected (see `env`
       ## above), so pass an absolute `command[0]`.
+    nestedLaunchers*: seq[string]
+      ## Linux: launcher executables, besides the host's own, that may host a
+      ## nested capture inside this run (a build that runs a build). Listed by
+      ## identity and build-id in the settings file; a process running one,
+      ## with no preload but the shim, may announce the settings of a tree it
+      ## spawns, and the merge accepts those settings in that tree only.
     exemptImages*: seq[string]
       ## Linux: files of the build's declared, hash-pinned toolchain closure
       ## whose raw syscalls the shim may leave untrapped (SEC-747). The host

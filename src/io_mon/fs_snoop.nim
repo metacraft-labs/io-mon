@@ -2250,6 +2250,15 @@ proc `=destroy`*(h: MonitorHandle) =
     `=destroy`(value)
 
 when defined(linux):
+  proc dlsym(handle: pointer; name: cstring): pointer
+    {.importc, header: "<dlfcn.h>".}
+  type DlInfo {.importc: "Dl_info", header: "<dlfcn.h>".} = object
+    dli_fname: cstring
+    dli_fbase: pointer
+    dli_sname: cstring
+    dli_saddr: pointer
+  proc dladdr(address: pointer; info: ptr DlInfo): cint
+    {.importc, header: "<dlfcn.h>".}
   proc gnuDevMajor(dev: Dev): cuint
     {.importc: "gnu_dev_major", header: "<sys/sysmacros.h>".}
   proc gnuDevMinor(dev: Dev): cuint
@@ -2280,11 +2289,59 @@ when defined(linux):
       result.tokens.add exemptImageToken(major, minor, uint64(st.st_ino),
                                          buildId)
 
+  proc fileIdentityEntry(path: string): seq[ExemptImageEntry] =
+    ## `path` by identity: device, inode and GNU build-id, or for a file
+    ## without a build-id, `c<ctime sec>.<ctime nsec>z<size>` in its place
+    ## (the shim builds the same text, `repro_linux_identity_text`). Empty
+    ## when the file cannot be stat'ed or read.
+    var st: Stat
+    if path.len == 0 or stat(cstring(path), st) != 0:
+      return
+    var id = ""
+    try:
+      id = elfBuildIdHex(path)
+    except IOError, OSError:
+      return
+    if id.len == 0:
+      id = "c" & $st.st_ctim.tv_sec.int64 & "." & $st.st_ctim.tv_nsec.int64 &
+        "z" & $st.st_size.int64
+    @[ExemptImageEntry(major: uint32(gnuDevMajor(st.st_dev)),
+      minor: uint32(gnuDevMinor(st.st_dev)), inode: uint64(st.st_ino),
+      buildIdHex: id, path: path)]
+
+  proc enclosingShim(): seq[ExemptImageEntry] =
+    ## The shim of the run this launcher itself runs under, by identity, when
+    ## there is one: the file that provides the announce symbol here, and only
+    ## when it is the file the enclosing run's settings name as its shim
+    ## (`shimIdentity` of the file this process was given). A library that
+    ## merely exports the symbol is not a shim the enclosing run issued, and
+    ## is scanned like any other image.
+    let own = dlsym(nil, NestedAnnounceSymbol)
+    var info: DlInfo
+    if own == nil or dladdr(own, addr info) == 0 or info.dli_fname == nil:
+      return
+    let candidate = fileIdentityEntry($info.dli_fname)
+    if candidate.len != 1:
+      return
+    let enclosingFile = getEnv(MonitorSettingsEnv)
+    if enclosingFile.len == 0:
+      return
+    var text = ""
+    try:
+      text = readFile(enclosingFile)
+    except IOError, OSError:
+      return
+    let enclosing = parseMonitorSettings(text)
+    let c = candidate[0]
+    if enclosing.ok and enclosing.settings.shimIdentity ==
+        $c.major & " " & $c.minor & " " & $c.inode & " " & c.buildIdHex:
+      result = candidate
+
   proc shimFileIdentity(shimLib: string): string =
-    ## `<dev major> <dev minor> <inode> <build-id hex>` of the shim file the
-    ## tree preloads (`MonitorSettings.shimIdentity`), "" when it cannot be
-    ## established (the shim then checks nothing).
-    let ids = resolveExemptImages(@[shimLib]).entries
+    ## The shim file the tree preloads, by identity
+    ## (`MonitorSettings.shimIdentity`), "" when it cannot be established
+    ## (the shim then checks nothing).
+    let ids = fileIdentityEntry(shimLib)
     if ids.len == 1:
       $ids[0].major & " " & $ids[0].minor & " " & $ids[0].inode & " " &
         ids[0].buildIdHex
@@ -2554,10 +2611,28 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         shimLib: envValue("REPRO_MONITOR_SHIM_LIB"),
         shimIdentity: shimFileIdentity(envValue("REPRO_MONITOR_SHIM_LIB")),
         siteTables: envValue(SiteTableEnv),
-        exemptImages: exempt.entries)
+        exemptImages: exempt.entries,
+        # This launcher's own executable may host a nested capture of the
+        # same build inside the run (a build that runs a build).
+        # The shim this launcher itself runs under, if any: the enclosing
+        # run's, which the tree may load next to this run's own.
+        monitorShims: enclosingShim(),
+        launcherImages: (block:
+          var images: seq[ExemptImageEntry]
+          for path in @[getAppFilename()] & request.nestedLaunchers:
+            images.add fileIdentityEntry(path)
+          images))
       let written = writeMonitorSettings(h.fragmentDir, settings)
       spawnEnv[MonitorSettingsEnv] = written.path
       h.settingsDigest = written.digest
+      # A launcher that is itself monitored announces this tree's settings
+      # to the shim it runs under, before spawning, so the enclosing run
+      # accepts them in this tree (io_mon/monitor_settings.nim,
+      # `NestedAnnounceSymbol`). Not monitored: there is no such symbol.
+      let announce = cast[proc (digest: cstring): cint {.cdecl, gcsafe,
+        raises: [].}](dlsym(nil, NestedAnnounceSymbol))
+      if announce != nil:
+        discard announce(cstring(written.digest))
 
     let childArgs =
       if request.command.len > 1:

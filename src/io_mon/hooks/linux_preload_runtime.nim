@@ -11374,6 +11374,11 @@ var
   listPresent = false
     ## The launcher's list (`setListedImages`); `listPresent` once a list was
     ## supplied at all, even an empty one.
+  shimImages: array[16, ImageIdentity]
+  shimImageCount = 0
+    ## io-mon shim files the settings name (this run's, and the enclosing
+    ## run's when the launcher itself ran under a monitor): never patched,
+    ## by identity (`setShimImages`).
   exemptionsSeen: array[MaxExemptImages, ImageIdentity]
   exemptionsSeenCount = 0
   exemptionsReported = 0
@@ -11412,6 +11417,9 @@ proc mappingExemption*(mapping: LinuxExecutableMapping): MappingExemption
     return meNone
   for i in 0 ..< cRuntimeImageCount:
     if sameFile(cRuntimeImages[i], id):
+      return meCRuntime
+  for i in 0 ..< shimImageCount:
+    if sameFile(shimImages[i], id):
       return meCRuntime
   for i in 0 ..< listedImageCount:
     if sameFile(listedImages[i], id):
@@ -11466,6 +11474,16 @@ proc setListedImages*(entries: openArray[ImageIdentity]) {.raises: [].} =
       inc listedImageCount
 
 proc listedImagesPresent*(): bool {.raises: [].} = listPresent
+
+proc setShimImages*(entries: openArray[ImageIdentity]) {.raises: [].} =
+  ## The io-mon shim files the settings name, by device and inode: never
+  ## patched (`mappingExemption`), like the C runtime: their raw system calls
+  ## are the monitor's own.
+  shimImageCount = 0
+  for entry in entries:
+    if shimImageCount < shimImages.len:
+      shimImages[shimImageCount] = entry
+      inc shimImageCount
 
 var cRuntimeUnlistedReported = 0'u32
   ## Bit i: the i-th C runtime object was already reported as not listed.
