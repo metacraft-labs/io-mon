@@ -30,7 +30,10 @@ const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
 
 suite "io-mon macOS breakaway report authentication (live)":
   when defined(macosx):
-    breakawayAuthLiveSuite(repoRoot, buildPrivateMacosShim(repoRoot), @[])
+    # The v1raw row runs a test-only build that can mute its thread
+    # (`-d:ioMonShimMuteTest`); see `breakawayAuthLiveSuite`.
+    breakawayAuthLiveSuite(repoRoot, buildPrivateMacosShim(repoRoot),
+      buildPrivateMacosShimWithFlags(repoRoot, ["-d:ioMonShimMuteTest"]), @[])
   else:
     test "the macOS breakaway report authentication rows are macOS-only":
       check true

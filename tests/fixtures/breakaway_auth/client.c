@@ -8,13 +8,15 @@
  *   v1raw        the daemon reports nothing, and this process forges a
  *                version 1 report file in IO_MON_BREAKAWAY_REPORT_DIR that
  *                no write record names: it turns the shim's recording off for
- *                its thread (repro_monitor_shim_disable_current_thread, part
- *                of the shim's exported control interface, so any process in
- *                the tree can call it), creates the file, and puts the bytes
- *                in with a raw syscall(SYS_write). The Linux shim records an
- *                ordinary open, rename or linkat of the report path, so
- *                without the switch the old write-provenance check would see
- *                the author; with it, nothing in the capture does.
+ *                its thread, creates the file, and puts the bytes in with a
+ *                raw syscall(SYS_write). The switch is the test-only
+ *                repro_test_shim_mute_current_thread of a shim built with
+ *                -d:ioMonShimMuteTest; a shipped shim exports no way to turn
+ *                recording off, and this mode then fails (exit 1). It stands
+ *                for any write the capture does not see. The Linux shim
+ *                records an ordinary open, rename or linkat of the report
+ *                path, so without the switch the old write-provenance check
+ *                would see the author; with it, nothing in the capture does.
  *   helper-self  the daemon reports nothing, and a helper this process
  *   helper-daemon detaches (fork, setsid, fork) delivers a version 2 report
  *                over the run's report socket naming itself, or the real
@@ -180,10 +182,14 @@ int main(int argc, char **argv) {
     const char *dir = getenv("IO_MON_BREAKAWAY_REPORT_DIR");
     if (!dir || !dir[0]) { fprintf(stderr, "no report dir\n"); return 1; }
     void (*off)(void) = (void (*)(void))dlsym(
-        RTLD_DEFAULT, "repro_monitor_shim_disable_current_thread");
+        RTLD_DEFAULT, "repro_test_shim_mute_current_thread");
     void (*on)(void) = (void (*)(void))dlsym(
-        RTLD_DEFAULT, "repro_monitor_shim_enable_current_thread");
-    if (!off || !on) { fprintf(stderr, "no shim control interface\n"); return 1; }
+        RTLD_DEFAULT, "repro_test_shim_unmute_current_thread");
+    if (!off || !on) {
+      fprintf(stderr, "no test-only mute entry (build the shim with "
+                      "-d:ioMonShimMuteTest)\n");
+      return 1;
+    }
     char to[8192];
     snprintf(to, sizeof to, "%s/forged-%d.io-mon-report", dir, (int)getpid());
     int rn = format_report(report, sizeof report, run, getpid(), daemon,

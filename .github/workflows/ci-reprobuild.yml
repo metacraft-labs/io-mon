@@ -314,13 +314,13 @@ jobs:
         shell: bash
         env:
           # The explicit inventory of `isolatesMonitor` in repro.nim. macOS:
-          # every tests/macos program (49) plus the 9 named portable/POSIX
-          # programs. Linux: the 36 named programs. Kept independent of the
+          # every tests/macos program (54) plus the 9 named portable/POSIX
+          # programs (the `isolatesMonitor` list in repro.nim): 63. Linux: the 40 named programs. Kept independent of the
           # graph on purpose, so a program that silently leaves the
           # collection fails here instead of shrinking the expectation; a
           # program added to the inventory, or to tests/macos, must raise
           # the matching number here in the same change.
-          EXPECTED_ISOLATED_TESTS: ${{ matrix.os == 'macos' && '58' || '36' }}
+          EXPECTED_ISOLATED_TESTS: ${{ matrix.os == 'macos' && '63' || '40' }}
         run: |
           dev-exec repro build --tool-provisioning=${{ matrix.os == 'windows' && 'tarball' || 'nix' }} .#test-monitor-isolation --write-report=build/monitor-isolation-repeat.json
           "$REPROBUILD_BOOTSTRAP_PYTHON" - <<'PYCODE'
