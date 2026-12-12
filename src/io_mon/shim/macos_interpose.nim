@@ -569,7 +569,8 @@ var hookHoldBase {.threadvar.}: int
   ## belong to that hook and end with it.
 var internalMuteDepth {.threadvar.}: int
   ## The part of `disabled` this thread's own muted regions hold
-  ## (`muteBegin`), as opposed to `repro_monitor_shim_disable_current_thread`.
+  ## (`muteBegin`). Nothing else raises `disabled` today: the shim exports no
+  ## entry that turns recording off ("NO ENTRY POINT TURNS RECORDING OFF").
 var pendingForwards {.threadvar.}: int
   ## Forwarded calls on this thread that have taken effect (or may have)
   ## and whose record is still to be made. Above zero only while a hook is
@@ -2425,10 +2426,15 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib.} =
   withShimMuted:
     closeFragmentSlot()
   result = 0
-proc repro_monitor_shim_disable_current_thread*() {.exportc, dynlib.} = inc disabled
-proc repro_monitor_shim_enable_current_thread*() {.exportc, dynlib.} =
-  if disabled > 0:
-    dec disabled
+# NO ENTRY POINT TURNS RECORDING OFF. The shim used to export
+# `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`;
+# any monitored program could look them up and call them, and the shim then
+# recorded nothing for that thread and reported no loss, so the capture was
+# graded complete without those records. They are removed, not hidden (a
+# hidden function can still be found in the image's symbol table): only the
+# shim's own muted regions (`muteBegin`) raise `disabled`. The Linux shim
+# made the same change; its live test is
+# `tests/linux/test_io_mon_program_cannot_disable_recording.nim`.
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib.} =
   "repro_monitor_shim_m11"
 
