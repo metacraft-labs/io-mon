@@ -2679,6 +2679,16 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
   else:
     return true
 
+proc monitoredInterestOf(h: MonitorHandle): set[EventCategory] =
+  ## The interest this host told its shims: every category when it hosts a
+  ## nested capture (both spawn sites hand the child `FullInterest` then), else
+  ## its request. The merge folds breakaway reports only when this includes
+  ## `ecFileWrites` (`mergeFragments`'s `monitoredInterest`).
+  when defined(linux) or defined(macosx):
+    if h.nestedCapture.active:
+      return FullInterest
+  normalizeInterest(h.request.interest)
+
 proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   ## **The single funnel every `MonitorResult`'s evidence comes out of.**
   ## Runs the detached-descendant guard, then merges the edge's evidence into
@@ -2728,7 +2738,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
       observedInterest = normalizeInterest(h.request.interest),
-      observedEvidenceScope = h.request.evidenceScope)
+      observedEvidenceScope = h.request.evidenceScope,
+      monitoredInterest = monitoredInterestOf(h))
   elif defined(linux):
     # SINGLE-THREADED final merge over
     # the SET's DISTINCT elements. The DEP-FLUSH shutdown guarantees every producer
@@ -2787,6 +2798,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       setRecords = depDrained,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
+      monitoredInterest = monitoredInterestOf(h),
       acceptedSiteTable = h.siteTableIdentity,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
@@ -2832,15 +2844,21 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
 
   # Host-side event-interest filter (belt-and-suspenders — see
   # docs/contributors/event-interest-filter.md §5). The shim is meant to skip
-  # emitting the categories the consumer did not ask for, so with a current shim
-  # nothing is dropped here. But the HOST is the source of truth for "the depfile
-  # contains only requested categories": an OLDER shim that ignores
-  # REPRO_MONITOR_INTEREST, or honours it and OVER-captures, still yields a
-  # correctly-filtered result. META/loss records (`recordWanted` returns true)
-  # are never dropped, so completeness is unaffected — disabling a category is a
-  # consumer choice, not data loss. Only when the interest is reduced AND
-  # something was actually dropped do we re-summarize and re-write the on-disk
-  # depfile to match the in-memory result.
+  # emitting the categories the consumer did not ask for, so when the shims
+  # were told the request, a current shim leaves this only the LIFECYCLE kinds
+  # to drop: it publishes `mrProcessStart` / `mrProcessExec` / `mrProcessSpawn`
+  # under every interest (`shimRecordWanted`), because `mergeFragments` above
+  # grades the tree from them, and this filter is the one place `proc` takes
+  # effect. A host with a nested capture tells its shims every category
+  # (`monitoredInterestOf`), so there this drops every kind outside the request,
+  # after the parent has received the full evidence. In both cases the HOST is
+  # also the source of truth for "the depfile contains only requested
+  # categories": an OLDER shim that ignores REPRO_MONITOR_INTEREST, or honours
+  # it and OVER-captures, still yields a correctly-filtered result. META/loss
+  # records (`recordWanted` returns true) are never dropped, so completeness is
+  # unaffected — disabling a category is a consumer choice, not data loss. Only
+  # when the interest is reduced AND something was actually dropped do we
+  # re-summarize and re-write the on-disk depfile to match the in-memory result.
   #
   # THE GUARANTEE IS ONE-DIRECTIONAL, AND THIS LOOP IS WHY: its only operation
   # is to REMOVE a record. Over-capture is repaired here; UNDER-capture cannot
