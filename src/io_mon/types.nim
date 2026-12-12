@@ -854,9 +854,9 @@ type
     exemptImages*: seq[string]
       ## Linux: files of the build's declared, hash-pinned toolchain closure
       ## whose raw syscalls the shim may leave untrapped (SEC-747). The host
-      ## lists each by (device, inode) and GNU build-id in a 0400 file in the
-      ## run's fragment directory before the tree starts, and keeps its own
-      ## copy: the shim exempts an object only when both match, reports each
+      ## lists each by (device, inode) and GNU build-id in its settings file
+      ## (io_mon/monitor_settings.nim) before the tree starts, and keeps its
+      ## own copy: the shim exempts an object only when both match, reports each
       ## exemption in-band, and the merge grades any exemption not on the
       ## host's copy as a loss. Nothing else is exempt by name or directory;
       ## only the C runtime the loader resolved for each process is, and with

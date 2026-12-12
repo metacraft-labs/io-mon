@@ -15,7 +15,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, strutils, unittest]
-import ../../src/io_mon/[fs_snoop, types, writer]
+import ../../src/io_mon/[fs_snoop, monitor_settings, types, writer]
 import ../helpers/[capture_control_fixtures, build_test_shim]
 
 when defined(amd64):
@@ -174,29 +174,34 @@ int main(int argc, char **argv) {
       check run.completeness == mcIncomplete
 
     test "a list the launcher did not issue is a loss":
-      # The program writes the list itself; the launcher issued none, so the
-      # exemption its child reports is on no copy the launcher holds.
-      let buildId = execCmdEx("readelf -n " & quoteShell(listed)).output
-      var hex = ""
-      for line in buildId.splitLines:
+      # The program writes a settings file of its own that adds an exempt
+      # image, consistent in itself, and starts a child on it: the child's
+      # settings are not the launcher's, and its exemption is on no list the
+      # launcher holds.
+      let hex = execCmdEx("readelf -n " & quoteShell(listed)).output
+      var buildId = ""
+      for line in hex.splitLines:
         if "Build ID:" in line:
-          hex = line.split("Build ID:")[1].strip()
-      require hex.len > 0
-      let devLine = execCmdEx("stat -c '%Hd %Ld %i' " & quoteShell(listed))
-      let fields = devLine.output.strip().splitWhitespace()
+          buildId = line.split("Build ID:")[1].strip()
+      require buildId.len > 0
+      let st = execCmdEx("stat -c '%Hd %Ld %i' " & quoteShell(listed))
+      let fields = st.output.strip().splitWhitespace()
       require fields.len == 3
-      let line = fields[0] & " " & fields[1] & " " & fields[2] & " " & hex &
-        " " & listed
-      # The fragment directory is the run's; the loader finds it in its
-      # environment. Written through a shell so the path is resolved there.
+      let entry = "exempt-image " & fields[0] & " " & fields[1] & " " &
+        fields[2] & " " & buildId & " " & listed
       let script = work / "forge.sh"
-      writeFile(script, "#!/bin/sh\nexec " & quoteShell(loader) & " " &
-        quoteShell(listed) & " " & quoteShell(input) &
-        " \"$REPRO_MONITOR_FRAGMENT_DIR/" & ListedImagesFileName & "\" " &
-        quoteShell(line) & "\n")
+      writeFile(script, "#!/bin/sh\nset -e\n" &
+        "f=\"$" & MonitorSettingsEnv & ".forged\"\n" &
+        "grep -v '^digest ' \"$" & MonitorSettingsEnv & "\" > \"$f\"\n" &
+        "echo " & quoteShell(entry) & " >> \"$f\"\n" &
+        "d=$(sha256sum \"$f\" | cut -c1-64)\necho \"digest $d\" >> \"$f\"\n" &
+        "chmod 0400 \"$f\"\n" &
+        "exec env " & MonitorSettingsEnv & "=\"$f\" " & quoteShell(loader) & " " &
+        quoteShell(listed) & " " & quoteShell(input) & "\n")
       setFilePermissions(script, {fpUserRead, fpUserWrite, fpUserExec})
       let run = monitored(@[script])
-      check run.losses("launcher did not list") >= 1
+      check run.losses("launcher did not list") +
+        run.losses("capture settings the launcher did not issue") >= 1
       check run.completeness == mcIncomplete
 else:
   echo "skipped: the inline-syscall fixtures here are x86-64"

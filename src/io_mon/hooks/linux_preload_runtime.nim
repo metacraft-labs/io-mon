@@ -2544,11 +2544,75 @@ static void ct_report_shell_entry(const char *entry) {
   errno = saved_errno;
 }
 
-/* A raw execve(path, ...) or execveat(dirfd, path, ..., flags) is about to
- * be issued (a1, a2, a5 are its first, second and fifth arguments). */
-void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5)
+/* Whether the environment `envp` preloads this image: an LD_PRELOAD entry
+ * that is this image's file, by device and inode (raw statx), not by name.
+ * The image's own identity comes from the loader (dladdr on its own code),
+ * once. A raw exec reaches no exec hook, so nothing puts the shim back into
+ * an environment the program took it out of; an image started without it
+ * records nothing, and its process already had a process-start from the
+ * image before (SEC-742). */
+static int ct_raw_exec_identity(const char *path, unsigned int *major,
+                                unsigned int *minor, unsigned long long *ino) {
+#ifdef SYS_statx
+  unsigned char buf[256];
+  memset(buf, 0, sizeof(buf));
+  if (ct_raw_syscall6(SYS_statx, AT_FDCWD, (long)path, 0, 0x100 /* INO */,
+                      (long)buf, 0) != 0)
+    return 0;
+  memcpy(ino, buf + 32, sizeof(*ino));
+  memcpy(major, buf + 136, sizeof(*major));
+  memcpy(minor, buf + 140, sizeof(*minor));
+  return 1;
+#else
+  (void)path; (void)major; (void)minor; (void)ino;
+  return 0;
+#endif
+}
+
+static int ct_raw_exec_env_preloads_self(char *const *envp) {
+  static int known = 0;
+  static unsigned int self_major, self_minor;
+  static unsigned long long self_ino;
+  if (!known) {
+    Dl_info info;
+    if (!dladdr((void *)ct_raw_exec_env_preloads_self, &info) ||
+        info.dli_fname == NULL ||
+        !ct_raw_exec_identity(info.dli_fname, &self_major, &self_minor,
+                              &self_ino))
+      return 1;   /* cannot tell: say nothing rather than guess */
+    known = 1;
+  }
+  if (envp == NULL) return 0;
+  for (char *const *e = envp; *e != NULL; ++e) {
+    if (strncmp(*e, "LD_PRELOAD=", 11) != 0) continue;
+    const char *at = *e + 11;
+    while (*at != '\0') {
+      while (*at == ':' || *at == ' ') ++at;
+      const char *end = at;
+      while (*end != '\0' && *end != ':' && *end != ' ') ++end;
+      if (end > at && (size_t)(end - at) < PATH_MAX) {
+        char entry[PATH_MAX];
+        memcpy(entry, at, (size_t)(end - at));
+        entry[end - at] = '\0';
+        unsigned int major, minor;
+        unsigned long long ino;
+        if (ct_raw_exec_identity(entry, &major, &minor, &ino) &&
+            major == self_major && minor == self_minor && ino == self_ino)
+          return 1;
+      }
+      at = end;
+    }
+  }
+  return 0;
+}
+
+/* A raw execve(path, argv, envp) or execveat(dirfd, path, argv, envp, flags)
+ * is about to be issued (a1..a5 are its first five arguments). */
+void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5,
+                                   long a3, long a4)
     __attribute__((visibility("hidden")));
-void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
+void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5,
+                                   long a3, long a4) {
   int dirfd = AT_FDCWD, flags = 0;
   const char *path;
   const char *entry;
@@ -2569,10 +2633,14 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
   (void)a5;
   int saved_errno = errno;
   char detail[CT_EXEC_DETAIL_CAP];
+  char *const *envp = (char *const *)(nr == SYS_execve ? a3 : a4);
   if (iomon_exec_image_classify(&ct_exec_raw_io, dirfd, path, flags, NULL,
                                 detail, sizeof(detail)) !=
       IOMON_EXEC_INJECTABLE)
     ct_report_uninjectable_exec(entry, detail);
+  else if (!ct_raw_exec_env_preloads_self(envp))
+    ct_report_uninjectable_exec(entry,
+        "its environment does not preload the monitor shim");
   errno = saved_errno;
 }
 
@@ -4240,7 +4308,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     ct_linux_drain_inline_events_before_image_end();
     /* No exec hook runs for a replayed inline exec: classify its target. */
     ct_linux_check_raw_exec_entry(regs.nr, regs.args[0], regs.args[1],
-                                  regs.args[4]);
+                                  regs.args[4], regs.args[2], regs.args[3]);
   }
 
   /* A trapped fork-like call (an inline `syscall` issuing clone/clone3
@@ -5445,7 +5513,7 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
       ) {
     ct_linux_drain_inline_events_before_image_end();
     /* No exec hook runs for a raw exec: classify its target here. */
-    ct_linux_check_raw_exec_entry(nr, a1, a2, a5);
+    ct_linux_check_raw_exec_entry(nr, a1, a2, a5, a3, a4);
   }
   int forks = ct_raw_call_forks_process(nr, a1) && !CT_BYPASS() &&
               ct_raw_fork_sample != NULL && ct_raw_fork_child != NULL;

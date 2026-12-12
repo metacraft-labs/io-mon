@@ -57,6 +57,7 @@ import io_mon/linker_flag_probe
 import io_mon/tree_ledger
 import io_mon/posix_connect
 import io_mon/writer
+import io_mon/monitor_settings
 import io_mon/blessed_daemon
 import io_mon/shm/blessed_pin_words
 from std/options import isSome, get
@@ -682,6 +683,12 @@ var
     ## pinned (`blessedPinVerdictAt`): its blessing is ignored, and a connect to
     ## the endpoint it named says so (`blessed=refused`).
   gBlessedPinToken: string
+  gSettingsToken: string
+    ## ` settings=<digest>`, ` settings=none` or ` settings=invalid`, for the
+    ## process-start record (`MonitorSettings`, io_mon/monitor_settings.nim).
+  gSettingsLoss: string
+    ## Why a named settings file could not be used, reported once the shim
+    ## records.
   gBlessedPinStampBare: string
     ## `gBlessedPinStamp` without its leading space: an elision's detail.
     ## Set with it, once, so an elision allocates nothing to carry it.
@@ -1533,15 +1540,22 @@ typedef struct {
 static repro_linux_deferred_call repro_linux_deferred[REPRO_LINUX_DEFERRED_CAP];
 static unsigned long repro_linux_deferred_reserved = 0;
 
+static void repro_linux_capture_settings(void);
+
 __attribute__((constructor(101)))
 static void repro_linux_mark_own_init_thread(void) {
   repro_linux_own_init_thread = 1;
+  repro_linux_capture_settings();
 }
 
 __attribute__((visibility("hidden")))
 int ct_linux_preload_unarmed_program_call(void) {
   if (__atomic_load_n(&repro_linux_hooks_armed, __ATOMIC_ACQUIRE)) return 0;
-  return !repro_linux_own_init_thread;
+  if (repro_linux_own_init_thread) return 0;
+  /* A library initialised before this image runs first: read the launcher's
+   * settings now, before it can do more. */
+  repro_linux_capture_settings();
+  return 1;
 }
 
 /* THE PRE-ARMING LOSS FILE: what was forwarded before arming survives the
@@ -1668,6 +1682,136 @@ void repro_linux_prearm_retract(void) {
   repro_raw_syscall6(SYS_unlinkat, AT_FDCWD, (long)repro_linux_prearm_path, 0,
                      0, 0, 0);
   __atomic_store_n(&repro_linux_prearm_created, 0, __ATOMIC_RELEASE);
+}
+
+/* THE LAUNCHER'S SETTINGS, read at the earliest point (SEC-742;
+ * io_mon/monitor_settings.nim). The file named by REPRO_MONITOR_SETTINGS in
+ * the environment the kernel handed this image (/proc/self/environ: defence
+ * in depth against a library that changes `environ` before the shim reads
+ * it; the consumer's digest check is what holds), checked early (a regular
+ * file, mode 0400, owned by this euid: early failure only, never proof) and
+ * copied raw into a static buffer, once per process, before this image's own
+ * constructors run or at the first call a foreign initializer makes.
+ * `repro_linux_settings_state`: 0 not captured, 1 no variable, 2 bytes held,
+ * 3 named but unusable (`repro_linux_settings_error`). */
+#define REPRO_LINUX_SETTINGS_CAP 65536
+static char repro_linux_settings_bytes[REPRO_LINUX_SETTINGS_CAP];
+static long repro_linux_settings_len = 0;
+static int repro_linux_settings_state = 0;
+static long repro_linux_settings_pid = 0;
+static const char *repro_linux_settings_error = "";
+static char repro_linux_settings_path[4096];
+
+static void repro_linux_capture_settings(void) {
+  long pid = repro_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long claimed = __atomic_load_n(&repro_linux_settings_pid, __ATOMIC_ACQUIRE);
+  if (claimed != 0) return;   /* a fork child keeps its parent's settings */
+  if (!__atomic_compare_exchange_n(&repro_linux_settings_pid, &claimed, pid, 0,
+                                   __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+    return;
+  int state = 3;
+  if (!repro_linux_initial_env_value("REPRO_MONITOR_SETTINGS=",
+                                     repro_linux_settings_path,
+                                     sizeof(repro_linux_settings_path))) {
+    state = 1;
+  } else {
+    long fd = repro_raw_syscall6(SYS_openat, AT_FDCWD,
+                                 (long)repro_linux_settings_path,
+                                 O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0, 0, 0);
+    /* statx through the raw call, its ABI read by offset (stx_uid at 20,
+     * stx_mode at 28): the same on every CPU, unlike struct stat. */
+    unsigned char sx[256];
+    unsigned int uid = 0;
+    unsigned short mode = 0;
+    long sr = -1;
+    if (fd >= 0) {
+      memset(sx, 0, sizeof(sx));
+#ifdef SYS_statx
+      sr = repro_raw_syscall6(SYS_statx, fd, (long)"", AT_EMPTY_PATH,
+                              0x1 | 0x2 | 0x8 /* STATX_TYPE, _MODE, _UID */,
+                              (long)sx, 0);
+#endif
+      memcpy(&uid, sx + 20, sizeof(uid));
+      memcpy(&mode, sx + 28, sizeof(mode));
+    }
+    if (fd < 0) {
+      repro_linux_settings_error = "cannot be opened";
+    } else if (sr != 0 || (mode & S_IFMT) != S_IFREG) {
+      repro_linux_settings_error = "is not a regular file";
+    } else if ((mode & 07777) != 0400 ||
+               uid != (unsigned int)repro_raw_syscall6(SYS_geteuid, 0, 0, 0,
+                                                       0, 0, 0)) {
+      repro_linux_settings_error = "is not mode 0400 and owned by this user";
+    } else {
+      long total = 0;
+      for (;;) {
+        long n = repro_raw_syscall6(SYS_read, fd,
+                                    (long)(repro_linux_settings_bytes + total),
+                                    (long)(REPRO_LINUX_SETTINGS_CAP - total),
+                                    0, 0, 0);
+        if (n <= 0) break;
+        total += n;
+        if (total == REPRO_LINUX_SETTINGS_CAP) break;
+      }
+      if (total == REPRO_LINUX_SETTINGS_CAP) {
+        repro_linux_settings_error = "is larger than the shim reads";
+      } else {
+        repro_linux_settings_len = total;
+        state = 2;
+      }
+    }
+    if (fd >= 0) repro_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  }
+  __atomic_store_n(&repro_linux_settings_state, state, __ATOMIC_RELEASE);
+}
+
+/* This image's own file, by identity: device and inode through a raw statx
+ * of the path the loader has for it (dladdr on this image's own code), and
+ * its loaded GNU build-id. The build-id's length, or 0 when the identity
+ * cannot be established. */
+extern int ct_linux_mapping_identity(char *path, unsigned long long inode,
+                                     unsigned int *dev_major,
+                                     unsigned int *dev_minor);
+extern int ct_linux_loaded_build_id(unsigned long address, unsigned char *out,
+                                    int cap);
+__attribute__((visibility("hidden")))
+int repro_linux_own_identity(unsigned int *major, unsigned int *minor,
+                             unsigned long long *inode, unsigned char *build_id,
+                             int cap) {
+  Dl_info info;
+  if (!dladdr((void *)repro_linux_own_identity, &info) ||
+      info.dli_fname == NULL)
+    return 0;
+#ifdef SYS_statx
+  unsigned char sx[256];
+  memset(sx, 0, sizeof(sx));
+  if (repro_raw_syscall6(SYS_statx, AT_FDCWD, (long)info.dli_fname, 0,
+                         0x100 /* STATX_INO */, (long)sx, 0) != 0)
+    return 0;
+  memcpy(inode, sx + 32, sizeof(*inode));
+  if (!ct_linux_mapping_identity((char *)info.dli_fname, *inode, major,
+                                 minor))
+    return 0;
+#else
+  return 0;
+#endif
+  int n = ct_linux_loaded_build_id((unsigned long)repro_linux_own_identity,
+                                   build_id, cap);
+  return n > 0 ? n : 0;
+}
+
+/* For the Nim side: 1 no variable, 2 bytes held (`*bytes`, `*len`), 3
+ * unusable (`*why`); the path in `*path`. */
+__attribute__((visibility("hidden")))
+int repro_linux_captured_settings(char **bytes, long *len, char **why,
+                                  char **path) {
+  if (__atomic_load_n(&repro_linux_settings_state, __ATOMIC_ACQUIRE) == 0)
+    repro_linux_capture_settings();
+  *bytes = repro_linux_settings_bytes;
+  *len = repro_linux_settings_len;
+  *why = (char *)repro_linux_settings_error;
+  *path = repro_linux_settings_path;
+  return __atomic_load_n(&repro_linux_settings_state, __ATOMIC_ACQUIRE);
 }
 
 __attribute__((visibility("hidden")))
@@ -2133,7 +2277,8 @@ int repro_linux_deferred_call_at(unsigned long slot, long *number,
 extern int ct_linux_drain_inline_events_before_image_end(void);
 /* Classify a raw execve/execveat target and record an entry into an image
  * the shim cannot enter (linux_preload_runtime.nim). */
-extern void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5)
+extern void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5,
+                                          long a3, long a4)
     __attribute__((visibility("hidden")));
 extern void ct_linux_preload_after_raw_fork_syscall(long, long, long);
 /* linux_trap_signal.c (through linux_preload_runtime.nim): the program's
@@ -2354,7 +2499,7 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
      * runtime's replacement, which does the same; when another image owns
      * that patch, both run and the loss is recorded twice, which is
      * harmless. */
-    ct_linux_check_raw_exec_entry(number, a0, a1, a4);
+    ct_linux_check_raw_exec_entry(number, a0, a1, a4, a2, a3);
   }
   {
     /* Handled in full here (the raw call included), so libc's syscall(2),
@@ -3313,7 +3458,8 @@ proc recordProcessStart() {.raises: [].} =
   else:
     markSelfInTreeLedger()
   var record = baseRecord(mrProcessStart, moProcessStart)
-  record.detail = "linux-preload-hooks" & gBlessedPinToken & gBlessedPinStamp
+  record.detail = "linux-preload-hooks" & gBlessedPinToken & gBlessedPinStamp &
+    gSettingsToken
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -3635,37 +3781,109 @@ proc hexBytes(bytes: openArray[uint8]): string {.raises: [].} =
     result.add digits[int(b shr 4)]
     result.add digits[int(b and 15)]
 
-proc loadListedImages() {.raises: [].} =
-  ## Read the launcher's list (`ListedImagesFileName`), once, before the
-  ## first scan. No file: no list, and only the C runtime is exempt. A file
-  ## that cannot be read or parsed is a loss and exempts nothing.
-  if fragmentDir.len == 0:
+proc reproLinuxOwnIdentity(major, minor: ptr cuint; inode: ptr culonglong;
+                           buildId: ptr uint8; cap: cint): cint
+  {.importc: "repro_linux_own_identity", cdecl, raises: [].}
+
+proc ownShimIdentity(): string {.raises: [].} =
+  ## `<dev major> <dev minor> <inode> <build-id hex>` of this image's own
+  ## file, "" when it cannot be established.
+  var major, minor: cuint
+  var inode: culonglong
+  var id: array[40, uint8]
+  let n = reproLinuxOwnIdentity(addr major, addr minor, addr inode,
+                                addr id[0], cint(id.len))
+  if n <= 0:
+    return ""
+  const digits = "0123456789abcdef"
+  var hex = ""
+  for k in 0 ..< int(n):
+    hex.add digits[int(id[k] shr 4)]
+    hex.add digits[int(id[k] and 15)]
+  $major & " " & $minor & " " & $inode & " " & hex
+
+proc reproLinuxCapturedSettings(bytes: ptr cstring; len: ptr clong;
+                                why: ptr cstring; path: ptr cstring): cint
+  {.importc: "repro_linux_captured_settings", cdecl, raises: [].}
+
+
+proc applyMonitorSettings() {.raises: [].} =
+  ## Take the launcher's settings (captured raw at the earliest point) and
+  ## make them the process's REPRO_MONITOR_* values, so every reader in the
+  ## shim and every child it prepares sees the launcher's, not whatever a
+  ## library initialiser left in the environment. No file named: the
+  ## environment is used as before (a launcher that writes none). Named but
+  ## unusable: the environment is used, and the process reports
+  ## `settings=invalid`, which the consumer grades as a loss.
+  var bytes, why, path: cstring
+  var len: clong
+  let state = reproLinuxCapturedSettings(addr bytes, addr len, addr why,
+                                         addr path)
+  if state == 1:
+    gSettingsToken = " " & SettingsToken & "=" & SettingsNone
     return
-  let path = fragmentDir / ListedImagesFileName
-  if not fileExists(path):
+  if state != 2:
+    gSettingsToken = " " & SettingsToken & "=" & SettingsInvalid
+    gSettingsLoss = "monitor settings file " & $path & " " & $why
     return
-  var entries: seq[ImageIdentity]
-  try:
-    for line in lines(path):
-      let fields = line.split(' ', 4)
-      if fields.len < 4:
-        continue
-      var id: ImageIdentity
-      id.major = uint32(parseUInt(fields[0]))
-      id.minor = uint32(parseUInt(fields[1]))
-      id.inode = uint64(parseBiggestUInt(fields[2]))
-      let hex = fields[3]
-      if hex.len mod 2 != 0 or hex.len div 2 > id.buildId.len:
-        continue
-      id.buildIdLen = int32(hex.len div 2)
+  var text = newString(int(len))
+  if len > 0:
+    copyMem(addr text[0], bytes, int(len))
+  let parsed = parseMonitorSettings(text)
+  if not parsed.ok:
+    gSettingsToken = " " & SettingsToken & "=" & SettingsInvalid
+    gSettingsLoss = "monitor settings file " & $path & " is not usable: " &
+      parsed.error
+    return
+  let st = parsed.settings
+  if st.shimIdentity.len > 0 and st.shimIdentity != ownShimIdentity():
+    # The settings were issued for another shim file than this image.
+    gSettingsToken = " " & SettingsToken & "=" & SettingsInvalid
+    gSettingsLoss = "monitor settings file " & $path & " names another " &
+      "shim file than this one"
+    return
+  gSettingsToken = " " & SettingsToken & "=" & parsed.digest
+  for (name, value) in [("REPRO_MONITOR_SETTINGS", $path),
+      ("REPRO_MONITOR_SESSION", st.runId),
+      ("REPRO_MONITOR_FRAGMENT_DIR", st.fragmentDir),
+      ("REPRO_MONITOR_OUTPUT", st.output),
+      ("REPRO_MONITOR_INTEREST", st.interest),
+      ("REPRO_MONITOR_EVIDENCE", st.evidence),
+      ("REPRO_MONITOR_COLLECTION_EVIDENCE", st.collectionEvidence),
+      ("REPRO_MONITOR_DEP_SHM", st.depShm),
+      ("REPRO_MONITOR_APP_ID", st.appId),
+      ("REPRO_MONITOR_SHIM_LIB", st.shimLib),
+      ("REPRO_MONITOR_SITE_TABLES", st.siteTables)]:
+    try:
+      if value.len == 0:
+        delEnv(name)
+      else:
+        putEnv(name, value)
+    except OSError:
+      discard
+  var listed: seq[ImageIdentity]
+  for e in st.exemptImages:
+    var id: ImageIdentity
+    id.major = e.major
+    id.minor = e.minor
+    id.inode = e.inode
+    let hex = e.buildIdHex
+    if hex.len mod 2 != 0 or hex.len div 2 > id.buildId.len:
+      continue
+    id.buildIdLen = int32(hex.len div 2)
+    try:
       for k in 0 ..< hex.len div 2:
         id.buildId[k] = uint8(parseHexInt(hex[2 * k .. 2 * k + 1]))
-      entries.add id
-  except CatchableError:
-    emitEventLoss("launcher's image list could not be read: " & path)
-    setListedImages([])
-    return
-  setListedImages(entries)
+    except ValueError:
+      continue
+    listed.add id
+  if st.exemptImages.len > 0:
+    setListedImages(listed)
+
+proc reportSettingsLoss() {.raises: [].} =
+  if gSettingsLoss.len > 0:
+    emitEventLoss(gSettingsLoss)
+    gSettingsLoss = ""
 
 proc reportImageExemptions() {.raises: [].} =
   ## In-band, after each scan: each listed object exempted from raw-syscall
@@ -4363,6 +4581,8 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   if initialized:
     return 0
   withShimMuted:
+    # The launcher's settings first: every read below sees them.
+    applyMonitorSettings()
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
@@ -4576,7 +4796,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   registerCooperativeLibraryScan(observerLibraryScan)
   let rawStatus = installRawSyscallWrapperPatch()
   recordRawSyscallCoverage(rawStatus)
-  loadListedImages()
+  reportSettingsLoss()
   let inlineStatus = installInlineSyscallPatches()
   recordInlineSyscallCoverage(inlineStatus)
   reportImageExemptions()
@@ -5545,8 +5765,12 @@ proc replayPrearmRawCalls() {.raises: [].} =
   ## read named. Each record carries ` prearm=1`. A kept open whose
   ## descriptor is still open, and still names the file it opened, is
   ## entered in the descriptor table under the recorded path, so a read
-  ## after arming is attributed to it.
+  ## after arming is attributed to it. When the launcher's settings did not
+  ## verify (`gSettingsLoss`), nothing is replayed: that loss stands for it.
   let count = reproLinuxPrearmRawCount()
+  if gSettingsLoss.len > 0:
+    prearmRawReplayed = count
+    return
   while prearmRawReplayed < count:
     let index = prearmRawReplayed
     inc prearmRawReplayed
