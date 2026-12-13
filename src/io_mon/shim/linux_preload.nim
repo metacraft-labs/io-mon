@@ -4944,7 +4944,8 @@ proc modeLooksWritable(mode: cstring): bool =
   result = false
 
 proc recordFopen(path, mode: cstring; stream: pointer) {.raises: [].} =
-  ## A stdio open is recorded on EVERY access side the mode actually grants.
+  ## A SUCCESSFUL stdio open is recorded on EVERY access side the mode actually
+  ## grants; a failed one as a failed open (see the last section).
   ##
   ## THE BUG THIS FIXES. The classification used to be a single either/or:
   ## `if modeLooksReadable(mode): moFileOpen else: moFileWrite`. `"w+"` is
@@ -4987,15 +4988,37 @@ proc recordFopen(path, mode: cstring; stream: pointer) {.raises: [].} =
   ## stream→path mapping that the later `fwrite`/`fclose` hooks need, so nothing
   ## reads this field for a stdio record. It is now a plain success code.
   ##
-  ## Deliberately 0 and NOT `if stream == nil: -1 else: 0`: a failed `fopen`
-  ## already encoded as 0 (`cast[int64](nil)`), and `result < 0` is what
-  ## `types.nim`'s reads-only evidence gate reads as "absent". Making failure
-  ## visible here would move that gate, which is the evidence-scope axis and not
-  ## this change's call — recorded as a finding instead of changed in passing.
+  ## A FAILED `fopen` IS A FAILED OPEN. When `stream` is NULL nothing was opened,
+  ## read or created, so the call is recorded as a failed `open`/`openat` of
+  ## the same path is (`recordOpen` with `fd = -1`), except that `flags` stays
+  ## 0, as it does for every stdio record, because the mode string is not an
+  ## `O_*` value: ONE
+  ## `mrFileOpen` with `result = -1`, observed as `moFileWrite` when the mode
+  ## would have written and `moFileOpen` otherwise (the classification
+  ## `observationForOpen` gives the equivalent `O_*` flags), and NO
+  ## `mrFileWrite`, because no output exists. `-1` is the raw return of the
+  ## failed `open` glibc made underneath, the same value `recordOpen` stores;
+  ## the errno is not carried, as it is not for `open`.
+  ##
+  ## This used to be `result = 0` for success AND failure, so a compiler probing
+  ## for an optional config file with `fopen(…, "rbe")` produced records that
+  ## could not be told from successful opens, and the reads-only gate
+  ## (`types.nim`, `recordIsFailedExistenceLookup`) had to keep every one of
+  ## them as a read. With the failure negative, that gate drops it as an
+  ## absence like any failed `open`. A SUCCESSFUL `fopen` still records 0 — a
+  ## success code, never the descriptor — so a stream that landed on fd 0 is
+  ## `result = 0` and is kept, as every non-negative open result is.
   let resolved = pathForAt(LinuxAtFdcwd, path)
-  if stream != nil:
-    updateStreamPath(stream, cstring(resolved))
   let detail = if mode != nil: "stdio:" & $mode else: ""
+  if stream == nil:
+    var record = baseRecord(mrFileOpen,
+      if modeLooksWritable(mode): moFileWrite else: moFileOpen)
+    record.result = -1
+    record.path = resolved
+    record.detail = detail
+    emitRecord(record)
+    return
+  updateStreamPath(stream, cstring(resolved))
   if modeLooksReadable(mode):
     var record = baseRecord(mrFileOpen, moFileOpen)
     record.result = 0

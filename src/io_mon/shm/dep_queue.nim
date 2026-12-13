@@ -336,9 +336,10 @@ func identityNormalizedOutcome*(kind: MonitorRecordKind; rawResult: int64;
   ## `mrFileOpen` — LIVE. A successful `open` returns a descriptor number that is
   ##   process-local and meaningless to a consumer; what the key needs is whether
   ##   the path opened. `flags` stays: the O_* access mode IS part of the
-  ##   dependency. Note this arm is also what launders `recordFopen`'s `FILE*`
-  ##   today, which is why the same laundering had to be stated for the write
-  ##   side above rather than left to luck.
+  ##   dependency. This arm is also what laundered `recordFopen`'s `FILE*` while
+  ##   it was stored, which is why the same laundering had to be stated for the
+  ##   write side above rather than left to luck. A stdio open now records 0 on
+  ##   success and -1 on failure, so the reduction keeps the two apart.
   ## `mrPathProbe` — A GUARD. Reported INERT by the per-fact dedup's mutation pass and it is:
   ##   on Linux a probe's `result` is already only 0 or −1 (`probeFromResult`),
   ##   so the mapping is the identity and deleting the arm changes no byte any
