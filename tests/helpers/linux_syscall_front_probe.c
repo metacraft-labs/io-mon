@@ -74,17 +74,17 @@ struct probe_slot {
   unsigned long long block[16];
 };
 _Static_assert(offsetof(struct probe_slot, stack_top) -
-                       offsetof(struct probe_slot, block) ==
-                   (size_t)(CT_SYSCALL_FRONT_SLOT_STACK_TOP),
-               "slot stack top");
+                        offsetof(struct probe_slot, block) ==
+                    (size_t)(CT_SYSCALL_FRONT_SLOT_STACK_TOP),
+                "slot stack top");
 _Static_assert(offsetof(struct probe_slot, saved_sp) -
-                       offsetof(struct probe_slot, block) ==
-                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_SP),
-               "slot saved sp");
+                        offsetof(struct probe_slot, block) ==
+                    (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_SP),
+                "slot saved sp");
 _Static_assert(offsetof(struct probe_slot, saved_mask) -
-                       offsetof(struct probe_slot, block) ==
-                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_MASK),
-               "slot saved mask");
+                        offsetof(struct probe_slot, block) ==
+                    (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_MASK),
+                "slot saved mask");
 static struct probe_slot clear_slot;
 static char clear_stack[64 * 1024] __attribute__((aligned(16)));
 /* What the child's stub saw (the child shares this memory natively). */
@@ -99,10 +99,10 @@ long ct_linux_syscall_front_clear_child(long block) {
   clear_child_calls++;
   clear_child_block_ok = block == (long)clear_slot.block;
   clear_child_on_stack = sp > (unsigned long)clear_stack &&
-                         sp < (unsigned long)clear_stack + sizeof clear_stack;
+                          sp < (unsigned long)clear_stack + sizeof clear_stack;
   if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &mask, 8) == 0)
     clear_child_mask_full = (mask | (1ull << (SIGKILL - 1)) |
-                             (1ull << (SIGSTOP - 1))) == ~0ull;
+                              (1ull << (SIGSTOP - 1))) == ~0ull;
   return block;
 }
 #endif
@@ -468,14 +468,14 @@ int main(void) {
   if (finish_result > 0) {
     /* The kernel made a child: it ran the stub as described above. */
     snprintf(detail, sizeof detail,
-             "calls=%d block=%d on-slot-stack=%d mask-full=%d saved-sp=%d",
-             clear_child_calls, clear_child_block_ok, clear_child_on_stack,
-             clear_child_mask_full, clear_slot.saved_sp != 0);
+              "calls=%d block=%d on-slot-stack=%d mask-full=%d saved-sp=%d",
+              clear_child_calls, clear_child_block_ok, clear_child_on_stack,
+              clear_child_mask_full, clear_slot.saved_sp != 0);
     report("clone3-clear-child",
-           clear_child_calls == 1 && clear_child_block_ok &&
-               clear_child_on_stack && clear_child_mask_full &&
-               clear_slot.saved_sp != 0,
-           detail);
+            clear_child_calls == 1 && clear_child_block_ok &&
+                clear_child_on_stack && clear_child_mask_full &&
+                clear_slot.saved_sp != 0,
+            detail);
   } else {
     printf("case=clone3-clear-child ok=1 no-child\n");
   }

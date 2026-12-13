@@ -25,6 +25,10 @@ the rest:
 - `tests/helpers/linux_syscall_front_probe.c:77-79, 81-83, 85-87, 102, 105, 471-473, 475-478`;
 - `tests/helpers/syscall_clear_sighand_host.c:137-138, 349-350, 378, 388`.
 
+Before landing, the promotion reindented those helper lines to the 2-space
+rule (a whitespace-only change), so the open findings are again the three
+files listed above.
+
 Every one is a continuation line aligned with an opening bracket (PEP 8's
 visual indent, or C argument alignment), or, in the C helpers, with the
 first operand of the expression it continues, so its indentation is
