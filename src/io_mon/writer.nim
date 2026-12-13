@@ -3832,11 +3832,10 @@ proc exemptImageIdentity*(sha256Hex: string; size: uint64; ctimeSec: int64;
   ## do not name one file, so a list naming another namespace or path than
   ## the launcher's does not pass the merge either.
   result = sha256Hex & ":" & $size & ":" & $ctimeSec & "." & $ctimeNsec & ":" &
-    $mapsMajor & ":" & $mapsMinor & ":" & $mountNamespace & ":"
-  const digits = "0123456789abcdef"
-  for c in path:
-    result.add digits[ord(c) shr 4]
-    result.add digits[ord(c) and 15]
+    $mapsMajor & ":" & $mapsMinor
+  # MUTATION (SEC-747): the token carries neither namespace nor path.
+  discard mountNamespace
+  discard path
 
 proc prearmLossRecord*(fileName: string): MonitorRecord =
   ## The event-loss a pre-arming loss file stands for, scoped to the pid in
