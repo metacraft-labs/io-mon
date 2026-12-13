@@ -2,7 +2,7 @@
 
 |             |                                                                                                                         |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Status      | open — the over-approximation is accepted as fail-closed (a cache miss, never a false hit); this issue is the narrowing |
+| Status | in-progress (nixos-ci-bare-001:fix-linux-library-raw-sites-loss-ignores-whe) — the over-approximation is accepted as fail-closed (a cache miss, never a false hit); this issue is the narrowing |
 | Observed in | io-mon with the library-initializer change; Linux x86_64                                                                |
 | Recorded    | 2026-12-12                                                                                                              |
 | Area        | `src/io_mon/shim/linux_preload.nim` (`reportLibrarySitesPatchedLate`), `linux_preload_runtime.nim`                      |
