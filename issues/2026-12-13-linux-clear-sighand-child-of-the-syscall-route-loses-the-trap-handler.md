@@ -2,7 +2,7 @@
 
 |             |                                                                                                     |
 | ----------- | --------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                |
+| Status | in-progress (nixos-ci-bare-001:fix-linux-clear-sighand-child-of-the-syscall)                                                                                                |
 | Recorded    | 2026-12-13                                                                                          |
 | Observed in | io-mon `c941be53`, by reading (not run)                                                             |
 | Area        | `src/io_mon/hooks/linux_preload_runtime.nim` (the `syscall(2)` replacement, the `__arm__` trap arm) |
