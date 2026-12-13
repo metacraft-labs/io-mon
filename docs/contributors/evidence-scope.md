@@ -197,9 +197,22 @@ reads and against anyone widening `mrFileOpen`'s `result < 0` test to everything
 that touches a file.
 
 **The predicate fails toward KEEPING.** Anything it cannot prove was an
-unsuccessful lookup survives. A failed `fopen` records its NULL `FILE*` as `0`,
-which is also a legal fd, so it is kept: over-keeping costs records,
-under-keeping costs correctness.
+unsuccessful lookup survives. Only a negative `result` proves an `mrFileOpen`
+failed: `0` is a legal fd, so an open that returned it is kept. Over-keeping costs
+records, under-keeping costs correctness.
+
+**A failed `fopen` is a failed open, on every backend.** On macOS and Windows
+`fopen` reaches the shim as `open`/`CreateFileW`, so its failure already carries
+a negative result or NTSTATUS. The Linux shim hooks `fopen`/`fopen64` by symbol
+and records the call itself (`recordFopen`). When `fopen` returns NULL, it
+records what a failed `open` of the same path records, except that `flags`
+stays 0 because a mode string carries no `O_*` flags: one `mrFileOpen`
+with `result = -1`, observed as `moFileWrite` when the mode would have written
+(`w`, `a`, or any `+`) and as `moFileOpen` otherwise, and no `mrFileWrite`,
+because nothing was created. The predicate therefore drops it under
+`reads-only` like any failed `open`. A successful `fopen` records `result = 0`
+(a success code, never the `FILE*` or its descriptor) on each access side its
+mode grants, and is kept, including when its stream sits on descriptor 0.
 
 ## 4. Where the work is skipped (two levels)
 

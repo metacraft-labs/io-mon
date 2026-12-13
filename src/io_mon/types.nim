@@ -1290,10 +1290,11 @@ func recordIsFailedExistenceLookup*(record: MonitorRecord): bool =
   ##     that pairing counts too.
   ##   * `mrFileOpen` — a negative result. `open`/`openat` return -1, Windows
   ##     `CreateFileW` records `INVALID_HANDLE_VALUE` (-1) and the NT arm a
-  ##     negative NTSTATUS. A FAILED `fopen` records the NULL `FILE*` as 0 and
-  ##     is therefore KEPT — deliberately, because 0 is also a legal fd, and
-  ##     dropping a successful `open` that happened to get fd 0 would remove a
-  ##     real input. Over-keeping costs records; under-keeping costs
+  ##     negative NTSTATUS. A FAILED Linux `fopen` records -1, as the failed
+  ##     `open` beneath it would (`recordFopen`), so it is dropped like one; a
+  ##     successful `fopen` records 0. Zero is never read as failure: it is a
+  ##     legal fd, and dropping a successful `open` that got fd 0 would remove
+  ##     a real input. Over-keeping costs records; under-keeping costs
   ##     correctness.
   ##   * `mrDirectoryEnumerate` — a negative result. Every current backend emits
   ##     this only for an enumeration that succeeded (`result = 1`), so this arm

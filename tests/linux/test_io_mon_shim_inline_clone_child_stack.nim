@@ -37,6 +37,36 @@
 ## found through that entry (`linux recorded descendants still live`, naming
 ## its pid), with exactly one CLONE_VM-process loss.
 ##
+## CLONE_CLEAR_SIGHAND (clone3 only) resets every handler of the child that
+## is not SIG_IGN before the child runs, the shim's SIGTRAP handler
+## included, so such a child used to be killed by SIGTRAP at the stub's
+## `int3`. The `clear-fork`, `clear-vm` and `clear-vfork` cases
+## make the same calls with the flag (`clear-vfork` is glibc's posix_spawn
+## shape, CLONE_CLEAR_SIGHAND | CLONE_VM | CLONE_VFORK with a child stack;
+## its child ends in an exec). The parent has installed a SIGUSR1 and a
+## SIGTRAP handler (with SA_RESTART and SIGINT in their masks), an
+## SA_SIGINFO SIGALRM handler, and ignores SIGPIPE; the child must see
+## SIGUSR1, SIGTRAP and SIGALRM at SIG_DFL with no flags and an empty mask
+## and SIGPIPE still ignored (clone(2)), and must then
+## get the right answer from a second patched `syscall` site of the
+## program's own, which a child left without the shim's handler cannot
+## survive. The parent must keep its own handlers. Each is recorded as the
+## same call without the flag is. The shim hands the kernel a copy of the
+## argument block, so both sides must also see the program's own `rdi` and
+## `rsi` after the call (every case checks them): `clone3-big` passes a
+## 256-byte block, larger than the copy, and `clone3-nostack clear-fork`
+## is `fork`'s shape, no child stack and no CLONE_VM, whose child would
+## otherwise lose the shim's handler as well. The `vfork` case is
+## `clear-vfork` without the flag.
+##
+## That second site's call is a call like any other, so the capture of a
+## vfork child that makes it stays complete. Through io-mon 04e4a72 both
+## vfork cases left two `inline raw syscall events unclassified at image
+## end` losses, the parent's armed file and the child's: the child armed and
+## counted in its parent's armed-loss state, so neither could retract. A
+## CLONE_VM process (`clear-vm`), killed after the same call, leaves its
+## own unclassified loss beside the CLONE_VM-process loss, and no other.
+##
 ## A clone without a child stack (`fork`'s shape) is the control that the
 ## unchanged path still works. A clone the kernel refuses (a thread's flags
 ## without CLONE_SIGHAND, EINVAL) grades the stub path's failure return: the
@@ -59,6 +89,7 @@ const
   snoopSrc = repoRoot / "cmd" / "io_mon_snoop.nim"
   RecordedLive = "linux recorded descendants still live after root exit"
   VmProcessLoss = "linux CLONE_VM process (not a thread or vfork child)"
+  UnclassifiedAtEnd = "inline raw syscall events unclassified at image end"
 
 proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
     tuple[output: string; code: int] =
@@ -71,6 +102,7 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
 
 const hostSource = """
 #define _GNU_SOURCE
+#include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -83,9 +115,9 @@ const hostSource = """
 #include <unistd.h>
 
 /* What each side of the clone saw right after the `syscall` instruction:
- * rbx rbp r12 r13 r14 r15 rax rcx rsp xmm7(low 64 bits). */
+ * rbx rbp r12 r13 r14 r15 rax rcx rsp xmm7(low 64 bits) rdi rsi. */
 enum { R_RBX, R_RBP, R_R12, R_R13, R_R14, R_R15, R_RAX, R_RCX, R_RSP, R_XMM7,
-       R_COUNT };
+       R_RDI, R_RSI, R_COUNT };
 static volatile uint64_t g_child[R_COUNT];
 static volatile uint64_t g_parent[R_COUNT];
 static volatile int g_child_report;   /* a CLONE_VM child's verdict */
@@ -132,6 +164,7 @@ __asm__(
   "  movq %r14, g_parent+32(%rip)\n  movq %r15, g_parent+40(%rip)\n"
   "  movq %rax, g_parent+48(%rip)\n  movq %rcx, g_parent+56(%rip)\n"
   "  movq %rsp, g_parent+64(%rip)\n  movq %xmm7, g_parent+72(%rip)\n"
+  "  movq %rdi, g_parent+80(%rip)\n  movq %rsi, g_parent+88(%rip)\n"
   "  popq %r15\n  popq %r14\n  popq %r13\n  popq %r12\n"
   "  popq %rbp\n  popq %rbx\n"
   "  ret\n"
@@ -141,13 +174,110 @@ __asm__(
   "  movq %r14, g_child+32(%rip)\n  movq %r15, g_child+40(%rip)\n"
   "  movq %rax, g_child+48(%rip)\n  movq %rcx, g_child+56(%rip)\n"
   "  movq %rsp, g_child+64(%rip)\n  movq %xmm7, g_child+72(%rip)\n"
+  "  movq %rdi, g_child+80(%rip)\n  movq %rsi, g_child+88(%rip)\n"
   "  andq $-16, %rsp\n"
   "  call clone_child_main\n"
   "  hlt\n"
   ".size inline_clone, .-inline_clone\n");
 
+/* inline_getpid(): a second `syscall` instruction of the program's own, so
+ * a child can show that the sites patched after its clone still work. */
+long inline_getpid(void);
+__asm__(
+  ".text\n"
+  ".globl inline_getpid\n"
+  ".type inline_getpid, @function\n"
+  "inline_getpid:\n"
+  "  movl $39, %eax\n"
+  "  syscall\n"
+  "  ret\n"
+  ".size inline_getpid, .-inline_getpid\n");
+
 static uint64_t g_expected_child_rsp;
+/* The argument registers the program passed: `syscall` preserves them, so
+ * each side must see them unchanged (the shim may hand the kernel other
+ * values, and must put these back). */
+static uint64_t g_expected_rdi, g_expected_rsi;
 static int g_vm;
+static int g_clear;   /* CLONE_CLEAR_SIGHAND */
+static int g_vfork;   /* CLONE_VFORK: the parent waits, the child exits */
+
+#ifndef CLONE_CLEAR_SIGHAND
+#define CLONE_CLEAR_SIGHAND 0x100000000ULL
+#endif
+
+static void on_usr1(int sig) { (void)sig; }
+static void on_trap(int sig) { (void)sig; }
+static void on_alrm(int sig, siginfo_t *info, void *uc) {
+  (void)sig; (void)info; (void)uc;
+}
+
+/* The parent's actions before a clear-* call: SIGUSR1 and SIGTRAP with a
+ * handler, flags and a mask, SIGALRM with an SA_SIGINFO handler (the
+ * shim's sigaction path for those differs), SIGPIPE ignored. */
+static int install_handlers(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sigemptyset(&sa.sa_mask);
+  sigaddset(&sa.sa_mask, SIGINT);
+  sa.sa_flags = SA_RESTART;
+  sa.sa_handler = on_usr1;
+  if (sigaction(SIGUSR1, &sa, NULL) != 0) return -1;
+  sa.sa_handler = on_trap;
+  if (sigaction(SIGTRAP, &sa, NULL) != 0) return -1;
+  sa.sa_flags = SA_SIGINFO | SA_RESTART;
+  sa.sa_sigaction = on_alrm;
+  if (sigaction(SIGALRM, &sa, NULL) != 0) return -1;
+  if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) return -1;
+  return 0;
+}
+
+/* Whether `sig`'s action has the flags (SA_RESTORER aside) and the SIGINT
+ * mask bit given. */
+static int action_shape_is(int sig, int flags, int masks_sigint) {
+  struct sigaction sa;
+  if (sigaction(sig, NULL, &sa) != 0) return 0;
+  return (sa.sa_flags & ~0x04000000) == flags &&
+         sigismember(&sa.sa_mask, SIGINT) == masks_sigint;
+}
+
+/* The handler of `sig` in this task's view (sigaction(2)'s read-back). */
+static void *handler_of(int sig) {
+  struct sigaction sa;
+  if (sigaction(sig, NULL, &sa) != 0) return (void *)-1;
+  return (void *)sa.sa_handler;
+}
+
+/* What CLONE_CLEAR_SIGHAND gives the child (clone(2)): every handler is
+ * reset to the default, an ignored signal stays ignored. Then a patched
+ * `syscall` site of the program's own must still work in the child. Bits
+ * 13.. of the mismatch mask. */
+static int check_clear_sighand_child(void) {
+  int bad = 0;
+  if (handler_of(SIGUSR1) != (void *)SIG_DFL ||
+      !action_shape_is(SIGUSR1, 0, 0)) bad |= 1 << 13;
+  if (handler_of(SIGTRAP) != (void *)SIG_DFL ||
+      !action_shape_is(SIGTRAP, 0, 0)) bad |= 1 << 14;
+  if (handler_of(SIGPIPE) != (void *)SIG_IGN) bad |= 1 << 15;
+  if (handler_of(SIGALRM) != (void *)SIG_DFL ||
+      !action_shape_is(SIGALRM, 0, 0)) bad |= 1 << 19;
+  long me = inline_getpid();
+  if (me != (long)syscall(SYS_getpid)) bad |= 1 << 16;
+  return bad;
+}
+
+/* The parent keeps its own handlers: the child's reset is the child's. */
+static int check_clear_sighand_parent(void) {
+  int bad = 0;
+  if (handler_of(SIGUSR1) != (void *)on_usr1 ||
+      !action_shape_is(SIGUSR1, SA_RESTART, 1)) bad |= 1 << 13;
+  if (handler_of(SIGTRAP) != (void *)on_trap ||
+      !action_shape_is(SIGTRAP, SA_RESTART, 1)) bad |= 1 << 14;
+  if (handler_of(SIGPIPE) != (void *)SIG_IGN) bad |= 1 << 15;
+  if (handler_of(SIGALRM) != (void *)on_alrm ||
+      !action_shape_is(SIGALRM, SA_SIGINFO | SA_RESTART, 1)) bad |= 1 << 19;
+  return bad;
+}
 
 /* 0 when `seen` is what an unmonitored `syscall` gives; otherwise a bit per
  * register (or the signal mask) that differs. */
@@ -160,6 +290,8 @@ static int check_side(volatile uint64_t *seen, int child) {
       seen[R_RSP] != g_expected_child_rsp)
     bad |= 1 << R_RSP;
   if (seen[R_XMM7] != xmm_sentinel) bad |= 1 << R_XMM7;
+  if (seen[R_RDI] != g_expected_rdi) bad |= 1 << 17;
+  if (seen[R_RSI] != g_expected_rsi) bad |= 1 << 18;
   sigset_t now;
   if (sigprocmask(SIG_BLOCK, NULL, &now) != 0) bad |= 1 << 12;
   else {
@@ -171,17 +303,84 @@ static int check_side(volatile uint64_t *seen, int child) {
 
 void clone_child_main(void) {
   int bad = check_side(g_child, 1);
+  if (g_clear) bad |= check_clear_sighand_child();
+  else if (g_vfork && inline_getpid() != (long)syscall(SYS_getpid))
+    bad |= 1 << 16;
   if (bad) fprintf(stderr, "child: register/mask mismatch 0x%x\n", bad);
-  if (g_vm) {
+  if (g_vm && !g_vfork) {
     /* Shares the parent's memory: report through it, then wait to be
      * reaped (an exit from here would run on the parent's libc state). */
     __atomic_store_n(&g_child_report, bad ? 100 : 7, __ATOMIC_SEQ_CST);
     for (;;) pause();
   }
+  if (g_vfork && !bad) {
+    /* posix_spawn's child: it ends in an exec, which ends the vfork. */
+    execl("/proc/self/exe", "inline-clone", "exit7", (char *)NULL);
+    _exit(101);
+  }
   _exit(bad ? 100 : 7);
 }
 
 static char g_stack[256 * 1024] __attribute__((aligned(16)));
+
+/* clear-vfork-many: MANY_THREADS threads each issue glibc's posix_spawn
+ * clone3 at once, through one patched site, and each child holds its vfork
+ * for a while before it execs, so every call is in flight at the same
+ * time. */
+#define MANY_THREADS 80
+long inline_clone3_spawn(void *args, long size);
+__asm__(
+  ".text\n"
+  ".globl inline_clone3_spawn\n"
+  ".type inline_clone3_spawn, @function\n"
+  "inline_clone3_spawn:\n"
+  "  movl $435, %eax\n"
+  "  syscall\n"
+  "  testq %rax, %rax\n"
+  "  jz 1f\n"
+  "  ret\n"
+  "1:\n"
+  "  andq $-16, %rsp\n"
+  "  call many_child_main\n"
+  "  hlt\n"
+  ".size inline_clone3_spawn, .-inline_clone3_spawn\n");
+
+void many_child_main(void) __attribute__((noreturn, used));
+void many_child_main(void) {
+  int bad = handler_of(SIGUSR1) != (void *)SIG_DFL ||
+            handler_of(SIGTRAP) != (void *)SIG_DFL ||
+            handler_of(SIGALRM) != (void *)SIG_DFL ||
+            handler_of(SIGPIPE) != (void *)SIG_IGN;
+  struct timespec ts = {0, 300000000};
+  nanosleep(&ts, NULL);
+  if (!bad) execl("/proc/self/exe", "inline-clone", "exit7", (char *)NULL);
+  _exit(100);
+}
+
+static char g_many_stacks[MANY_THREADS][64 * 1024]
+    __attribute__((aligned(16)));
+static volatile int g_many_ok;
+
+static void *many_thread(void *arg) {
+  long i = (long)arg;
+  struct {
+    uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack,
+        stack_size, tls;
+  } args;
+  memset(&args, 0, sizeof(args));
+  args.flags = CLONE_CLEAR_SIGHAND | CLONE_VM | CLONE_VFORK;
+  args.exit_signal = SIGCHLD;
+  args.stack = (uint64_t)(uintptr_t)g_many_stacks[i];
+  args.stack_size = sizeof(g_many_stacks[i]) - 64;
+  long pid = inline_clone3_spawn(&args, (long)sizeof(args));
+  int status = 0;
+  if (pid > 0 && waitpid((pid_t)pid, &status, 0) == pid &&
+      WIFEXITED(status) && WEXITSTATUS(status) == 7)
+    __atomic_add_fetch(&g_many_ok, 1, __ATOMIC_SEQ_CST);
+  else
+    fprintf(stderr, "thread %ld: pid %ld status 0x%x\n", i, pid, status);
+  return NULL;
+}
 
 /* Overwrite this process's REPRO_MONITOR_* strings in place, so the guard's
  * environment sweep cannot see a CLONE_VM child (which shares them): only
@@ -192,44 +391,94 @@ static void clobber_needles(void) {
 }
 
 int main(int argc, char **argv) {
-  /* argv: <clone|clone3|clone-nostack> <fork|vm|thread|refused>
+  /* argv: <clone|clone3|clone3-big|clone3-nostack|clone-nostack>
+   *       <fork|vm|thread|refused|clear-fork|clear-vm|clear-vfork>
    *       [linger <pidfile>] */
+  if (argc == 2 && strcmp(argv[1], "exit7") == 0) return 7;
+  if (argc == 3 && strcmp(argv[2], "clear-vfork-many") == 0) {
+    if (install_handlers() != 0) return 3;
+    pthread_t t[MANY_THREADS];
+    for (long i = 0; i < MANY_THREADS; i++)
+      if (pthread_create(&t[i], NULL, many_thread, (void *)i) != 0) return 3;
+    for (long i = 0; i < MANY_THREADS; i++) pthread_join(t[i], NULL);
+    printf("children exited 7: %d\n", g_many_ok);
+    return g_many_ok == MANY_THREADS && check_clear_sighand_parent() == 0
+               ? 0 : 13;
+  }
   if (argc < 3) return 2;
   const char *call = argv[1];
-  int thread = strcmp(argv[2], "thread") == 0;
+  const char *kind = argv[2];
+  /* clear-<kind>: the same call with CLONE_CLEAR_SIGHAND (clone3 only).
+   * clear-vfork is glibc's posix_spawn shape: CLONE_CLEAR_SIGHAND |
+   * CLONE_VM | CLONE_VFORK with a child stack. */
+  if (strncmp(kind, "clear-", 6) == 0) {
+    if (strncmp(call, "clone3", 6) != 0) return 2;
+    g_clear = 1;
+    kind += 6;
+    if (strcmp(kind, "vfork") == 0) { g_vfork = 1; kind = "vm"; }
+    if (install_handlers() != 0) return 3;
+  }
+  /* vfork: clear-vfork's call without CLONE_CLEAR_SIGHAND; its child uses
+   * the second patched site too. */
+  if (strcmp(kind, "vfork") == 0) {
+    if (strcmp(call, "clone3") != 0) return 2;
+    g_vfork = 1;
+    kind = "vm";
+  }
+  int thread = strcmp(kind, "thread") == 0;
   /* A thread's flags without CLONE_SIGHAND: the kernel refuses them
    * (EINVAL), so the call fails with a child stack named. */
-  int refused = strcmp(argv[2], "refused") == 0;
-  g_vm = thread || strcmp(argv[2], "vm") == 0;
+  int refused = strcmp(kind, "refused") == 0;
+  g_vm = thread || strcmp(kind, "vm") == 0;
   int linger = argc == 5 && strcmp(argv[3], "linger") == 0;
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, SIGUSR2);
   if (sigprocmask(SIG_BLOCK, &set, NULL) != 0) return 3;
-  unsigned long flags =
+  unsigned long long flags =
       refused ? CLONE_VM | CLONE_THREAD
       : thread ? CLONE_VM | CLONE_THREAD | CLONE_SIGHAND | CLONE_FS |
                      CLONE_FILES
-               : SIGCHLD | (g_vm ? CLONE_VM : 0);
+               : SIGCHLD | (g_vm ? CLONE_VM : 0) |
+                     (g_vfork ? CLONE_VFORK : 0) |
+                     (g_clear ? CLONE_CLEAR_SIGHAND : 0);
   if (linger) clobber_needles();
   char *top = g_stack + sizeof(g_stack) - 64;
   long pid;
   if (strcmp(call, "clone") == 0) {
     g_expected_child_rsp = (uint64_t)(uintptr_t)top;
+    g_expected_rdi = flags;
+    g_expected_rsi = (uint64_t)(uintptr_t)top;
     pid = inline_clone(SYS_clone, (long)flags, (long)top);
-  } else if (strcmp(call, "clone3") == 0) {
-    static struct {
-      uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack,
-          stack_size, tls;
+  } else if (strcmp(call, "clone3") == 0 ||
+             strcmp(call, "clone3-big") == 0 ||
+             (strcmp(call, "clone3-nostack") == 0 && !g_vm)) {
+    /* clone3-big passes a 256-byte block, zero past struct clone_args (the
+     * kernel accepts it); clone3-nostack names no child stack (fork's
+     * shape). */
+    static union {
+      struct {
+        uint64_t flags, pidfd, child_tid, parent_tid, exit_signal, stack,
+            stack_size, tls;
+      } a;
+      unsigned char bytes[256];
     } args;
     memset(&args, 0, sizeof(args));
-    args.flags = flags & ~0xffull;
-    args.exit_signal = flags & 0xff;
-    args.stack = (uint64_t)(uintptr_t)g_stack;
-    args.stack_size = (uint64_t)(top - g_stack);
-    g_expected_child_rsp = (uint64_t)(uintptr_t)top;
-    pid = inline_clone(SYS_clone3, (long)&args, (long)sizeof(args));
+    args.a.flags = flags & ~0xffull;
+    args.a.exit_signal = flags & 0xff;
+    if (strcmp(call, "clone3-nostack") != 0) {
+      args.a.stack = (uint64_t)(uintptr_t)g_stack;
+      args.a.stack_size = (uint64_t)(top - g_stack);
+      g_expected_child_rsp = (uint64_t)(uintptr_t)top;
+    }
+    long size = strcmp(call, "clone3-big") == 0 ? (long)sizeof(args.bytes)
+                                                : (long)sizeof(args.a);
+    g_expected_rdi = (uint64_t)(uintptr_t)&args;
+    g_expected_rsi = (uint64_t)size;
+    pid = inline_clone(SYS_clone3, (long)&args, size);
   } else if (strcmp(call, "clone-nostack") == 0 && !g_vm) {
+    g_expected_rdi = flags;
+    g_expected_rsi = 0;
     pid = inline_clone(SYS_clone, (long)flags, 0);
   } else {
     return 2;
@@ -245,6 +494,7 @@ int main(int argc, char **argv) {
   if (pid < 0) { fprintf(stderr, "clone failed: %ld\n", pid); return 4; }
   int bad = check_side(g_parent, 0);
   if ((long)g_parent[R_RAX] != pid) bad |= 1 << R_RAX;
+  if (g_clear) bad |= check_clear_sighand_parent();
   if (bad) { fprintf(stderr, "parent: register/mask mismatch 0x%x\n", bad);
              return 5; }
   printf("child pid %ld\n", pid);
@@ -268,7 +518,7 @@ int main(int argc, char **argv) {
     printf("child reported %d\n", report);
     return report == 7 ? 0 : 8;
   }
-  if (g_vm) {
+  if (g_vm && !g_vfork) {
     for (int i = 0; i < 5000 && __atomic_load_n(&g_child_report,
                                                  __ATOMIC_SEQ_CST) == 0; i++) {
       struct timespec ts = {0, 2000000};
@@ -326,7 +576,7 @@ suite "io-mon Linux shim: an inline clone with a child stack":
     doAssert cli.code == 0, cli.output
     let host = work / "inline-clone"
     writeFile(host & ".c", hostSource)
-    let hostCc = run(getEnv("CC", "cc"), @[host & ".c", "-O1", "-o", host])
+    let hostCc = run(getEnv("CC", "cc"), @[host & ".c", "-O1", "-pthread", "-o", host])
     doAssert hostCc.code == 0, hostCc.output
     var env = newStringTable(modeCaseSensitive)
     for k, v in envPairs(): env[k] = v
@@ -342,7 +592,12 @@ suite "io-mon Linux shim: an inline clone with a child stack":
                            ("clone", "thread"), ("clone3", "fork"),
                            ("clone3", "vm"), ("clone3", "thread"),
                            ("clone", "refused"), ("clone3", "refused"),
-                           ("clone-nostack", "fork")]:
+                           ("clone-nostack", "fork"),
+                           ("clone3", "clear-fork"), ("clone3", "clear-vm"),
+                           ("clone3", "clear-vfork"), ("clone3", "vfork"),
+                           ("clone3-big", "clear-fork"),
+                           ("clone3-big", "clear-vfork"),
+                           ("clone3-nostack", "clear-fork")]:
         checkpoint(call & " " & kind)
         let plain = run(host, @[call, kind])
         checkpoint("unmonitored: " & plain.output)
@@ -369,7 +624,7 @@ suite "io-mon Linux shim: an inline clone with a child stack":
         # child (see the header). A refused call made no child and leaves
         # none; it uses the same site, which the other cases show patched.
         case kind
-        of "fork":
+        of "fork", "clear-fork", "clear-vfork", "vfork":
           # A fork-like child: the parent records it, naming its pid, and
           # the child records its own process-start. No loss.
           var child = 0'u64
@@ -378,11 +633,17 @@ suite "io-mon Linux shim: an inline clone with a child stack":
               child = uint64(parseBiggestUInt(line["child pid ".len .. ^1]))
           check child != 0
           check spawns.len == 1
+          let vfork = if kind in ["clear-vfork", "vfork"]: "1" else: ""
           check spawns.allIt(it.childOsPid == child and
             "route=inline" in it.detail and
-            detailToken(it.detail, "vfork") == "")
+            detailToken(it.detail, "vfork") == vfork)
           check dep.records.anyIt(it.kind == mrProcessStart and
             it.osPid == child)
+          # A vfork child also uses a patched site of its own before it
+          # execs (with or without CLONE_CLEAR_SIGHAND: the `vfork` case is
+          # the same call without it). Its trapped call is a call like any
+          # other: nothing is lost, neither its own events nor its
+          # parent's armed loss.
           check dep.losses.len == 0
           check dep.completeness == mcComplete
         of "vm":
@@ -390,6 +651,16 @@ suite "io-mon Linux shim: an inline clone with a child stack":
           # the call itself adds nothing.
           check dep.losses.filterIt(it.startsWith(VmProcessLoss)).len == 1
           check dep.losses.len == 1
+          check spawns.len == 0
+        of "clear-vm":
+          # The same, and this child also uses a patched site of its own
+          # before it is killed, so no drain ever classifies that call: its
+          # own armed loss stays, one more loss beside the CLONE_VM
+          # process's. It arms in a copy of the state of its own, so its
+          # creator's armed loss is retracted as usual and adds nothing.
+          check dep.losses.filterIt(it.startsWith(VmProcessLoss)).len == 1
+          check dep.losses.filterIt(it.startsWith(UnclassifiedAtEnd)).len == 1
+          check dep.losses.len == 2
           check spawns.len == 0
         of "thread":
           # A thread created outside pthread_create runs on thread-local
@@ -401,6 +672,28 @@ suite "io-mon Linux shim: an inline clone with a child stack":
           check dep.losses.len == 0
           check dep.completeness == mcComplete
           check spawns.len == 0
+
+    test "t_inline_clone3_clear_sighand_many_in_flight":
+      # More posix_spawn-shaped calls in flight at once than one chunk of
+      # the shim's argument-block copies holds (a vfork parent keeps its
+      # copy until its child has exec'd): every child must still survive,
+      # and every one is recorded.
+      let plain = run(host, @["clone3", "clear-vfork-many"])
+      checkpoint("unmonitored: " & plain.output)
+      check plain.code == 0
+      inc serial
+      let depfile = work / ("run-" & $serial & ".iomon")
+      let cap = run(snoopBin, @["run", "--depfile", depfile, "--", host,
+        "clone3", "clear-vfork-many"], env)
+      checkpoint("monitored: " & cap.output)
+      check cap.code == 0
+      check "children exited 7: 80" in cap.output
+      let dep = readMonitorDepFile(depfile)
+      checkpoint($dep.losses)
+      check dep.records.filterIt(it.kind == mrProcessSpawn and
+        it.osPid != 0 and "route=inline" in it.detail and
+        detailToken(it.detail, "vfork") == "1").len == 80
+      check dep.losses.len == 0
 
     test "t_inline_clone_vm_child_gets_its_creator_ledger_entry":
       for call in ["clone", "clone3"]:

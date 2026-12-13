@@ -1820,6 +1820,68 @@ CT_TS_HIDDEN void ct_trapsig_clone_after(long nr, const long *args,
   ct_ts_settls_settle(ct_ts_clone_child_tp(nr, args), result);
 }
 
+/* CLONE_CLEAR_SIGHAND, APPLIED BY THE CHILD.
+ *
+ * A trapped inline clone3 with CLONE_CLEAR_SIGHAND is issued without the
+ * flag, and its child calls this at its stub trap (linux_preload_runtime,
+ * "A CLONE3 WITH CLONE_CLEAR_SIGHAND"): with the flag the kernel would also
+ * reset this shim's handler of the trap signal, and the child's next trap
+ * would kill it. What the kernel does is flush_signal_handlers(child, 0)
+ * (kernel/fork.c, copy_sighand; kernel/signal.c): every action that is not
+ * SIG_IGN becomes SIG_DFL, and every action loses its flags, its restorer
+ * and its sa_mask. Here every real action but the trap signal's is reset
+ * that way, and the trap signal's VIRTUAL action, the one the program sees,
+ * in its place, while the real one stays the shim's handler. The child
+ * never shares its parent's handler table (the kernel refuses
+ * CLONE_CLEAR_SIGHAND with CLONE_SIGHAND), so none of this reaches the
+ * parent: a child that shares the parent's memory writes its virtual
+ * disposition to a side slot of its own (ct_ts_disposition_for_task), and
+ * the signals it reset are marked as its own, so that what it reads back is
+ * its own table, as for an action it set itself (ct_ts_own_mark). Every
+ * signal is blocked meanwhile, so no handler runs on a half-reset table;
+ * the kernel resets the table before the child runs at all. */
+static void ct_ts_own_mark_bits(unsigned long long bit);
+CT_TS_HIDDEN void ct_trapsig_clear_sighand(void) {
+  unsigned char saved[CT_KSIGSET_SIZE];
+  ct_ts_block_all(saved);
+  int owner = !ct_ts_active || ct_ts_getpid() == ct_ts_owner_pid;
+  unsigned long long reset = 0;
+  for (int sig = 1; sig <= 64; ++sig) {
+    if (sig == SIGKILL || sig == SIGSTOP) continue;
+    /* Never the trap signal's real action: the caller runs in this shim's
+     * trap handler, so that action is the shim's, even if the
+     * virtualisation never became active, and the child's next trap
+     * needs it. */
+    if (sig == CT_TRAP_SIGNAL) continue;
+    struct ct_ksigaction k;
+    memset(&k, 0, sizeof(k));
+    if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, 0, (long)&k,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      continue;
+    void *handler = k.handler == (void *)SIG_IGN ? (void *)SIG_IGN
+                                                  : (void *)SIG_DFL;
+    memset(&k, 0, sizeof(k));
+    k.handler = handler;
+    if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, sig, (long)&k, 0,
+                                CT_KSIGSET_SIZE, 0, 0)))
+      continue;
+    reset |= 1ull << (sig - 1);
+    /* The table of stripped trap bits is the owner's: a task that shares
+     * the owner's memory must not clear the owner's entries. */
+    if (owner) ct_ts_samask_trap[sig] = 0;
+  }
+  if (ct_ts_active) {
+    struct ct_ts_action old, next;
+    ct_ts_write_disposition(NULL, &old);
+    memset(&next, 0, sizeof(next));
+    next.handler =
+        old.handler == (void *)SIG_IGN ? (void *)SIG_IGN : (void *)SIG_DFL;
+    ct_ts_write_disposition(&next, NULL);
+    if (!owner) ct_ts_own_mark_bits(reset);
+  }
+  ct_ts_restore_mask(saved);
+}
+
 CT_TS_HIDDEN void ct_trapsig_libc_clone_before(int flags, void *tls) {
   if (!ct_ts_active || (flags & CLONE_VM) == 0 || (flags & CLONE_SETTLS) == 0)
     return;
@@ -2598,11 +2660,12 @@ static __attribute__((noinline)) unsigned long long ct_ts_task_start(void) {
   return 0;
 }
 
-static void ct_ts_own_mark(int sig) {
-  if (sig <= 0 || sig > 64) return;
+/* Marks every signal of `bit` (bit sig - 1 for each) at once: the task's
+ * start time is read once. */
+static void ct_ts_own_mark_bits(unsigned long long bit) {
+  if (bit == 0) return;
   int pid = ct_ts_getpid();
   unsigned long long start = ct_ts_task_start();
-  unsigned long long bit = 1ull << (sig - 1);
   for (int i = 0; i < CT_TS_OWN_SLOTS; ++i) {
     if (__atomic_load_n(&ct_ts_own[i].pid, __ATOMIC_ACQUIRE) == pid &&
         __atomic_load_n(&ct_ts_own[i].start, __ATOMIC_RELAXED) == start) {
@@ -2617,6 +2680,10 @@ static void ct_ts_own_mark(int sig) {
   __atomic_store_n(&ct_ts_own[i].start, start, __ATOMIC_RELAXED);
   __atomic_store_n(&ct_ts_own[i].sigs, bit, __ATOMIC_RELAXED);
   __atomic_store_n(&ct_ts_own[i].pid, pid, __ATOMIC_RELEASE);
+}
+static void ct_ts_own_mark(int sig) {
+  if (sig <= 0 || sig > 64) return;
+  ct_ts_own_mark_bits(1ull << (sig - 1));
 }
 
 static int ct_ts_own_has(int sig) {
@@ -4105,6 +4172,7 @@ CT_TS_HIDDEN void ct_trapsig_clone_after(long nr, const long *args,
 CT_TS_HIDDEN void ct_trapsig_libc_clone_before(int flags, void *tls) {
   (void)flags; (void)tls;
 }
+CT_TS_HIDDEN void ct_trapsig_clear_sighand(void) {}
 CT_TS_HIDDEN void ct_trapsig_libc_clone_after(int flags, void *tls,
                                               long result) {
   (void)flags; (void)tls; (void)result;

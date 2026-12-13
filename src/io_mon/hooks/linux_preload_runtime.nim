@@ -1609,17 +1609,76 @@ int ct_linux_raw_syscall_child_class(long nr, long a1, long a2) {
 /* A child cannot inherit a registration lock held by a vanished thread.
  * No loader call runs under the lock; unpublished POD slots remain invisible.
  * libc fork registers this child reset, and raw fork replay invokes it below. */
-/* Trapped calls of this process in flight, and drains classifying (see "AN
- * ARMED LOSS" below). */
-static long ct_inline_in_flight = 0;
+/* THE ARMED-LOSS STATE OF A PROCESS (see "AN ARMED LOSS" below): its armed
+ * word, and its count of trapped calls in flight and drains classifying.
+ *
+ * The process that owns this memory image keeps one copy in static memory,
+ * shared by all its threads. A process that runs in memory it does not own,
+ * a vfork child or a CLONE_VM process, shares that static memory too, but
+ * its calls are not the owner's. When its trap wrote the owner's word and
+ * counted in the owner's count, the owner's retraction found a word naming
+ * another pid and kept its armed file, and the child's retraction found the
+ * count its suspended vfork parent holds across the vfork and kept the
+ * child's: two losses in a run that lost nothing. So such a process keeps a
+ * copy of its own in the thread-local storage of the thread it runs on,
+ * which without CLONE_SETTLS is its creator's. A vfork child runs alone on
+ * it while that thread is suspended in the vfork, and the owner's threads
+ * never use that copy. The copy names the process it belongs to and is reset
+ * when another pid finds it, so a later child of the same thread does not
+ * inherit a count an earlier one left (an exec that succeeds never
+ * decrements its own). CLONE_VM processes of one thread run at once on one
+ * copy; each reset takes the copy from the other, whose retraction then
+ * keeps its file: a spurious loss, never a missing one, in a capture the
+ * CLONE_VM process has already made incomplete.
+ *
+ * `ct_inline_memory_owner_pid` names the owner. It is set when this image is
+ * loaded and by every fork child's reset, before its count is reset; 0 means
+ * not known yet, and every process then uses the static copy. */
+struct ct_inline_arm_state {
+  unsigned long armed;   /* pid << 32 | epoch, see "AN ARMED LOSS" */
+  long in_flight;
+  long pid;              /* a borrowed-memory copy: the process it is for */
+};
+static long ct_inline_memory_owner_pid = 0;
+static struct ct_inline_arm_state ct_inline_owner_arm_state;
+static __thread struct ct_inline_arm_state ct_inline_guest_arm_state;
+
+static __attribute__((constructor)) void ct_inline_note_memory_owner(void) {
+  __atomic_store_n(&ct_inline_memory_owner_pid,
+                   ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                   __ATOMIC_SEQ_CST);
+}
+
+/* The armed-loss state of process `pid`, which must be the calling one. */
+static struct ct_inline_arm_state *ct_inline_arm_state_of(long pid) {
+  long owner = __atomic_load_n(&ct_inline_memory_owner_pid, __ATOMIC_SEQ_CST);
+  if (owner == 0 || owner == pid) return &ct_inline_owner_arm_state;
+  struct ct_inline_arm_state *guest = &ct_inline_guest_arm_state;
+  if (__atomic_load_n(&guest->pid, __ATOMIC_SEQ_CST) != pid) {
+    __atomic_store_n(&guest->pid, pid, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&guest->in_flight, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&guest->armed, (unsigned long)pid << 32,
+                     __ATOMIC_SEQ_CST);
+  }
+  return guest;
+}
+
+/* The calling process's count of trapped calls in flight. */
+static long *ct_inline_in_flight_here(void) {
+  return &ct_inline_arm_state_of(
+              ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0))
+              ->in_flight;
+}
 
 static void ct_raw_owner_after_fork_child(void) {
   __atomic_store_n(&ct_raw_subscriber_lock, 0, __ATOMIC_RELAXED);
+  /* This process owns its private copy of the memory from now on. */
+  ct_inline_note_memory_owner();
   /* The child has only the forking thread. Counts the parent's other threads
    * held at the fork would never be released here and would keep the armed
    * loss from ever being retracted. A trapped inline fork sets its own count
    * again right after this (see the trap handler). */
-  __atomic_store_n(&ct_inline_in_flight, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&ct_inline_owner_arm_state.in_flight, 0, __ATOMIC_SEQ_CST);
 }
 
 /* The shim's private heap (shim/linux_private_heap.c) reclaims class locks a
@@ -2596,7 +2655,8 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * created EMPTY with mknodat on its absolute path: one system call and no
  * file descriptor, so a process that has run out of descriptors still arms.
  *
- * The state is one word, `ct_inline_armed`: the pid in the high half, the
+ * The state is one word per process (`armed` in its `ct_inline_arm_state`,
+ * see "THE ARMED-LOSS STATE OF A PROCESS"): the pid in the high half, the
  * armed epoch in the low half (0: disarmed, CT_INLINE_ARMED_PERMANENT: no file
  * could be created and the loss was published through a channel that cannot
  * be retracted). The pid makes a fork child, which inherits the parent's
@@ -2605,7 +2665,7 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * it did not create: not a dead predecessor's with the same pid, not a racing
  * thread's.
  *
- * `ct_inline_in_flight` counts this process's trapped calls between the arm
+ * `in_flight` counts this process's trapped calls between the arm
  * check and the record that queues them, and every drain from before it
  * claims the first event until it has classified the last. That closes the
  * windows in which a call has run (its read is done) but is not in the queue
@@ -2619,17 +2679,19 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * WHY A RETRACTION CANNOT STRAND A CONCURRENT TRAP OR DRAIN. The invariant
  * is: while any event of this process is in flight, queued, or claimed but
  * not yet recorded, some armed file exists. A trap (or a drain) increments
- * `ct_inline_in_flight` before it loads the word (or claims an event). A
- * retraction CASes the word to disarmed and then loads `ct_inline_in_flight`
- * and rescans the queue. All of these accesses are sequentially consistent,
+ * its process's `in_flight` before it loads the word (or claims an event). A
+ * retraction CASes the word to disarmed and then loads `in_flight` and
+ * rescans the queue. All of these accesses are sequentially consistent,
  * so at least one side sees the other (the store-buffer pattern). Either the
  * trap sees the word disarmed and arms a new epoch itself, or the retraction
  * sees the count (or the queued event) and puts its epoch back. If the word
  * has changed meanwhile and names this pid, a newer epoch's file already
  * exists (an arm creates its file before installing its epoch), so the older
- * file can go. If it names another pid (a vfork or CLONE_VM child sharing
- * this memory overwrote it), the file is kept: a spurious loss, never a
- * missing one. A fork child's count is reset (it has only the forking
+ * file can go. If it names another pid (two CLONE_VM processes sharing one
+ * borrowed copy of the state), the file is kept: a spurious loss, never a
+ * missing one. A vfork child or CLONE_VM process arms, counts and retracts
+ * in a copy of its own, so its parent's word and count stay the parent's.
+ * A fork child's count is reset (it has only the forking
  * thread), in both the libc atfork child handler and the trap's fork path.
  *
  * AN INLINE EXEC is armed differently. A successful exec ends this image, so
@@ -2644,15 +2706,14 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * cannot be read, the loss is published at once through a channel that
  * cannot be retracted.
  *
- * Hot path: one atomic increment, one getpid, one load and compare, and one
- * decrement per trap. The file is created once per process, and again only
- * after a drain.
+ * Hot path: one getpid, which also finds the process's state, one atomic
+ * increment, one load and compare, and one decrement per trap. The file is
+ * created once per process, and again only after a drain.
  *
  * Everything here is raw syscalls, atomics and stack buffers: no lock, no
  * allocation, errno preserved. It runs inside the trap handler. */
 #define CT_INLINE_ARMED_EPOCH_MASK 0xffffffffUL
 #define CT_INLINE_ARMED_PERMANENT 0xffffffffUL
-static unsigned long ct_inline_armed = 0;
 static unsigned long ct_inline_arm_seq = 0;
 static long ct_inline_starttime_pid = 0;
 static unsigned long long ct_inline_starttime = 0;
@@ -2779,13 +2840,14 @@ static int ct_inline_arm_fallback(long pid) {
   return 0;
 }
 
-/* Make sure an armed loss covers this process before a trapped call runs.
- * The caller has incremented ct_inline_in_flight. */
-static void ct_inline_arm_loss(void) {
+/* Make sure an armed loss covers process `pid`, the calling one, before a
+ * trapped call runs. The caller has incremented that process's
+ * `in_flight`. */
+static void ct_inline_arm_loss_of(long pid) {
   if (__atomic_load_n(&ct_inline_loss_frame_len, __ATOMIC_ACQUIRE) <= 0)
     return;   /* not armed: init already published that it cannot report */
-  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-  unsigned long word = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
+  unsigned long *armed = &ct_inline_arm_state_of(pid)->armed;
+  unsigned long word = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
   if ((long)(word >> 32) == pid && (word & CT_INLINE_ARMED_EPOCH_MASK) != 0)
     return;
   int saved_errno = errno;
@@ -2813,17 +2875,21 @@ static void ct_inline_arm_loss(void) {
   }
   unsigned long desired = ((unsigned long)pid << 32) | epoch;
   for (;;) {
-    unsigned long cur = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
+    unsigned long cur = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
     if ((long)(cur >> 32) == pid && (cur & CT_INLINE_ARMED_EPOCH_MASK) != 0) {
       /* Another thread armed first; its file covers this call too. */
       if (created) ct_inline_arm_unlink(pid, epoch);
       break;
     }
-    if (__atomic_compare_exchange_n(&ct_inline_armed, &cur, desired, 0,
+    if (__atomic_compare_exchange_n(armed, &cur, desired, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       break;
   }
   errno = saved_errno;
+}
+
+static void ct_inline_arm_loss(void) {
+  ct_inline_arm_loss_of(ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
 }
 
 /* This process's start time (field 22 of /proc/self/stat), cached per pid,
@@ -2876,7 +2942,7 @@ static unsigned long long ct_inline_exec_arm(long pid) {
   /* No file: fail closed through a channel that cannot be retracted, and keep
    * the epoch word permanent so later traps do not retry. */
   if (ct_inline_arm_fallback(pid))
-    __atomic_store_n(&ct_inline_armed,
+    __atomic_store_n(&ct_inline_arm_state_of(pid)->armed,
                      ((unsigned long)pid << 32) | CT_INLINE_ARMED_PERMANENT,
                      __ATOMIC_SEQ_CST);
   errno = saved_errno;
@@ -2911,12 +2977,12 @@ void ct_linux_inline_exec_arm_retire(void) {
 void ct_linux_inline_classify_begin(void)
     __attribute__((visibility("default")));
 void ct_linux_inline_classify_begin(void) {
-  __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+  __atomic_add_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
 }
 void ct_linux_inline_classify_end(void)
     __attribute__((visibility("default")));
 void ct_linux_inline_classify_end(void) {
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
 }
 
 /* Read-only calls that may wait in the kernel: until one returns, nothing has
@@ -2993,24 +3059,25 @@ void ct_linux_retract_inline_loss_if_drained(void)
     __attribute__((visibility("default")));
 void ct_linux_retract_inline_loss_if_drained(void) {
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-  unsigned long word = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
+  struct ct_inline_arm_state *state = ct_inline_arm_state_of(pid);
+  unsigned long word = __atomic_load_n(&state->armed, __ATOMIC_SEQ_CST);
   unsigned long epoch = word & CT_INLINE_ARMED_EPOCH_MASK;
   if ((long)(word >> 32) != pid || epoch == 0 ||
       epoch == CT_INLINE_ARMED_PERMANENT)
     return;
-  if (__atomic_load_n(&ct_inline_in_flight, __ATOMIC_SEQ_CST) != 0 ||
+  if (__atomic_load_n(&state->in_flight, __ATOMIC_SEQ_CST) != 0 ||
       ct_linux_inline_events_unclassified((int)pid))
     return;
   unsigned long disarmed = (unsigned long)pid << 32;
   unsigned long expected = word;
-  if (!__atomic_compare_exchange_n(&ct_inline_armed, &expected, disarmed, 0,
+  if (!__atomic_compare_exchange_n(&state->armed, &expected, disarmed, 0,
                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
     return;
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (__atomic_load_n(&ct_inline_in_flight, __ATOMIC_SEQ_CST) != 0 ||
+  if (__atomic_load_n(&state->in_flight, __ATOMIC_SEQ_CST) != 0 ||
       ct_linux_inline_events_unclassified((int)pid)) {
     unsigned long back = disarmed;
-    if (__atomic_compare_exchange_n(&ct_inline_armed, &back, word, 0,
+    if (__atomic_compare_exchange_n(&state->armed, &back, word, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       return;   /* restored: this epoch's file stays */
     /* The word changed. Only a newer epoch of THIS pid proves another file
@@ -3104,10 +3171,12 @@ void ct_linux_preload_raw_enqueue_v1(long nr, const long *args,
    * The fork bookkeeping runs first: it resets the in-flight count of a fork
    * child, which must not undo the increment below. */
   ct_linux_preload_after_raw_fork_syscall(nr, args[0], result);
-  __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
-  ct_inline_arm_loss();
+  long self = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long *in_flight = &ct_inline_arm_state_of(self)->in_flight;
+  __atomic_add_fetch(in_flight, 1, __ATOMIC_SEQ_CST);
+  ct_inline_arm_loss_of(self);
   ct_record_raw_syscall_event(nr, args, result, source, address);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
 }
 
 /* CLASSIFY BEFORE THE IMAGE ENDS. Trapped events are classified at the
@@ -3515,10 +3584,11 @@ static int ct_raw_process_is_single_threaded(void) {
  * isOwnImageMapping).
  *
  * The child's stop at the stub's `int3` runs this file's SIGTRAP handler in
- * the child. A clone3 with CLONE_CLEAR_SIGHAND resets the child's handlers to
- * the default first, so that child is killed by SIGTRAP instead (issue
- * 2026-11-14-linux-inline-clone3-clear-sighand-child-dies-at-the-resume-stub).
- * It did not survive the in-handler replay either. */
+ * the child, so the child must still have that handler when it gets there.
+ * A clone3 with CLONE_CLEAR_SIGHAND would reset it to the default first,
+ * and the child would be killed by SIGTRAP at the stub; such a call is
+ * issued without the flag, and the child applies it at its trap (see "A
+ * CLONE3 WITH CLONE_CLEAR_SIGHAND" below). */
 /* The classes of call that a trapped site issues from a resume stub besides
  * the clones and sigaltstack (see "A TRAPPED CALL WHOSE EFFECT LIVES IN THE
  * INTERRUPTED CONTEXT RUNS OUTSIDE THE HANDLER" below). Each is a system
@@ -3629,7 +3699,10 @@ _Static_assert(sizeof(ct_inline_ctx_calls) / sizeof(ct_inline_ctx_calls[0]) ==
 #define CT_INLINE_CLONE_KIND_CLONE 0
 #define CT_INLINE_CLONE_KIND_CLONE3 1
 #define CT_INLINE_CLONE_KIND_VFORK 2 /* always CT_INLINE_CLONE_VM_SHARED */
-#define CT_INLINE_CLONE_KINDS 3
+/* A clone3 with CLONE_CLEAR_SIGHAND, issued without the flag from a copy of
+ * its argument block (see "A CLONE3 WITH CLONE_CLEAR_SIGHAND"). */
+#define CT_INLINE_CLONE_KIND_CLONE3_CLEAR 3
+#define CT_INLINE_CLONE_KINDS 4
 /* The class of child, decided from the flags before the call runs. A
  * vfork child and a thread (or a vfork child on its own TLS block) are kept
  * apart, although the stub treats them alike, because the parent's record of the call differs (see "THE CLASS OF
@@ -3662,7 +3735,7 @@ __asm__(
   ".hidden ct_inline_clone_stubs\n"
   ".type ct_inline_clone_stubs, @function\n"
   "ct_inline_clone_stubs:\n"
-  ".rept 91 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
+  ".rept 95 * " CT_STR(CT_INLINE_SYSCALL_SITE_CAP) "\n"
   "  syscall\n"
   "  int3\n"
   "  int3\n"
@@ -3679,7 +3752,7 @@ __asm__(
   ".popsection\n");
 extern const unsigned char ct_inline_sigreturn_stub[]
     __attribute__((visibility("hidden")));
-_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 91,
+_Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 95,
                "the .rept count above spells CT_INLINE_CLONE_STUBS_PER_SITE");
 
 /* Per site and kind, the tid of the thread that last sent a fork-like clone
@@ -3692,6 +3765,9 @@ static volatile long
     ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * CT_INLINE_SYSCALL_SITE_CAP];
 
 /* `struct clone_args` (clone(2)): the fields this file reads. */
+#ifndef CLONE_CLEAR_SIGHAND
+#define CLONE_CLEAR_SIGHAND 0x100000000ULL
+#endif
 #define CT_CLONE3_ARGS_SIZE_VER0 64
 #define CT_CLONE3_FLAGS_OFFSET 0
 #define CT_CLONE3_STACK_OFFSET 40
@@ -3699,7 +3775,7 @@ static volatile long
 /* Whether this trapped call creates a child that cannot be created inside
  * the handler (see above): a clone that names a child stack, or a child that
  * shares the caller's memory and stack (vfork, or CLONE_VM without a child
- * stack). Sets its kind and class of child, read before the call as the
+ * stack), or a clone3 with CLONE_CLEAR_SIGHAND. Sets its kind and class of child, read before the call as the
  * kernel reads them. A clone3 whose argument block is smaller than the first
  * version the kernel accepts is replayed in place: the kernel refuses it
  * (EINVAL), and its stack field may not be part of it. */
@@ -3738,8 +3814,17 @@ static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
   }
 #endif
   /* A child with neither its own stack nor CLONE_VM gets a private copy of
-   * the handler's frames and is replayed in place. */
-  if (!known || (!named && (flags & CLONE_VM) == 0)) return 0;
+   * the handler's frames and is replayed in place, unless it is a clone3
+   * with CLONE_CLEAR_SIGHAND: replayed in place, the kernel would reset
+   * this file's SIGTRAP handler in the child, which would then be killed at
+   * the next patched site it reaches. It goes through the stub like a
+   * fork-like child with a stack, and starts there on a private copy of the
+   * program's own stack, as it would unmonitored (see "A CLONE3 WITH
+   * CLONE_CLEAR_SIGHAND"). */
+  if (!known || (!named && (flags & CLONE_VM) == 0 &&
+                 (*kind != CT_INLINE_CLONE_KIND_CLONE3 ||
+                  (flags & CLONE_CLEAR_SIGHAND) == 0)))
+    return 0;
   switch (ct_raw_child_class_of_flags(flags)) {
   case CT_RAW_CHILD_FORK: *child_class = CT_INLINE_CLONE_FORK; break;
   case CT_RAW_CHILD_VM_PROCESS: *child_class = CT_INLINE_CLONE_VM_PROCESS; break;
@@ -3750,6 +3835,254 @@ static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
   }
   return 1;
 }
+
+/* A CLONE3 WITH CLONE_CLEAR_SIGHAND.
+ *
+ * CLONE_CLEAR_SIGHAND (clone(2), Linux 5.5) resets every signal handler of
+ * the child that is not SIG_IGN to SIG_DFL, with empty flags and mask,
+ * before the child runs (kernel/signal.c, flush_signal_handlers(child, 0)).
+ * glibc's posix_spawn issues clone3 with CLONE_CLEAR_SIGHAND | CLONE_VM |
+ * CLONE_VFORK and a child stack, so a program that carries its own copy of
+ * that code reaches this path. Given to the kernel as it is, the flag
+ * resets this file's SIGTRAP handler too, and the child is killed by
+ * SIGTRAP at its stub's `int3`; were it sent past the stub instead, it
+ * would be killed at the next patched site it reaches (posix_spawn's child
+ * issues several before its exec). That holds for a child replayed in the
+ * handler too, so a fork-shaped call (no child stack, no CLONE_VM) with
+ * the flag is sent through the stub as well
+ * (ct_inline_clone_runs_outside_handler).
+ *
+ * So the kernel gets the call without the flag, and the child applies it
+ * itself at its stub trap, through the trap-signal virtualisation
+ * (ct_trapsig_clear_sighand, linux_trap_signal.c): every real handler goes
+ * as the kernel would reset it, except the trap signal's, whose program
+ * view (its virtual disposition) is reset in its place. The child then
+ * sees what the kernel would have given it, and every patched site keeps
+ * working in it. The parent's handlers are untouched, as with the flag.
+ *
+ * The flags live in the program's argument block, which the shim must not
+ * write (a child sharing the memory, or another thread, may read it), so
+ * the kernel is given a COPY: the handler copies the block into a slot of
+ * ct_clone3_copies, clears the flag there, and puts the copy's address in
+ * the argument register (rdi). Both sides return from the call with that
+ * address in rdi, so each one's stub trap finds the slot from it and puts
+ * back the program's pointer (and its size, in rsi) before resuming. The
+ * kernel reads the block when the call runs, so a slot is needed only
+ * until each side has read the program's pointer back from it:
+ *   - the parent frees it at its trap (a vfork parent traps after its
+ *     child has exec'd or exited, so that child read it first);
+ *   - a fork-like child reads its own private copy of it, and frees it
+ *     there;
+ *   - a CLONE_VM process runs beside its creator, so it holds a reference
+ *     of its own and frees it at its trap. A slot whose CLONE_VM process
+ *     died before its trap is taken back once that pid is gone.
+ * The call is made exactly as the kernel would make it with the flag in
+ * every other respect, so the copy is used only where the kernel would
+ * accept the flag: on Linux 5.5 or later, without CLONE_SIGHAND (the
+ * kernel refuses the pair with EINVAL), with an argument block it can
+ * read (EFAULT otherwise) and whose bytes past the copy are zero (E2BIG
+ * otherwise; the copy holds CT_CLONE3_COPY_CAP bytes, past the block the
+ * kernel knows, and is given to the kernel with that size). A call the
+ * kernel refuses makes no child and is issued from the program's block.
+ * The table grows by a mapped chunk when every slot is in use (a vfork
+ * parent holds its slot until its child has exec'd), and chunks are never
+ * unmapped, so a slot's address stays valid in every process that shares
+ * or copied the memory. Only a failed mmap leaves a call without a copy;
+ * it is then issued from the program's block, with the flag, and its child
+ * dies at the stub as it did before this path existed. */
+#define CT_CLONE3_COPY_CAP 128 /* struct clone_args is 88 bytes (Linux 5.7+) */
+#define CT_CLONE3_COPY_SLOTS 64 /* per chunk */
+struct ct_clone3_copy {
+  /* The references still held (low 32 bits; 0: free) and, once its creator
+   * has freed its own, the pid of a CLONE_VM process that still holds one
+   * (high 32 bits). One word, so taking a slot back from a dead process
+   * cannot race with the last reference being freed. */
+  volatile unsigned long long state;
+  long program_args;      /* the program's rdi and rsi */
+  long program_size;
+  /* The syscall(2) route's fields (see "A syscall(2) CLONE3 WITH
+   * CLONE_CLEAR_SIGHAND"); the inline route leaves them alone. */
+  int front_route;        /* CT_CLONE3_FRONT_ROUTE_* */
+  int front_forks;        /* the replacement's fork sample was taken */
+  int front_parent_single; /* and what it answered */
+  int front_unused;
+  /* Read and written by the assembly front (linux_syscall_front.h), at
+   * the offsets from `block` it names CT_SYSCALL_FRONT_SLOT_*. */
+  unsigned long front_stack_top; /* the child's stack: mapped once, kept */
+  unsigned long front_saved_sp;  /* the child's own stack pointer */
+  unsigned long long front_saved_mask; /* the child's signal mask */
+  unsigned long long block[CT_CLONE3_COPY_CAP / 8];
+};
+_Static_assert(offsetof(struct ct_clone3_copy, front_stack_top) -
+                       offsetof(struct ct_clone3_copy, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_STACK_TOP),
+               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_STACK_TOP");
+_Static_assert(offsetof(struct ct_clone3_copy, front_saved_sp) -
+                       offsetof(struct ct_clone3_copy, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_SP),
+               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_SAVED_SP");
+_Static_assert(offsetof(struct ct_clone3_copy, front_saved_mask) -
+                       offsetof(struct ct_clone3_copy, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_MASK),
+               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_SAVED_MASK");
+struct ct_clone3_chunk {
+  struct ct_clone3_chunk *volatile next;
+  struct ct_clone3_copy slots[CT_CLONE3_COPY_SLOTS];
+};
+static struct ct_clone3_chunk ct_clone3_copies;
+
+/* Whether the kernel knows CLONE_CLEAR_SIGHAND: Linux 5.5 or later, read
+ * once from uname(2). 1 yes, 2 no, 0 not yet read. */
+static volatile int ct_clone3_clear_sighand_known = 0;
+static int ct_kernel_has_clear_sighand(void) {
+  int known = __atomic_load_n(&ct_clone3_clear_sighand_known, __ATOMIC_ACQUIRE);
+  if (known != 0) return known == 1;
+  struct utsname u;
+  int yes = 0;
+  if (ct_raw_syscall6(SYS_uname, (long)&u, 0, 0, 0, 0, 0) == 0) {
+    const char *p = u.release;
+    long major = 0, minor = 0;
+    while (*p >= '0' && *p <= '9') major = major * 10 + (*p++ - '0');
+    if (*p == '.') {
+      ++p;
+      while (*p >= '0' && *p <= '9') minor = minor * 10 + (*p++ - '0');
+    }
+    yes = major > 5 || (major == 5 && minor >= 5);
+  }
+  __atomic_store_n(&ct_clone3_clear_sighand_known, yes ? 1 : 2,
+                   __ATOMIC_RELEASE);
+  return yes;
+}
+
+/* A free slot, or one whose CLONE_VM process is gone without freeing its
+ * reference, claimed with `refs` references; a new chunk when every slot is
+ * in use; NULL only when no chunk can be mapped. */
+static struct ct_clone3_copy *ct_clone3_copy_claim(int refs) {
+  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
+       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+    for (int i = 0; i < CT_CLONE3_COPY_SLOTS; ++i) {
+      unsigned long long expected = 0;
+      if (__atomic_compare_exchange_n(&c->slots[i].state, &expected,
+                                      (unsigned long long)refs, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return &c->slots[i];
+    }
+  }
+  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
+       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+    for (int i = 0; i < CT_CLONE3_COPY_SLOTS; ++i) {
+      struct ct_clone3_copy *slot = &c->slots[i];
+      unsigned long long state =
+          __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+      long child = (long)(state >> 32);
+      if ((state & 0xffffffffull) != 1 || child <= 0 ||
+          ct_raw_syscall6(SYS_kill, child, 0, 0, 0, 0, 0) != -ESRCH)
+        continue;
+      if (__atomic_compare_exchange_n(&slot->state, &state,
+                                      (unsigned long long)refs, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return slot;
+    }
+  }
+  /* Raw mmap: this runs in the trap handler. Its first slot is claimed
+   * before the chunk is published. */
+  long mem = ct_raw_syscall6(SYS_mmap, 0, sizeof(struct ct_clone3_chunk),
+                             PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mem < 0 && mem > -4096) return NULL;
+  struct ct_clone3_chunk *grown = (struct ct_clone3_chunk *)mem;
+  grown->slots[0].state = (unsigned long long)refs;
+  struct ct_clone3_chunk *tail = &ct_clone3_copies;
+  for (;;) {
+    struct ct_clone3_chunk *expected = NULL;
+    if (__atomic_compare_exchange_n(&tail->next, &expected, grown, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return &grown->slots[0];
+    tail = expected;
+  }
+}
+
+/* Frees one reference of `slot`. `vm_child` > 0: the creator of that
+ * CLONE_VM process frees its own, and names the process if it still holds
+ * the other. */
+static void ct_clone3_copy_release(struct ct_clone3_copy *slot, long vm_child) {
+  unsigned long long state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+  for (;;) {
+    unsigned long long refs = (state & 0xffffffffull) - 1;
+    unsigned long long next =
+        refs == 0 ? 0
+        : vm_child > 0 ? ((unsigned long long)vm_child << 32) | refs
+                       : (state & ~0xffffffffull) | refs;
+    if (__atomic_compare_exchange_n(&slot->state, &state, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return;
+  }
+}
+
+/* For a clone3 with CLONE_CLEAR_SIGHAND that the kernel would accept: a
+ * claimed slot holding a copy of its argument block without the flag, to be
+ * issued in its place (see above), with `refs` references (2 for a CLONE_VM
+ * process, else 1); NULL to issue the program's block. Shared with the
+ * syscall(2) route (see "A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND"). */
+static struct ct_clone3_copy *ct_clone3_clear_sighand_claim(const long *args,
+                                                            int refs) {
+  unsigned long long flags = 0;
+  unsigned long size = (unsigned long)args[1];
+  if (args[0] == 0 || size < CT_CLONE3_ARGS_SIZE_VER0 || size > 4096 ||
+      ct_clone_args_read(&flags, args[0], sizeof(flags)) != 0 ||
+      (flags & CLONE_CLEAR_SIGHAND) == 0 || (flags & CLONE_SIGHAND) != 0 ||
+      !ct_kernel_has_clear_sighand())
+    return NULL;
+  unsigned long long block[CT_CLONE3_COPY_CAP / 8];
+  memset(block, 0, sizeof(block));
+  unsigned long head = size < CT_CLONE3_COPY_CAP ? size : CT_CLONE3_COPY_CAP;
+  if (ct_clone_args_read(block, args[0], head) != 0) return 0;
+  /* The kernel refuses a block whose bytes past the ones it knows are not
+   * zero (copy_struct_from_user): bytes past the copy must be. */
+  for (unsigned long at = head; at < size; at += sizeof(block)) {
+    unsigned long long tail[CT_CLONE3_COPY_CAP / 8];
+    unsigned long n = size - at < sizeof(tail) ? size - at : sizeof(tail);
+    memset(tail, 0, sizeof(tail));
+    if (ct_clone_args_read(tail, args[0] + (long)at, n) != 0) return NULL;
+    for (unsigned long k = 0; k < sizeof(tail) / 8; ++k)
+      if (tail[k] != 0) return NULL;
+  }
+  struct ct_clone3_copy *slot = ct_clone3_copy_claim(refs);
+  if (slot == NULL) return NULL;
+  slot->program_args = args[0];
+  slot->program_size = args[1];
+  memcpy(slot->block, block, sizeof(block));
+  slot->block[CT_CLONE3_FLAGS_OFFSET / 8] = flags & ~CLONE_CLEAR_SIGHAND;
+  return slot;
+}
+
+/* The same for a trapped clone3: the address of the copy's block, or 0. */
+static long ct_clone3_clear_sighand_copy(const long *args, int child_class) {
+  struct ct_clone3_copy *slot = ct_clone3_clear_sighand_claim(
+      args, child_class == CT_INLINE_CLONE_VM_PROCESS ? 2 : 1);
+  return slot == NULL ? 0 : (long)slot->block;
+}
+
+/* The slot a CT_INLINE_CLONE_KIND_CLONE3_CLEAR stub's call was issued
+ * from: the address of its block is in rdi, which `syscall` preserves.
+ * NULL if it is not one (never expected). */
+static struct ct_clone3_copy *ct_clone3_copy_of(long rdi) {
+  unsigned long at = (unsigned long)rdi - offsetof(struct ct_clone3_copy, block);
+  if ((unsigned long)rdi < offsetof(struct ct_clone3_copy, block)) return NULL;
+  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
+       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+    unsigned long base = (unsigned long)c->slots;
+    if (at >= base && at < base + sizeof(c->slots) &&
+        (at - base) % sizeof(struct ct_clone3_copy) == 0)
+      return (struct ct_clone3_copy *)at;
+  }
+  return NULL;
+}
+
+/* Linux_trap_signal.c: give the calling task what CLONE_CLEAR_SIGHAND would
+ * have given it. */
+extern void ct_trapsig_clear_sighand(void)
+    __attribute__((visibility("hidden")));
 
 /* Whether `pc` is the first instruction (the `syscall`) of a CT_CTX_TWAIT
  * stub of a patched site: an rt_sigtimedwait on the trap signal the handler
@@ -3823,7 +4156,7 @@ static void ct_inline_sigaltstack_stub_trap(
   unsigned long site_address = ct_inline_syscall_sites[site];
   ct_record_raw_syscall_event(SYS_sigaltstack, args, result,
                               CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(
           ucontext, result, site_address + 2) == 0) {
     ct_inline_syscall_trap_count_value++;
@@ -4058,13 +4391,15 @@ static void ct_inline_ctx_stub_trap(
     ct_trapsig_stub_trap_wait_end();
   unsigned long site_address = ct_inline_syscall_sites[site];
   int held = ct_inline_ctx_holds_in_flight(call->nr);
+  long self = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long *in_flight = &ct_inline_arm_state_of(self)->in_flight;
   if (!held) {
-    __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
-    ct_inline_arm_loss();
+    __atomic_add_fetch(in_flight, 1, __ATOMIC_SEQ_CST);
+    ct_inline_arm_loss_of(self);
   }
   ct_record_raw_syscall_event(call->nr, args, result,
                               CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(
           ucontext, result, site_address + 2) == 0) {
     ct_inline_syscall_trap_count_value++;
@@ -4083,7 +4418,9 @@ static void ct_inline_clone_stub_trap(
   int slot = (int)(index % CT_INLINE_CLONE_STUBS_PER_SITE);
   int kind = slot / CT_INLINE_CLONE_CLASSES;
   int child_class = slot % CT_INLINE_CLONE_CLASSES;
-  long nr = kind == CT_INLINE_CLONE_KIND_CLONE3 ? SYS_clone3
+  long nr = kind == CT_INLINE_CLONE_KIND_CLONE3 ||
+                    kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR
+                ? SYS_clone3
 #ifdef SYS_vfork
             : kind == CT_INLINE_CLONE_KIND_VFORK ? SYS_vfork
 #endif
@@ -4091,6 +4428,37 @@ static void ct_inline_clone_stub_trap(
   long result = stub_regs->nr;
   unsigned long site_address = ct_inline_syscall_sites[site];
   unsigned long resume = site_address + 2; /* past the `0f 05` it replaced */
+  long args[6];
+  memcpy(args, stub_regs->args, sizeof(args));
+  if (kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR) {
+    /* Issued from a copy of the program's block, without
+     * CLONE_CLEAR_SIGHAND (see "A CLONE3 WITH CLONE_CLEAR_SIGHAND"): the
+     * program's pointer and size go back where its code expects them, and
+     * the child applies the flag itself, handler and all still in place.
+     * A fork-like child does so after it has reclaimed the shim state it
+     * inherited (below), which the virtualisation's state is part of. */
+    struct ct_clone3_copy *copy = ct_clone3_copy_of(args[0]);
+    if (copy != NULL) {
+      args[0] = copy->program_args;
+      args[1] = copy->program_size;
+      greg_t *gregs = ((ucontext_t *)ucontext)->uc_mcontext.gregs;
+      gregs[REG_RDI] = (greg_t)args[0];
+      gregs[REG_RSI] = (greg_t)args[1];
+      if (result < 0)
+        __atomic_store_n(&copy->state, 0, __ATOMIC_RELEASE); /* no child */
+      else if (result > 0)
+        ct_clone3_copy_release(
+            copy, child_class == CT_INLINE_CLONE_VM_PROCESS ? result : 0);
+      else if (child_class == CT_INLINE_CLONE_VM_PROCESS)
+        ct_clone3_copy_release(copy, 0);
+      else if (child_class == CT_INLINE_CLONE_FORK)
+        /* A fork-like child's table is its own copy, in which nothing
+         * else holds this slot. */
+        __atomic_store_n(&copy->state, 0, __ATOMIC_RELEASE);
+    }
+    if (result == 0 && child_class != CT_INLINE_CLONE_FORK)
+      ct_trapsig_clear_sighand();
+  }
   if (result == 0 && child_class != CT_INLINE_CLONE_FORK) {
     /* A child sharing the parent's memory (a thread, a vfork child or a
      * CLONE_VM process) and, without CLONE_SETTLS, its thread-local state
@@ -4109,19 +4477,18 @@ static void ct_inline_clone_stub_trap(
     int parent_single =
         ppid > 0 &&
         ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + kind] == ppid;
-    ct_raw_owner_after_raw_fork(nr, stub_regs->args[0], 0);
+    ct_raw_owner_after_raw_fork(nr, args[0], 0);
     if (ct_raw_fork_child != NULL) ct_raw_fork_child(parent_single);
+    if (kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR) ct_trapsig_clear_sighand();
     /* This thread, still in flight, is the only one: drop the counts the
      * parent's other threads held at the call. */
-    __atomic_store_n(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
     ct_inline_arm_loss();
   } else if (result > 0 && child_class == CT_INLINE_CLONE_VM_PROCESS) {
     /* Before the clone returns to its creator, as on the syscall(2) route
      * (ct_linux_preload_after_raw_fork_syscall). */
     ct_note_vm_process_parent(result);
   }
-  long args[6];
-  memcpy(args, stub_regs->args, sizeof(args));
   /* The creator (a failed call, or the parent of a child sharing this
    * memory): settle the trap bit it recorded for a child's own TLS. */
   if (child_class != CT_INLINE_CLONE_FORK) ct_trapsig_clone_after(nr, args, result);
@@ -4136,7 +4503,7 @@ static void ct_inline_clone_stub_trap(
   ct_record_raw_syscall_event_child(nr, args, result,
                                     CT_RAW_SYSCALL_SOURCE_INLINE,
                                     site_address, raw_class[child_class]);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(ucontext, result,
                                                        resume) == 0) {
     ct_inline_syscall_trap_count_value++;
@@ -4277,14 +4644,14 @@ static void ct_linux_inline_syscall_sigtrap_handler(
 #endif
       ;
   int read_only = !execs && !exits && ct_inline_call_is_read_only(regs.nr);
-  long trap_pid = 0;
+  /* This process and its armed-loss state, found once for the whole trap
+   * (a fork child, the one process that changes, finds its own below). */
+  long trap_pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long *in_flight = &ct_inline_arm_state_of(trap_pid)->in_flight;
   unsigned long long exec_starttime = 0;
-  if (!exits) __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
-  if (!execs && !exits) ct_inline_arm_loss();
-  if (execs) {
-    trap_pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-    exec_starttime = ct_inline_exec_arm(trap_pid);
-  }
+  if (!exits) __atomic_add_fetch(in_flight, 1, __ATOMIC_SEQ_CST);
+  if (!execs && !exits) ct_inline_arm_loss_of(trap_pid);
+  if (execs) exec_starttime = ct_inline_exec_arm(trap_pid);
 #if defined(__x86_64__)
   /* A clone that names a child stack, or whose child shares this stack, is
    * issued from the site's resume stub, outside this handler (see "A TRAPPED
@@ -4295,6 +4662,18 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   if (!read_only && ct_inline_clone_runs_outside_handler(
                         regs.nr, regs.args, &clone_kind, &clone_class)) {
     long site = ct_inline_syscall_site_index(regs.syscall_address);
+    if (clone_kind == CT_INLINE_CLONE_KIND_CLONE3) {
+      /* CLONE_CLEAR_SIGHAND: issued from a copy without it (see "A CLONE3
+       * WITH CLONE_CLEAR_SIGHAND"). */
+      long copy = ct_clone3_clear_sighand_copy(regs.args, clone_class);
+      if (copy != 0) {
+        clone_kind = CT_INLINE_CLONE_KIND_CLONE3_CLEAR;
+        greg_t *gregs = ((ucontext_t *)ucontext)->uc_mcontext.gregs;
+        gregs[REG_RDI] = (greg_t)copy;
+        if ((unsigned long)regs.args[1] > CT_CLONE3_COPY_CAP)
+          gregs[REG_RSI] = (greg_t)CT_CLONE3_COPY_CAP;
+      }
+    }
     long stub = CT_INLINE_CLONE_STUBS_PER_SITE * site +
                 CT_INLINE_CLONE_CLASSES * clone_kind + clone_class;
     ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + clone_kind] =
@@ -4334,7 +4713,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     ct_record_raw_syscall_event(regs.nr, regs.args, 0,
                                 CT_RAW_SYSCALL_SOURCE_INLINE,
                                 regs.syscall_address);
-    __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
     rc = stackable_linux_write_syscall_result_to_ucontext(
         ucontext, regs.nr, (unsigned long)ct_inline_sigreturn_stub);
     if (rc == 0) ct_inline_syscall_trap_count_value++;
@@ -4352,7 +4731,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     if (cls >= 0) {
       long site = ct_inline_syscall_site_index(regs.syscall_address);
       if (!ct_inline_ctx_holds_in_flight(regs.nr))
-        __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
       if (override != 0)
         ((ucontext_t *)ucontext)
             ->uc_mcontext.gregs[ct_inline_arg_regs[override_arg]] =
@@ -4375,7 +4754,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   if (regs.nr == SYS_close && regs.args[0] == -4242) usleep(100000);
 #endif
   if (read_only)
-    __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
   /* A disposition or mask call is rewritten as its libc and syscall(2)
    * forms are (the program's view is virtual), and an exec carries the
    * program's view of the trap signal across. The interrupted context goes
@@ -4390,13 +4769,15 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   ct_trapsig_clone_after(regs.nr, regs.args, result);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
-    __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(in_flight, 1, __ATOMIC_SEQ_CST);
   ct_raw_owner_after_raw_fork(regs.nr, regs.args[0], result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   if (result == 0 && ct_raw_call_forks_process(regs.nr, regs.args[0])) {
     /* A fork child has only this thread, which is still in flight: drop the
-     * counts it inherited from the parent's other threads. */
-    __atomic_store_n(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+     * counts it inherited from the parent's other threads. It owns its
+     * memory now (the reset above), so its state is the static one. */
+    in_flight = ct_inline_in_flight_here();
+    __atomic_store_n(in_flight, 1, __ATOMIC_SEQ_CST);
   }
 #ifdef CT_INLINE_WINDOW_TEST
   /* Test-only: widen the window between a failed exec's return and its arm. */
@@ -4410,7 +4791,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   ct_record_raw_syscall_event(regs.nr, regs.args, result,
                               CT_RAW_SYSCALL_SOURCE_INLINE,
                               regs.syscall_address);
-  if (!exits) __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  if (!exits) __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
   rc = stackable_linux_write_syscall_result_to_ucontext(
       ucontext, result, regs.resume_rip);
   if (rc == 0) {
@@ -5326,6 +5707,215 @@ ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2) {
   return CT_SYSCALL_FRONT_ORDINARY;
 }
 
+/* The primary raw-syscall hook and the subscribers, told of a call made
+ * through syscall(2): they record it and, for a CLONE_VM process, write its
+ * tree-ledger entry (ct_linux_preload_after_raw_fork_syscall); a fork-like
+ * child's return is their lifecycle notification. */
+static void ct_raw_notify_libc_hooks(long nr, const long *args, long result) {
+  ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
+  if (CT_BYPASS() || primary == NULL) return;
+  CT_CALL_HOOK((primary(nr, args[0], args[1], args[2], args[3], args[4],
+                        args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+  for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
+    ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
+                                                      __ATOMIC_ACQUIRE);
+    if (callback != NULL)
+      CT_CALL_HOOK((callback(nr, args[0], args[1], args[2], args[3], args[4],
+                             args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+  }
+}
+
+/* A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND (x86-64).
+ *
+ * `syscall(SYS_clone3, &args, size)` with CLONE_CLEAR_SIGHAND reaches the
+ * shim's syscall(2) front (linux_syscall_front.h): the runtime's replacement
+ * where its patch is installed, the shim's `syscall` interposer otherwise.
+ * Given to the kernel as it is, the flag resets the child's handler of the
+ * trap signal with every other one, and a program's own `syscall` site that
+ * the shim has patched kills the child the first time it reaches one. The
+ * trapped route already avoids that (see "A CLONE3 WITH
+ * CLONE_CLEAR_SIGHAND"), and this route does the same with the same slot
+ * table: where the trap handler is installed (ct_trapsig_active) and the
+ * kernel would accept the flag, prepare claims a slot holding a copy of the
+ * block without the flag (ct_clone3_clear_sighand_claim) and the front
+ * issues the call from that copy, whatever the child's stack and memory
+ * (CT_SYSCALL_FRONT_CLONE3_CLEAR). Without the handler no site is patched,
+ * and the call is issued as the program made it.
+ *
+ * The child applies the flag itself before it returns to the caller, as the
+ * trapped route's child does at its stub trap, but on a stack the slot owns
+ * (the front's steps a-d): the caller's stack is shared with the parent
+ * when the call names no child stack and has CLONE_VM, and a child stack is
+ * the program's, sized for the program's code. The slot's stack is mapped
+ * the first time the slot is used on this route and kept with it, with a
+ * guard page below it; it lives as long as the slot can be in use by a child:
+ *   - the parent frees the slot when the call returns to it (finish); a
+ *     vfork parent returns after its child has exec'd or exited, by which
+ *     time the child has left the slot's stack;
+ *   - a fork-like child runs on its private copy of the slot, and frees
+ *     it there;
+ *   - a CLONE_VM process runs beside its creator and holds a reference of
+ *     its own, which it never frees: it would have to free it while still
+ *     on the slot's stack, and another call could then claim the slot and
+ *     its stack. The slot is taken back once that process is gone
+ *     (ct_clone3_copy_claim), as the trapped route takes back the slot of a
+ *     CLONE_VM process that died before its trap.
+ * Only a failed mmap, of a stack or of a new chunk of the table, leaves the
+ * call issued with the flag, and its child then loses the handler. */
+/* Which syscall(2) entry issued the call (`route` below). */
+#define CT_CLONE3_FRONT_ROUTE_REPLACEMENT 1
+#define CT_CLONE3_FRONT_ROUTE_INTERPOSER 2
+#if defined(__x86_64__)
+/* The slot's stack: what the child runs, the fork-like child's bookkeeping
+ * (the fork-child callbacks) included, and a guard page below it. Mapped
+ * once per slot; only the pages the child touches are ever backed. */
+#define CT_CLONE3_FRONT_STACK_SIZE (1024 * 1024)
+#define CT_CLONE3_FRONT_GUARD_SIZE 4096
+
+static int ct_clone3_front_stack_ready(struct ct_clone3_copy *slot) {
+  if (slot->front_stack_top != 0) return 1;
+  long mem = ct_raw_syscall6(SYS_mmap, 0,
+                             CT_CLONE3_FRONT_STACK_SIZE + CT_CLONE3_FRONT_GUARD_SIZE,
+                             PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+  if (mem < 0 && mem > -4096) return 0;
+  if (ct_raw_syscall6(SYS_mprotect, mem, CT_CLONE3_FRONT_GUARD_SIZE,
+                      PROT_NONE, 0, 0, 0) != 0) {
+    ct_raw_syscall6(SYS_munmap, mem,
+                    CT_CLONE3_FRONT_STACK_SIZE + CT_CLONE3_FRONT_GUARD_SIZE,
+                    0, 0, 0, 0);
+    return 0;
+  }
+  slot->front_stack_top = (unsigned long)mem + CT_CLONE3_FRONT_GUARD_SIZE +
+                          CT_CLONE3_FRONT_STACK_SIZE;
+  return 1;
+}
+
+/* Prepare's half (see above): for a clone3 with CLONE_CLEAR_SIGHAND whose
+ * flag the shim removes, claim its slot, rewrite frame[1] and frame[2] to
+ * the copy and return CT_SYSCALL_FRONT_CLONE3_CLEAR; otherwise leave the
+ * frame alone and return CT_SYSCALL_FRONT_ORDINARY. `route` is the entry's
+ * CT_CLONE3_FRONT_ROUTE_*: the replacement's fork-like child does the
+ * replacement body's child bookkeeping, and takes the fork sample for it
+ * here. errno is the program's on return. */
+__attribute__((visibility("hidden"))) int
+ct_linux_syscall_front_clear_begin(long *frame, int route) {
+#ifdef SYS_clone3
+  if (frame[0] != SYS_clone3 || !ct_trapsig_active())
+    return CT_SYSCALL_FRONT_ORDINARY;
+  int saved_errno = errno;
+  unsigned long long flags = 0;
+  int refs = 1;
+  if (frame[1] != 0 && ct_clone_args_read(&flags, frame[1], sizeof(flags)) == 0 &&
+      ct_clone_flags_make_vm_process(flags))
+    refs = 2;
+  struct ct_clone3_copy *slot = ct_clone3_clear_sighand_claim(frame + 1, refs);
+  if (slot != NULL && !ct_clone3_front_stack_ready(slot)) {
+    __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+    slot = NULL;
+  }
+  if (slot == NULL) {
+    errno = saved_errno;
+    return CT_SYSCALL_FRONT_ORDINARY;
+  }
+  slot->front_route = route;
+  slot->front_forks = 0;
+  slot->front_parent_single = 1;
+  if (route == CT_CLONE3_FRONT_ROUTE_REPLACEMENT &&
+      (flags & CLONE_VM) == 0 && !CT_BYPASS() && ct_raw_fork_sample != NULL &&
+      ct_raw_fork_child != NULL) {
+    /* What ct_linux_preload_syscall_body samples before a fork-like call. */
+    slot->front_forks = 1;
+    slot->front_parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
+  }
+  frame[1] = (long)slot->block;
+  if ((unsigned long)frame[2] > CT_CLONE3_COPY_CAP)
+    frame[2] = CT_CLONE3_COPY_CAP;
+  errno = saved_errno;
+  return CT_SYSCALL_FRONT_CLONE3_CLEAR;
+#else
+  (void)frame;
+  (void)route;
+  return CT_SYSCALL_FRONT_ORDINARY;
+#endif
+}
+
+/* Finish's half, in the parent (or after the call failed): if `frame` is a
+ * call issued from a slot's copy, put the program's pointer and size back
+ * in it and free the parent's reference (naming its CLONE_VM process, which
+ * holds the other). Returns 1 if it was. */
+__attribute__((visibility("hidden"))) int
+ct_linux_syscall_front_clear_end(long *frame, long result) {
+#ifdef SYS_clone3
+  if (frame[0] != SYS_clone3) return 0;
+  struct ct_clone3_copy *slot = ct_clone3_copy_of(frame[1]);
+  if (slot == NULL) return 0;
+  unsigned long long flags = slot->block[CT_CLONE3_FLAGS_OFFSET / 8];
+  frame[1] = slot->program_args;
+  frame[2] = slot->program_size;
+  if (result < 0)
+    __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE); /* no child */
+  else
+    ct_clone3_copy_release(
+        slot, ct_clone_flags_make_vm_process(flags) ? result : 0);
+  return 1;
+#else
+  (void)frame;
+  (void)result;
+  return 0;
+#endif
+}
+
+/* The child's step c (see linux_syscall_front.h), on the slot's stack with
+ * every signal blocked: what the kernel's CLONE_CLEAR_SIGHAND would have
+ * given it (ct_trapsig_clear_sighand). A fork-like child first does what
+ * its entry's C does in a fork-like child, which the virtualisation's state
+ * is part of: the replacement's body reclaims the inherited shim state and
+ * runs the fork-child callback with the parent's sample, then tells the
+ * hooks of the child's return; the interposer runs
+ * ct_linux_preload_after_raw_fork_syscall. It then frees the slot in its own
+ * copy of the table. A child that shares the parent's memory touches
+ * nothing else, not even errno: without CLONE_SETTLS its thread-local
+ * storage is its creator's, and with it the program's. Returns `block`. */
+__attribute__((visibility("hidden"), used)) long
+ct_linux_syscall_front_clear_child(long block) {
+  struct ct_clone3_copy *slot = (struct ct_clone3_copy *)(
+      (unsigned long)block - offsetof(struct ct_clone3_copy, block));
+  unsigned long long flags = slot->block[CT_CLONE3_FLAGS_OFFSET / 8];
+  if ((flags & CLONE_VM) != 0) {
+    ct_trapsig_clear_sighand();
+    return block;
+  }
+  int saved_errno = errno;
+  long args[6] = {slot->program_args, slot->program_size, 0, 0, 0, 0};
+  if (slot->front_route == CT_CLONE3_FRONT_ROUTE_REPLACEMENT) {
+    ct_raw_owner_after_raw_fork(SYS_clone3, args[0], 0);
+    if (slot->front_forks) ct_raw_fork_child(slot->front_parent_single);
+    ct_trapsig_clear_sighand();
+    ct_raw_notify_libc_hooks(SYS_clone3, args, 0);
+  } else {
+    ct_linux_preload_after_raw_fork_syscall(SYS_clone3, args[0], 0);
+    ct_trapsig_clear_sighand();
+  }
+  __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+  errno = saved_errno;
+  return block;
+}
+#else /* !__x86_64__: the front never issues CT_SYSCALL_FRONT_CLONE3_CLEAR */
+__attribute__((visibility("hidden"))) int
+ct_linux_syscall_front_clear_begin(long *frame, int route) {
+  (void)frame;
+  (void)route;
+  return CT_SYSCALL_FRONT_ORDINARY;
+}
+__attribute__((visibility("hidden"))) int
+ct_linux_syscall_front_clear_end(long *frame, long result) {
+  (void)frame;
+  (void)result;
+  return 0;
+}
+#endif
+
 /* The replacement's front, before a call whose child shares the caller's
  * stack: what ct_linux_preload_syscall_body does before such a call (the
  * trap-signal record of a CLONE_SETTLS child's creator; nothing else of the
@@ -5333,14 +5923,22 @@ ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2) {
  * exit). `frame` is {nr, a1, ..., a6}. errno is the program's. */
 __attribute__((visibility("hidden"), used)) int
 ct_linux_preload_syscall_front_prepare(long *frame) {
-  int kind = ct_linux_syscall_shares_callers_stack(frame[0], frame[1],
-                                                   frame[2]);
+  /* The program's arguments: a clone3 with CLONE_CLEAR_SIGHAND is issued
+   * from a copy (see "A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND"), and
+   * the bookkeeping is about the program's call. */
+  long program[CT_SYSCALL_FRONT_FRAME_WORDS];
+  memcpy(program, frame, sizeof(program));
+  int kind = ct_linux_syscall_front_clear_begin(
+      frame, CT_CLONE3_FRONT_ROUTE_REPLACEMENT);
+  if (kind == CT_SYSCALL_FRONT_ORDINARY)
+    kind = ct_linux_syscall_shares_callers_stack(frame[0], frame[1],
+                                                 frame[2]);
   if (kind == CT_SYSCALL_FRONT_ORDINARY) return kind;
   int saved_errno = errno;
-  ct_trapsig_clone_before(frame[0], frame + 1);
+  ct_trapsig_clone_before(program[0], program + 1);
   /* The class of child the classifier records, from the flags as the kernel
    * is about to read them (see "THE CLASS OF CHILD"). */
-  ct_raw_clone3_capture_before(frame[0], frame[1], frame[2]);
+  ct_raw_clone3_capture_before(program[0], program[1], program[2]);
   errno = saved_errno;
   return kind;
 }
@@ -5358,21 +5956,14 @@ ct_linux_preload_syscall_front_prepare(long *frame) {
 __attribute__((visibility("hidden"), used)) long
 ct_linux_preload_syscall_front_finish(long result, const long *frame) {
   int saved_errno = errno;
-  long nr = frame[0];
-  long args[6] = {frame[1], frame[2], frame[3], frame[4], frame[5], frame[6]};
+  long program[CT_SYSCALL_FRONT_FRAME_WORDS];
+  memcpy(program, frame, sizeof(program));
+  /* A clone3 issued from a copy is recorded as the program's call. */
+  ct_linux_syscall_front_clear_end(program, result);
+  long nr = program[0];
+  const long *args = program + 1;
   ct_trapsig_clone_after(nr, args, result);
-  ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
-  if (!CT_BYPASS() && primary != NULL) {
-    CT_CALL_HOOK((primary(nr, args[0], args[1], args[2], args[3], args[4],
-                          args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
-    for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
-      ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
-                                                        __ATOMIC_ACQUIRE);
-      if (callback != NULL)
-        CT_CALL_HOOK((callback(nr, args[0], args[1], args[2], args[3], args[4],
-                               args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
-    }
-  }
+  ct_raw_notify_libc_hooks(nr, args, result);
   if (result < 0 && result >= -4095) {
     errno = (int)-result;
     return -1;
@@ -5434,18 +6025,7 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_raw_owner_after_raw_fork(nr, a1, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
-  ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
-  if (!CT_BYPASS() && primary != NULL) {
-    CT_CALL_HOOK((primary(nr, a1, a2, a3, a4, a5, a6, result,
-                                      CT_RAW_SYSCALL_SOURCE_LIBC), 0));
-    for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
-      ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
-                                                        __ATOMIC_ACQUIRE);
-      if (callback != NULL)
-        CT_CALL_HOOK((callback(nr, a1, a2, a3, a4, a5, a6, result,
-                               CT_RAW_SYSCALL_SOURCE_LIBC), 0));
-    }
-  }
+  ct_raw_notify_libc_hooks(nr, trap_args, result);
   if (result < 0 && result >= -4095) {
     errno = (int)-result;
     return -1;

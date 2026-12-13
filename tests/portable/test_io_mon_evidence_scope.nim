@@ -121,10 +121,12 @@ suite "io-mon evidence scope predicate":
       check not recordIsFailedExistenceLookup(rec)
       check recordInEvidenceScope(esReadsOnly, rec)
 
-    # A failed `fopen` records its NULL `FILE*` as 0, which is also a legal fd.
-    # The predicate FAILS TOWARD KEEPING there rather than risk dropping a
-    # successful `open` that happened to get fd 0: over-keeping costs records,
-    # under-keeping costs correctness.
+    # A result of 0 is a legal fd, and a successful `fopen` records 0. The
+    # predicate FAILS TOWARD KEEPING there rather than risk dropping a
+    # successful `open` that got fd 0: over-keeping costs records,
+    # under-keeping costs correctness. (A FAILED `fopen` records -1, as the
+    # failed `open` beneath it would; see
+    # `tests/linux/test_io_mon_stdio_mode_classification.nim`.)
     check not recordIsFailedExistenceLookup(
       lookupRecord(mrFileOpen, moFileOpen, "/real/b.h", 0))
 

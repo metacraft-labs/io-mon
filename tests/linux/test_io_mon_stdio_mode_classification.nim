@@ -216,3 +216,120 @@ int main(int argc, char **argv) {
     # `0` here is a broken filter and not a passing dedup.
     check got.records.anyIt(it.kind == mrFileWrite)
     check stdioWrites.len == 1
+
+  # -------------------------------------------------------------------------
+  # A FAILED `fopen` is a failed open, not a successful one.
+  #
+  # `recordFopen` used to write `result = 0` whether or not `fopen` returned a
+  # stream. A `fopen` of a file that does not exist — a compiler looking for an
+  # optional `nim.cfg` in every parent directory — was therefore recorded as
+  # `mrFileOpen result=0`, indistinguishable from a successful open, while a
+  # failed `open`/`openat` of the same path carries a negative result. A
+  # consumer that reads every successful `mrFileOpen` as a read of an existing
+  # file had to refuse the whole capture.
+  #
+  # The fixture here never fails: it reports `fopen`'s answer on stdout and exits
+  # 0, so the capture is about the record and not about the exit status.
+  # -------------------------------------------------------------------------
+
+  const probeSource = """
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  /* argv[3] == "close-stdin": free descriptor 0 first, so a SUCCESSFUL fopen
+     gets fd 0 -- the legal descriptor the old encoding was afraid to drop. */
+  if (argc > 3 && strcmp(argv[3], "close-stdin") == 0) close(0);
+  FILE *f = fopen(argv[1], argv[2]);
+  if (f == NULL) { printf("fopen-failed\n"); return 0; }
+  printf("fopen-fd=%d\n", fileno(f));
+  fclose(f);
+  return 0;
+}
+"""
+  let probeApp = work / "stdio_probe"
+  writeFile(work / "stdio_probe.c", probeSource)
+  let builtProbe = run(cc, @[work / "stdio_probe.c", "-o", probeApp])
+  checkpoint(builtProbe.output)
+  require builtProbe.code == 0
+
+  proc probeRecords(target, mode, tag: string; evidence = "";
+                    closeStdin = false):
+      tuple[records: seq[MonitorRecord]; output: string] =
+    var childEnv = newStringTable(modeCaseSensitive)
+    for k, v in envPairs(): childEnv[k] = v
+    childEnv["REPRO_MONITOR_SHIM_LIB"] = shimLib
+    let depfile = work / ("probe-" & tag & ".iomon")
+    removeFile(depfile)
+    var args = @["run", "--depfile", depfile]
+    if evidence.len > 0: args.add @["--evidence", evidence]
+    args.add @["--", probeApp, target, mode]
+    if closeStdin: args.add "close-stdin"
+    let res = run(snoopBin, args, childEnv)
+    checkpoint("probe " & tag & ": " & res.output)
+    require res.code == 0
+    require fileExists(depfile)
+    let dep = readMonitorDepFile(depfile)
+    # The path does not exist, so `canonical` cannot resolve it; the shim
+    # records the absolute path it resolved against the cwd, which `target`
+    # already is.
+    result.records = dep.records.filterIt(
+      it.path == target or (it.path.len > 0 and canonical(it.path) == target))
+    result.output = res.output
+
+  test "a failed fopen(\"r\") is recorded with a NEGATIVE result":
+    let missing = canonical(work) / "no-such-nim.cfg"
+    removeFile(missing)
+    let got = probeRecords(missing, "rbe", "missing-r")
+    require "fopen-failed" in got.output
+    let stdio = got.records.filterIt(it.detail.startsWith("stdio:"))
+    for r in stdio:
+      checkpoint($r.kind & " result=" & $r.result & " detail=" & r.detail)
+    # POSITIVE CONTROL: the attempt is still recorded — the path is evidence
+    # that the program looked — so an empty list is a broken capture, not a pass.
+    check stdio.len > 0
+    check stdio.anyIt(it.kind == mrFileOpen)
+    for r in stdio:
+      check r.result < 0
+    # And under the same rules as a failed `open`: the reads-only predicate
+    # classifies it as an absence.
+    for r in stdio.filterIt(it.kind == mrFileOpen):
+      check recordIsFailedExistenceLookup(r)
+
+  test "a failed fopen(\"w\") records no write: nothing was created":
+    let missing = canonical(work) / "no-such-dir" / "out.o"
+    removeDir(work / "no-such-dir")
+    let got = probeRecords(missing, "w", "missing-w")
+    require "fopen-failed" in got.output
+    let stdio = got.records.filterIt(it.detail.startsWith("stdio:"))
+    for r in stdio:
+      checkpoint($r.kind & " result=" & $r.result & " detail=" & r.detail)
+    check stdio.len > 0
+    check not stdio.anyIt(it.kind == mrFileWrite)
+    for r in stdio:
+      check r.kind == mrFileOpen
+      check r.result < 0
+      # The attempt was a write-side open, as a failed `open(O_WRONLY|O_CREAT)`
+      # is classified.
+      check r.observationKind == moFileWrite
+
+  test "reads-only drops a failed fopen and keeps a successful one on fd 0":
+    let missing = canonical(work) / "absent-reads-only.cfg"
+    removeFile(missing)
+    let dropped = probeRecords(missing, "rbe", "ro-missing",
+                               evidence = "reads-only")
+    require "fopen-failed" in dropped.output
+    checkpoint($dropped.records)
+    check not dropped.records.anyIt(it.detail.startsWith("stdio:"))
+
+    # THE CASE THE OLD ENCODING WAS PROTECTING: a successful `fopen` whose
+    # stream sits on descriptor 0. It must survive the reads-only gate.
+    let present = canonical(work) / "present-fd0.cfg"
+    writeFile(present, "seed")
+    let kept = probeRecords(present, "rbe", "ro-fd0",
+                            evidence = "reads-only", closeStdin = true)
+    # POSITIVE CONTROL that the case was really exercised: fd 0 was handed out.
+    require "fopen-fd=0" in kept.output
+    let stdio = kept.records.filterIt(it.detail.startsWith("stdio:"))
+    checkpoint($stdio)
+    check stdio.anyIt(it.kind == mrFileOpen and it.result >= 0)

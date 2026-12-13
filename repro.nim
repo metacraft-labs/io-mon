@@ -474,7 +474,12 @@ package io_mon:
           # Compares a host that vforks through syscall(2) unmonitored with
           # runs under its private shim; an outer shim would be loaded into
           # the unmonitored control and would own the host's syscall(2).
-          "test_io_mon_linux_syscall_vfork_on_callers_stack.nim"]) or
+          "test_io_mon_linux_syscall_vfork_on_callers_stack.nim",
+          # Compares a host that makes CLONE_CLEAR_SIGHAND children through
+          # syscall(2) unmonitored with runs under its private shim; an outer
+          # shim would be loaded into the unmonitored control and would own
+          # the host's syscall(2).
+          "test_io_mon_linux_syscall_clone3_clear_sighand.nim"]) or
         (defined(windows) and source.extractFilename in [
         "test_io_mon_cli_exit_status.nim",
         "test_io_mon_windows_exit_status.nim",
