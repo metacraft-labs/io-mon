@@ -3795,6 +3795,10 @@ const
     ## by any route, an exit, a kill) before that, so the calls are unrecorded.
   PrearmLossDetail* = "calls made before the shim's hooks were armed were " &
     "not recorded: the image ended before its shim initialised"
+  PrearmDetailToken* = "prearm"
+    ## `prearm=1` in the detail of a record of a call made before the shim's
+    ## hooks were armed, kept and recorded once they were (`linux_preload.nim`,
+    ## "READS BEFORE ARMING").
 
 proc prearmLossRecord*(fileName: string): MonitorRecord =
   ## The event-loss a pre-arming loss file stands for, scoped to the pid in

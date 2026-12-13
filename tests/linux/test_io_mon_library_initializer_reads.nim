@@ -17,7 +17,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, strutils, unittest]
-import ../../src/io_mon/[fs_snoop, types]
+import ../../src/io_mon/[fs_snoop, types, writer]
 import ../helpers/[capture_control_fixtures, build_test_shim]
 
 let work = captureFixtureDirectory()
@@ -36,6 +36,10 @@ const LookupName = "IO_MON_TEST_INITIALIZER_LOOKUP"
 const ViaSyscallEnv = "IO_MON_TEST_INITIALIZER_VIA_SYSCALL"
 const ExecEnv = "IO_MON_TEST_INITIALIZER_EXEC"
 const TargetEnv = "IO_MON_TEST_INITIALIZER_TARGET"
+const KeepOpenEnv = "IO_MON_TEST_INITIALIZER_KEEP_OPEN"
+const WriteEnv = "IO_MON_TEST_INITIALIZER_WRITE"
+const RandomEnv = "IO_MON_TEST_INITIALIZER_RANDOM"
+const BadPathEnv = "IO_MON_TEST_INITIALIZER_BAD_PATH"
 
 # A constructor that reads the file `$IO_MON_TEST_INITIALIZER_INPUT` names
 # through the C runtime (interposed calls), and, when
@@ -106,6 +110,10 @@ const char *initializer_data(void) { return seen; }
 
 # A start-up constructor that reads through libc's syscall(2) when
 # `$IO_MON_TEST_INITIALIZER_VIA_SYSCALL` is set, else through the C runtime.
+# Through syscall(2) it can also leave the descriptor open for `main`
+# (`$IO_MON_TEST_INITIALIZER_KEEP_OPEN`, `initializer_fd`), write the file
+# `$IO_MON_TEST_INITIALIZER_WRITE` names, or draw `getrandom`
+# (`$IO_MON_TEST_INITIALIZER_RANDOM`).
 # Then, by `$IO_MON_TEST_INITIALIZER_EXEC`, it ends the image before the shim
 # initialises: `execve`, `syscall` (syscall(2)) or `raw` (a `syscall`
 # instruction of its own) replace it with `$IO_MON_TEST_INITIALIZER_TARGET
@@ -121,8 +129,10 @@ writeFile(work / "exec_reader.c", """
 extern char **environ;
 static char data[64];
 static char *scrubbed[256];
+static int kept_fd = -1;
+int initializer_fd(void) { return kept_fd; }
 static long raw3(long nr, long a, long b, long c) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(NO_INLINE_SYSCALL)
   long ret;
   register long r10 __asm__("r10") = 0;
   __asm__ volatile("syscall" : "=a"(ret)
@@ -140,10 +150,31 @@ __attribute__((constructor)) static void read_in_constructor(void) {
   long fd = via_syscall ? syscall(SYS_openat, AT_FDCWD, path, O_RDONLY)
                         : open(path, O_RDONLY);
   if (fd < 0) _exit(61);
+  /* Kept open: left unread for `main`. */
+  if (via_syscall && getenv("""" & KeepOpenEnv & """") != NULL) {
+    kept_fd = (int)fd;
+    return;
+  }
   long n = via_syscall ? syscall(SYS_read, fd, data, sizeof data - 1)
                        : read((int)fd, data, sizeof data - 1);
   if (n <= 0) _exit(62);
   if (via_syscall) syscall(SYS_close, fd); else close((int)fd);
+  const char *out = getenv("""" & WriteEnv & """");
+  if (out != NULL) {
+    long w = syscall(SYS_openat, AT_FDCWD, out, O_WRONLY | O_CREAT | O_TRUNC,
+                     0644);
+    if (w < 0) _exit(64);
+    syscall(SYS_write, w, "x", 1);
+    syscall(SYS_close, w);
+  }
+  if (getenv("""" & BadPathEnv & """") != NULL) {
+    /* A path pointer the kernel cannot read: it fails the call (EFAULT). */
+    if (syscall(SYS_openat, AT_FDCWD, (const char *)8, O_RDONLY) != -1) _exit(66);
+  }
+  if (getenv("""" & RandomEnv & """") != NULL) {
+    unsigned char r[8];
+    if (syscall(SYS_getrandom, r, sizeof r, 0) != (long)sizeof r) _exit(65);
+  }
   const char *mode = getenv("""" & ExecEnv & """");
   if (mode == NULL) return;
   if (strcmp(mode, "exit") == 0) _exit(0);
@@ -195,6 +226,21 @@ int main(int argc, char **argv) {
 }
 """)
 
+# Read the descriptor the start-up library's initializer left open, after
+# the shim has armed.
+writeFile(work / "startup_fd.c", """
+#include <stdio.h>
+#include <unistd.h>
+int initializer_fd(void);
+int main(void) {
+  char b[64] = {0};
+  int fd = initializer_fd();
+  if (fd < 0 || read(fd, b, sizeof b - 1) <= 0) return 3;
+  printf("main-read=%s", b);
+  return 0;
+}
+""")
+
 writeFile(work / "startup.c", """
 #include <stdio.h>
 const char *initializer_data(void);
@@ -229,6 +275,19 @@ compile("-shared", "-fPIC", "-O1", work / "exec_reader.c", "-o", execLib)
 let startupExec = work / "startup-exec"
 compile("-O1", work / "startup.c", "-o", startupExec, "-L" & work / "execdir",
   "-lreader", "-Wl,-rpath," & work / "execdir")
+# The same library without a `syscall` instruction of its own (the raw exec
+# mode's), for the cases that read through syscall(2): its sites would be a
+# loss of their own ("patched after the library's initializers ran").
+let keptLib = work / "keptdir" / "libreader.so"
+createDir(work / "keptdir")
+compile("-shared", "-fPIC", "-O1", "-DNO_INLINE_SYSCALL",
+  work / "exec_reader.c", "-o", keptLib)
+let startupKept = work / "startup-kept"
+compile("-O1", work / "startup.c", "-o", startupKept, "-L" & work / "keptdir",
+  "-lreader", "-Wl,-rpath," & work / "keptdir")
+let startupFd = work / "startup-fd"
+compile("-O1", work / "startup_fd.c", "-o", startupFd, "-L" & work / "keptdir",
+  "-lreader", "-Wl,-rpath," & work / "keptdir")
 let startupLookup = work / "startup-lookup"
 compile("-O1", work / "startup.c", "-o", startupLookup,
   "-L" & work / "lookupdir", "-llookup", "-Wl,-rpath," & work / "lookupdir")
@@ -329,14 +388,95 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.completeness == mcIncomplete
     check run.losses(ArmLoss) == 1
 
-  test "a start-up library's constructor reading through syscall(2) makes the capture incomplete":
+  test "a start-up library's constructor reading through syscall(2): kept and recorded":
+    # A read made through syscall(2) before the hooks are armed is kept with
+    # its path and recorded once they are, marked as made before arming.
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1")]
-    check "initializer-read=initializer input" in unmonitored(@[startupExec], env)
+    check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
+    let run = monitored(@[startupKept], env)
+    check run.exitCode == 0
+    check run.records.anyIt(it.kind == mrFileOpen and it.path == input and
+      PrearmDetailToken & "=1" in it.detail)
+    check run.losses(ArmLoss) == 0
+    check run.losses(EndedLoss) == 0
+    check run.completeness == mcComplete
+
+  test "a descriptor a start-up constructor opened keeps its path after arming":
+    # The constructor opens through syscall(2) and leaves the descriptor
+    # open; `main` reads it after the shim armed. The read is attributed to
+    # the path the kept open named, and is not marked pre-arming.
+    let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (KeepOpenEnv, "1")]
+    check "main-read=initializer input" in unmonitored(@[startupFd], env)
+    let run = monitored(@[startupFd], env)
+    check run.exitCode == 0
+    check run.records.anyIt(it.kind == mrFileOpen and it.path == input and
+      PrearmDetailToken & "=1" in it.detail)
+    check run.records.anyIt(it.kind == mrFileRead and it.path == input and
+      PrearmDetailToken notin it.detail)
+    check run.losses(ArmLoss) == 0
+    check run.completeness == mcComplete
+
+  test "a start-up constructor's getrandom through syscall(2) is recorded":
+    let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (RandomEnv, "1")]
+    check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
+    let run = monitored(@[startupKept], env)
+    check run.exitCode == 0
+    check run.records.anyIt(it.kind == mrNonDeterministic and
+      PrearmDetailToken & "=1" in it.detail)
+    check run.losses(ArmLoss) == 0
+    check run.completeness == mcComplete
+
+  test "a start-up constructor's open of an unreadable path pointer: counted, no fault":
+    # The shim reads a kept call's path without faulting; one it cannot
+    # read is counted like any call it cannot keep.
+    let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (BadPathEnv, "1")]
+    check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
+    let run = monitored(@[startupKept], env)
+    check run.exitCode == 0
+    check run.records.anyIt(it.kind == mrFileOpen and it.path == input and
+      PrearmDetailToken & "=1" in it.detail)
+    check run.losses(ArmLoss) == 1
+    check run.completeness == mcIncomplete
+
+  test "a start-up constructor's write through syscall(2) stays a loss":
+    # Only reads and stats are kept: an open that writes is counted.
+    let output = work / "initializer-output.txt"
+    let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (WriteEnv, output)]
+    check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
+    let run = monitored(@[startupKept], env)
+    check run.exitCode == 0
+    check run.losses(ArmLoss) == 1
+    check run.completeness == mcIncomplete
+
+  test "kept reads of a start-up constructor that exits first are a loss":
+    # The image ends before the shim records what it kept: the pre-arming
+    # loss file stands for the table.
+    let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (ExecEnv, "exit"),
+                (TargetEnv, loader)]
+    discard unmonitored(@[startupExec], env)
     let run = monitored(@[startupExec], env)
     check run.exitCode == 0
-    check run.mentions(input) or run.completeness == mcIncomplete
+    check run.losses(EndedLoss) == 1
     check run.completeness == mcIncomplete
-    check run.losses(ArmLoss) == 1
+
+  test "python: its allocator's start-up reads are kept, and the capture is complete":
+    # CPython 3.13+ links mimalloc, whose constructor reads
+    # /proc/sys/vm/overcommit_memory and draws getrandom through syscall(2)
+    # before the shim arms. The overcommit read is the positive control that
+    # this path ran.
+    let python = findExe("python3")
+    require python.len > 0
+    let version = execCmdEx(quoteShell(python) &
+      " -c 'import sys; print(sys.version_info >= (3, 13))'")
+    require version.output.strip == "True"
+    let run = monitored(@[python, "-c", "open(" & escape(input) & ").read()"],
+                        @[])
+    check run.exitCode == 0
+    check run.records.anyIt(it.path == "/proc/sys/vm/overcommit_memory" and
+      PrearmDetailToken & "=1" in it.detail)
+    check run.mentions(input)
+    check run.losses(ArmLoss) == 0
+    check run.completeness == mcComplete
 
   for mode in ["execve", "syscall", "raw", "exit"]:
     when not defined(amd64):

@@ -5208,6 +5208,12 @@ static void ct_preload_defer_before_arming(int kind, const char *name,
   errno = saved_errno;
 }
 
+/* A clock read through syscall(2) before arming (the shim's syscall(2)
+ * body): kept by its clock id, as the clock_gettime interposer keeps one. */
+void ct_linux_preload_defer_unarmed_clock_read(long clock_id) {
+  ct_preload_defer_before_arming(CT_UNARMED_CLOCK_GETTIME, NULL, clock_id);
+}
+
 static int ct_preload_hooks_allowed(void) {
   ct_restore_vfork_exec_guard();
   /* A standing-down image forwards every call to the next definition
