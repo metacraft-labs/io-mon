@@ -221,10 +221,20 @@ three nesting levels, inner loss, interruption and real filesystem failures.
     shim's). A call one of them makes reaches an interposer before the hooks
     are armed and is forwarded. A call whose whole evidence is a key
     (`getenv`, `sysconf`, `uname`, `clock_gettime`, `gettimeofday`, `time`)
-    is kept in a fixed table and recorded once the shim records. Any other
-    call, or a key the table cannot hold, is counted and reported as one
-    event loss ("library initializer ran before the shim's hooks were
-    armed"). The shim does not arm itself from the first such call: that
+    is kept in a fixed table and recorded once the shim records. A read or a
+    stat made through `syscall(2)` (an `open` that can neither write nor
+    create, `openat`, `read`, `pread64`, `close`, the `stat`, `access` and
+    `readlink` families, `fstat`, and `getrandom`) is kept too, with its
+    result, the absolute path it named and the path a descriptor it read
+    named, in a fixed-size table, and classified once the shim records
+    exactly as the same call made later is, each record marked `prearm=1`;
+    `getrandom` is recorded as non-determinism, as it is after arming. A
+    kept `open` whose descriptor still names the same file when the shim
+    arms keeps that path in the shim's descriptor table, so a later read of
+    it is attributed. Any other call (a write, an exec, a spawn, a socket),
+    a call whose path or descriptor cannot be read back, and a call the
+    tables cannot hold, is counted and reported as one event loss ("library
+    initializer ran before the shim's hooks were armed"). The shim does not arm itself from the first such call: that
     would run its whole initialisation inside a foreign constructor,
     possibly under that library's own locks. The kept keys and the counted
     calls live in the image's memory until then, so the first such call
@@ -232,9 +242,11 @@ three nesting levels, inner loss, interruption and real filesystem failures.
     shim deletes once it has recorded or reported them. An image that ends
     before that, by an exec, an exit or a kill, leaves the file, and the
     merge reads it as an event loss ("calls made before the shim's hooks
-    were armed were not recorded"). Measured with clang 21,
-    rustc 1.94 and python 3.13: every call their start-up libraries make
-    before arming is a key, so their captures stay complete.
+    were armed were not recorded"). Python 3.13's allocator (mimalloc)
+    reads `/proc/sys/vm/overcommit_memory` and draws `getrandom` through
+    `syscall(2)` from its constructor, before arming; both are kept, so a
+    python capture stays complete with that read in it
+    (`tests/linux/test_io_mon_library_initializer_reads.nim`).
   - _Raw `syscall` instructions_ (x86-64, 32-bit ARM): a library's sites are
     patched by the scan at shim start-up or after the `dlopen` that loaded it,
     and in both cases its initializers have already run. A scan that patches

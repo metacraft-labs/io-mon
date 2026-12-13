@@ -1509,7 +1509,8 @@ int repro_linux_monitor_shim_is_active(void) {
  * (`reportCallsBeforeArming`): the capture is never complete without it.
  * Measured with clang 21 and rustc 1.94 (libLLVM's static initializers look
  * up 17-18 names) and python 3.13 (mimalloc's process init reads clocks and
- * `sysconf`): every pre-arming call they make is deferred, none is lost.
+ * `sysconf`, and, through syscall(2), /proc/sys/vm/overcommit_memory and
+ * getrandom, which "READS BEFORE ARMING" keeps): none is lost.
  *
  * The image's own initialisation makes interposed calls too (its C runtime
  * calls bind to its own interposers under -Bsymbolic); those are not the
@@ -1721,6 +1722,358 @@ void ct_linux_preload_defer_unarmed_key(int kind, const char *name,
   call->kind = kind;
   call->number = number;
   __atomic_store_n(&call->ready, 1, __ATOMIC_RELEASE);
+}
+
+/* READS BEFORE ARMING. A read or a stat a library initialised before this
+ * image makes through syscall(2) (python's mimalloc reads
+ * /proc/sys/vm/overcommit_memory and draws getrandom that way, to stay off
+ * its own allocator) is forwarded at once and KEPT here: the call, its
+ * result, the absolute path it named (made absolute against the directory it
+ * was relative to, as the kernel resolved it then) and the path a descriptor
+ * it read named. Once the shim records, each is classified exactly as an
+ * armed call (`replayPrearmRawCalls`), marked as made before arming, so the
+ * read is in the capture. Only reads and stats are kept: an open that can
+ * write or create, and every call not listed in `repro_linux_prearm_kind`,
+ * stays a counted loss; so does a call whose path or descriptor cannot be
+ * read back, and one the fixed-size table or arena cannot hold. The pre-
+ * arming loss file (THE PRE-ARMING LOSS FILE) stands for the table until the
+ * replay, so an image that ends before arming still reports it. */
+#define REPRO_LINUX_PREARM_RAW_CAP 64
+#define REPRO_LINUX_PREARM_ARENA (64 * 1024)
+typedef struct {
+  int ready;
+  long number;
+  long args[6];
+  long result;
+  long path_off;          /* absolute path in the arena, or -1 */
+  int path_arg;           /* index of the path argument, or -1 */
+  int dirfd_arg;          /* index of the directory argument, or -1 */
+  int fd;                 /* the descriptor read, or the one an open made */
+  long fd_off;            /* what `fd` named (kernel spelling), or -1 */
+  int closed;             /* a later kept close named the open's descriptor */
+} repro_linux_prearm_raw;
+static repro_linux_prearm_raw repro_linux_prearm_raws[REPRO_LINUX_PREARM_RAW_CAP];
+static unsigned long repro_linux_prearm_raw_reserved = 0;
+static char repro_linux_prearm_arena[REPRO_LINUX_PREARM_ARENA];
+static unsigned long repro_linux_prearm_arena_used = 0;
+
+enum {
+  REPRO_PREARM_NONE = 0,   /* not kept: counted */
+  REPRO_PREARM_PATH,       /* a path argument (open read-only, stat family) */
+  REPRO_PREARM_FD,         /* reads a descriptor */
+  REPRO_PREARM_CLOSE,
+  REPRO_PREARM_PLAIN       /* nothing to capture (getrandom, fstat) */
+};
+
+/* How a pre-arming syscall(2) call is kept, and where its path and
+ * directory arguments are. */
+static int repro_linux_prearm_kind(long number, const long args[6],
+                                   int *path_arg, int *dirfd_arg) {
+  *path_arg = -1;
+  *dirfd_arg = -1;
+  long flags = -1;
+  switch (number) {
+#ifdef SYS_open
+  case SYS_open:
+    *path_arg = 0; flags = args[1];
+    break;
+#endif
+#ifdef SYS_openat
+  case SYS_openat:
+    *dirfd_arg = 0; *path_arg = 1; flags = args[2];
+    break;
+#endif
+#ifdef SYS_stat
+  case SYS_stat:
+#endif
+#ifdef SYS_lstat
+  case SYS_lstat:
+#endif
+#ifdef SYS_access
+  case SYS_access:
+#endif
+#ifdef SYS_readlink
+  case SYS_readlink:
+#endif
+#ifdef SYS_stat64
+  case SYS_stat64:
+#endif
+#ifdef SYS_lstat64
+  case SYS_lstat64:
+#endif
+    *path_arg = 0;
+    return REPRO_PREARM_PATH;
+#ifdef SYS_newfstatat
+  case SYS_newfstatat:
+#endif
+#ifdef SYS_fstatat64
+  case SYS_fstatat64:
+#endif
+#ifdef SYS_faccessat
+  case SYS_faccessat:
+#endif
+#ifdef SYS_readlinkat
+  case SYS_readlinkat:
+#endif
+#ifdef SYS_statx
+  case SYS_statx:
+#endif
+    *dirfd_arg = 0; *path_arg = 1;
+    return REPRO_PREARM_PATH;
+#ifdef SYS_read
+  case SYS_read:
+#endif
+#ifdef SYS_pread64
+  case SYS_pread64:
+#endif
+    return REPRO_PREARM_FD;
+#ifdef SYS_close
+  case SYS_close:
+    return REPRO_PREARM_CLOSE;
+#endif
+#ifdef SYS_getrandom
+  case SYS_getrandom:
+#endif
+#ifdef SYS_fstat
+  case SYS_fstat:
+#endif
+#ifdef SYS_fstat64
+  case SYS_fstat64:
+#endif
+    return REPRO_PREARM_PLAIN;
+  default:
+    return REPRO_PREARM_NONE;
+  }
+  /* An open: kept only when it can neither write nor create. */
+  if ((flags & O_ACCMODE) != O_RDONLY ||
+      (flags & (O_CREAT | O_TRUNC
+#ifdef O_TMPFILE
+                | O_TMPFILE
+#endif
+                )) != 0)
+    return REPRO_PREARM_NONE;
+  return REPRO_PREARM_PATH;
+}
+
+/* Reserve `n` bytes of the arena; -1 when they do not fit. */
+static long repro_linux_prearm_reserve(unsigned long n) {
+  unsigned long off =
+      __atomic_load_n(&repro_linux_prearm_arena_used, __ATOMIC_RELAXED);
+  do {
+    if (n > REPRO_LINUX_PREARM_ARENA || off > REPRO_LINUX_PREARM_ARENA - n)
+      return -1;
+  } while (!__atomic_compare_exchange_n(&repro_linux_prearm_arena_used, &off,
+                                        off + n, 1, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED));
+  return (long)off;
+}
+
+/* What descriptor `fd` names, as the kernel spells it in /proc/self/fd,
+ * into the arena; -1 when it cannot be read. A descriptor that names no
+ * path (pipe:[N], socket:[N], anon_inode:..., a deleted file) is kept as
+ * the empty string, as `ct_raw_capture_fd` keeps it for trapped calls. */
+static long repro_linux_prearm_fd_path(long fd) {
+  char link[64];
+  int n = snprintf(link, sizeof link, "/proc/self/fd/%ld", fd);
+  if (n <= 0 || n >= (int)sizeof link) return -1;
+  char target[4096];
+  long got = repro_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)link,
+                                (long)target, (long)sizeof target - 1, 0, 0);
+  if (got < 0 || got >= (long)sizeof target - 1) return -1;
+  target[got] = '\0';
+  if (target[0] != '/' ||
+      (got >= 10 && strcmp(target + got - 10, " (deleted)") == 0))
+    got = 0;
+  long off = repro_linux_prearm_reserve((unsigned long)got + 1);
+  if (off < 0) return -1;
+  memcpy(repro_linux_prearm_arena + off, target, (size_t)got);
+  repro_linux_prearm_arena[off + got] = '\0';
+  return off;
+}
+
+/* `path`, made absolute against the directory `dirfd` named (AT_FDCWD: the
+ * working directory) when the call was made, into the arena; -1 when it
+ * cannot be. */
+static long repro_linux_prearm_abs_path(long dirfd, const char *path) {
+  if (path == NULL) return -1;
+  size_t plen = strnlen(path, 4096);
+  if (plen >= 4096) return -1;
+  char base[4096];
+  long blen = 0;
+  if (path[0] != '/') {
+    if (dirfd == AT_FDCWD) {
+      long got = repro_raw_syscall6(SYS_getcwd, (long)base, (long)sizeof base,
+                                    0, 0, 0, 0);
+      if (got <= 0) return -1;
+      blen = (long)strnlen(base, sizeof base);
+    } else {
+      char link[64];
+      int n = snprintf(link, sizeof link, "/proc/self/fd/%ld", dirfd);
+      if (n <= 0 || n >= (int)sizeof link) return -1;
+      blen = repro_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)link,
+                                (long)base, (long)sizeof base - 1, 0, 0);
+      if (blen <= 0 || blen >= (long)sizeof base - 1 || base[0] != '/')
+        return -1;
+    }
+  }
+  unsigned long total = (unsigned long)blen + (blen > 0 ? 1 : 0) + plen + 1;
+  long off = repro_linux_prearm_reserve(total);
+  if (off < 0) return -1;
+  char *dst = repro_linux_prearm_arena + off;
+  if (blen > 0) {
+    memcpy(dst, base, (size_t)blen);
+    dst[blen] = '/';
+    dst += blen + 1;
+  }
+  memcpy(dst, path, plen);
+  dst[plen] = '\0';
+  return off;
+}
+
+/* Decided BEFORE a pre-arming syscall(2) call: 1 when it is kept (and
+ * `repro_linux_prearm_keep` is called with its result), 0 when it is not. */
+static int repro_linux_prearm_keepable(long number, const long args[6]) {
+  int path_arg, dirfd_arg;
+  return repro_linux_prearm_kind(number, args, &path_arg, &dirfd_arg) !=
+         REPRO_PREARM_NONE;
+}
+
+/* Keep a pre-arming syscall(2) call that `repro_linux_prearm_keepable`
+ * accepted, with its kernel-style result (a negative errno on failure). A
+ * call that cannot be kept is counted. */
+static void repro_linux_prearm_keep(long number, const long args[6],
+                                    long result) {
+  int path_arg, dirfd_arg;
+  int kind = repro_linux_prearm_kind(number, args, &path_arg, &dirfd_arg);
+  if (kind == REPRO_PREARM_NONE) {
+    ct_linux_preload_note_unarmed_call();
+    return;
+  }
+  repro_linux_prearm_mark();
+  long path_off = -1, fd_off = -1;
+  int fd = -1;
+  if (kind == REPRO_PREARM_PATH) {
+    path_off = repro_linux_prearm_abs_path(dirfd_arg >= 0 ? args[dirfd_arg]
+                                                          : AT_FDCWD,
+                                           (const char *)args[path_arg]);
+    if (path_off < 0) {
+      ct_linux_preload_note_unarmed_call();
+      return;
+    }
+    int opens = 0;
+#ifdef SYS_open
+    opens = opens || number == SYS_open;
+#endif
+#ifdef SYS_openat
+    opens = opens || number == SYS_openat;
+#endif
+    if (opens) {
+      if (result >= 0) {
+        fd = (int)result;
+        fd_off = repro_linux_prearm_fd_path(result);
+        if (fd_off < 0) {
+          ct_linux_preload_note_unarmed_call();
+          return;
+        }
+      }
+    }
+  } else if (kind == REPRO_PREARM_FD) {
+    fd = (int)args[0];
+    if (result > 0) {
+      fd_off = repro_linux_prearm_fd_path(args[0]);
+      if (fd_off < 0) {
+        ct_linux_preload_note_unarmed_call();
+        return;
+      }
+    }
+  } else if (kind == REPRO_PREARM_CLOSE) {
+    fd = (int)args[0];
+    if (result >= 0) {
+      /* The open that made this descriptor no longer names it. */
+      unsigned long count = __atomic_load_n(&repro_linux_prearm_raw_reserved,
+                                            __ATOMIC_ACQUIRE);
+      if (count > REPRO_LINUX_PREARM_RAW_CAP) count = REPRO_LINUX_PREARM_RAW_CAP;
+      for (unsigned long i = 0; i < count; ++i) {
+        repro_linux_prearm_raw *open_call = &repro_linux_prearm_raws[i];
+        if (__atomic_load_n(&open_call->ready, __ATOMIC_ACQUIRE) &&
+            open_call->path_off >= 0 && open_call->fd == fd &&
+            open_call->result >= 0)
+          open_call->closed = 1;
+      }
+    }
+  }
+  unsigned long slot =
+      __atomic_load_n(&repro_linux_prearm_raw_reserved, __ATOMIC_RELAXED);
+  while (slot != ~0UL &&
+         !__atomic_compare_exchange_n(&repro_linux_prearm_raw_reserved, &slot,
+                                      slot + 1, 1, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+  }
+  if (slot >= REPRO_LINUX_PREARM_RAW_CAP) {
+    ct_linux_preload_note_unarmed_call();
+    return;
+  }
+  repro_linux_prearm_raw *call = &repro_linux_prearm_raws[slot];
+  call->number = number;
+  for (int i = 0; i < 6; ++i) call->args[i] = args[i];
+  call->result = result;
+  call->path_off = path_off;
+  call->path_arg = path_arg;
+  call->dirfd_arg = dirfd_arg;
+  call->fd = fd;
+  call->fd_off = fd_off;
+  call->closed = 0;
+  __atomic_store_n(&call->ready, 1, __ATOMIC_RELEASE);
+}
+
+/* 1 when descriptor `fd` still names `expected` (a kept open's kernel
+ * spelling): the open's descriptor survived to the replay unchanged. */
+__attribute__((visibility("hidden")))
+int repro_linux_fd_still_names(int fd, char *expected) {
+  if (fd < 0 || expected == NULL || expected[0] == '\0') return 0;
+  char link[64];
+  int n = snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+  if (n <= 0 || n >= (int)sizeof link) return 0;
+  char target[4096];
+  long got = repro_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)link,
+                                (long)target, (long)sizeof target - 1, 0, 0);
+  if (got < 0 || got >= (long)sizeof target - 1) return 0;
+  target[got] = '\0';
+  return strcmp(target, expected) == 0;
+}
+
+/* For the Nim side: the kept calls, read once the shim records. */
+__attribute__((visibility("hidden")))
+unsigned long repro_linux_prearm_raw_count(void) {
+  unsigned long count =
+      __atomic_load_n(&repro_linux_prearm_raw_reserved, __ATOMIC_ACQUIRE);
+  return count > REPRO_LINUX_PREARM_RAW_CAP ? REPRO_LINUX_PREARM_RAW_CAP
+                                            : count;
+}
+
+/* Call `index`: 1 with its fields when it is complete, 0 when it is not
+ * (still being written: counted by the caller as a loss). `path` and
+ * `fd_path` are NULL when the call has none. */
+__attribute__((visibility("hidden")))
+int repro_linux_prearm_raw_at(unsigned long index, long *number, long *args,
+                              long *result, char **path, int *path_arg,
+                              int *dirfd_arg, int *fd, char **fd_path,
+                              int *closed) {
+  if (index >= REPRO_LINUX_PREARM_RAW_CAP) return 0;
+  repro_linux_prearm_raw *call = &repro_linux_prearm_raws[index];
+  if (!__atomic_load_n(&call->ready, __ATOMIC_ACQUIRE)) return 0;
+  *number = call->number;
+  for (int i = 0; i < 6; ++i) args[i] = call->args[i];
+  *result = call->result;
+  *path = call->path_off >= 0 ? repro_linux_prearm_arena + call->path_off
+                              : NULL;
+  *path_arg = call->path_arg;
+  *dirfd_arg = call->dirfd_arg;
+  *fd = call->fd;
+  *fd_path = call->fd_off >= 0 ? repro_linux_prearm_arena + call->fd_off
+                               : NULL;
+  *closed = call->closed;
+  return 1;
 }
 
 __attribute__((visibility("hidden")))
@@ -1962,13 +2315,19 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
    * unrecorded: it is kept (a clock read) or counted like any other call made
    * then (the note "HOOKS ARMED"). */
   int prearm_child = 0;
+  int prearm_keep = 0;
+  const long prearm_args[6] = {a0, a1, a2, a3, a4, a5};
   if (active && repro_linux_syscall_before_arming()) {
     if (repro_linux_syscall_creates_process(number))
       prearm_child = 1;   /* counted below, once a child exists */
     else if (repro_linux_syscall_is_clock_read(number))
       ct_linux_preload_defer_unarmed_key(4 /* CT_UNARMED_CLOCK_GETTIME */,
                                          NULL, a0);
-    else if (!repro_linux_syscall_is_evidence_free(number, a2, a4))
+    else if (repro_linux_syscall_is_evidence_free(number, a2, a4))
+      ;
+    else if (repro_linux_prearm_keepable(number, prearm_args))
+      prearm_keep = 1;    /* kept below, with its result (READS BEFORE ARMING) */
+    else
       ct_linux_preload_note_unarmed_call();
   }
 #ifdef SYS_exit_group
@@ -2021,6 +2380,12 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
   if (repro_real_libc_syscall != NULL) {
     long result = repro_real_libc_syscall(number, a0, a1, a2, a3, a4, a5);
     if (prearm_child && result >= 0) ct_linux_preload_note_unarmed_call();
+    if (prearm_keep) {
+      int saved_errno = errno;
+      repro_linux_prearm_keep(number, prearm_args,
+                              result == -1 ? -(long)saved_errno : result);
+      errno = saved_errno;
+    }
     if (execs) ct_trapsig_exec_failed(&trap_exec);
     /* An earlier image can own the libc patch while this entry point merely
      * forwards. It still must recognize its own raw-fork child before the
@@ -2034,6 +2399,7 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
   long result = repro_raw_syscall6(number, a0, a1, a2, a3, a4, a5);
   if (prearm_child && result >= 0 && result < (long)-4095UL)
     ct_linux_preload_note_unarmed_call();
+  if (prearm_keep) repro_linux_prearm_keep(number, prearm_args, result);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   ct_linux_preload_after_raw_fork_syscall(number, a0, result);
   return result;
@@ -2877,7 +3243,20 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
       flushFragmentBatch()
   true
 
+var gPrearmReplay: bool
+  ## Set while a call kept before the hooks were armed is classified
+  ## (`replayPrearmRawCalls`): every record it makes, other than a loss,
+  ## carries ` prearm=1`, so the evidence says what was observed before
+  ## arming. A plain global: replay runs on the arming thread only.
+
 proc emitRecord(record: MonitorRecord) {.raises: [].} =
+  if gPrearmReplay and record.kind != mrEventLoss:
+    var marked = record
+    if marked.detail.len > 0:
+      marked.detail.add ' '
+    marked.detail.add PrearmDetailToken & "=1"
+    discard publishRecord(marked)
+    return
   discard publishRecord(record)
 
 proc markTreeLedgerEntry(pid: cint; startTicks: uint64) {.raises: [].} =
@@ -3222,6 +3601,8 @@ proc replayDeferredCalls() {.raises: [].} =
     of -1: reproLinuxNoteUnarmedCall()
     else: discard
 
+proc replayPrearmRawCalls() {.raises: [].}
+
 proc reportCallsBeforeArming(source: string) {.raises: [].} =
   ## The program calls that reached this image's interposers before its
   ## hooks were registered (the C note "HOOKS ARMED"), made by a library
@@ -3231,6 +3612,7 @@ proc reportCallsBeforeArming(source: string) {.raises: [].} =
   if not initialized:
     return
   replayDeferredCalls()
+  replayPrearmRawCalls()
   let calls = reproLinuxUnarmedCallCount()
   if calls <= unarmedCallsReported:
     return
@@ -4591,8 +4973,15 @@ proc openHowFlags(howArg, callResult: clong; flags, mode: var cint): bool
   mode = cint(how.mode)
   true
 
+const PrearmReplaySource = 2.cint
+  ## The `inlineTrap` a call kept before arming is classified with
+  ## (`replayPrearmRawCalls`): classified after the fact, from what was
+  ## captured when it ran, like a trapped call.
+
 proc rawSyscallSourceName(inlineTrap: cint): string {.raises: [].} =
-  if inlineTrap != 0:
+  if inlineTrap == PrearmReplaySource:
+    "libc raw syscall before arming"
+  elif inlineTrap != 0:
     "inline raw syscall"
   else:
     "libc raw syscall"
@@ -5078,6 +5467,62 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     true
   else:
     false
+
+proc reproLinuxPrearmRawCount(): culong
+  {.importc: "repro_linux_prearm_raw_count", cdecl, raises: [].}
+proc reproLinuxPrearmRawAt(index: culong; number, args, callResult: ptr clong;
+                           path: ptr cstring; pathArg, dirfdArg, fd: ptr cint;
+                           fdPath: ptr cstring; closed: ptr cint): cint
+  {.importc: "repro_linux_prearm_raw_at", cdecl, raises: [].}
+proc reproLinuxFdStillNames(fd: cint; expected: cstring): cint
+  {.importc: "repro_linux_fd_still_names", cdecl, raises: [].}
+
+var prearmRawReplayed: culong
+  ## Kept pre-arming calls already classified (`replayPrearmRawCalls`).
+
+proc replayPrearmRawCalls() {.raises: [].} =
+  ## Classify the syscall(2) calls kept before the hooks were armed (the C
+  ## note "READS BEFORE ARMING") exactly as the armed calls are, from what
+  ## was captured when each ran: its absolute path in place of the path
+  ## argument (AT_FDCWD in place of its directory), and what a descriptor it
+  ## read named. Each record carries ` prearm=1`. A kept open whose
+  ## descriptor is still open, and still names the file it opened, is
+  ## entered in the descriptor table under the recorded path, so a read
+  ## after arming is attributed to it.
+  let count = reproLinuxPrearmRawCount()
+  while prearmRawReplayed < count:
+    let index = prearmRawReplayed
+    inc prearmRawReplayed
+    var number, callResult: clong
+    var args: array[6, clong]
+    var path, fdPath: cstring
+    var pathArg, dirfdArg, fd, closed: cint
+    if reproLinuxPrearmRawAt(index, addr number, addr args[0],
+        addr callResult, addr path, addr pathArg, addr dirfdArg, addr fd,
+        addr fdPath, addr closed) == 0:
+      reproLinuxNoteUnarmedCall()
+      continue
+    var a = args
+    if path != nil and pathArg >= 0 and pathArg < 6:
+      a[pathArg] = cast[clong](path)
+      if dirfdArg >= 0 and dirfdArg < 6:
+        a[dirfdArg] = clong(LinuxAtFdcwd)
+    let opens = number == LinuxSysOpen or number == LinuxSysOpenat
+    var fdPaths: RawFdPaths
+    if fdPath != nil and not opens:
+      fdPaths = RawFdPaths(known0: true, fd0: fd, path0: $fdPath)
+    gPrearmReplay = true
+    let classified = classifyRawFileSyscall(number, a[0], a[1], a[2], a[3],
+      a[4], a[5], callResult, PrearmReplaySource, fdPaths)
+    gPrearmReplay = false
+    if not classified:
+      emitEventLoss(rawSyscallSourceName(PrearmReplaySource) &
+        " unsupported nr=" & $number, int64(number))
+    if opens and callResult >= 0 and closed == 0 and path != nil and
+        fdPath != nil and reproLinuxFdStillNames(cint(callResult), fdPath) != 0:
+      let resolved = pathForAt(LinuxAtFdcwd, path)
+      if resolved.len > 0:
+        updateFdPath(cint(callResult), cstring(resolved))
 
 proc recordRawSyscallClassification(number, a1, a2, a3, a4, a5, a6,
                                     callResult: clong; inlineTrap: cint)
