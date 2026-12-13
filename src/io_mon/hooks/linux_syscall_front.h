@@ -71,17 +71,26 @@
  * interposer's front (14 on x86-64, 8 on 32-bit ARM). Nothing branches into
  * them: they are straight-line stores before the call to prepare.
  *
+ * A CLONE3 IS ISSUED FROM A COPY. For every clone3, prepare reads the
+ * program's clone_args once into a slot of the runtime's clone3 copy table,
+ * classifies the call from that copy and puts the copy's address and size
+ * in frame[1] and frame[2], so the front's own `syscall` (a shared-stack
+ * call) and the C body (any other) give the kernel exactly the block that
+ * was classified, even if the program rewrites its own meanwhile; finish
+ * and the body put the program's pointer back from the slot before they
+ * record the call (linux_preload_runtime.nim, "A syscall(2) CLONE3 IS
+ * ISSUED FROM A SLOT'S COPY").
+ *
  * A CLONE3 WITH CLONE_CLEAR_SIGHAND (x86-64). The flag resets every
  * signal action of the child that is not SIG_IGN before the child runs
  * (clone(2)), the shim's handler of the trap signal included, and the child
  * is then killed at the first `syscall` site of the program's own that the
  * shim patched to trap. So where the trap handler is installed, prepare
- * claims a slot of the runtime's clone3 copy table, copies the program's
- * clone_args there without the flag, puts the copy's address and size in
- * frame[1] and frame[2] and returns CT_SYSCALL_FRONT_CLONE3_CLEAR, whatever
- * the child's stack and memory; the parent's finish puts the program's
- * pointer back from the slot. The child applies the flag itself, through
- * the trap-signal virtualisation, before it returns to the caller with 0:
+ * clears the flag in the slot's copy and returns
+ * CT_SYSCALL_FRONT_CLONE3_CLEAR, whatever the child's stack and memory; the
+ * parent's finish puts the program's pointer back from the slot. The child
+ * applies the flag itself, through the trap-signal virtualisation, before
+ * it returns to the caller with 0:
  *
  *   a. with rdi still the copy's address (the kernel preserves it), it
  *      blocks every signal with a raw rt_sigprocmask, saving its mask in

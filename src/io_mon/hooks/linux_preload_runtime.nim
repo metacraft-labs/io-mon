@@ -701,6 +701,7 @@ when defined(ioMonInlineWindowTest):
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/auxv.h>
 #include <sys/utsname.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -1467,26 +1468,6 @@ static int ct_clone_args_read(void *dst, long a1, size_t n) {
   return 0;
 }
 
-static int ct_raw_call_forks_process(long nr, long a1) {
-#ifdef SYS_fork
-  if (nr == SYS_fork) return 1;
-#endif
-#ifdef SYS_clone
-  if (nr == SYS_clone) return (a1 & CLONE_VM) == 0;
-#endif
-#ifdef SYS_clone3
-  if (nr == SYS_clone3 && a1 != 0) {
-    /* Also asked before the call (an unreadable clone_args fails in the
-     * kernel with EFAULT and makes no process). */
-    unsigned long long flags;
-    if (ct_clone_args_read(&flags, a1, sizeof(flags)) != 0) return 0;
-    return (flags & CLONE_VM) == 0;
-  }
-#endif
-  (void)a1;
-  return 0;
-}
-
 /* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
  *
  * The raw-syscall classifier (linux_preload.nim, classifyRawChildCreation)
@@ -1512,16 +1493,17 @@ static int ct_raw_call_forks_process(long nr, long a1) {
  *                            the shim, so a hook the child runs before it
  *                            execs cannot record soundly;
  *   CT_RAW_CHILD_UNKNOWN     the flags could not be read.
- * A clone3's flags live in memory the call points at, which a child that
- * shares that memory may change, and which the program may free or reuse,
- * once the call returns. So the class is decided as close to the call as the
- * route allows and never later: before the call where the route runs code
- * before it (the syscall(2) replacement's body and front, a trapped call's
- * resume stub, whose class the stub's index names), and otherwise right after
- * it, in the creator, before the call returns to the program (a trapped call
- * replayed in place, which makes only a FORK child with its own copy of
- * that memory). A trapped call's class is captured with its event, so the
- * deferred classification of the event reads no program memory. */
+ * A clone3's flags live in memory the call points at, which the program
+ * may rewrite before the kernel reads it, and which a child that shares
+ * that memory may change, or the program free or reuse, once the call
+ * returns. So the shim reads the block once, before the call, decides the
+ * class from that copy, and hands the kernel the same copy (see "A CLONE3
+ * IS ISSUED FROM THE COPY THE SHIM CLASSIFIED" below): the class is the one
+ * of the child the kernel made, on every route (the syscall(2) front and
+ * body, a trapped call's resume stub, whose class the stub's index names,
+ * and a trapped call replayed in place). A trapped call's class is captured
+ * with its event, so the deferred classification of the event reads no
+ * program memory. */
 #define CT_RAW_CHILD_UNKNOWN 0
 #define CT_RAW_CHILD_FORK 1
 #define CT_RAW_CHILD_VM_PROCESS 2
@@ -1567,37 +1549,448 @@ static int ct_raw_child_class_now(long nr, long a1, long a2) {
   return CT_RAW_CHILD_UNKNOWN;
 }
 
-/* The syscall(2) route's capture of a clone3's class, taken before the call
- * by the replacement's body or front (ct_raw_clone3_capture_before) and read
- * by the classifier the same call runs in the creator right after it
- * (ct_linux_raw_syscall_child_class). Per thread, and naming the argument
- * block it was taken for. It is overwritten before every clone3 this route
- * issues and never cleared: a child that continues in the body's C on a new
- * stack (a CLONE_VM clone that names one) shares this storage when it was
- * created without CLONE_SETTLS, and clearing there could race the creator's
- * read. A capture left from an earlier call is never read for a later one,
- * because the later one captures first. */
+/* A CLONE3 IS ISSUED FROM THE COPY THE SHIM CLASSIFIED.
+ *
+ * A clone3's flags and child stack live in the program's struct clone_args,
+ * which the shim reads before the call (to decide the class of child, and
+ * from it how to issue the call) and which the kernel reads again when the
+ * call runs. Another thread of the program can rewrite the block in
+ * between, and the kernel would then make a different child from the one
+ * the shim classified and routed: a CLONE_VFORK the shim saw could become a
+ * plain fork recorded as a vfork child, or a fork the trap handler replays
+ * in place could become a vfork child created inside the handler. The class
+ * the shim records must be the one of the child the kernel made.
+ *
+ * So the shim reads the block ONCE, into a private copy (a snapshot), takes
+ * every decision about the call from that copy, and hands the kernel the
+ * copy in place of the program's pointer. The kernel writes a clone3's
+ * results only through the pointers inside the struct (pidfd, child_tid,
+ * parent_tid), never into the struct, so the program cannot tell; the
+ * program's pointer and size are put back wherever its code can see them
+ * (the trapped route's argument registers) and are what the shim records.
+ * The read goes through ct_clone_args_read, so a bad pointer cannot fault
+ * in the shim. The kernel would refuse some blocks, and the copy handed to
+ * it in their place is refused the same way (copy_clone_args_from_user and
+ * copy_struct_from_user in kernel/fork.c and include/linux/uaccess.h), so
+ * no call the kernel would refuse is made to succeed, or the reverse:
+ *   - a size below the first version (64) or above a page: decided from the
+ *     size register alone, before the kernel reads anything, so the call
+ *     goes to the kernel as the program made it (EINVAL / E2BIG);
+ *   - a block it cannot read: the kernel is given an address no process can
+ *     map (CT_CLONE3_UNREADABLE_ARGS, past the user address space on every
+ *     architecture this file supports), so it fails with EFAULT;
+ *   - a block whose bytes past the copy are not all zero (the kernel
+ *     refuses non-zero bytes past the struct it knows, E2BIG): the copy is
+ *     given one more, non-zero word past CT_CLONE3_COPY_CAP;
+ *   - otherwise the first CT_CLONE3_COPY_CAP bytes at most (struct
+ *     clone_args is 88 bytes since Linux 5.7), with the program's size or
+ *     that cap, whichever is smaller.
+ * Only a readable block of an accepted size is classified; any other makes
+ * no child (CT_RAW_CHILD_UNKNOWN).
+ *
+ * Where the copy lives depends on who still needs it after the call: the
+ * trapped route's in-place replay and its own syscall(2) body keep it on the
+ * stack of the code that issues the call; a call issued from a resume stub
+ * or from the syscall(2) front (whose C has returned before the `syscall`
+ * instruction runs), or prepared by the front for the body, uses a slot of
+ * ct_clone3_copies below. */
+#ifndef CLONE_CLEAR_SIGHAND
+#define CLONE_CLEAR_SIGHAND 0x100000000ULL
+#endif
+#define CT_CLONE3_ARGS_SIZE_VER0 64
+#define CT_CLONE3_FLAGS_OFFSET 0
+#define CT_CLONE3_STACK_OFFSET 40
+#define CT_CLONE3_COPY_CAP 128 /* struct clone_args is 88 bytes (Linux 5.7+) */
+/* The copy, and the word past it that makes a refused tail visible. */
+#define CT_CLONE3_COPY_WORDS (CT_CLONE3_COPY_CAP / 8 + 1)
+#define CT_CLONE3_UNREADABLE_ARGS ((long)(~0UL << 12))
+
+#define CT_CLONE3_SNAP_REGISTER 0   /* refused on its size: the program's */
+#define CT_CLONE3_SNAP_COPY 1       /* block[] is what the kernel reads */
+#define CT_CLONE3_SNAP_TAIL 2       /* refused (E2BIG): block[] says so too */
+#define CT_CLONE3_SNAP_UNREADABLE 3 /* refused (EFAULT) */
+struct ct_clone3_snapshot {
+  int state;
+  long program_args, program_size;
+  long kernel_size;
+  unsigned long long block[CT_CLONE3_COPY_WORDS];
+};
+
+/* The page size, the largest block the kernel accepts. */
+static unsigned long ct_clone3_page_size(void) {
+  static volatile unsigned long page = 0;
+  unsigned long value = __atomic_load_n(&page, __ATOMIC_RELAXED);
+  if (value == 0) {
+    value = (unsigned long)getauxval(AT_PAGESZ);
+    if (value == 0) value = 4096;
+    __atomic_store_n(&page, value, __ATOMIC_RELAXED);
+  }
+  return value;
+}
+
+/* Reads clone3(a1, a2)'s block once (see above). errno is not touched. */
+static void ct_clone3_snapshot_take(long a1, long a2,
+                                    struct ct_clone3_snapshot *snap) {
+  memset(snap, 0, sizeof(*snap));
+  snap->program_args = a1;
+  snap->program_size = a2;
+  snap->kernel_size = a2;
+  unsigned long size = (unsigned long)a2;
+  if (size < CT_CLONE3_ARGS_SIZE_VER0 || size > ct_clone3_page_size()) {
+    snap->state = CT_CLONE3_SNAP_REGISTER;
+    return;
+  }
+  unsigned long head = size < CT_CLONE3_COPY_CAP ? size : CT_CLONE3_COPY_CAP;
+  if (a1 == 0 || ct_clone_args_read(snap->block, a1, head) != 0) {
+    snap->state = CT_CLONE3_SNAP_UNREADABLE;
+    return;
+  }
+  snap->state = CT_CLONE3_SNAP_COPY;
+  snap->kernel_size = (long)head;
+  /* The kernel checks the bytes past the struct it knows in order, and the
+   * first fault or non-zero byte decides (check_zeroed_user). */
+  for (unsigned long at = head; at < size; at += CT_CLONE3_COPY_CAP) {
+    unsigned long long tail[CT_CLONE3_COPY_CAP / 8];
+    unsigned long n = size - at < sizeof(tail) ? size - at : sizeof(tail);
+    memset(tail, 0, sizeof(tail));
+    if (ct_clone_args_read(tail, a1 + (long)at, n) != 0) {
+      snap->state = CT_CLONE3_SNAP_UNREADABLE;
+      snap->kernel_size = a2;
+      return;
+    }
+    for (unsigned long k = 0; k < sizeof(tail) / 8; ++k)
+      if (tail[k] != 0) {
+        snap->state = CT_CLONE3_SNAP_TAIL;
+        snap->block[CT_CLONE3_COPY_CAP / 8] = 1;
+        snap->kernel_size = CT_CLONE3_COPY_CAP + 8;
+        return;
+      }
+  }
+}
+
+/* The first two arguments the kernel is given for snap, its copy placed
+ * at where. */
+static void ct_clone3_snapshot_kernel_args(
+    const struct ct_clone3_snapshot *snap, const unsigned long long *where,
+    long *a1, long *a2) {
+  switch (snap->state) {
+  case CT_CLONE3_SNAP_COPY:
+  case CT_CLONE3_SNAP_TAIL:
+    *a1 = (long)where;
+    *a2 = snap->kernel_size;
+    break;
+  case CT_CLONE3_SNAP_UNREADABLE:
+    *a1 = CT_CLONE3_UNREADABLE_ARGS;
+    *a2 = snap->program_size;
+    break;
+  default:
+    *a1 = snap->program_args;
+    *a2 = snap->program_size;
+    break;
+  }
+}
+
+static unsigned long long ct_clone3_snapshot_flags(
+    const struct ct_clone3_snapshot *snap) {
+  return snap->state == CT_CLONE3_SNAP_COPY
+             ? snap->block[CT_CLONE3_FLAGS_OFFSET / 8]
+             : 0;
+}
+
+static unsigned long long ct_clone3_snapshot_stack(
+    const struct ct_clone3_snapshot *snap) {
+  return snap->state == CT_CLONE3_SNAP_COPY
+             ? snap->block[CT_CLONE3_STACK_OFFSET / 8]
+             : 0;
+}
+
+static int ct_clone3_snapshot_class(const struct ct_clone3_snapshot *snap) {
+  return snap->state == CT_CLONE3_SNAP_COPY
+             ? ct_raw_child_class_of_flags(ct_clone3_snapshot_flags(snap))
+             : CT_RAW_CHILD_UNKNOWN;
+}
+
+/* Whether call nr (clone's flags in a1; a clone3's class of child in
+ * clone3_class, from its snapshot) makes a fork-like child, a process
+ * with a private copy of the caller's memory. */
+static int ct_raw_call_forks(long nr, long a1, int clone3_class) {
+#ifdef SYS_fork
+  if (nr == SYS_fork) return 1;
+#endif
+#ifdef SYS_clone
+  if (nr == SYS_clone) return (a1 & CLONE_VM) == 0;
+#endif
+#ifdef SYS_clone3
+  if (nr == SYS_clone3) return clone3_class == CT_RAW_CHILD_FORK;
+#endif
+  (void)a1;
+  (void)clone3_class;
+  return 0;
+}
+
+/* Whether a child with these flags runs beside its creator in the
+ * creator's memory (a CLONE_VM process or a thread), rather than in a copy
+ * of it or with its creator suspended (CLONE_VFORK). */
+static int ct_clone_child_runs_beside_creator(unsigned long long flags) {
+  return (flags & CLONE_VM) != 0 && (flags & CLONE_VFORK) == 0;
+}
+
+/* THE TABLE OF CLONE3 COPIES.
+ *
+ * A copy that must outlive the C that made it lives in a slot of this table.
+ * It is needed until every side of the call that reads it back has done so:
+ *   - the creator reads the program's pointer back after the call and frees
+ *     the slot (a vfork parent after its child has exec'd or exited, so that
+ *     child read it first);
+ *   - a fork-like child reads its own private copy of the slot and frees it
+ *     there;
+ *   - a child that runs beside its creator in the same memory (a CLONE_VM
+ *     process or a thread) and must read the slot after the call (a trapped
+ *     call's child restores the program's registers from it; the syscall(2)
+ *     front's CLONE_CLEAR_SIGHAND child runs on its stack) holds a reference
+ *     of its own. A slot whose holder is gone without freeing it is taken
+ *     back once that task no longer exists (ct_clone3_copy_claim).
+ * The table grows by a mapped chunk when every slot is in use (a vfork
+ * parent holds its slot until its child has exec'd), and chunks are never
+ * unmapped, so a slot's address stays valid in every process that shares or
+ * copied the memory. Only a failed mmap leaves a call without a slot; the
+ * call is then failed with ENOMEM, as the kernel fails a clone it cannot
+ * allocate for, rather than issued from the program's block. */
+#define CT_CLONE3_COPY_SLOTS 64 /* per chunk */
+struct ct_clone3_copy {
+  /* The references still held (low 32 bits; 0: free) and, once its creator
+   * has freed its own, the task id of a child that still holds one (high 32
+   * bits). One word, so taking a slot back from a dead task cannot race with
+   * the last reference being freed. */
+  volatile unsigned long long state;
+  long holder_tgid;       /* that child's thread group, for tgkill(2) */
+  long program_args;      /* the program's first two arguments */
+  long program_size;
+  long kernel_args;       /* what the kernel is given in their place */
+  long kernel_size;
+  int child_class;        /* CT_RAW_CHILD_*, from the copy */
+  int child_holds;        /* the child holds a reference of its own */
+  /* The syscall(2) route's fields (see "A syscall(2) CLONE3 WITH
+   * CLONE_CLEAR_SIGHAND"); the inline route leaves them alone. */
+  int front_route;        /* CT_CLONE3_FRONT_ROUTE_* */
+  int front_forks;        /* the replacement's fork sample was taken */
+  int front_parent_single; /* and what it answered */
+  int front_unused;
+  /* Read and written by the assembly front (linux_syscall_front.h), at
+   * the offsets from `block` it names CT_SYSCALL_FRONT_SLOT_*. */
+  unsigned long front_stack_top; /* the child's stack: mapped once, kept */
+  unsigned long front_saved_sp;  /* the child's own stack pointer */
+  unsigned long long front_saved_mask; /* the child's signal mask */
+  unsigned long long block[CT_CLONE3_COPY_WORDS];
+};
+#if defined(__x86_64__)
+_Static_assert(offsetof(struct ct_clone3_copy, front_stack_top) -
+                       offsetof(struct ct_clone3_copy, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_STACK_TOP),
+               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_STACK_TOP");
+_Static_assert(offsetof(struct ct_clone3_copy, front_saved_sp) -
+                       offsetof(struct ct_clone3_copy, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_SP),
+               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_SAVED_SP");
+_Static_assert(offsetof(struct ct_clone3_copy, front_saved_mask) -
+                       offsetof(struct ct_clone3_copy, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_MASK),
+               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_SAVED_MASK");
+#endif
+struct ct_clone3_chunk {
+  struct ct_clone3_chunk *volatile next;
+  struct ct_clone3_copy slots[CT_CLONE3_COPY_SLOTS];
+};
+static struct ct_clone3_chunk ct_clone3_copies;
+
+/* A raw anonymous private mapping of size bytes, or a negative errno. */
+static long ct_clone3_map(unsigned long size, int extra_flags) {
+#ifdef SYS_mmap2
+  return ct_raw_syscall6(SYS_mmap2, 0, (long)size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | extra_flags, -1, 0);
+#else
+  return ct_raw_syscall6(SYS_mmap, 0, (long)size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | extra_flags, -1, 0);
+#endif
+}
+
+/* A free slot, or one whose holder is gone without freeing its reference,
+ * claimed with `refs` references; a new chunk when every slot is in use;
+ * NULL only when no chunk can be mapped. Raw system calls only: this runs
+ * in the trap handler too. */
+static struct ct_clone3_copy *ct_clone3_copy_claim(int refs) {
+  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
+       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+    for (int i = 0; i < CT_CLONE3_COPY_SLOTS; ++i) {
+      unsigned long long expected = 0;
+      if (__atomic_compare_exchange_n(&c->slots[i].state, &expected,
+                                      (unsigned long long)refs, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return &c->slots[i];
+    }
+  }
+  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
+       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+    for (int i = 0; i < CT_CLONE3_COPY_SLOTS; ++i) {
+      struct ct_clone3_copy *slot = &c->slots[i];
+      unsigned long long state =
+          __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+      long child = (long)(state >> 32);
+      if ((state & 0xffffffffull) != 1 || child <= 0) continue;
+      /* tgkill(2) with signal 0 asks whether that task exists; kill(2)
+       * would not find a thread that is not its group's leader. */
+      long tgid = __atomic_load_n(&slot->holder_tgid, __ATOMIC_ACQUIRE);
+      if (ct_raw_syscall6(SYS_tgkill, tgid, child, 0, 0, 0, 0) != -ESRCH)
+        continue;
+      if (__atomic_compare_exchange_n(&slot->state, &state,
+                                      (unsigned long long)refs, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return slot;
+    }
+  }
+  /* Its first slot is claimed before the chunk is published. */
+  long mem = ct_clone3_map(sizeof(struct ct_clone3_chunk), 0);
+  if (mem < 0 && mem > -4096) return NULL;
+  struct ct_clone3_chunk *grown = (struct ct_clone3_chunk *)mem;
+  grown->slots[0].state = (unsigned long long)refs;
+  struct ct_clone3_chunk *tail = &ct_clone3_copies;
+  for (;;) {
+    struct ct_clone3_chunk *expected = NULL;
+    if (__atomic_compare_exchange_n(&tail->next, &expected, grown, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return &grown->slots[0];
+    tail = expected;
+  }
+}
+
+/* A slot claimed for snap, holding its copy, or NULL (see above). The
+ * child holds a reference of its own when child_holds. */
+static struct ct_clone3_copy *ct_clone3_copy_claim_for(
+    const struct ct_clone3_snapshot *snap, int child_holds) {
+  struct ct_clone3_copy *slot = ct_clone3_copy_claim(child_holds ? 2 : 1);
+  if (slot == NULL) return NULL;
+  slot->holder_tgid = 0;
+  slot->program_args = snap->program_args;
+  slot->program_size = snap->program_size;
+  memcpy(slot->block, snap->block, sizeof(slot->block));
+  ct_clone3_snapshot_kernel_args(snap, slot->block, &slot->kernel_args,
+                                 &slot->kernel_size);
+  slot->child_class = ct_clone3_snapshot_class(snap);
+  slot->child_holds = child_holds;
+  return slot;
+}
+
+/* Frees one reference of `slot`. holder > 0: the creator frees its own,
+ * and names the child (task holder of thread group holder_tgid) that
+ * still holds the other. */
+static void ct_clone3_copy_release(struct ct_clone3_copy *slot, long holder,
+                                   long holder_tgid) {
+  if (holder > 0)
+    __atomic_store_n(&slot->holder_tgid, holder_tgid, __ATOMIC_RELEASE);
+  unsigned long long state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+  for (;;) {
+    unsigned long long refs = (state & 0xffffffffull) - 1;
+    unsigned long long next =
+        refs == 0 ? 0
+        : holder > 0 ? ((unsigned long long)holder << 32) | refs
+                     : (state & ~0xffffffffull) | refs;
+    if (__atomic_compare_exchange_n(&slot->state, &state, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return;
+  }
+}
+
+/* The creator's release after the call returned result to it: a failed
+ * call made no child and frees the slot whole; a child that holds a
+ * reference is named (a thread's group is the creator's). */
+static void ct_clone3_copy_creator_done(struct ct_clone3_copy *slot,
+                                        long result) {
+  if (result < 0 || !slot->child_holds) {
+    __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+    return;
+  }
+  long tgid = (slot->block[CT_CLONE3_FLAGS_OFFSET / 8] & CLONE_THREAD) != 0
+                  ? ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0)
+                  : result;
+  ct_clone3_copy_release(slot, result, tgid);
+}
+
+/* The slot whose block is at block (a call's first argument, which the
+ * kernel preserves), or NULL. */
+static struct ct_clone3_copy *ct_clone3_copy_of(long block) {
+  unsigned long at =
+      (unsigned long)block - offsetof(struct ct_clone3_copy, block);
+  if ((unsigned long)block < offsetof(struct ct_clone3_copy, block))
+    return NULL;
+  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
+       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
+    unsigned long base = (unsigned long)c->slots;
+    if (at >= base && at < base + sizeof(c->slots) &&
+        (at - base) % sizeof(struct ct_clone3_copy) == 0)
+      return (struct ct_clone3_copy *)at;
+  }
+  return NULL;
+}
+
+/* Whether the kernel knows CLONE_CLEAR_SIGHAND: Linux 5.5 or later, read
+ * once from uname(2). 1 yes, 2 no, 0 not yet read. */
+static volatile int ct_clone3_clear_sighand_known = 0;
+static int ct_kernel_has_clear_sighand(void) {
+  int known = __atomic_load_n(&ct_clone3_clear_sighand_known, __ATOMIC_ACQUIRE);
+  if (known != 0) return known == 1;
+  struct utsname u;
+  int yes = 0;
+  if (ct_raw_syscall6(SYS_uname, (long)&u, 0, 0, 0, 0, 0) == 0) {
+    const char *p = u.release;
+    long major = 0, minor = 0;
+    while (*p >= '0' && *p <= '9') major = major * 10 + (*p++ - '0');
+    if (*p == '.') {
+      ++p;
+      while (*p >= '0' && *p <= '9') minor = minor * 10 + (*p++ - '0');
+    }
+    yes = major > 5 || (major == 5 && minor >= 5);
+  }
+  __atomic_store_n(&ct_clone3_clear_sighand_known, yes ? 1 : 2,
+                   __ATOMIC_RELEASE);
+  return yes;
+}
+
+/* Whether a clone3 whose copy says snap carries CLONE_CLEAR_SIGHAND that
+ * the kernel would accept (Linux 5.5 or later, without CLONE_SIGHAND, which
+ * it refuses with the flag: EINVAL), so the shim may remove it from the copy
+ * (see "A CLONE3 WITH CLONE_CLEAR_SIGHAND"). */
+static int ct_clone3_snapshot_clears_sighand(
+    const struct ct_clone3_snapshot *snap) {
+  unsigned long long flags = ct_clone3_snapshot_flags(snap);
+  return snap->state == CT_CLONE3_SNAP_COPY &&
+         (flags & CLONE_CLEAR_SIGHAND) != 0 && (flags & CLONE_SIGHAND) == 0 &&
+         ct_kernel_has_clear_sighand();
+}
+
+/* The syscall(2) route's record of a clone3's class, taken from its copy
+ * before the call by the front (ct_linux_syscall_front_clone3_begin) and
+ * set again by whichever half issues or finishes it, and read by the
+ * classifier the same call runs in the creator right after it
+ * (ct_linux_raw_syscall_child_class). Per thread, and naming the program's
+ * argument block it was taken for. It is never cleared: a child that
+ * continues in the body's C on a new stack (a CLONE_VM clone that names
+ * one) shares this storage when it was created without CLONE_SETTLS, and
+ * clearing there could race the creator's read. A capture left from an
+ * earlier call is never read for a later one, because the later one
+ * captures first. */
 static __thread long ct_raw_clone3_captured_args = 0;
 static __thread int ct_raw_clone3_captured_class = CT_RAW_CHILD_UNKNOWN;
 
-static void ct_raw_clone3_capture_before(long nr, long a1, long a2) {
-#ifdef SYS_clone3
-  if (nr == SYS_clone3) {
-    ct_raw_clone3_captured_class = ct_raw_child_class_now(nr, a1, a2);
-    ct_raw_clone3_captured_args =
-        ct_raw_clone3_captured_class == CT_RAW_CHILD_UNKNOWN ? 0 : a1;
-    return;
-  }
-#endif
-  (void)nr;
-  (void)a1;
-  (void)a2;
+static void ct_raw_clone3_capture(long program_args, int child_class) {
+  ct_raw_clone3_captured_class = child_class;
+  ct_raw_clone3_captured_args =
+      child_class == CT_RAW_CHILD_UNKNOWN ? 0 : program_args;
 }
 
 /* For the classifier of a call made through syscall(2) (not a trapped one,
- * whose class comes with its event): the class captured before the call
- * when this thread's replacement captured one for this argument block, else
- * read now (another image's route forwarded the call, or no capture ran). */
+ * whose class comes with its event): the class captured from this thread's
+ * copy of this argument block, else read now (a route that captured
+ * nothing: another image's). */
 int ct_linux_raw_syscall_child_class(long nr, long a1, long a2) {
 #ifdef SYS_clone3
   if (nr == SYS_clone3 && a1 != 0 && ct_raw_clone3_captured_args == a1)
@@ -1707,22 +2100,27 @@ static void ct_raw_fork_child_reset(void) {
 void ct_linux_preload_after_raw_fork_syscall(long nr, long a1, long result)
     __attribute__((visibility("hidden")));
 void ct_linux_preload_after_raw_fork_syscall(long nr, long a1, long result) {
+  /* A clone3's class from the copy its call was issued from, captured by
+   * the syscall(2) route before the call (in a fork-like child, its copy of
+   * the creator's capture), never from the program's block now. */
+  int clone3_class = CT_RAW_CHILD_UNKNOWN;
+#ifdef SYS_clone3
+  if (nr == SYS_clone3 && result >= 0)
+    clone3_class = ct_linux_raw_syscall_child_class(nr, a1,
+                                                    CT_CLONE3_ARGS_SIZE_VER0);
+#endif
   if (result > 0) {
 #ifdef SYS_clone
     if (nr == SYS_clone && ct_clone_flags_make_vm_process((unsigned long)a1))
       ct_note_vm_process_parent(result);
 #endif
 #ifdef SYS_clone3
-    if (nr == SYS_clone3 && a1 != 0) {
-      unsigned long long flags;
-      memcpy(&flags, (void *)a1, sizeof(flags));
-      if (ct_clone_flags_make_vm_process(flags))
-        ct_note_vm_process_parent(result);
-    }
+    if (nr == SYS_clone3 && clone3_class == CT_RAW_CHILD_VM_PROCESS)
+      ct_note_vm_process_parent(result);
 #endif
     return;
   }
-  if (result != 0 || !ct_raw_call_forks_process(nr, a1)) return;
+  if (result != 0 || !ct_raw_call_forks(nr, a1, clone3_class)) return;
   int saved_errno = errno;
   int pid = (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   if (ct_raw_fork_reset_pid == pid) return;
@@ -1741,25 +2139,11 @@ static void ct_raw_dispatch(long nr, long a1, long a2, long a3, long a4,
   if (hook != NULL) hook(nr, a1, a2, a3, a4, a5, a6, result, source);
 }
 
-static void ct_raw_owner_after_raw_fork(long nr, long a1, long result) {
-  if (result != 0) return;
-#ifdef SYS_fork
-  if (nr == SYS_fork) ct_raw_fork_child_reset();
-#endif
-#ifdef SYS_clone
-  /* CLONE_VM children share the live parent lock, not an abandoned copy. */
-  if (nr == SYS_clone && (a1 & CLONE_VM) == 0)
-    ct_raw_fork_child_reset();
-#endif
-#ifdef SYS_clone3
-  if (nr == SYS_clone3 && a1 != 0) {
-    /* The kernel accepted clone_args before returning in this child. Its
-     * first field is the 64-bit flags word, in this inherited address space. */
-    unsigned long long flags;
-    memcpy(&flags, (void *)a1, sizeof(flags));
-    if ((flags & CLONE_VM) == 0) ct_raw_fork_child_reset();
-  }
-#endif
+/* In a call's child (result 0): a fork-like child (forks, from
+ * ct_raw_call_forks) reclaims the shim state it inherited. A CLONE_VM child
+ * shares the live parent lock, not an abandoned copy. */
+static void ct_raw_owner_after_raw_fork(int forks, long result) {
+  if (result == 0 && forks) ct_raw_fork_child_reset();
 }
 
 /* Resolution never re-enters itself on a thread.
@@ -3093,16 +3477,24 @@ void ct_linux_retract_inline_loss_if_drained(void) {
 }
 
 /* `child_class`: for a fork / vfork / clone / clone3, the class of child
- * the call made when the caller decided it before the call (a resume stub's
- * class), else CT_RAW_CHILD_UNKNOWN and it is decided here, right after the
- * call (see "THE CLASS OF CHILD"). */
+ * the call made, decided from the copy the call was issued from (see "A
+ * CLONE3 IS ISSUED FROM THE COPY THE SHIM CLASSIFIED"); for a call that is
+ * none of them, or a clone3 that made no child, CT_RAW_CHILD_UNKNOWN, and a
+ * fork / vfork / clone is then classified here from its registers.
+ * subscriber_args, when not NULL, are the arguments the kernel was given,
+ * for the subscribers: another image classifies the call itself from them,
+ * and a clone3's copy is still live here, where the program's block may
+ * already say something else. */
 static void ct_record_raw_syscall_event_child(long nr, const long args[6],
                                               long result, int source,
                                               unsigned long address,
-                                              int child_class) {
+                                              int child_class,
+                                              const long *subscriber_args) {
   for (int i = 0; i < CT_RAW_SUBSCRIBER_CAP; ++i) {
     if (__atomic_load_n(&ct_raw_subscribers[i], __ATOMIC_ACQUIRE) != NULL)
-      ct_raw_subscriber_enqueue[i](nr, args, result, source, address);
+      ct_raw_subscriber_enqueue[i](
+          nr, subscriber_args != NULL ? subscriber_args : args, result,
+          source, address);
   }
   long index = __atomic_fetch_add(&ct_raw_syscall_event_reserved, 1,
                                   __ATOMIC_ACQ_REL);
@@ -3127,9 +3519,11 @@ static void ct_record_raw_syscall_event_child(long nr, const long args[6],
    * record nothing, so they need no class. */
   event->child_class =
       result <= 0 ? CT_RAW_CHILD_UNKNOWN
-      : child_class != CT_RAW_CHILD_UNKNOWN
-          ? child_class
-          : ct_raw_child_class_now(nr, args[0], args[1]);
+      : child_class != CT_RAW_CHILD_UNKNOWN ? child_class
+#ifdef SYS_clone3
+      : nr == SYS_clone3 ? CT_RAW_CHILD_UNKNOWN /* never the program's block */
+#endif
+                         : ct_raw_child_class_now(nr, args[0], args[1]);
   __atomic_store_n(&event->state, CT_RAW_EVENT_READY, __ATOMIC_RELEASE);
   /* Trapped after this process's final drain (another thread still running
    * while the main thread exits, or a later finaliser): no drain is
@@ -3147,7 +3541,7 @@ static void ct_record_raw_syscall_event(long nr, const long args[6],
                                         long result, int source,
                                         unsigned long address) {
   ct_record_raw_syscall_event_child(nr, args, result, source, address,
-                                    CT_RAW_CHILD_UNKNOWN);
+                                    CT_RAW_CHILD_UNKNOWN, NULL);
 }
 
 void ct_linux_preload_raw_enqueue_v1(long nr, const long *args,
@@ -3764,23 +4158,18 @@ _Static_assert(CT_INLINE_CLONE_STUBS_PER_SITE == 95,
 static volatile long
     ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * CT_INLINE_SYSCALL_SITE_CAP];
 
-/* `struct clone_args` (clone(2)): the fields this file reads. */
-#ifndef CLONE_CLEAR_SIGHAND
-#define CLONE_CLEAR_SIGHAND 0x100000000ULL
-#endif
-#define CT_CLONE3_ARGS_SIZE_VER0 64
-#define CT_CLONE3_FLAGS_OFFSET 0
-#define CT_CLONE3_STACK_OFFSET 40
-
 /* Whether this trapped call creates a child that cannot be created inside
  * the handler (see above): a clone that names a child stack, or a child that
  * shares the caller's memory and stack (vfork, or CLONE_VM without a child
- * stack), or a clone3 with CLONE_CLEAR_SIGHAND. Sets its kind and class of child, read before the call as the
- * kernel reads them. A clone3 whose argument block is smaller than the first
- * version the kernel accepts is replayed in place: the kernel refuses it
- * (EINVAL), and its stack field may not be part of it. */
-static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
-                                                int *kind, int *child_class) {
+ * stack), or a clone3 with CLONE_CLEAR_SIGHAND. Sets its kind and class of
+ * child. A clone3's are read from snap, the copy of its block the kernel
+ * will be given (see "A CLONE3 IS ISSUED FROM THE COPY THE SHIM
+ * CLASSIFIED"); a clone3 whose block the kernel refuses (too small, too
+ * large, unreadable, or with non-zero bytes past what it knows) makes no
+ * child and is replayed in place. */
+static int ct_inline_clone_runs_outside_handler(
+    long nr, const long *args, const struct ct_clone3_snapshot *snap,
+    int *kind, int *child_class) {
   unsigned long long flags = 0;
   int named = 0;
   int known = 0;
@@ -3801,18 +4190,14 @@ static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
   }
 #endif
 #ifdef SYS_clone3
-  if (nr == SYS_clone3 && args[0] != 0 &&
-      (unsigned long)args[1] >= CT_CLONE3_ARGS_SIZE_VER0) {
-    unsigned long long stack = 0;
-    memcpy(&flags, (const char *)args[0] + CT_CLONE3_FLAGS_OFFSET,
-           sizeof(flags));
-    memcpy(&stack, (const char *)args[0] + CT_CLONE3_STACK_OFFSET,
-           sizeof(stack));
+  if (nr == SYS_clone3 && snap->state == CT_CLONE3_SNAP_COPY) {
+    flags = ct_clone3_snapshot_flags(snap);
     *kind = CT_INLINE_CLONE_KIND_CLONE3;
-    named = stack != 0;
+    named = ct_clone3_snapshot_stack(snap) != 0;
     known = 1;
   }
 #endif
+  (void)snap;
   /* A child with neither its own stack nor CLONE_VM gets a private copy of
    * the handler's frames and is replayed in place, unless it is a clone3
    * with CLONE_CLEAR_SIGHAND: replayed in place, the kernel would reset
@@ -3861,224 +4246,35 @@ static int ct_inline_clone_runs_outside_handler(long nr, const long *args,
  * working in it. The parent's handlers are untouched, as with the flag.
  *
  * The flags live in the program's argument block, which the shim must not
- * write (a child sharing the memory, or another thread, may read it), so
- * the kernel is given a COPY: the handler copies the block into a slot of
- * ct_clone3_copies, clears the flag there, and puts the copy's address in
- * the argument register (rdi). Both sides return from the call with that
- * address in rdi, so each one's stub trap finds the slot from it and puts
- * back the program's pointer (and its size, in rsi) before resuming. The
- * kernel reads the block when the call runs, so a slot is needed only
- * until each side has read the program's pointer back from it:
- *   - the parent frees it at its trap (a vfork parent traps after its
- *     child has exec'd or exited, so that child read it first);
- *   - a fork-like child reads its own private copy of it, and frees it
- *     there;
- *   - a CLONE_VM process runs beside its creator, so it holds a reference
- *     of its own and frees it at its trap. A slot whose CLONE_VM process
- *     died before its trap is taken back once that pid is gone.
+ * write (a child sharing the memory, or another thread, may read it), and
+ * every clone3 sent through a stub is issued from a copy of the block in a
+ * slot of ct_clone3_copies anyway (see "A CLONE3 IS ISSUED FROM THE COPY
+ * THE SHIM CLASSIFIED" and the next comment), so the flag is cleared in
+ * that copy, and the call goes through its own stub class
+ * (CT_INLINE_CLONE_KIND_CLONE3_CLEAR), which tells the child to apply it.
  * The call is made exactly as the kernel would make it with the flag in
- * every other respect, so the copy is used only where the kernel would
- * accept the flag: on Linux 5.5 or later, without CLONE_SIGHAND (the
- * kernel refuses the pair with EINVAL), with an argument block it can
- * read (EFAULT otherwise) and whose bytes past the copy are zero (E2BIG
- * otherwise; the copy holds CT_CLONE3_COPY_CAP bytes, past the block the
- * kernel knows, and is given to the kernel with that size). A call the
- * kernel refuses makes no child and is issued from the program's block.
- * The table grows by a mapped chunk when every slot is in use (a vfork
- * parent holds its slot until its child has exec'd), and chunks are never
- * unmapped, so a slot's address stays valid in every process that shares
- * or copied the memory. Only a failed mmap leaves a call without a copy;
- * it is then issued from the program's block, with the flag, and its child
- * dies at the stub as it did before this path existed. */
-#define CT_CLONE3_COPY_CAP 128 /* struct clone_args is 88 bytes (Linux 5.7+) */
-#define CT_CLONE3_COPY_SLOTS 64 /* per chunk */
-struct ct_clone3_copy {
-  /* The references still held (low 32 bits; 0: free) and, once its creator
-   * has freed its own, the pid of a CLONE_VM process that still holds one
-   * (high 32 bits). One word, so taking a slot back from a dead process
-   * cannot race with the last reference being freed. */
-  volatile unsigned long long state;
-  long program_args;      /* the program's rdi and rsi */
-  long program_size;
-  /* The syscall(2) route's fields (see "A syscall(2) CLONE3 WITH
-   * CLONE_CLEAR_SIGHAND"); the inline route leaves them alone. */
-  int front_route;        /* CT_CLONE3_FRONT_ROUTE_* */
-  int front_forks;        /* the replacement's fork sample was taken */
-  int front_parent_single; /* and what it answered */
-  int front_unused;
-  /* Read and written by the assembly front (linux_syscall_front.h), at
-   * the offsets from `block` it names CT_SYSCALL_FRONT_SLOT_*. */
-  unsigned long front_stack_top; /* the child's stack: mapped once, kept */
-  unsigned long front_saved_sp;  /* the child's own stack pointer */
-  unsigned long long front_saved_mask; /* the child's signal mask */
-  unsigned long long block[CT_CLONE3_COPY_CAP / 8];
-};
-_Static_assert(offsetof(struct ct_clone3_copy, front_stack_top) -
-                       offsetof(struct ct_clone3_copy, block) ==
-                   (size_t)(CT_SYSCALL_FRONT_SLOT_STACK_TOP),
-               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_STACK_TOP");
-_Static_assert(offsetof(struct ct_clone3_copy, front_saved_sp) -
-                       offsetof(struct ct_clone3_copy, block) ==
-                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_SP),
-               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_SAVED_SP");
-_Static_assert(offsetof(struct ct_clone3_copy, front_saved_mask) -
-                       offsetof(struct ct_clone3_copy, block) ==
-                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_MASK),
-               "linux_syscall_front.h: CT_SYSCALL_FRONT_SLOT_SAVED_MASK");
-struct ct_clone3_chunk {
-  struct ct_clone3_chunk *volatile next;
-  struct ct_clone3_copy slots[CT_CLONE3_COPY_SLOTS];
-};
-static struct ct_clone3_chunk ct_clone3_copies;
+ * every other respect, so the flag is removed only where the kernel would
+ * accept it (ct_clone3_snapshot_clears_sighand: Linux 5.5 or later, without
+ * CLONE_SIGHAND, which the kernel refuses with it, EINVAL); otherwise the
+ * kernel refuses the call and it makes no child. */
 
-/* Whether the kernel knows CLONE_CLEAR_SIGHAND: Linux 5.5 or later, read
- * once from uname(2). 1 yes, 2 no, 0 not yet read. */
-static volatile int ct_clone3_clear_sighand_known = 0;
-static int ct_kernel_has_clear_sighand(void) {
-  int known = __atomic_load_n(&ct_clone3_clear_sighand_known, __ATOMIC_ACQUIRE);
-  if (known != 0) return known == 1;
-  struct utsname u;
-  int yes = 0;
-  if (ct_raw_syscall6(SYS_uname, (long)&u, 0, 0, 0, 0, 0) == 0) {
-    const char *p = u.release;
-    long major = 0, minor = 0;
-    while (*p >= '0' && *p <= '9') major = major * 10 + (*p++ - '0');
-    if (*p == '.') {
-      ++p;
-      while (*p >= '0' && *p <= '9') minor = minor * 10 + (*p++ - '0');
-    }
-    yes = major > 5 || (major == 5 && minor >= 5);
-  }
-  __atomic_store_n(&ct_clone3_clear_sighand_known, yes ? 1 : 2,
-                   __ATOMIC_RELEASE);
-  return yes;
-}
-
-/* A free slot, or one whose CLONE_VM process is gone without freeing its
- * reference, claimed with `refs` references; a new chunk when every slot is
- * in use; NULL only when no chunk can be mapped. */
-static struct ct_clone3_copy *ct_clone3_copy_claim(int refs) {
-  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
-       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
-    for (int i = 0; i < CT_CLONE3_COPY_SLOTS; ++i) {
-      unsigned long long expected = 0;
-      if (__atomic_compare_exchange_n(&c->slots[i].state, &expected,
-                                      (unsigned long long)refs, 0,
-                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        return &c->slots[i];
-    }
-  }
-  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
-       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
-    for (int i = 0; i < CT_CLONE3_COPY_SLOTS; ++i) {
-      struct ct_clone3_copy *slot = &c->slots[i];
-      unsigned long long state =
-          __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
-      long child = (long)(state >> 32);
-      if ((state & 0xffffffffull) != 1 || child <= 0 ||
-          ct_raw_syscall6(SYS_kill, child, 0, 0, 0, 0, 0) != -ESRCH)
-        continue;
-      if (__atomic_compare_exchange_n(&slot->state, &state,
-                                      (unsigned long long)refs, 0,
-                                      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-        return slot;
-    }
-  }
-  /* Raw mmap: this runs in the trap handler. Its first slot is claimed
-   * before the chunk is published. */
-  long mem = ct_raw_syscall6(SYS_mmap, 0, sizeof(struct ct_clone3_chunk),
-                             PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mem < 0 && mem > -4096) return NULL;
-  struct ct_clone3_chunk *grown = (struct ct_clone3_chunk *)mem;
-  grown->slots[0].state = (unsigned long long)refs;
-  struct ct_clone3_chunk *tail = &ct_clone3_copies;
-  for (;;) {
-    struct ct_clone3_chunk *expected = NULL;
-    if (__atomic_compare_exchange_n(&tail->next, &expected, grown, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-      return &grown->slots[0];
-    tail = expected;
-  }
-}
-
-/* Frees one reference of `slot`. `vm_child` > 0: the creator of that
- * CLONE_VM process frees its own, and names the process if it still holds
- * the other. */
-static void ct_clone3_copy_release(struct ct_clone3_copy *slot, long vm_child) {
-  unsigned long long state = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
-  for (;;) {
-    unsigned long long refs = (state & 0xffffffffull) - 1;
-    unsigned long long next =
-        refs == 0 ? 0
-        : vm_child > 0 ? ((unsigned long long)vm_child << 32) | refs
-                       : (state & ~0xffffffffull) | refs;
-    if (__atomic_compare_exchange_n(&slot->state, &state, next, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-      return;
-  }
-}
-
-/* For a clone3 with CLONE_CLEAR_SIGHAND that the kernel would accept: a
- * claimed slot holding a copy of its argument block without the flag, to be
- * issued in its place (see above), with `refs` references (2 for a CLONE_VM
- * process, else 1); NULL to issue the program's block. Shared with the
- * syscall(2) route (see "A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND"). */
-static struct ct_clone3_copy *ct_clone3_clear_sighand_claim(const long *args,
-                                                            int refs) {
-  unsigned long long flags = 0;
-  unsigned long size = (unsigned long)args[1];
-  if (args[0] == 0 || size < CT_CLONE3_ARGS_SIZE_VER0 || size > 4096 ||
-      ct_clone_args_read(&flags, args[0], sizeof(flags)) != 0 ||
-      (flags & CLONE_CLEAR_SIGHAND) == 0 || (flags & CLONE_SIGHAND) != 0 ||
-      !ct_kernel_has_clear_sighand())
-    return NULL;
-  unsigned long long block[CT_CLONE3_COPY_CAP / 8];
-  memset(block, 0, sizeof(block));
-  unsigned long head = size < CT_CLONE3_COPY_CAP ? size : CT_CLONE3_COPY_CAP;
-  if (ct_clone_args_read(block, args[0], head) != 0) return 0;
-  /* The kernel refuses a block whose bytes past the ones it knows are not
-   * zero (copy_struct_from_user): bytes past the copy must be. */
-  for (unsigned long at = head; at < size; at += sizeof(block)) {
-    unsigned long long tail[CT_CLONE3_COPY_CAP / 8];
-    unsigned long n = size - at < sizeof(tail) ? size - at : sizeof(tail);
-    memset(tail, 0, sizeof(tail));
-    if (ct_clone_args_read(tail, args[0] + (long)at, n) != 0) return NULL;
-    for (unsigned long k = 0; k < sizeof(tail) / 8; ++k)
-      if (tail[k] != 0) return NULL;
-  }
-  struct ct_clone3_copy *slot = ct_clone3_copy_claim(refs);
-  if (slot == NULL) return NULL;
-  slot->program_args = args[0];
-  slot->program_size = args[1];
-  memcpy(slot->block, block, sizeof(block));
-  slot->block[CT_CLONE3_FLAGS_OFFSET / 8] = flags & ~CLONE_CLEAR_SIGHAND;
-  return slot;
-}
-
-/* The same for a trapped clone3: the address of the copy's block, or 0. */
-static long ct_clone3_clear_sighand_copy(const long *args, int child_class) {
-  struct ct_clone3_copy *slot = ct_clone3_clear_sighand_claim(
-      args, child_class == CT_INLINE_CLONE_VM_PROCESS ? 2 : 1);
-  return slot == NULL ? 0 : (long)slot->block;
-}
-
-/* The slot a CT_INLINE_CLONE_KIND_CLONE3_CLEAR stub's call was issued
- * from: the address of its block is in rdi, which `syscall` preserves.
- * NULL if it is not one (never expected). */
-static struct ct_clone3_copy *ct_clone3_copy_of(long rdi) {
-  unsigned long at = (unsigned long)rdi - offsetof(struct ct_clone3_copy, block);
-  if ((unsigned long)rdi < offsetof(struct ct_clone3_copy, block)) return NULL;
-  for (struct ct_clone3_chunk *c = &ct_clone3_copies; c != NULL;
-       c = __atomic_load_n(&c->next, __ATOMIC_ACQUIRE)) {
-    unsigned long base = (unsigned long)c->slots;
-    if (at >= base && at < base + sizeof(c->slots) &&
-        (at - base) % sizeof(struct ct_clone3_copy) == 0)
-      return (struct ct_clone3_copy *)at;
-  }
-  return NULL;
-}
-
+/* A TRAPPED CLONE3 SENT THROUGH A STUB IS ISSUED FROM A SLOT'S COPY.
+ *
+ * The handler takes the block's copy (ct_clone3_snapshot_take) before it
+ * decides anything about the call, and puts it in a slot of
+ * ct_clone3_copies (it must outlive the handler, which has returned when the
+ * stub's `syscall` runs). The copy's address goes in the argument register
+ * (rdi) and its size in rsi. Both sides return from the call with that
+ * address in rdi, so each one's stub trap finds the slot from it and puts
+ * back the program's pointer and size before resuming, as an unmonitored
+ * `syscall` leaves them. Who frees the slot is "THE TABLE OF CLONE3
+ * COPIES": the creator at its trap; a fork-like child in its own copy; and
+ * a child that runs beside its creator (a CLONE_VM process or a thread)
+ * reads the slot at its own trap, so it holds a reference of its own and
+ * frees it there. A child that shares the creator's memory otherwise
+ * touches nothing at its trap; the slot is the shim's own table, written
+ * only with atomic operations. A slot the handler cannot claim (a failed
+ * mmap) fails the call with ENOMEM, replayed in place without issuing it. */
 /* Linux_trap_signal.c: give the calling task what CLONE_CLEAR_SIGHAND would
  * have given it. */
 extern void ct_trapsig_clear_sighand(void)
@@ -4430,55 +4626,50 @@ static void ct_inline_clone_stub_trap(
   unsigned long resume = site_address + 2; /* past the `0f 05` it replaced */
   long args[6];
   memcpy(args, stub_regs->args, sizeof(args));
-  if (kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR) {
-    /* Issued from a copy of the program's block, without
-     * CLONE_CLEAR_SIGHAND (see "A CLONE3 WITH CLONE_CLEAR_SIGHAND"): the
-     * program's pointer and size go back where its code expects them, and
-     * the child applies the flag itself, handler and all still in place.
-     * A fork-like child does so after it has reclaimed the shim state it
-     * inherited (below), which the virtualisation's state is part of. */
-    struct ct_clone3_copy *copy = ct_clone3_copy_of(args[0]);
+  /* What the kernel was given; for a clone3, the slot's copy (see "A
+   * TRAPPED CLONE3 SENT THROUGH A STUB IS ISSUED FROM A SLOT'S COPY"). */
+  long kernel_args[6];
+  memcpy(kernel_args, args, sizeof(kernel_args));
+  struct ct_clone3_copy *copy = NULL;
+  if (kind == CT_INLINE_CLONE_KIND_CLONE3 ||
+      kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR) {
+    /* The program's pointer and size go back where its code expects them,
+     * on both sides. */
+    copy = ct_clone3_copy_of(args[0]);
     if (copy != NULL) {
       args[0] = copy->program_args;
       args[1] = copy->program_size;
       greg_t *gregs = ((ucontext_t *)ucontext)->uc_mcontext.gregs;
       gregs[REG_RDI] = (greg_t)args[0];
       gregs[REG_RSI] = (greg_t)args[1];
-      if (result < 0)
-        __atomic_store_n(&copy->state, 0, __ATOMIC_RELEASE); /* no child */
-      else if (result > 0)
-        ct_clone3_copy_release(
-            copy, child_class == CT_INLINE_CLONE_VM_PROCESS ? result : 0);
-      else if (child_class == CT_INLINE_CLONE_VM_PROCESS)
-        ct_clone3_copy_release(copy, 0);
-      else if (child_class == CT_INLINE_CLONE_FORK)
-        /* A fork-like child's table is its own copy, in which nothing
-         * else holds this slot. */
-        __atomic_store_n(&copy->state, 0, __ATOMIC_RELEASE);
     }
-    if (result == 0 && child_class != CT_INLINE_CLONE_FORK)
-      ct_trapsig_clear_sighand();
   }
   if (result == 0 && child_class != CT_INLINE_CLONE_FORK) {
     /* A child sharing the parent's memory (a thread, a vfork child or a
      * CLONE_VM process) and, without CLONE_SETTLS, its thread-local state
      * too: the parent does all the bookkeeping, and the child touches
-     * nothing, not even a counter. */
+     * nothing, not even a counter, but its own reference to the slot when
+     * it holds one. With CLONE_CLEAR_SIGHAND (removed from the copy) it
+     * applies the flag itself, its handler and all still in place. */
+    if (copy != NULL && copy->child_holds) ct_clone3_copy_release(copy, 0, 0);
+    if (kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR) ct_trapsig_clear_sighand();
     stackable_linux_write_syscall_result_to_ucontext(ucontext, 0, resume);
     return;
   }
   if (result == 0) {
     /* A fork-like child, as the in-place replay's child (the trap handler
      * below): reclaim inherited locks, then the fork-child callback with the
-     * parent's thread count sampled before the call. Its memory is a private
-     * copy taken when the call ran, so the clone3 flags
-     * ct_raw_owner_after_raw_fork reads are the ones the call used. */
+     * parent's thread count sampled before the call. A fork-like child's
+     * table is its own copy, in which nothing else holds the slot. */
     long ppid = ct_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
     int parent_single =
         ppid > 0 &&
         ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + kind] == ppid;
-    ct_raw_owner_after_raw_fork(nr, args[0], 0);
+    if (copy != NULL) __atomic_store_n(&copy->state, 0, __ATOMIC_RELEASE);
+    ct_raw_owner_after_raw_fork(1, 0);
     if (ct_raw_fork_child != NULL) ct_raw_fork_child(parent_single);
+    /* With CLONE_CLEAR_SIGHAND, after the shim state it inherited (which
+     * the virtualisation's state is part of) is reclaimed. */
     if (kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR) ct_trapsig_clear_sighand();
     /* This thread, still in flight, is the only one: drop the counts the
      * parent's other threads held at the call. */
@@ -4490,11 +4681,12 @@ static void ct_inline_clone_stub_trap(
     ct_note_vm_process_parent(result);
   }
   /* The creator (a failed call, or the parent of a child sharing this
-   * memory): settle the trap bit it recorded for a child's own TLS. */
-  if (child_class != CT_INLINE_CLONE_FORK) ct_trapsig_clone_after(nr, args, result);
+   * memory): settle the trap bit it recorded for a child's own TLS, from
+   * the block the kernel read. */
+  if (child_class != CT_INLINE_CLONE_FORK)
+    ct_trapsig_clone_after(nr, kernel_args, result);
   /* The class of child goes with the event as the stub's index names it,
-   * decided from the flags before the call: a clone3's argument block may
-   * have changed since (a child sharing this memory may have written it). */
+   * decided from the copy the kernel was given. */
   static const int raw_class[CT_INLINE_CLONE_CLASSES] = {
       [CT_INLINE_CLONE_FORK] = CT_RAW_CHILD_FORK,
       [CT_INLINE_CLONE_VM_PROCESS] = CT_RAW_CHILD_VM_PROCESS,
@@ -4502,7 +4694,10 @@ static void ct_inline_clone_stub_trap(
       [CT_INLINE_CLONE_VM_FOREIGN_TLS] = CT_RAW_CHILD_FOREIGN_TLS};
   ct_record_raw_syscall_event_child(nr, args, result,
                                     CT_RAW_SYSCALL_SOURCE_INLINE,
-                                    site_address, raw_class[child_class]);
+                                    site_address, raw_class[child_class],
+                                    kernel_args);
+  /* The creator's reference goes last: the subscribers read the copy. */
+  if (copy != NULL && result != 0) ct_clone3_copy_creator_done(copy, result);
   __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(ucontext, result,
                                                        resume) == 0) {
@@ -4615,12 +4810,27 @@ static void ct_linux_inline_syscall_sigtrap_handler(
                                   regs.args[4]);
   }
 
+  /* A clone3's block is read once, here, and every decision below and the
+   * kernel take it from that copy (see "A CLONE3 IS ISSUED FROM THE COPY
+   * THE SHIM CLASSIFIED"). */
+  struct ct_clone3_snapshot clone3;
+  int clone3_class = CT_RAW_CHILD_UNKNOWN;
+#ifdef SYS_clone3
+  if (regs.nr == SYS_clone3) {
+    ct_clone3_snapshot_take(regs.args[0], regs.args[1], &clone3);
+    clone3_class = ct_clone3_snapshot_class(&clone3);
+  } else
+#endif
+    clone3.state = CT_CLONE3_SNAP_REGISTER;
   /* A trapped fork-like call (an inline `syscall` issuing clone/clone3
    * without CLONE_VM, or fork) gets what the syscall(2) replacement gives the
    * same call: the child reclaims the locks it inherited and, when the parent
    * had other threads, skips monitor bookkeeping until exec. */
-  int forks = ct_raw_call_forks_process(regs.nr, regs.args[0]) &&
-              ct_raw_fork_child != NULL;
+  int child_forks = ct_raw_call_forks(regs.nr, regs.args[0], clone3_class);
+  int forks = child_forks && ct_raw_fork_child != NULL;
+  /* Set when the call is failed with ENOMEM without being issued: a clone3
+   * sent through a stub whose copy has no slot to live in. */
+  int unissued_nomem = 0;
   int parent_single = forks ? ct_raw_process_is_single_threaded() : 1;
   /* Arm the loss before the call runs (see "AN ARMED LOSS"). A call that
    * ends the image or the thread is not armed: the drains above have just
@@ -4659,29 +4869,48 @@ static void ct_linux_inline_syscall_sigtrap_handler(
    * HANDLER"). It stays in flight and armed until the stub's trap finishes
    * it. rax still holds the call's number. */
   int clone_kind = 0, clone_class = 0;
-  if (!read_only && ct_inline_clone_runs_outside_handler(
-                        regs.nr, regs.args, &clone_kind, &clone_class)) {
-    long site = ct_inline_syscall_site_index(regs.syscall_address);
-    if (clone_kind == CT_INLINE_CLONE_KIND_CLONE3) {
-      /* CLONE_CLEAR_SIGHAND: issued from a copy without it (see "A CLONE3
-       * WITH CLONE_CLEAR_SIGHAND"). */
-      long copy = ct_clone3_clear_sighand_copy(regs.args, clone_class);
-      if (copy != 0) {
+  struct ct_clone3_copy *clone3_slot = NULL;
+  int outside = !read_only && ct_inline_clone_runs_outside_handler(
+                                  regs.nr, regs.args, &clone3, &clone_kind,
+                                  &clone_class);
+  if (outside && clone_kind == CT_INLINE_CLONE_KIND_CLONE3) {
+    /* Issued from a slot's copy (see "A TRAPPED CLONE3 SENT THROUGH A STUB
+     * IS ISSUED FROM A SLOT'S COPY"), without CLONE_CLEAR_SIGHAND where the
+     * kernel would accept it (see "A CLONE3 WITH CLONE_CLEAR_SIGHAND"). */
+    clone3_slot = ct_clone3_copy_claim_for(
+        &clone3, ct_clone_child_runs_beside_creator(
+                     ct_clone3_snapshot_flags(&clone3)));
+    if (clone3_slot == NULL) {
+      outside = 0;
+      unissued_nomem = 1;
+    } else {
+      if (ct_clone3_snapshot_clears_sighand(&clone3)) {
+        clone3_slot->block[CT_CLONE3_FLAGS_OFFSET / 8] &= ~CLONE_CLEAR_SIGHAND;
         clone_kind = CT_INLINE_CLONE_KIND_CLONE3_CLEAR;
-        greg_t *gregs = ((ucontext_t *)ucontext)->uc_mcontext.gregs;
-        gregs[REG_RDI] = (greg_t)copy;
-        if ((unsigned long)regs.args[1] > CT_CLONE3_COPY_CAP)
-          gregs[REG_RSI] = (greg_t)CT_CLONE3_COPY_CAP;
       }
+      greg_t *gregs = ((ucontext_t *)ucontext)->uc_mcontext.gregs;
+      gregs[REG_RDI] = (greg_t)clone3_slot->kernel_args;
+      gregs[REG_RSI] = (greg_t)clone3_slot->kernel_size;
     }
+  }
+  if (outside) {
+    long site = ct_inline_syscall_site_index(regs.syscall_address);
     long stub = CT_INLINE_CLONE_STUBS_PER_SITE * site +
                 CT_INLINE_CLONE_CLASSES * clone_kind + clone_class;
     ct_inline_clone_single_tid[CT_INLINE_CLONE_KINDS * site + clone_kind] =
         forks && parent_single
             ? ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0)
             : 0;
-    if (clone_class != CT_INLINE_CLONE_FORK)
-      ct_trapsig_clone_before(regs.nr, regs.args);
+    if (clone_class != CT_INLINE_CLONE_FORK) {
+      /* The block the kernel will read: the slot's copy. */
+      long kernel_args[6];
+      memcpy(kernel_args, regs.args, sizeof(kernel_args));
+      if (clone3_slot != NULL) {
+        kernel_args[0] = clone3_slot->kernel_args;
+        kernel_args[1] = clone3_slot->kernel_size;
+      }
+      ct_trapsig_clone_before(regs.nr, kernel_args);
+    }
     rc = stackable_linux_write_syscall_result_to_ucontext(
         ucontext, regs.nr,
         (unsigned long)ct_inline_clone_stubs +
@@ -4763,16 +4992,38 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   long result;
   struct ct_trapsig_exec_state trap_exec;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
-  ct_trapsig_clone_before(regs.nr, regs.args);
-  if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
-    result = stackable_linux_replay_syscall_regs(&regs);
-  ct_trapsig_clone_after(regs.nr, regs.args, result);
+  /* A clone3 replayed here is given its copy, on this handler's stack (a
+   * fork-like child returns through its own copy of it), or the argument
+   * the kernel refuses as it would the program's (see "A CLONE3 IS ISSUED
+   * FROM THE COPY THE SHIM CLASSIFIED"); the program's pair goes back into
+   * regs before the call is recorded. */
+  long program_args[2] = {regs.args[0], regs.args[1]};
+  long kernel_args[6];
+  memcpy(kernel_args, regs.args, sizeof(kernel_args));
+#ifdef SYS_clone3
+  if (regs.nr == SYS_clone3) {
+    ct_clone3_snapshot_kernel_args(&clone3, clone3.block, &kernel_args[0],
+                                   &kernel_args[1]);
+    regs.args[0] = kernel_args[0];
+    regs.args[1] = kernel_args[1];
+  }
+#endif
+  if (unissued_nomem) {
+    result = -ENOMEM;
+  } else {
+    ct_trapsig_clone_before(regs.nr, kernel_args);
+    if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
+      result = stackable_linux_replay_syscall_regs(&regs);
+    ct_trapsig_clone_after(regs.nr, kernel_args, result);
+  }
+  regs.args[0] = program_args[0];
+  regs.args[1] = program_args[1];
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
     __atomic_add_fetch(in_flight, 1, __ATOMIC_SEQ_CST);
-  ct_raw_owner_after_raw_fork(regs.nr, regs.args[0], result);
+  ct_raw_owner_after_raw_fork(child_forks, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
-  if (result == 0 && ct_raw_call_forks_process(regs.nr, regs.args[0])) {
+  if (result == 0 && child_forks) {
     /* A fork child has only this thread, which is still in flight: drop the
      * counts it inherited from the parent's other threads. It owns its
      * memory now (the reset above), so its state is the static one. */
@@ -4788,9 +5039,10 @@ static void ct_linux_inline_syscall_sigtrap_handler(
    * names the parent; for any other process this is the fast path). */
   if (execs || read_only || result == 0) ct_inline_arm_loss();
   if (execs) ct_inline_exec_disarm(trap_pid, exec_starttime);
-  ct_record_raw_syscall_event(regs.nr, regs.args, result,
-                              CT_RAW_SYSCALL_SOURCE_INLINE,
-                              regs.syscall_address);
+  ct_record_raw_syscall_event_child(regs.nr, regs.args, result,
+                                    CT_RAW_SYSCALL_SOURCE_INLINE,
+                                    regs.syscall_address, clone3_class,
+                                    kernel_args);
   if (!exits) __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
   rc = stackable_linux_write_syscall_result_to_ucontext(
       ucontext, result, regs.resume_rip);
@@ -5669,14 +5921,13 @@ int ct_linux_preload_raw_owner_join(void *target) {
 }
 
 /* Whether a syscall(2) call makes a child that runs on the CALLER'S stack:
- * vfork, or a clone or clone3 with CLONE_VM and no child stack. Such a call
- * must run no C in the child (linux_syscall_front.h), so both syscall(2)
- * entries -- the replacement below and the shim's `syscall` interposer --
- * send it through their assembly front. Returns the front's kind
- * (CT_SYSCALL_FRONT_*), or CT_SYSCALL_FRONT_ORDINARY. The clone3 arguments
- * are read through ct_clone_args_read, as ct_raw_call_forks_process reads
- * them; a clone_args the kernel would refuse (smaller than its first
- * version, or unreadable) is ordinary and fails in the kernel. */
+ * vfork, or a clone with CLONE_VM and no child stack. Such a call must run
+ * no C in the child (linux_syscall_front.h), so both syscall(2) entries --
+ * the replacement below and the shim's `syscall` interposer -- send it
+ * through their assembly front. Returns the front's kind
+ * (CT_SYSCALL_FRONT_*), or CT_SYSCALL_FRONT_ORDINARY. A clone3 is decided by
+ * ct_linux_syscall_front_clone3_begin from its copy, never here: this
+ * answers CT_SYSCALL_FRONT_ORDINARY for it. */
 __attribute__((visibility("hidden"))) int
 ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2) {
 #ifdef SYS_vfork
@@ -5688,20 +5939,6 @@ ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2) {
     return (a1 & CLONE_VM) != 0 && a2 == 0 ? CT_SYSCALL_FRONT_CLONE
                                            : CT_SYSCALL_FRONT_ORDINARY;
 #endif
-#ifdef SYS_clone3
-  if (nr == SYS_clone3 && a1 != 0 &&
-      (unsigned long)a2 >= CT_SYSCALL_FRONT_CLONE3_SIZE_VER0) {
-    /* An unreadable clone_args is ordinary: the kernel refuses it with
-     * EFAULT and makes no child. */
-    unsigned long long head[CT_SYSCALL_FRONT_CLONE3_STACK_OFFSET / 8 + 1];
-    if (ct_clone_args_read(head, a1, sizeof(head)) != 0)
-      return CT_SYSCALL_FRONT_ORDINARY;
-    unsigned long long flags = head[CT_SYSCALL_FRONT_CLONE3_FLAGS_OFFSET / 8];
-    unsigned long long stack = head[CT_SYSCALL_FRONT_CLONE3_STACK_OFFSET / 8];
-    return (flags & CLONE_VM) != 0 && stack == 0 ? CT_SYSCALL_FRONT_CLONE3
-                                                 : CT_SYSCALL_FRONT_ORDINARY;
-  }
-#endif
   (void)a1;
   (void)a2;
   return CT_SYSCALL_FRONT_ORDINARY;
@@ -5710,8 +5947,13 @@ ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2) {
 /* The primary raw-syscall hook and the subscribers, told of a call made
  * through syscall(2): they record it and, for a CLONE_VM process, write its
  * tree-ledger entry (ct_linux_preload_after_raw_fork_syscall); a fork-like
- * child's return is their lifecycle notification. */
-static void ct_raw_notify_libc_hooks(long nr, const long *args, long result) {
+ * child's return is their lifecycle notification. The primary hook is this
+ * image's and gets the program's arguments (a clone3's class is captured);
+ * the subscribers are other images, which classify a clone3 themselves, so
+ * they get kernel_args, the arguments the kernel was given, whose copy is
+ * still live. */
+static void ct_raw_notify_libc_hooks(long nr, const long *args,
+                                     const long *kernel_args, long result) {
   ct_raw_syscall_hook_fn primary = __atomic_load_n(&ct_raw_syscall_hook, __ATOMIC_ACQUIRE);
   if (CT_BYPASS() || primary == NULL) return;
   CT_CALL_HOOK((primary(nr, args[0], args[1], args[2], args[3], args[4],
@@ -5720,27 +5962,46 @@ static void ct_raw_notify_libc_hooks(long nr, const long *args, long result) {
     ct_raw_syscall_hook_fn callback = __atomic_load_n(&ct_raw_subscribers[i],
                                                       __ATOMIC_ACQUIRE);
     if (callback != NULL)
-      CT_CALL_HOOK((callback(nr, args[0], args[1], args[2], args[3], args[4],
-                             args[5], result, CT_RAW_SYSCALL_SOURCE_LIBC), 0));
+      CT_CALL_HOOK((callback(nr, kernel_args[0], kernel_args[1],
+                             kernel_args[2], kernel_args[3], kernel_args[4],
+                             kernel_args[5], result,
+                             CT_RAW_SYSCALL_SOURCE_LIBC), 0));
   }
 }
 
+/* A syscall(2) CLONE3 IS ISSUED FROM A SLOT'S COPY.
+ *
+ * Both syscall(2) entries (the runtime's replacement and the shim's
+ * `syscall` interposer) start in their assembly front, whose prepare runs
+ * ct_linux_syscall_front_clone3_begin for a clone3. It reads the block once
+ * (see "A CLONE3 IS ISSUED FROM THE COPY THE SHIM CLASSIFIED"), captures the
+ * class from that copy, decides the route from it, and puts the copy in a
+ * slot of ct_clone3_copies: the front issues a call whose child shares the
+ * caller's stack after prepare's C has returned, and an ordinary call goes
+ * on to the entry's C body, which must issue exactly the copy prepare
+ * classified, not read the block again. So prepare rewrites the frame's
+ * first two arguments to the slot's block and size; the front issues a
+ * shared-stack call from them, and the body (ct_linux_syscall_clone3_unwrap)
+ * finds the slot from the first one, issues the call with the arguments the
+ * slot gives the kernel and records the program's own. The creator frees the
+ * slot after the call (the body, or the front's finish in the parent), and a
+ * fork-like child that continues in the body frees it in its own copy;
+ * nothing else reads it after the call, but the CLONE_CLEAR_SIGHAND child
+ * below. A slot prepare cannot claim (a failed mmap) leaves the frame as the
+ * program made it, and the body then fails the call with ENOMEM. */
+
 /* A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND (x86-64).
  *
- * `syscall(SYS_clone3, &args, size)` with CLONE_CLEAR_SIGHAND reaches the
- * shim's syscall(2) front (linux_syscall_front.h): the runtime's replacement
- * where its patch is installed, the shim's `syscall` interposer otherwise.
  * Given to the kernel as it is, the flag resets the child's handler of the
  * trap signal with every other one, and a program's own `syscall` site that
  * the shim has patched kills the child the first time it reaches one. The
  * trapped route already avoids that (see "A CLONE3 WITH
- * CLONE_CLEAR_SIGHAND"), and this route does the same with the same slot
- * table: where the trap handler is installed (ct_trapsig_active) and the
- * kernel would accept the flag, prepare claims a slot holding a copy of the
- * block without the flag (ct_clone3_clear_sighand_claim) and the front
- * issues the call from that copy, whatever the child's stack and memory
+ * CLONE_CLEAR_SIGHAND"), and this route does the same: where the trap
+ * handler is installed (ct_trapsig_active) and the kernel would accept the
+ * flag, prepare clears it in the slot's copy and the front issues the call
+ * from that copy, whatever the child's stack and memory
  * (CT_SYSCALL_FRONT_CLONE3_CLEAR). Without the handler no site is patched,
- * and the call is issued as the program made it.
+ * and the call is issued with the flag.
  *
  * The child applies the flag itself before it returns to the caller, as the
  * trapped route's child does at its stub trap, but on a stack the slot owns
@@ -5760,8 +6021,8 @@ static void ct_raw_notify_libc_hooks(long nr, const long *args, long result) {
  *     its stack. The slot is taken back once that process is gone
  *     (ct_clone3_copy_claim), as the trapped route takes back the slot of a
  *     CLONE_VM process that died before its trap.
- * Only a failed mmap, of a stack or of a new chunk of the table, leaves the
- * call issued with the flag, and its child then loses the handler. */
+ * A failed mmap of a stack fails the call with ENOMEM, as a failed mmap of
+ * a chunk of the table does. */
 /* Which syscall(2) entry issued the call (`route` below). */
 #define CT_CLONE3_FRONT_ROUTE_REPLACEMENT 1
 #define CT_CLONE3_FRONT_ROUTE_INTERPOSER 2
@@ -5774,10 +6035,8 @@ static void ct_raw_notify_libc_hooks(long nr, const long *args, long result) {
 
 static int ct_clone3_front_stack_ready(struct ct_clone3_copy *slot) {
   if (slot->front_stack_top != 0) return 1;
-  long mem = ct_raw_syscall6(SYS_mmap, 0,
-                             CT_CLONE3_FRONT_STACK_SIZE + CT_CLONE3_FRONT_GUARD_SIZE,
-                             PROT_READ | PROT_WRITE,
-                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+  long mem = ct_clone3_map(CT_CLONE3_FRONT_STACK_SIZE + CT_CLONE3_FRONT_GUARD_SIZE,
+                           MAP_STACK);
   if (mem < 0 && mem > -4096) return 0;
   if (ct_raw_syscall6(SYS_mprotect, mem, CT_CLONE3_FRONT_GUARD_SIZE,
                       PROT_NONE, 0, 0, 0) != 0) {
@@ -5790,82 +6049,114 @@ static int ct_clone3_front_stack_ready(struct ct_clone3_copy *slot) {
                           CT_CLONE3_FRONT_STACK_SIZE;
   return 1;
 }
+#endif
 
-/* Prepare's half (see above): for a clone3 with CLONE_CLEAR_SIGHAND whose
- * flag the shim removes, claim its slot, rewrite frame[1] and frame[2] to
- * the copy and return CT_SYSCALL_FRONT_CLONE3_CLEAR; otherwise leave the
- * frame alone and return CT_SYSCALL_FRONT_ORDINARY. `route` is the entry's
- * CT_CLONE3_FRONT_ROUTE_*: the replacement's fork-like child does the
- * replacement body's child bookkeeping, and takes the fork sample for it
- * here. errno is the program's on return. */
+/* Prepare's half for a clone3 (see "A syscall(2) CLONE3 IS ISSUED FROM A
+ * SLOT'S COPY"): -1 when `frame` ({nr, a1..a6}) is not a clone3; otherwise
+ * the front's kind -- CT_SYSCALL_FRONT_CLONE3 for a child that shares the
+ * caller's stack, CT_SYSCALL_FRONT_CLONE3_CLEAR (x86-64) for one whose
+ * CLONE_CLEAR_SIGHAND the shim removes, CT_SYSCALL_FRONT_ORDINARY for any
+ * other -- with frame[1] and frame[2] rewritten to the slot's copy, or left
+ * alone when no slot could be claimed. `route` is the entry's
+ * CT_CLONE3_FRONT_ROUTE_*: the replacement's fork-like CLONE_CLEAR_SIGHAND
+ * child does the replacement body's child bookkeeping, and takes the fork
+ * sample for it here. errno is the program's on return. */
 __attribute__((visibility("hidden"))) int
-ct_linux_syscall_front_clear_begin(long *frame, int route) {
+ct_linux_syscall_front_clone3_begin(long *frame, int route) {
 #ifdef SYS_clone3
-  if (frame[0] != SYS_clone3 || !ct_trapsig_active())
-    return CT_SYSCALL_FRONT_ORDINARY;
+  if (frame[0] != SYS_clone3) return -1;
   int saved_errno = errno;
-  unsigned long long flags = 0;
-  int refs = 1;
-  if (frame[1] != 0 && ct_clone_args_read(&flags, frame[1], sizeof(flags)) == 0 &&
-      ct_clone_flags_make_vm_process(flags))
-    refs = 2;
-  struct ct_clone3_copy *slot = ct_clone3_clear_sighand_claim(frame + 1, refs);
-  if (slot != NULL && !ct_clone3_front_stack_ready(slot)) {
+  struct ct_clone3_snapshot snap;
+  ct_clone3_snapshot_take(frame[1], frame[2], &snap);
+  unsigned long long flags = ct_clone3_snapshot_flags(&snap);
+  ct_raw_clone3_capture(frame[1], ct_clone3_snapshot_class(&snap));
+  int kind = CT_SYSCALL_FRONT_ORDINARY;
+  if (snap.state == CT_CLONE3_SNAP_COPY && (flags & CLONE_VM) != 0 &&
+      ct_clone3_snapshot_stack(&snap) == 0)
+    kind = CT_SYSCALL_FRONT_CLONE3;
+#if defined(__x86_64__)
+  if (ct_trapsig_active() && ct_clone3_snapshot_clears_sighand(&snap))
+    kind = CT_SYSCALL_FRONT_CLONE3_CLEAR;
+#endif
+  /* Only the CLONE_CLEAR_SIGHAND child reads the slot after the call. */
+  struct ct_clone3_copy *slot = ct_clone3_copy_claim_for(
+      &snap, kind == CT_SYSCALL_FRONT_CLONE3_CLEAR &&
+                 ct_clone_child_runs_beside_creator(flags));
+#if defined(__x86_64__)
+  if (slot != NULL && kind == CT_SYSCALL_FRONT_CLONE3_CLEAR &&
+      !ct_clone3_front_stack_ready(slot)) {
     __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
     slot = NULL;
   }
+#endif
   if (slot == NULL) {
+    /* The body fails the call with ENOMEM. */
     errno = saved_errno;
     return CT_SYSCALL_FRONT_ORDINARY;
   }
-  slot->front_route = route;
-  slot->front_forks = 0;
-  slot->front_parent_single = 1;
-  if (route == CT_CLONE3_FRONT_ROUTE_REPLACEMENT &&
-      (flags & CLONE_VM) == 0 && !CT_BYPASS() && ct_raw_fork_sample != NULL &&
-      ct_raw_fork_child != NULL) {
-    /* What ct_linux_preload_syscall_body samples before a fork-like call. */
-    slot->front_forks = 1;
-    slot->front_parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
+#if defined(__x86_64__)
+  if (kind == CT_SYSCALL_FRONT_CLONE3_CLEAR) {
+    slot->block[CT_CLONE3_FLAGS_OFFSET / 8] &= ~CLONE_CLEAR_SIGHAND;
+    slot->front_route = route;
+    slot->front_forks = 0;
+    slot->front_parent_single = 1;
+    if (route == CT_CLONE3_FRONT_ROUTE_REPLACEMENT &&
+        (flags & CLONE_VM) == 0 && !CT_BYPASS() && ct_raw_fork_sample != NULL &&
+        ct_raw_fork_child != NULL) {
+      /* What ct_linux_preload_syscall_body samples before a fork-like call. */
+      slot->front_forks = 1;
+      slot->front_parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
+    }
   }
+#endif
+  (void)route;
   frame[1] = (long)slot->block;
-  if ((unsigned long)frame[2] > CT_CLONE3_COPY_CAP)
-    frame[2] = CT_CLONE3_COPY_CAP;
+  frame[2] = slot->kernel_size;
   errno = saved_errno;
-  return CT_SYSCALL_FRONT_CLONE3_CLEAR;
+  return kind;
 #else
   (void)frame;
   (void)route;
-  return CT_SYSCALL_FRONT_ORDINARY;
+  return -1;
 #endif
 }
 
-/* Finish's half, in the parent (or after the call failed): if `frame` is a
- * call issued from a slot's copy, put the program's pointer and size back
- * in it and free the parent's reference (naming its CLONE_VM process, which
- * holds the other). Returns 1 if it was. */
+/* For a clone3 a syscall(2) front prepared: args holds the first two
+ * arguments as the front passed them on (the slot's block and size); they
+ * are replaced with the program's, kernel gets the two the kernel is
+ * given, child_class the class of child from the copy, and the class is
+ * captured again for the program's block (a signal handler's clone3 on
+ * this thread may have captured its own since prepare). Returns 0, with
+ * nothing changed, when args names no slot: the front could not claim
+ * one, and the caller fails the call with ENOMEM. errno is not touched. */
 __attribute__((visibility("hidden"))) int
-ct_linux_syscall_front_clear_end(long *frame, long result) {
-#ifdef SYS_clone3
-  if (frame[0] != SYS_clone3) return 0;
-  struct ct_clone3_copy *slot = ct_clone3_copy_of(frame[1]);
+ct_linux_syscall_clone3_unwrap(long *args, long *kernel, int *child_class) {
+  struct ct_clone3_copy *slot = ct_clone3_copy_of(args[0]);
   if (slot == NULL) return 0;
-  unsigned long long flags = slot->block[CT_CLONE3_FLAGS_OFFSET / 8];
-  frame[1] = slot->program_args;
-  frame[2] = slot->program_size;
-  if (result < 0)
-    __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE); /* no child */
-  else
-    ct_clone3_copy_release(
-        slot, ct_clone_flags_make_vm_process(flags) ? result : 0);
+  args[0] = slot->program_args;
+  args[1] = slot->program_size;
+  kernel[0] = slot->kernel_args;
+  kernel[1] = slot->kernel_size;
+  *child_class = slot->child_class;
+  ct_raw_clone3_capture(args[0], slot->child_class);
   return 1;
-#else
-  (void)frame;
-  (void)result;
-  return 0;
-#endif
 }
 
+/* After a clone3 issued from the slot whose block is handle returned
+ * result here: the creator (any result but 0) frees it, a fork-like child
+ * (child_forks) frees it in its own copy, and a child sharing the
+ * creator's memory leaves it to the creator. */
+__attribute__((visibility("hidden"))) void
+ct_linux_syscall_clone3_done(long handle, long result, int child_forks) {
+  struct ct_clone3_copy *slot = ct_clone3_copy_of(handle);
+  if (slot == NULL) return;
+  if (result != 0)
+    ct_clone3_copy_creator_done(slot, result);
+  else if (child_forks)
+    __atomic_store_n(&slot->state, 0, __ATOMIC_RELEASE);
+}
+
+#if defined(__x86_64__)
 /* The child's step c (see linux_syscall_front.h), on the slot's stack with
  * every signal blocked: what the kernel's CLONE_CLEAR_SIGHAND would have
  * given it (ct_trapsig_clear_sighand). A fork-like child first does what
@@ -5888,11 +6179,12 @@ ct_linux_syscall_front_clear_child(long block) {
   }
   int saved_errno = errno;
   long args[6] = {slot->program_args, slot->program_size, 0, 0, 0, 0};
+  long kernel_args[6] = {slot->kernel_args, slot->kernel_size, 0, 0, 0, 0};
   if (slot->front_route == CT_CLONE3_FRONT_ROUTE_REPLACEMENT) {
-    ct_raw_owner_after_raw_fork(SYS_clone3, args[0], 0);
+    ct_raw_owner_after_raw_fork(1, 0);
     if (slot->front_forks) ct_raw_fork_child(slot->front_parent_single);
     ct_trapsig_clear_sighand();
-    ct_raw_notify_libc_hooks(SYS_clone3, args, 0);
+    ct_raw_notify_libc_hooks(SYS_clone3, args, kernel_args, 0);
   } else {
     ct_linux_preload_after_raw_fork_syscall(SYS_clone3, args[0], 0);
     ct_trapsig_clear_sighand();
@@ -5901,44 +6193,25 @@ ct_linux_syscall_front_clear_child(long block) {
   errno = saved_errno;
   return block;
 }
-#else /* !__x86_64__: the front never issues CT_SYSCALL_FRONT_CLONE3_CLEAR */
-__attribute__((visibility("hidden"))) int
-ct_linux_syscall_front_clear_begin(long *frame, int route) {
-  (void)frame;
-  (void)route;
-  return CT_SYSCALL_FRONT_ORDINARY;
-}
-__attribute__((visibility("hidden"))) int
-ct_linux_syscall_front_clear_end(long *frame, long result) {
-  (void)frame;
-  (void)result;
-  return 0;
-}
 #endif
 
 /* The replacement's front, before a call whose child shares the caller's
  * stack: what ct_linux_preload_syscall_body does before such a call (the
  * trap-signal record of a CLONE_SETTLS child's creator; nothing else of the
  * body applies to a vfork or a CLONE_VM clone, which is no fork, exec or
- * exit). `frame` is {nr, a1, ..., a6}. errno is the program's. */
+ * exit). `frame` is {nr, a1, ..., a6}; a clone3 is prepared first (see "A
+ * syscall(2) CLONE3 IS ISSUED FROM A SLOT'S COPY"), so the trap-signal
+ * record reads the copy the kernel is given. errno is the program's. */
 __attribute__((visibility("hidden"), used)) int
 ct_linux_preload_syscall_front_prepare(long *frame) {
-  /* The program's arguments: a clone3 with CLONE_CLEAR_SIGHAND is issued
-   * from a copy (see "A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND"), and
-   * the bookkeeping is about the program's call. */
-  long program[CT_SYSCALL_FRONT_FRAME_WORDS];
-  memcpy(program, frame, sizeof(program));
-  int kind = ct_linux_syscall_front_clear_begin(
+  int kind = ct_linux_syscall_front_clone3_begin(
       frame, CT_CLONE3_FRONT_ROUTE_REPLACEMENT);
-  if (kind == CT_SYSCALL_FRONT_ORDINARY)
+  if (kind < 0)
     kind = ct_linux_syscall_shares_callers_stack(frame[0], frame[1],
                                                  frame[2]);
   if (kind == CT_SYSCALL_FRONT_ORDINARY) return kind;
   int saved_errno = errno;
-  ct_trapsig_clone_before(program[0], program + 1);
-  /* The class of child the classifier records, from the flags as the kernel
-   * is about to read them (see "THE CLASS OF CHILD"). */
-  ct_raw_clone3_capture_before(program[0], program[1], program[2]);
+  ct_trapsig_clone_before(frame[0], frame + 1);
   errno = saved_errno;
   return kind;
 }
@@ -5950,20 +6223,29 @@ ct_linux_preload_syscall_front_prepare(long *frame) {
  * a CLONE_VM process, write its tree-ledger entry
  * (ct_linux_preload_after_raw_fork_syscall). The child returned straight to
  * the program and did none of it, as the inline route's child does
- * (ct_inline_clone_stub_trap). Returns syscall(2)'s value: -1 with errno for
- * an error, otherwise the result with errno as the parent found it here (a
- * vfork child may have changed it, as with glibc's syscall(2)). */
+ * (ct_inline_clone_stub_trap). A clone3 issued from a slot's copy is
+ * recorded as the program's call, and the slot is freed last. Returns
+ * syscall(2)'s value: -1 with errno for an error, otherwise the result with
+ * errno as the parent found it here (a vfork child may have changed it, as
+ * with glibc's syscall(2)). */
 __attribute__((visibility("hidden"), used)) long
 ct_linux_preload_syscall_front_finish(long result, const long *frame) {
   int saved_errno = errno;
   long program[CT_SYSCALL_FRONT_FRAME_WORDS];
+  long kernel[CT_SYSCALL_FRONT_FRAME_WORDS];
   memcpy(program, frame, sizeof(program));
-  /* A clone3 issued from a copy is recorded as the program's call. */
-  ct_linux_syscall_front_clear_end(program, result);
+  memcpy(kernel, frame, sizeof(kernel));
   long nr = program[0];
-  const long *args = program + 1;
-  ct_trapsig_clone_after(nr, args, result);
-  ct_raw_notify_libc_hooks(nr, args, result);
+  int clone3_class = CT_RAW_CHILD_UNKNOWN;
+  int from_slot = 0;
+#ifdef SYS_clone3
+  if (nr == SYS_clone3)
+    from_slot = ct_linux_syscall_clone3_unwrap(program + 1, kernel + 1,
+                                               &clone3_class);
+#endif
+  ct_trapsig_clone_after(nr, kernel + 1, result);
+  ct_raw_notify_libc_hooks(nr, program + 1, kernel + 1, result);
+  if (from_slot) ct_linux_syscall_clone3_done(frame[1], result, 0);
   if (result < 0 && result >= -4095) {
     errno = (int)-result;
     return -1;
@@ -5979,6 +6261,27 @@ __attribute__((visibility("hidden"), used)) long
 ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
                               long a5, long a6) {
   int saved_errno = errno;
+  /* The program's arguments, and the ones the kernel is given: they differ
+   * only for a clone3, which the front prepared (see "A syscall(2) CLONE3
+   * IS ISSUED FROM A SLOT'S COPY"). */
+  long trap_args[6] = {a1, a2, a3, a4, a5, a6};
+  long kernel_args[6] = {a1, a2, a3, a4, a5, a6};
+  int clone3_class = CT_RAW_CHILD_UNKNOWN;
+  long clone3_handle = 0;
+#ifdef SYS_clone3
+  if (nr == SYS_clone3) {
+    if (!ct_linux_syscall_clone3_unwrap(trap_args, kernel_args,
+                                        &clone3_class)) {
+      /* The front found no slot for its copy (a failed mmap). */
+      ct_raw_notify_libc_hooks(nr, trap_args, trap_args, -ENOMEM);
+      errno = ENOMEM;
+      return -1;
+    }
+    clone3_handle = a1;
+    a1 = trap_args[0];
+    a2 = trap_args[1];
+  }
+#endif
   /* Once installed, this replacement is what libc's syscall(2) -- and the
    * shim's own `syscall` interposer, whose body the same patch redirects --
    * runs, so the end-of-image work the interposer and the inline trap do
@@ -6003,29 +6306,30 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
     /* No exec hook runs for a raw exec: classify its target here. */
     ct_linux_check_raw_exec_entry(nr, a1, a2, a5);
   }
-  int forks = ct_raw_call_forks_process(nr, a1) && !CT_BYPASS() &&
-              ct_raw_fork_sample != NULL && ct_raw_fork_child != NULL;
+  int child_forks = ct_raw_call_forks(nr, a1, clone3_class);
+  int forks = child_forks && !CT_BYPASS() && ct_raw_fork_sample != NULL &&
+              ct_raw_fork_child != NULL;
   int parent_single = forks ? CT_CALL_HOOK(ct_raw_fork_sample()) : 1;
-  /* The class of child the classifier records, from the flags as the kernel
-   * is about to read them (see "THE CLASS OF CHILD"). */
-  ct_raw_clone3_capture_before(nr, a1, a2);
   int execs = nr == SYS_execve
 #ifdef SYS_execveat
               || nr == SYS_execveat
 #endif
       ;
-  long trap_args[6] = {a1, a2, a3, a4, a5, a6};
   struct ct_trapsig_exec_state trap_exec;
   long result;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
-  ct_trapsig_clone_before(nr, trap_args);
+  ct_trapsig_clone_before(nr, kernel_args);
   if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
-    result = ct_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
-  ct_trapsig_clone_after(nr, trap_args, result);
+    result = ct_raw_syscall6(nr, kernel_args[0], kernel_args[1],
+                             kernel_args[2], kernel_args[3], kernel_args[4],
+                             kernel_args[5]);
+  ct_trapsig_clone_after(nr, kernel_args, result);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
-  ct_raw_owner_after_raw_fork(nr, a1, result);
+  ct_raw_owner_after_raw_fork(child_forks, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
-  ct_raw_notify_libc_hooks(nr, trap_args, result);
+  ct_raw_notify_libc_hooks(nr, trap_args, kernel_args, result);
+  if (clone3_handle != 0)
+    ct_linux_syscall_clone3_done(clone3_handle, result, child_forks);
   if (result < 0 && result >= -4095) {
     errno = (int)-result;
     return -1;

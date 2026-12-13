@@ -1556,25 +1556,31 @@ static void repro_linux_resolve_libc_syscall(void) {
  * arguments. */
 extern int ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2)
     __attribute__((visibility("hidden")));
-/* linux_preload_runtime.nim, "A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND":
- * a clone3 with that flag is issued by the front from a copy without it,
- * and its child applies the flag itself. */
-extern int ct_linux_syscall_front_clear_begin(long *frame, int route)
+/* linux_preload_runtime.nim, "A syscall(2) CLONE3 IS ISSUED FROM A SLOT'S
+ * COPY": the front reads a clone3's block once, into a slot, and the
+ * kernel is given that copy, whichever half issues the call; with
+ * CLONE_CLEAR_SIGHAND the flag is removed from the copy and the child
+ * applies it itself. */
+extern int ct_linux_syscall_front_clone3_begin(long *frame, int route)
     __attribute__((visibility("hidden")));
-extern int ct_linux_syscall_front_clear_end(long *frame, long result)
+extern int ct_linux_syscall_clone3_unwrap(long *args, long *kernel,
+                                          int *child_class)
+    __attribute__((visibility("hidden")));
+extern void ct_linux_syscall_clone3_done(long handle, long result,
+                                         int child_forks)
     __attribute__((visibility("hidden")));
 #define REPRO_CLONE3_FRONT_ROUTE_INTERPOSER 2 /* CT_CLONE3_FRONT_ROUTE_* */
+#define REPRO_RAW_CHILD_FORK 1                /* CT_RAW_CHILD_FORK */
 
-/* Before a call whose child shares the caller's stack, or a clone3 with
- * CLONE_CLEAR_SIGHAND whose flag the runtime removes. This entry does
- * nothing before such a call but forward it (no exit, exec or trap-signal
- * work applies to a vfork or a clone), so only the classification is left,
- * and for the clone3 its copy. */
+/* Before every clone3, and a call whose child shares the caller's stack.
+ * This entry does nothing before such a call but forward it (no exit, exec
+ * or trap-signal work applies to a vfork or a clone), so only the
+ * classification is left, and for the clone3 its copy. */
 __attribute__((visibility("hidden"), used)) int
 repro_linux_syscall_front_prepare(long *frame) {
-  int kind = ct_linux_syscall_front_clear_begin(
+  int kind = ct_linux_syscall_front_clone3_begin(
       frame, REPRO_CLONE3_FRONT_ROUTE_INTERPOSER);
-  if (kind != 0) return kind;
+  if (kind >= 0) return kind;
   return ct_linux_syscall_shares_callers_stack(frame[0], frame[1], frame[2]);
 }
 
@@ -1592,14 +1598,23 @@ repro_linux_syscall_front_finish(long result, const long *frame) {
   int saved_errno = errno;
   long program[7];
   memcpy(program, frame, sizeof(program));
-  /* A clone3 issued from a copy: the program's pointer back. */
-  ct_linux_syscall_front_clear_end(program, result);
+  /* A clone3 issued from a copy: the program's pointer back, the slot freed
+   * once its class has been used. */
+  long kernel[2];
+  int clone3_class = 0;
+  int from_slot = 0;
+#ifdef SYS_clone3
+  if (program[0] == SYS_clone3)
+    from_slot = ct_linux_syscall_clone3_unwrap(program + 1, kernel,
+                                               &clone3_class);
+#endif
   long value = result;
   if (result < 0 && result >= -4095) {
     saved_errno = (int)-result;
     value = -1;
   }
   ct_linux_preload_after_raw_fork_syscall(program[0], program[1], value);
+  if (from_slot) ct_linux_syscall_clone3_done(frame[1], value, 0);
   errno = saved_errno;
   return value;
 }
@@ -1656,23 +1671,44 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
       || number == SYS_execveat
 #endif
       );
+  /* A clone3 the front prepared is forwarded with the copy it classified,
+   * and its arguments are the program's from here on. */
+  long kernel[2] = {a0, a1};
+  long clone3_handle = 0;
+  int clone3_class = 0;
+#ifdef SYS_clone3
+  if (number == SYS_clone3) {
+    long program[2] = {a0, a1};
+    if (!ct_linux_syscall_clone3_unwrap(program, kernel, &clone3_class)) {
+      /* The front found no slot for its copy (a failed mmap). */
+      errno = ENOMEM;
+      return -1;
+    }
+    clone3_handle = a0;
+    a0 = program[0];
+    a1 = program[1];
+  }
+#endif
+  int child_forks = clone3_class == REPRO_RAW_CHILD_FORK;
   struct ct_trapsig_exec_state trap_exec;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
+  long result;
   if (repro_real_libc_syscall != NULL) {
-    long result = repro_real_libc_syscall(number, a0, a1, a2, a3, a4, a5);
-    if (execs) ct_trapsig_exec_failed(&trap_exec);
-    /* An earlier image can own the libc patch while this entry point merely
-     * forwards. It still must recognize its own raw-fork child before the
-     * application resumes and reaches this image's other interposers. */
-    ct_linux_preload_after_raw_fork_syscall(number, a0, result);
-    return result;
+    result = repro_real_libc_syscall(number, kernel[0], kernel[1], a2, a3,
+                                     a4, a5);
+  } else {
+    /* Fall back to the raw wrapper if libc's syscall wasn't dlsym-able
+     * (extremely unusual — implies a statically-linked host or a stripped
+     * libc). */
+    result = repro_raw_syscall6(number, kernel[0], kernel[1], a2, a3, a4, a5);
   }
-  /* Fall back to the raw wrapper if libc's syscall wasn't dlsym-able
-   * (extremely unusual — implies a statically-linked host or a stripped
-   * libc). */
-  long result = repro_raw_syscall6(number, a0, a1, a2, a3, a4, a5);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
+  /* An earlier image can own the libc patch while this entry point merely
+   * forwards. It still must recognize its own raw-fork child before the
+   * application resumes and reaches this image's other interposers. */
   ct_linux_preload_after_raw_fork_syscall(number, a0, result);
+  if (clone3_handle != 0)
+    ct_linux_syscall_clone3_done(clone3_handle, result, child_forks);
   return result;
 }
 
