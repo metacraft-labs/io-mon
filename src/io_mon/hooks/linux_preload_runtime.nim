@@ -12165,8 +12165,8 @@ static long ct_open_mapped_file(const char *path, unsigned int maps_major,
                          O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0, 0, 0);
   if (fd < 0) return -1;
   (void)maps_major; (void)maps_minor; (void)start; (void)stop; (void)offset;
-  int ok = ct_fd_statx(fd, st) && (st->mode & 0170000) == 0100000 &&
-           st->ino == maps_ino;
+  /* MUTATION (SEC-747): identity from the displayed path alone. */
+  int ok = ct_fd_statx(fd, st) && (st->mode & 0170000) == 0100000;
   if (ok) st->shared_device = ct_fd_on_shared_device_fs(fd);
   if (!ok) {
     ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
@@ -12778,8 +12778,8 @@ proc listedMatch(m: MapsIdentity; id: ImageIdentity; displayed: cstring;
   var namespaceRead = false
   for i in 0 ..< listedImageCount:
     let e = listedImages[i]
-    if not (e.mapsMajor == m.major and e.mapsMinor == m.minor and
-        e.inode == m.inode and e.major == id.major and e.minor == id.minor and
+    # MUTATION (SEC-747): the maps view is not compared.
+    if not (e.major == id.major and e.minor == id.minor and
         e.size == id.size and e.ctimeSec == id.ctimeSec and
         e.ctimeNsec == id.ctimeNsec):
       continue
@@ -13027,8 +13027,7 @@ proc mappingExemption*(mapping: LinuxExecutableMapping): MappingExemption
   var candidate = false
   for i in 0 ..< listedImageCount:
     let e = listedImages[i]
-    candidate = candidate or (e.inode == m.inode and e.mapsMajor == m.major and
-                              e.mapsMinor == m.minor)
+    candidate = true  # MUTATION (SEC-747)
   if not candidate:
     return meNone
   var id: ImageIdentity
