@@ -2733,6 +2733,17 @@ const
   BlessedToken* = "blessed"         ## ipc-connect: `1` when the shim found the
                                     ## connect to be the blessed daemon (see
                                     ## io_mon/blessed_daemon)
+  PeerFileToken* = "peerfile"      ## ipc-connect (Linux af_unix): the socket
+                                    ## FILE the peer is bound to, from the
+                                    ## kernel (sock_diag), as
+                                    ## `<major>:<minor>:<inode>` in decimal
+                                    ## (the device split as major(3) and
+                                    ## minor(3) split a stat st_dev), or
+                                    ## `unknown` (SEC-762)
+  PeerFileNsToken* = "peerfilens"   ## ipc-connect: the namespaces
+                                    ## `peerfile` was read in,
+                                    ## `net:<inode>,mnt:<inode>`
+  PeerFileUnknown* = "unknown"
   RunIdToken = "run"                ## process-start / ipc-connect: invocation run id
   NonceToken = "nonce"              ## ipc-connect: per-connection nonce (R8)
   ChanToken = "chan"                ## ROUND-3 S1: external-content channel class

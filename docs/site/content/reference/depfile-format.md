@@ -142,6 +142,17 @@ empty `path` with the `detail` token `image=unresolved`. Like every shim record 
 itself, so it is as trustworthy as the exec and file records and no more. See `docs/usage.md`, "The process-start
 image".
 
+### The Peer's Socket File
+
+On Linux, the `mrIpcConnect` record of an AF_UNIX connect names, besides the address the client dialled (`path`),
+the socket **file** the peer is bound to, as the kernel reports it: `peerfile=<major>:<minor>:<inode>` in `detail`, all
+decimal, the device split as `major(3)` and `minor(3)` split a `stat` `st_dev`. The dialled path does not identify the
+socket: in another mount namespace the same path can name another file. A consumer that trusts a peer by its socket
+compares `peerfile` with its own `stat` of that socket. `peerfilens=net:<inode>,mnt:<inode>` names the network and mount
+namespaces it was read in. When the file cannot be told (an abstract or unbound peer, a peer in another network
+namespace, the kernel's socket diagnostics unavailable or denied) the record says `peerfile=unknown`; a record from an
+older shim, or from macOS or Windows, has no `peerfile`. Neither matches any socket. (SEC-762)
+
 ## Elided Participant Work
 
 Another hooking library may run in the monitored program beside io-mon's shim: an agent harness's tracer, for

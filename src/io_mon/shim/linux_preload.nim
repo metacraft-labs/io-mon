@@ -892,6 +892,134 @@ long repro_linux_socket_peer_uid(int fd) {
   return -1;
 }
 
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <linux/unix_diag.h>
+
+/* THE PEER'S SOCKET FILE (SEC-762). Which socket file an AF_UNIX connect
+ * reached, from the kernel, not from the path the client dialled: the same
+ * path can name another socket file in another mount namespace (a bind
+ * mount), so the path is not the identity. sock_diag (netlink
+ * NETLINK_SOCK_DIAG, AF_UNIX) answers it: this socket's inode -> its peer's
+ * inode (UDIAG_SHOW_PEER) -> the file the peer is bound to (UDIAG_SHOW_VFS:
+ * the device, in the kernel's dev_t encoding, major in the high 12 bits
+ * above a 20-bit minor, and the inode). A stream peer is the server-side
+ * socket the connect created, which carries the listener's bound path, so no
+ * accept is needed. Every call is a raw system call (the shim's own
+ * interposers record nothing of it). sock_diag sees only sockets in the
+ * caller's network namespace, so the namespaces it ran in are reported too
+ * (`repro_linux_ns_inode`). Returns 1 with the identity, 0 when it cannot
+ * be told (unbound or abstract peer, another network namespace, sock_diag
+ * unavailable or denied): the consumer reads that as no identity. */
+static int repro_linux_unix_diag(int nl, unsigned int ino, unsigned int show,
+                                 unsigned int *peer, unsigned int *vfs_dev,
+                                 unsigned long long *vfs_ino) {
+  struct {
+    struct nlmsghdr nlh;
+    struct unix_diag_req req;
+  } msg;
+  memset(&msg, 0, sizeof msg);
+  msg.nlh.nlmsg_len = sizeof msg;
+  msg.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+  msg.nlh.nlmsg_flags = NLM_F_REQUEST;
+  msg.req.sdiag_family = AF_UNIX;
+  msg.req.udiag_ino = ino;
+  msg.req.udiag_show = show;
+  msg.req.udiag_cookie[0] = ~0U;   /* INET_DIAG_NOCOOKIE: any socket */
+  msg.req.udiag_cookie[1] = ~0U;
+  struct sockaddr_nl kernel;
+  memset(&kernel, 0, sizeof kernel);
+  kernel.nl_family = AF_NETLINK;
+  if (repro_raw_syscall6(SYS_sendto, nl, (long)&msg, sizeof msg, 0,
+                         (long)&kernel, sizeof kernel) != (long)sizeof msg)
+    return 0;
+  union {
+    struct nlmsghdr align;
+    char bytes[8192];
+  } buf;
+  long got = repro_raw_syscall6(SYS_recvfrom, nl, (long)buf.bytes,
+                                sizeof buf.bytes, 0, 0, 0);
+  if (got <= 0) return 0;
+  int left = (int)got;
+  for (struct nlmsghdr *h = &buf.align; NLMSG_OK(h, left);
+       h = NLMSG_NEXT(h, left)) {
+    if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY) return 0;  /* error or done */
+    if (h->nlmsg_len < NLMSG_LENGTH(sizeof(struct unix_diag_msg))) return 0;
+    struct unix_diag_msg *m = (struct unix_diag_msg *)NLMSG_DATA(h);
+    if (m->udiag_ino != ino) continue;
+    int found = 0;
+    int alen = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof *m));
+    for (struct rtattr *a = (struct rtattr *)(m + 1); RTA_OK(a, alen);
+         a = RTA_NEXT(a, alen)) {
+      if (a->rta_type == UNIX_DIAG_PEER && RTA_PAYLOAD(a) >= sizeof(unsigned int)) {
+        memcpy(peer, RTA_DATA(a), sizeof(unsigned int));
+        found = 1;
+      } else if (a->rta_type == UNIX_DIAG_VFS &&
+                 RTA_PAYLOAD(a) >= sizeof(struct unix_diag_vfs)) {
+        struct unix_diag_vfs v;
+        memcpy(&v, RTA_DATA(a), sizeof v);
+        *vfs_dev = v.udiag_vfs_dev;
+        *vfs_ino = v.udiag_vfs_ino;
+        found = 1;
+      }
+    }
+    return found;
+  }
+  return 0;
+}
+
+int repro_linux_socket_peer_file(int fd, unsigned int *major,
+                                 unsigned int *minor,
+                                 unsigned long long *ino) {
+#if defined(SYS_statx) && defined(SYS_socket)
+  unsigned char sx[256];
+  memset(sx, 0, sizeof sx);
+  if (repro_raw_syscall6(SYS_statx, fd, (long)"", AT_EMPTY_PATH,
+                         0x100 /* STATX_INO */, (long)sx, 0) != 0)
+    return 0;
+  unsigned long long own;
+  memcpy(&own, sx + 32, sizeof own);
+  long nl = repro_raw_syscall6(SYS_socket, AF_NETLINK,
+                               SOCK_RAW | SOCK_CLOEXEC, NETLINK_SOCK_DIAG,
+                               0, 0, 0);
+  if (nl < 0) return 0;
+  unsigned int peer = 0, dev = 0;
+  unsigned long long vfs = 0, unused = 0;
+  unsigned int unused_dev = 0, unused_peer = 0;
+  int ok = repro_linux_unix_diag((int)nl, (unsigned int)own, UDIAG_SHOW_PEER,
+                                 &peer, &unused_dev, &unused) &&
+           peer != 0 &&
+           repro_linux_unix_diag((int)nl, peer, UDIAG_SHOW_VFS, &unused_peer,
+                                 &dev, &vfs) &&
+           vfs != 0;
+  repro_raw_syscall6(SYS_close, nl, 0, 0, 0, 0, 0);
+  if (!ok) return 0;
+  *major = dev >> 20;
+  *minor = dev & 0xfffffU;
+  *ino = vfs;
+  return 1;
+#else
+  (void)fd; (void)major; (void)minor; (void)ino;
+  return 0;
+#endif
+}
+
+/* The inode of this process's namespace `kind` ("net", "mnt"), from
+ * /proc/self/ns, or 0. */
+unsigned long long repro_linux_ns_inode(char *kind) {
+  char link[64], target[64];
+  int n = snprintf(link, sizeof link, "/proc/self/ns/%s", kind);
+  if (n <= 0 || n >= (int)sizeof link) return 0;
+  long got = repro_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)link,
+                                (long)target, sizeof target - 1, 0, 0);
+  if (got <= 0) return 0;
+  target[got] = '\0';
+  char *open_bracket = strchr(target, '[');
+  if (open_bracket == NULL) return 0;
+  return strtoull(open_bracket + 1, NULL, 10);
+}
+
 /* The AF_UNIX address a client dialled, as text: the filesystem path, or
    "@<name>" for an abstract-namespace address (leading NUL). Returns the
    length written (excluding the terminator), 0 for an unnamed or non-AF_UNIX
@@ -1882,6 +2010,11 @@ proc c_socket_peer_pid(fd: cint): clong
   {.importc: "repro_linux_socket_peer_pid", raises: [].}
 proc c_socket_peer_uid(fd: cint): clong
   {.importc: "repro_linux_socket_peer_uid", raises: [].}
+proc c_socket_peer_file(fd: cint; major, minor: ptr cuint;
+                        ino: ptr culonglong): cint
+  {.importc: "repro_linux_socket_peer_file", raises: [].}
+proc c_ns_inode(kind: cstring): culonglong
+  {.importc: "repro_linux_ns_inode", raises: [].}
 proc c_sockaddr_un_path(address: pointer; addrLen: uint32; buf: ptr char;
                         cap: cint): cint
   {.importc: "repro_linux_sockaddr_un_path", raises: [].}
@@ -5186,6 +5319,8 @@ proc recordIpcConnect(fd: cint; address: pointer;
     return false
   var peerPid: uint64 = 0
   var peerUid: clong = -1
+  var peerFile = ""
+  var peerFileNs = ""
   var endpoint = ""
   var familyName = "af_other"
   case family
@@ -5195,6 +5330,19 @@ proc recordIpcConnect(fd: cint; address: pointer;
     if pid > 0:
       peerPid = uint64(pid)
     peerUid = c_socket_peer_uid(fd)
+    # Which socket FILE the peer is bound to, from the kernel (C note "THE
+    # PEER'S SOCKET FILE"): the path below is what the client dialled, and in
+    # another mount namespace it can name another file. A consumer that
+    # trusts a peer by its socket compares this with its own stat of that
+    # socket; `unknown` gives it nothing to compare (SEC-762).
+    var major, minor: cuint
+    var ino: culonglong
+    peerFile =
+      if c_socket_peer_file(fd, addr major, addr minor, addr ino) != 0:
+        $major & ":" & $minor & ":" & $ino
+      else:
+        PeerFileUnknown
+    peerFileNs = "net:" & $c_ns_inode("net") & ",mnt:" & $c_ns_inode("mnt")
     # The address the client DIALLED. On a socket-activated host every peer is
     # the activator (pid 1), so the pid cannot say which service was reached;
     # the endpoint can, and it is what a daemon trust declaration names
@@ -5228,7 +5376,11 @@ proc recordIpcConnect(fd: cint; address: pointer;
   record.path = endpoint
   record.detail = "connect " & familyName &
     (if peerPid == 0: " peer=unknown" else: " peer=" & $peerPid) &
-    (if peerUid >= 0: " peeruid=" & $peerUid else: "")
+    (if peerUid >= 0: " peeruid=" & $peerUid else: "") &
+    (if peerFile.len > 0:
+       " " & PeerFileToken & "=" & peerFile & " " & PeerFileNsToken & "=" &
+         peerFileNs
+     else: "")
   if family == 1:
     record.detail.add blessedConnectToken(endpoint, peerUid)
   emitRecord(record)
