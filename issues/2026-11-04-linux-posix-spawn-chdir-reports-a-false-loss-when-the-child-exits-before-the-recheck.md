@@ -1,11 +1,11 @@
 # Linux: posix_spawn with a chdir file action reports a false loss when the child exits before the re-check
 
-|             |                                                                         |
-| ----------- | ----------------------------------------------------------------------- |
-| Status      | open — design change, needs a human decision                            |
-| Observed in | io-mon `b60947c` (the behaviour arrived in `6fc4ba9`, already on `dev`) |
-| Recorded    | 2026-11-04                                                              |
-| Area        | Linux shim, `posix_spawn` / `posix_spawnp` hooks, post-spawn re-check   |
+|             |                                                                                                                   |
+| ----------- | ----------------------------------------------------------------------------------------------------------------- |
+| Status      | in-progress (a Linux CI host:fix-linux-posix-spawn-chdir-reports-a-false) — design change, needs a human decision |
+| Observed in | io-mon `b60947c` (the behaviour arrived in `6fc4ba9`, already on `dev`)                                           |
+| Recorded    | 2026-11-04                                                                                                        |
+| Area        | Linux shim, `posix_spawn` / `posix_spawnp` hooks, post-spawn re-check                                             |
 
 ## Observed
 

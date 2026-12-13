@@ -1167,11 +1167,11 @@
     },
     "metacraft-github-actions": {
       "locked": {
-        "lastModified": 1796324692,
-        "narHash": "sha256-CNNqCQ6gXmWpRszOcA2c3LWNoZz6rq0RreDVz/r8PZw=",
+        "lastModified": 1796929639,
+        "narHash": "sha256-8DZLP538BoBge28P7kN4fx0r2zuHCCl+ua6DGIoshEk=",
         "owner": "metacraft-labs",
         "repo": "metacraft-github-actions",
-        "rev": "b10addf052769496028bf5b8e16927f59e96eba5",
+        "rev": "6b8f97073ea51a69a8cffc30d70221950afcfeee",
         "type": "github"
       },
       "original": {
@@ -1765,11 +1765,11 @@
         "vscode-server": "vscode-server"
       },
       "locked": {
-        "lastModified": 1796606127,
-        "narHash": "sha256-Y/AlE8bs2Tj6gPEFn5WvjA/AHNCNJA/L1xz/3/TYrq4=",
+        "lastModified": 1796988375,
+        "narHash": "sha256-DVOgq2v9KG+maC7o01zPWZt1ga+XIEO/L6S5KyCqzFc=",
         "owner": "metacraft-labs",
         "repo": "devops-modules",
-        "rev": "c09dde499a860769f6dcc34fed95f375122c53e2",
+        "rev": "d23a2edd79e82d5812a1a161e88fa3c46dddb00b",
         "type": "github"
       },
       "original": {

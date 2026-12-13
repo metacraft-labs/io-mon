@@ -140,15 +140,16 @@ Each archive contains:
 - `io-mon` executable
 - `librepro_monitor_shim.so` (Linux), `librepro_monitor_shim.dylib` (macOS), or `repro_monitor_shim.dll` (Windows)
 
-Each release also carries `SHA256SUMS`, the SHA-256 of every asset, and `SHA256SUMS.sigstore.json`, a Sigstore signature of that file made by Metacraft's release workflow. Verify the signature, then the archive:
+Each release also carries `SHA256SUMS`, the SHA-256 of every asset, and `SHA256SUMS.sigstore.json`, a Sigstore signature of that file made by Metacraft's release workflow. Verify the signature, then the archive you downloaded; the archive is verified only when the whole command succeeds, and a script installs nothing unless it does:
 
 ```bash
+ARCHIVE=io-mon-<version>-linux-x86_64.tar.gz   # the archive you downloaded
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp '^https://github\.com/metacraft-labs/metacraft-github-actions/\.github/workflows/release-tools\.yml@' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-github-workflow-repository metacraft-labs/io-mon \
-  SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
+  SHA256SUMS &&
+  awk -v f="$ARCHIVE" '$2 == f' SHA256SUMS | sha256sum --check --strict -
 ```
 
 ---

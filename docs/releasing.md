@@ -50,18 +50,30 @@ and a passing full native suite.
    updated; it cannot silently waive signing for future releases. Required
    ad-hoc Mach-O execution signatures do not imply Developer ID signing.
 4. Create the matching `v<version>` tag at that tested commit, reachable from
-   `dev`. The tag workflow checks the successful dispatch at the same SHA,
+   `dev` and descended from the current `stable`
+   (`git merge-base --is-ancestor origin/stable <commit>`), so that step 6 can
+   fast-forward `stable` to it.
+   The tag workflow checks the successful dispatch at the same SHA,
    repeats the builds and tests, and verifies every draft asset's uploaded bytes
-   before publication. A retry refuses any differing existing asset.
+   before publication. For a signed release it first verifies the Sigstore
+   bundle of `SHA256SUMS` against the release workflow's exact identity, OIDC
+   issuer, repository, ref and commit; a bundle that does not verify keeps the
+   release a draft. A retry of a release that is still a draft replaces the
+   draft's assets with its own, which pass the same checks; a retry of a
+   published release refuses any differing asset.
 5. Track the dispatched `publish-release` run in
    [metacraft-desktop-packages](https://github.com/metacraft-labs/metacraft-desktop-packages/actions/workflows/publish-release.yaml).
    Verify x86_64 in the live apt and RPM indices and install from
    those repositories in clean environments. Also verify publication to the
    Homebrew tap and Scoop bucket, then run the publisher's live Homebrew and
    Scoop installation workflows. On each maintained Nix channel, install the
-   package with `nix profile install` from the published branch on every
-   system the release targets, and run its capture check. Every
-   installation check passes only when the installed package is the version
+   package with `nix profile install` from the published branch on Linux
+   x86_64 and macOS ARM64, the systems the Nix package covers; Windows x86_64
+   is checked through Scoop. Every installation check, on every channel, runs
+   the capture smoke check through the installed `io-mon` command, which must
+   find its installed shim: a real child reads and writes files, the capture
+   is complete with zero event loss and records those files, and the child's
+   exit status is preserved. It passes only when the installed package is the version
    being released and its installed files equal the released archive's bytes;
    an older version served by a stale index or cache fails it. The producer
    carries no package repository keys or bucket credentials.

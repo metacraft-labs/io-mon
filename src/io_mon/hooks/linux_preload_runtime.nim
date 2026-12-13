@@ -3090,12 +3090,18 @@ void ct_linux_preload_raw_enqueue_v1(long nr, const long *args,
     long result, int source, unsigned long address) {
   /* Another image owns the trap and has already run the call: ABI V2 hands a
    * subscriber only the completed call, with no callback before it. So this
-   * image can arm only now, before the event is queued here. A death between
-   * the call and this arm is not covered by THIS image's loss; it is covered
-   * by the owner's own armed loss when the owner is a build that arms (the
-   * owner's in-flight count spans its subscriber callbacks). Closing it for
-   * an owner that does not arm needs a pre-call callback, i.e. ABI V3. The
-   * fork bookkeeping runs first: it resets the in-flight count of a fork
+   * image can arm only now, before the event is queued here, and a death
+   * between the call and this arm would not be covered by THIS image's loss.
+   *
+   * That window is never open in a process, because no io-mon shim build
+   * ever becomes a subscriber (see "WHO CAN JOIN AN OWNER" above
+   * ct_linux_preload_raw_owner_join), so no pre-call callback is needed.
+   * Were one ever to join an owner, the owner's own armed loss would cover
+   * the window only when the owner arms (its in-flight count spans its
+   * subscriber callbacks), and an owner that does not arm would need a
+   * pre-call callback in the subscription ABI.
+   *
+   * The fork bookkeeping runs first: it resets the in-flight count of a fork
    * child, which must not undo the increment below. */
   ct_linux_preload_after_raw_fork_syscall(nr, args[0], result);
   __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
@@ -5218,6 +5224,20 @@ void ct_linux_preload_library_scan_all(const char *reason) {
   else ct_linux_preload_library_scan_owner(reason);
 }
 
+/* WHO CAN JOIN AN OWNER. This image joins only when the `syscall` entry it
+ * resolved (resolveDefaultSymbol, a dlsym(RTLD_DEFAULT) made from inside
+ * this image) already carries another image's jump. The shim links with
+ * -Bsymbolic (linux_preload.nim.cfg), and glibc answers an RTLD_DEFAULT
+ * lookup made from a DT_SYMBOLIC object with that object's own definition
+ * first, so every shim image resolves its own `syscall` interposer and
+ * patches it. Two shim images in one process therefore each own a patch of
+ * their own and neither joins the other (measured at io-mon 3a8cbc3 with two
+ * active images: each image's `syscall` jumps into its own replacement, and
+ * both report "not-attempted"). Only an image that resolved `syscall`
+ * through the global scope, which means one linked without -Bsymbolic,
+ * could patch another image's entry. Such builds predate the subscription
+ * API, so a join with one fails with "owner-api-unavailable", and the
+ * caller reports that its raw-syscall coverage is incomplete. */
 int ct_linux_preload_raw_owner_join(void *target) {
 #if defined(__x86_64__) || defined(__arm__)
   void *replacement = NULL;
