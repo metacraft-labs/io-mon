@@ -71,7 +71,15 @@ __attribute__((constructor)) static void read_in_constructor(void) {
 const char *initializer_data(void) { return data; }
 """)
 
-# The same read through raw `syscall` instructions of the library's own code.
+# The same read through raw `syscall` instructions of the library's own code
+# (`raw_read_file`), from its constructor. Built with `-DNO_CONSTRUCTOR` the
+# library has the same sites and only the toolchain's initializers; with
+# `-DIDLE_CONSTRUCTOR` its constructor is its own but reaches no site. Two
+# builds imitate the toolchain's initializers by name: `-DNAMED_FRAME_DUMMY`
+# calls its constructor `frame_dummy` (global, or `static` like the
+# toolchain's with `-DFRAME_DUMMY_LINKAGE=static`), and `-DINIT_SECTION` has no
+# constructor but appends a call to the reading function to `.init`, so the
+# toolchain's `_init` runs it.
 writeFile(work / "raw_reader.c", """
 #include <fcntl.h>
 #include <stdlib.h>
@@ -86,15 +94,61 @@ static long raw4(long nr, long a, long b, long c) {
                    : "rcx", "r11", "memory");
   return ret;
 }
+int raw_read_file(const char *path) {
+  long fd = raw4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY);
+  if (fd < 0) return 51;
+  if (raw4(SYS_read, fd, (long)data, sizeof data - 1) <= 0) return 52;
+  raw4(SYS_close, fd, 0, 0);
+  return 0;
+}
+#if defined(IDLE_CONSTRUCTOR)
+static volatile int idle;
+__attribute__((constructor)) static void idle_constructor(void) { idle = 1; }
+#elif defined(NAMED_FRAME_DUMMY)
+#ifndef FRAME_DUMMY_LINKAGE
+#define FRAME_DUMMY_LINKAGE
+#endif
+__attribute__((constructor)) FRAME_DUMMY_LINKAGE void frame_dummy(void) {
+  const char *path = getenv("""" & InputEnv & """");
+  if (path == NULL) return;
+  int failed = raw_read_file(path);
+  if (failed) _exit(failed);
+}
+#elif defined(INIT_SECTION)
+__attribute__((used)) static void read_from_init(void) {
+  const char *path = getenv("""" & InputEnv & """");
+  if (path == NULL) return;
+  int failed = raw_read_file(path);
+  if (failed) _exit(failed);
+}
+__asm__(".section .init,\"ax\",@progbits\n\tcall read_from_init\n\t.text");
+#elif !defined(NO_CONSTRUCTOR)
 __attribute__((constructor)) static void read_in_constructor(void) {
   const char *path = getenv("""" & InputEnv & """");
   if (path == NULL) return;
-  long fd = raw4(SYS_openat, AT_FDCWD, (long)path, O_RDONLY);
-  if (fd < 0) _exit(51);
-  if (raw4(SYS_read, fd, (long)data, sizeof data - 1) <= 0) _exit(52);
-  raw4(SYS_close, fd, 0, 0);
+  int failed = raw_read_file(path);
+  if (failed) _exit(failed);
 }
+#endif
 const char *initializer_data(void) { return data; }
+""")
+
+# A library with no raw syscall of its own whose constructor reads through
+# another library's (`raw_read_file`): the sites it reaches are not its own.
+writeFile(work / "cross_reader.c", """
+#include <stdlib.h>
+#include <unistd.h>
+int raw_read_file(const char *path);
+const char *initializer_data(void);
+static const char *seen = "unset";
+__attribute__((constructor)) static void read_through_other(void) {
+  const char *path = getenv("""" & InputEnv & """");
+  if (path == NULL) return;
+  int failed = raw_read_file(path);
+  if (failed) _exit(failed);
+  seen = initializer_data();
+}
+const char *cross_data(void) { return seen; }
 """)
 
 # A constructor whose only interposed call is a lookup: its evidence is the
@@ -198,7 +252,10 @@ const char *initializer_data(void) { return data; }
 """)
 
 # `dlopen <lib>`, `dlmopen <lib>`, `read <file>`, or nothing: then print
-# what the library's initializer read.
+# what the library's initializer read. `call <lib> <file>` dlopens the library
+# and has `main` read the file through its `raw_read_file`; `swap <lib>
+# <other>` dlopens the library, dlcloses it, renames `<other>` over its path
+# and dlopens that path again.
 writeFile(work / "loader.c", """
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -210,6 +267,20 @@ int main(int argc, char **argv) {
   if (argc < 3) return 2;
   void *h = NULL;
   if (strcmp(argv[1], "dlopen") == 0) h = dlopen(argv[2], RTLD_NOW);
+  else if (strcmp(argv[1], "swap") == 0 && argc > 3) {
+    h = dlopen(argv[2], RTLD_NOW);
+    if (h == NULL || dlclose(h) != 0) return 5;
+    if (rename(argv[3], argv[2]) != 0) return 7;
+    h = dlopen(argv[2], RTLD_NOW);
+    Dl_info where;
+    if (h != NULL && dladdr(dlsym(h, "initializer_data"), &where) != 0)
+      fprintf(stderr, "reloaded-at=%p\n", where.dli_fbase);
+  } else if (strcmp(argv[1], "call") == 0 && argc > 3) {
+    h = dlopen(argv[2], RTLD_NOW);
+    if (h == NULL) return 4;
+    int (*rd)(const char *) = (int (*)(const char *))dlsym(h, "raw_read_file");
+    if (rd == NULL || rd(argv[3]) != 0) return 6;
+  }
   else if (strcmp(argv[1], "dlmopen") == 0)
     h = dlmopen(LM_ID_BASE, argv[2], RTLD_NOW);
   else if (strcmp(argv[1], "read") == 0) {
@@ -247,6 +318,25 @@ const char *initializer_data(void);
 int main(void) { printf("initializer-read=%s", initializer_data()); return 0; }
 """)
 
+# `main` reads the file named by its argument through the start-up library's
+# raw syscalls, then prints what the library's initializer read.
+writeFile(work / "startup_raw.c", """
+#include <stdio.h>
+int raw_read_file(const char *path);
+const char *initializer_data(void);
+int main(int argc, char **argv) {
+  if (argc > 1 && raw_read_file(argv[1]) != 0) return 3;
+  printf("main-read=%s", initializer_data());
+  return 0;
+}
+""")
+
+writeFile(work / "startup_cross.c", """
+#include <stdio.h>
+const char *cross_data(void);
+int main(void) { printf("initializer-read=%s", cross_data()); return 0; }
+""")
+
 let readerLib = work / "libreader.so"
 let nestedLib = work / "libnested.so"
 let rawLib = work / "librawreader.so"
@@ -261,8 +351,47 @@ compile("-shared", "-fPIC", "-O1",
   work / "reader.c", "-o", nestedLib)
 compile("-shared", "-fPIC", "-O1", work / "reader.c", "-o", startupLib)
 compile("-shared", "-fPIC", "-O1", work / "lookup.c", "-o", lookupLib)
+# Raw-syscall libraries, by initializer: the toolchain's only (`plain`), the
+# same stripped of its symbol table, an own constructor that reaches no site
+# (`idle`), and, linked at start-up, a constructor of another library that
+# reaches this one's sites (`cross`).
+let plainRawLib = work / "plaindir" / "librawplain.so"
+let strippedRawLib = work / "strippeddir" / "librawplain.so"
+let idleRawLib = work / "idledir" / "librawplain.so"
+let crossLib = work / "crossdir" / "libcross.so"
+let namedFrameDummyLib = work / "libnamedframedummy.so"
+let staticFrameDummyLib = work / "libstaticframedummy.so"
+let initSectionLib = work / "libinitsection.so"
+let startupPlain = work / "startup-plain"
+let startupStripped = work / "startup-stripped"
+let startupIdle = work / "startup-idle"
+let startupCross = work / "startup-cross"
 when defined(amd64):
   compile("-shared", "-fPIC", "-O1", work / "raw_reader.c", "-o", rawLib)
+  for dir in ["plaindir", "strippeddir", "idledir", "crossdir"]:
+    createDir(work / dir)
+  compile("-shared", "-fPIC", "-O1", "-DNO_CONSTRUCTOR",
+    work / "raw_reader.c", "-o", plainRawLib)
+  compile("-shared", "-fPIC", "-O1", "-DNO_CONSTRUCTOR", "-s",
+    work / "raw_reader.c", "-o", strippedRawLib)
+  compile("-shared", "-fPIC", "-O1", "-DIDLE_CONSTRUCTOR",
+    work / "raw_reader.c", "-o", idleRawLib)
+  compile("-shared", "-fPIC", "-O1", "-DNAMED_FRAME_DUMMY",
+    work / "raw_reader.c", "-o", namedFrameDummyLib)
+  compile("-shared", "-fPIC", "-O1", "-DNAMED_FRAME_DUMMY",
+    "-DFRAME_DUMMY_LINKAGE=static", work / "raw_reader.c", "-o",
+    staticFrameDummyLib)
+  compile("-shared", "-fPIC", "-O1", "-DINIT_SECTION",
+    work / "raw_reader.c", "-o", initSectionLib)
+  compile("-shared", "-fPIC", "-O1", work / "cross_reader.c", "-o", crossLib,
+    "-L" & work / "plaindir", "-lrawplain", "-Wl,-rpath," & work / "plaindir")
+  for (exe, dir) in [(startupPlain, "plaindir"), (startupStripped, "strippeddir"),
+                     (startupIdle, "idledir")]:
+    compile("-O1", work / "startup_raw.c", "-o", exe, "-L" & work / dir,
+      "-lrawplain", "-Wl,-rpath," & work / dir)
+  compile("-O1", work / "startup_cross.c", "-o", startupCross,
+    "-L" & work / "crossdir", "-lcross", "-Wl,-rpath," & work / "crossdir",
+    "-Wl,-rpath," & work / "plaindir")
 let loader = work / "loader"
 compile("-O1", work / "loader.c", "-o", loader, "-ldl")
 # The initializer runs at start-up: a DT_NEEDED library, found by RUNPATH.
@@ -515,6 +644,106 @@ suite "a library initializer's reads are recorded or graded incomplete":
       check run.exitCode == 0
       check run.mentions(input) or run.completeness == mcIncomplete
       check run.losses(LateSitesLoss) == 1
+
+    # Raw sites patched after initializers ran are a loss only when one of
+    # those initializers may have reached them: one the toolchain did not
+    # supply (`_init` and `frame_dummy` are), in any object of the window.
+    test "a start-up library's raw sites reached only by main: complete":
+      # Its only initializers are the toolchain's, so nothing ran its sites
+      # before the shim patched them, and `main`'s read through them traps.
+      let run = monitored(@[startupPlain, input], @[])
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 0
+      check run.completeness == mcComplete
+
+    test "a dlopen'd library's raw sites reached only by main: complete":
+      let run = monitored(@[loader, "call", plainRawLib, input], @[])
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 0
+      check run.completeness == mcComplete
+
+    test "a start-up library with its own constructor: incomplete, though idle":
+      # The shim does not trace what a constructor calls: any initializer
+      # the toolchain did not supply may have reached the sites.
+      let run = monitored(@[startupIdle, input], @[])
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 1
+      check run.records.anyIt(it.kind == mrEventLoss and
+        LateSitesLoss in it.detail and "idle_constructor" in it.detail and
+        "(startup)" in it.detail)
+      check run.completeness == mcIncomplete
+
+    test "a start-up library stripped of its symbol table: incomplete":
+      # Its initializers cannot be named, so they may reach its sites.
+      let run = monitored(@[startupStripped, input], @[])
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.records.anyIt(it.kind == mrEventLoss and
+        LateSitesLoss in it.detail and "no symbol table" in it.detail)
+      check run.completeness == mcIncomplete
+
+    test "another library's constructor reaching a start-up library's raw sites: incomplete":
+      # The library with the sites has only the toolchain's initializers; the
+      # constructor that ran them is another library's, which has no site.
+      let env = @[(InputEnv, input)]
+      check "initializer-read=initializer input" in
+        unmonitored(@[startupCross], env)
+      let run = monitored(@[startupCross], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.records.anyIt(it.kind == mrEventLoss and
+        "read_through_other" in it.detail)
+      check run.completeness == mcIncomplete
+
+    for (lib, initializer, how) in [
+        (namedFrameDummyLib, "frame_dummy", "global frame_dummy"),
+        (staticFrameDummyLib, "frame_dummy", "static frame_dummy"),
+        (initSectionLib, "_init", "code appended to .init")]:
+      test "a constructor of its own named like the toolchain's (" & how &
+          "): incomplete":
+        # The name is the toolchain's, the code is not: a constructor called
+        # `frame_dummy` outside the C runtime's `crtbegin` (global, or local
+        # to another file), and an `_init` whose `.init` section carries more
+        # than `crti.o` and `crtn.o`.
+        # Both read through the library's raw sites before the shim patches
+        # them, so a name alone must not clear them.
+        let env = @[(InputEnv, input)]
+        check "initializer-read=initializer input" in
+          unmonitored(@[loader, "dlopen", lib], env)
+        let run = monitored(@[loader, "dlopen", lib], env)
+        check run.exitCode == 0
+        check run.losses(LateSitesLoss) == 1
+        check run.records.anyIt(it.kind == mrEventLoss and
+          LateSitesLoss in it.detail and initializer in it.detail)
+        check run.completeness == mcIncomplete
+
+    test "a library replaced and loaded again at its old address is a new window":
+      # The first load has only the toolchain's initializers; then the file
+      # is replaced by one whose constructor reads through its raw sites, and
+      # loaded again by the same name, typically at the same address. The
+      # shim snapshots the link map just before each dlopen, so the second
+      # load's objects are told from the first's.
+      let swapDir = work / "swapdir"
+      createDir(swapDir)
+      let swapped = swapDir / "libswap.so"
+      let replacement = swapDir / "libswap-next.so"
+      proc stage() =
+        copyFile(plainRawLib, swapped)
+        copyFile(rawLib, replacement)
+      let env = @[(InputEnv, input)]
+      stage()
+      let bare = unmonitored(@[loader, "swap", swapped, replacement], env)
+      check "initializer-read=initializer input" in bare
+      stage()
+      let run = monitored(@[loader, "swap", swapped, replacement], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.records.anyIt(it.kind == mrEventLoss and
+        LateSitesLoss in it.detail and "read_in_constructor" in it.detail)
+      check run.completeness == mcIncomplete
 
   # Negative controls: without an initializer that reads, nothing changes.
   test "control: the program's own read, no library load":

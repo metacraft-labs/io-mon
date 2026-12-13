@@ -445,7 +445,7 @@ suite "io-mon Linux shim: fork children of multi-threaded processes":
     ## its case here. The control takes and gives back the same lock before
     ## the fork, and must record.
     let f = setUpFixture("held", ["-d:ioMonShimForkLockTest"])
-    for lock in 0 .. 7:
+    for lock in 0 .. 8:
       let held = capture(f, "fork-hold-" & $lock, "fork", "hold:" & $lock,
         "exit", 1)
       check held.missing == 1

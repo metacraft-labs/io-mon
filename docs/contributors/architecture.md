@@ -251,21 +251,57 @@ three nesting levels, inner loss, interruption and real filesystem failures.
     (`tests/linux/test_io_mon_library_initializer_reads.nim`).
   - _Raw `syscall` instructions_ (x86-64, 32-bit ARM): a library's sites are
     patched by the scan at shim start-up or after the `dlopen` that loaded it,
-    and in both cases its initializers have already run. A scan that patches
-    a site in a shared object (not the executable, whose initializers run
-    after the shim's) therefore reports an event loss ("library raw syscall
-    sites patched after the library's initializers ran"). Images under the
-    system prefixes are not patched at all (`isSystemRuntimeMappingPath`), so
-    this concerns libraries outside them, such as a project's own.
-    The shim cannot tell whether an initializer reached a site, so the loss
-    also fires for a library whose sites only the program calls later (the
-    start-up case in `tests/linux/test_io_mon_linux_stdio_ipc.nim`). This is
-    a decided trade-off, not an oversight: a loss the library did not need
-    costs a consumer one cache miss, while a complete grade over a site an
-    initializer did run would be a false cache hit, so the shim fails
-    closed. Narrowing it to libraries with an initializer the toolchain did
-    not supply (anything but `_init` and `frame_dummy`) is tracked in
-    `issues/2026-12-12-linux-library-raw-sites-loss-ignores-whether-an-initializer-could-reach-them.md`.
+    and in both cases its initializers have already run, so until the scan
+    those sites ran untrapped. A scan that patches a site in a shared object
+    (not the executable, whose initializers run after the shim's) reports an
+    event loss ("library raw syscall sites patched after the library's
+    initializers ran") when an initializer that ran in the scan's window
+    could have reached a site: one the toolchain did not supply. The window
+    is the objects that joined the loader's link map since the previous
+    snapshot (`dl_iterate_phdr`): the start-up closure for the start-up scan,
+    what the call added for a `dlopen` or `dlmopen`. The shim also takes a
+    snapshot just before forwarding each such call, so an object unloaded and
+    loaded again at the same address is in the window of the load that ran
+    its initializers again. For each object in the window, the shim reads
+    `DT_INIT` and the relocated `DT_INIT_ARRAY` slots from its mapped dynamic
+    section and names each entry from the object file's `.symtab` (the file
+    the mapping came from, by inode). An entry is the toolchain's when a
+    function symbol at its address is `_init` in `.init` (for `DT_INIT`) or
+    `frame_dummy` in `.text` (for a `DT_INIT_ARRAY` slot), and the code is
+    the toolchain's too: `_init` must start a `.init` section that holds
+    exactly one known C runtime `crti.o` + `crtn.o` sequence for the machine
+    (glibc's or musl's, x86-64 or 32-bit ARM), since any object file can
+    append code to `.init`; and `frame_dummy` must be among the local symbols
+    of the `crtbegin` object (`STT_FILE` `crtbegin*.o`, `crtbegin.c` or
+    `crtstuff.c`), since a program can name a constructor `frame_dummy`.
+    Every other entry may reach a site, and so may every entry of an object
+    whose symbol table cannot be read or that has none (a stripped library),
+    or that lies outside the object's own code. The shim does not trace what an
+    initializer calls, so a constructor of the program's own is weighed as
+    reaching a site even when it does not: a cache miss, never a false
+    complete grade. Any object in the window counts, whether or not it has
+    sites itself, because one library's constructor can call another
+    library's raw syscall. Images under the system prefixes are not patched
+    at all (`isSystemRuntimeMappingPath`), and their initializers are not
+    weighed; so this concerns libraries outside them, such as a project's own.
+    Each interposed loader call inspects the link map just before it
+    forwards the call, again before its scan, and once more after it; a
+    window inspected before the scan is weighed only against that scan's
+    sites, while an object that joined the link map during the scan (a load
+    by another thread) stays weighed against every later late site until a
+    loss is reported. Once two interposed loader calls have overlapped (two
+    threads, or a constructor's nested `dlopen`), the order between one
+    thread's patching and another's inspection is unknown, so from then on
+    any late site and any such initializer make the loss, in either order.
+    Not covered: `_init` calls whichever `__gmon_start__` the process
+    defines, and `frame_dummy` calls `__register_frame_info` and
+    `_ITM_registerTMCloneTable` when defined; only code that defines those
+    names, which are reserved to the implementation, can reach a site
+    through them.
+    A library whose only initializers are the toolchain's, with sites only
+    the program calls later, keeps a complete capture (the start-up case in
+    `tests/linux/test_io_mon_linux_stdio_ipc.nim`).
+    Implementation: `src/io_mon/hooks/linux_library_initializers.nim`.
 
   Test: `tests/linux/test_io_mon_library_initializer_reads.nim`.
 

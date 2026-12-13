@@ -3651,8 +3651,20 @@ var unarmedCallsReported: culong = 0
   ## `repro_linux_unarmed_call_count` as of the last loss record emitted.
 var deferredCallsReplayed: culong = 0
   ## How many slots of the deferred-call table have been replayed.
-var librarySitesReported = 0
-  ## `librarySitesPatchedCount` as of the last loss record emitted.
+var loaderCallsInFlight = 0
+  ## Interposed loader calls (`dlopen`, `dlmopen`, and the start-up scan)
+  ## running now, on any thread. Atomic.
+var loaderCallsOverlapped = false
+  ## Set, for the life of the process, once two of them have run at the same
+  ## time: `weighLateLibrarySites` then pairs sites and initializers without
+  ## regard to order. Atomic.
+
+proc enterLoaderCall() {.raises: [].} =
+  if atomicInc(loaderCallsInFlight) > 1:
+    atomicStoreN(addr loaderCallsOverlapped, true, ATOMIC_SEQ_CST)
+
+proc leaveLoaderCall() {.raises: [].} =
+  discard atomicDec(loaderCallsInFlight)
 
 # Kinds of deferred key, as the runtime's `CT_UNARMED_*` names them.
 const
@@ -3720,18 +3732,22 @@ proc retractPrearmLoss() {.raises: [].} =
 
 proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## Raw-syscall sites in a shared object that a scan patched only after the
-  ## loader had run the object's initializers (`librarySitesPatchedCount`):
-  ## until the scan those `syscall` instructions ran untrapped, so whatever
-  ## an initializer did through them is unrecorded. Startup objects are all
-  ## initialised before the shim; a `dlopen`'d one before its hook returns.
-  let sites = librarySitesPatchedCount()
-  if sites <= librarySitesReported:
+  ## loader had run the initializers of the objects in its window
+  ## (`librarySitesPatchedCount`): until the scan those `syscall`
+  ## instructions ran untrapped. That is an event loss when one of those
+  ## initializers could have reached them, one the toolchain did not supply
+  ## (`inspectLibraryInitializerWindow`, run before and after the scan).
+  ## Startup objects are all initialised before the shim; a `dlopen`'d one
+  ## before its hook returns. `weighLateLibrarySites` says which sites are
+  ## weighed against which initializers.
+  let verdict = weighLateLibrarySites(
+    atomicLoadN(addr loaderCallsOverlapped, ATOMIC_SEQ_CST))
+  if not verdict.loss:
     return
-  let fresh = sites - librarySitesReported
-  librarySitesReported = sites
   emitEventLoss("library raw syscall sites patched after the library's " &
-    "initializers ran: " & $fresh & " site(s) were live unrecorded (" &
-    source & ")")
+    "initializers ran: " & $verdict.sites & " site(s) were live unrecorded " &
+    "while " & $verdict.initializers & " object(s) ran an initializer the " &
+    "toolchain did not supply; first: " & verdict.detail & " (" & source & ")")
 
 var trapGuardRefusalsReported = 0
   ## `trapGuardRefusals` as of the last loss record emitted.
@@ -4608,11 +4624,15 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   # STATE, and state includes everything that happened before it looked.
   scanLoadedLibraries("startup-closure")
   registerCooperativeLibraryScan(observerLibraryScan)
+  enterLoaderCall()
+  inspectLibraryInitializerWindow()
   let rawStatus = installRawSyscallWrapperPatch()
   recordRawSyscallCoverage(rawStatus)
   let inlineStatus = installInlineSyscallPatches()
   recordInlineSyscallCoverage(inlineStatus)
+  inspectLibraryInitializerWindow(afterScan = true)
   reportLibrarySitesPatchedLate("startup")
+  leaveLoaderCall()
   reportCallsBeforeArming("startup")
   retractPrearmLoss()
   installLinuxVdsoPatches()
@@ -6434,10 +6454,12 @@ proc repro_hook_dlopen*(ctx: var DlopenContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  enterLoaderCall()
   # Establish the exact pre-call link map. If an object was unloaded after the
   # preceding call, a reload now appears as a normal transition instead of an
   # unidentifiable load/unload window.
   cooperativeLibraryScan("pre-dlopen")
+  inspectLibraryInitializerWindow()
   callNext(ctx)
   let savedErrno = c_get_errno()
   if ctx.result != nil:
@@ -6447,12 +6469,15 @@ proc repro_hook_dlopen*(ctx: var DlopenContext) {.raises: [].} =
     # (the LF-7 publish-before-return discipline the read hooks follow), and the
     # object is still present so a later `dlclose` cannot make it unobservable.
     cooperativeLibraryScan("dlopen")
+    inspectLibraryInitializerWindow()
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlopen")
+    inspectLibraryInitializerWindow(afterScan = true)
     reportLibrarySitesPatchedLate("dlopen")
     if ctx.path != nil and ($ctx.path == "linux-vdso.so.1" or
         ($ctx.path).endsWith("/linux-vdso.so.1")):
       emitLinuxVdsoPatchFailures("dlopen")
+  leaveLoaderCall()
   c_set_errno(savedErrno)
 
 proc repro_hook_dlmopen*(ctx: var DlmopenContext) {.raises: [].} =
@@ -6460,17 +6485,22 @@ proc repro_hook_dlmopen*(ctx: var DlmopenContext) {.raises: [].} =
     callNext(ctx)
     return
   ensureInitializedPreservingErrno()
+  enterLoaderCall()
   cooperativeLibraryScan("pre-dlmopen")
+  inspectLibraryInitializerWindow()
   callNext(ctx)
   let savedErrno = c_get_errno()
   if ctx.result != nil:
     cooperativeLibraryScan("dlmopen")
+    inspectLibraryInitializerWindow()
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlmopen")
+    inspectLibraryInitializerWindow(afterScan = true)
     reportLibrarySitesPatchedLate("dlmopen")
     if ctx.namespaceId != 0:
       emitEventLoss("linux dlmopen non-base namespace unmonitored " &
         "namespace-id=" & $ctx.namespaceId)
+  leaveLoaderCall()
   c_set_errno(savedErrno)
 
 proc linuxVdsoReplacementFor(name: cstring): pointer {.raises: [].} =
@@ -6938,7 +6968,7 @@ proc shimLocksFreeInForkChild(): bool {.raises: [].} =
   ## held in turn (`repro_test_fork_hold_lock`).
   lockIsFree(initLockVar) and lockIsFree(recordLock) and
     lockIsFree(libScanLock) and podTablesLocksFree() and
-    anonymousRangeLockFree()
+    anonymousRangeLockFree() and libraryInitializerLockFree()
 
 when defined(ioMonShimForkLockTest):
   proc repro_test_fork_hold_lock(which, hold: cint): cint
@@ -6947,7 +6977,7 @@ when defined(ioMonShimForkLockTest):
     ## back shim lock `which` on the calling thread, so a test can fork while
     ## another thread holds it: 0 init, 1 library scan, 2..6 the POD tables'
     ## locks (`podTablesTestHoldLock` 0..4), 7 the anonymous executable range
-    ## table. The record lock has no index: the atfork prepare handler takes
+    ## table, 8 the library-initializer window (`libraryInitializerLockFree`). The record lock has no index: the atfork prepare handler takes
     ## it, so no thread can hold it across a libc fork. 1 on success, 0 for
     ## an unknown index.
     let take = hold != 0
@@ -6960,6 +6990,8 @@ when defined(ioMonShimForkLockTest):
       if not podTablesTestHoldLock(int(which) - 2, take): return 0
     of 7:
       anonymousRangeTestHoldLock(take)
+    of 8:
+      libraryInitializerTestHoldLock(take)
     else:
       return 0
     1

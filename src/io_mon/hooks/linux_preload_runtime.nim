@@ -9,6 +9,7 @@ import stackable_hooks/platform/linux_image_code_ranges
 import io_mon/hooks/linux_arm_image
 import ./linux_mapping_policy
 import ./linux_excluded_image_scan
+import ./linux_library_initializers
 import ../exec_image_header
 import ../inline_site_table
 
@@ -12359,7 +12360,9 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
         if programSite:
           programSitePatched = true
           if librarySite:
-            inc librarySitesPatched
+            # Atomic: another thread's report reads it
+            # (`librarySitesPatchedCount`) while this scan runs.
+            atomicInc(librarySitesPatched)
     elif statusPtr[].firstPatchDiagnostic == lrsOk:
       statusPtr[].firstPatchDiagnostic = tx.diagnostic
       statusPtr[].firstPatchStage = tx.stage
@@ -12857,8 +12860,202 @@ proc librarySitesPatchedCount*(): int {.raises: [].} =
   ## How many raw-syscall sites in shared objects the scans have patched so
   ## far (`librarySitesPatched`). A scan that raises it found code that the
   ## loader had already let run: the object's initializers ran before the
-  ## scan, with that code's raw syscalls unrecorded.
-  librarySitesPatched
+  ## scan, with that code's raw syscalls untrapped
+  ## (`libraryInitializersMayReachCount` says whether one could reach them).
+  atomicLoadN(addr librarySitesPatched, ATOMIC_SEQ_CST)
+
+# INITIALIZERS THAT RAN BEFORE A SCAN.
+#
+# A scan reaches a shared object's code only after the loader has run the
+# object's initializers, so its raw syscall sites were live, unpatched, while
+# they ran (`librarySitesPatched`). That matters only when one of those
+# initializers could have reached a site: one the program supplied, not the
+# toolchain's `_init` or `frame_dummy`
+# (`linux_library_initializers.judgeInitializers`). Any object in the window
+# counts, whether or not it has sites itself: one library's constructor can
+# call another library's raw syscall. Images under the system prefixes keep
+# their exemption from patching, and their initializers are not weighed.
+#
+# PAIRING. Each loader call the shim interposes runs: inspect (just before
+# forwarding the call), the call, inspect, scan, inspect, verdict
+# (`weighLateLibrarySites`). An object the inspection before the scan finds
+# was mapped before the scan read the process's mappings, so the scan
+# patches its sites and the verdict weighs them against its initializers in
+# the same call: that window's verdict is taken once, and a site a later
+# scan patches was trapped while those initializers ran. An object only the
+# inspection after the scan finds joined the link map while the scan ran (a
+# load by another thread the shim did not interpose, such as libc's own);
+# its sites may be patched by this scan or a later one, so its verdict stays
+# pending until a loss is reported. When two interposed loader calls ever
+# overlap (two threads, or a constructor's nested `dlopen`), one thread's
+# scan can patch and count the sites of an object another thread's
+# inspection has not yet weighed, so from then on the verdict pairs any late
+# site with any initializer that may reach one, in either order
+# (`concurrentLoads`).
+
+const initializerDetailCap = 512
+var
+  libraryInitializersMayReach = 0
+    ## How many objects, over the windows inspected before a scan, had an
+    ## initializer that may reach a raw syscall site
+    ## (`libraryInitializersMayReachCount`).
+  libraryInitializersPending = 0
+    ## Likewise for the objects found only after a scan: weighed against
+    ## every later late site until a loss is reported.
+  librarySitesWeighed = 0
+    ## `librarySitesPatched` as of the last verdict.
+  libraryInitializersWeighed = 0
+    ## `libraryInitializersMayReach` as of the last verdict.
+  libraryInitializersPendingWeighed = 0
+    ## `libraryInitializersPending` as of the last loss reported.
+  libraryInitializerDetail: array[initializerDetailCap, char]
+  libraryInitializerDetailLen = 0
+    ## The first such object since a loss last took it, for the loss record.
+    ## All of the above are plain data, written and read only under the
+    ## window's mutex (`lockLibraryInitializerWindow`); the two counts are
+    ## also atomic, for `libraryInitializersMayReachCount`.
+
+proc noteInitializerMayReach(afterScan: bool; detail: string) {.raises: [].} =
+  ## Called with the window's mutex held.
+  if afterScan:
+    atomicInc(libraryInitializersPending)
+  else:
+    atomicInc(libraryInitializersMayReach)
+  if libraryInitializerDetailLen == 0:
+    let n = min(detail.len, initializerDetailCap)
+    for i in 0 ..< n:
+      libraryInitializerDetail[i] = detail[i]
+    libraryInitializerDetailLen = n
+
+proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
+  ## Inspect the initializers of every object that joined the link map since
+  ## the previous call: the start-up closure on the first call, then what each
+  ## `dlopen` or `dlmopen` added. The shim calls it just before forwarding a
+  ## `dlopen`, so that an object reloaded at the same address is in the window
+  ## of the call that reloaded it; before each scan that can patch those
+  ## objects; and after it (`afterScan`), for an object that joined while the
+  ## scan ran (see PAIRING above).
+  ##
+  ## The verdict on every object the snapshot took is recorded before the
+  ## window's mutex is released: another thread's inspection, which then
+  ## finds those objects already seen, can rely on the counts holding them.
+  lockLibraryInitializerWindow()
+  defer: unlockLibraryInitializerWindow()
+  let window = takeLibraryInitializerWindow()
+  if window.overflowed:
+    noteInitializerMayReach(afterScan, "the link map is larger than the shim's " &
+      "snapshot of it, so the objects whose initializers ran are unknown")
+    return
+  if window.objects.len == 0:
+    return
+  let executablePath = currentExecutablePath()
+  let mappings =
+    try:
+      enumerateLinuxExecutableMappings()
+    except CatchableError:
+      (diagnostic: lrsInvalidArgument, mappings: newSeq[LinuxExecutableMapping]())
+  let own = runtimeOwnImageOf(mappings.mappings)
+  for o in window.objects:
+    # The main program: its initializers run after the shim's own.
+    if o.name.len == 0:
+      continue
+    if o.flags != 0:
+      # Its entries could not be read, or one lies outside its own code, so
+      # no mapping of it can be trusted to say which file it is: only its
+      # loader name can exempt it.
+      if o.name[0] == '/' and isPatchExemptImagePath(o.name):
+        continue
+      noteInitializerMayReach(afterScan, o.name & ": " & flagsText(o.flags))
+      continue
+    # Every entry lies in the object's own executable segments, so the
+    # mapping that holds the first is the object's file.
+    let probe = o.bias + uint(o.entries[0].vaddr)
+    var found = false
+    var mapping: LinuxExecutableMapping
+    for m in mappings.mappings:
+      if probe >= m.start and probe < m.stop:
+        mapping = m
+        found = true
+        break
+    if not found:
+      if o.name[0] == '/' and isPatchExemptImagePath(o.name):
+        continue
+      noteInitializerMayReach(afterScan, o.name &
+        ": its initializers are not in an executable mapping")
+      continue
+    if isOwnImageMapping(mapping, own) or isPatchExemptImagePath(mapping.path):
+      continue
+    if executablePath.len > 0 and mapping.path == executablePath:
+      continue
+    let judged = judgeInitializers(mapping.path, mapping.inode, o.entries)
+    if not judged.toolchainOnly:
+      noteInitializerMayReach(afterScan, judged.detail)
+
+proc libraryInitializersMayReachCount*(): int {.raises: [].} =
+  ## How many objects in the windows inspected so far had an initializer
+  ## that may reach a raw syscall site (`inspectLibraryInitializerWindow`).
+  atomicLoadN(addr libraryInitializersMayReach, ATOMIC_SEQ_CST) +
+    atomicLoadN(addr libraryInitializersPending, ATOMIC_SEQ_CST)
+
+type
+  LateLibrarySitesVerdict* = object
+    loss*: bool
+      ## Whether late-patched library sites may have run under an
+      ## initializer the toolchain did not supply.
+    sites*: int
+      ## Library sites patched since the previous verdict.
+    initializers*: int
+      ## Objects with such an initializer weighed by this verdict.
+    detail*: string
+      ## The first such object, described.
+
+proc weighLateLibrarySites*(concurrentLoads: bool): LateLibrarySitesVerdict
+    {.raises: [].} =
+  ## The verdict on the library sites the scans patched since the previous
+  ## verdict, against the initializers inspected (see PAIRING above).
+  ## `concurrentLoads`: interposed loader calls have overlapped, so the
+  ## order between a site's patch and an initializer's inspection is not
+  ## known, and any late site is paired with any such initializer.
+  lockLibraryInitializerWindow()
+  defer: unlockLibraryInitializerWindow()
+  let sites = atomicLoadN(addr librarySitesPatched, ATOMIC_SEQ_CST)
+  let reaching = atomicLoadN(addr libraryInitializersMayReach, ATOMIC_SEQ_CST)
+  let pending = atomicLoadN(addr libraryInitializersPending, ATOMIC_SEQ_CST)
+  let freshSites = sites - librarySitesWeighed
+  let freshReaching = reaching - libraryInitializersWeighed
+  let freshPending = pending - libraryInitializersPendingWeighed
+  librarySitesWeighed = sites
+  libraryInitializersWeighed = reaching
+  result.loss =
+    if concurrentLoads:
+      (freshSites > 0 or freshReaching > 0 or freshPending > 0) and
+        sites > 0 and reaching + pending > 0
+    else:
+      freshSites > 0 and (freshReaching > 0 or freshPending > 0)
+  if not result.loss:
+    if freshPending <= 0:
+      # Nothing still pending: the detail named an object this verdict has
+      # settled, not one a later loss should name.
+      libraryInitializerDetailLen = 0
+    return
+  libraryInitializersPendingWeighed = pending
+  result.sites = max(freshSites, 0)
+  result.initializers = max(freshReaching, 0) + max(freshPending, 0)
+  result.detail = newString(libraryInitializerDetailLen)
+  for i in 0 ..< libraryInitializerDetailLen:
+    result.detail[i] = libraryInitializerDetail[i]
+  libraryInitializerDetailLen = 0
+
+proc libraryInitializerLockFree*(): bool {.raises: [].} =
+  ## In a fork child: whether no parent thread held the initializer window's
+  ## mutex at the fork (`libraryInitializerWindowLockFree`).
+  libraryInitializerWindowLockFree()
+
+when defined(ioMonShimForkLockTest):
+  proc libraryInitializerTestHoldLock*(hold: bool) {.raises: [].} =
+    ## Test-only (`-d:ioMonShimForkLockTest`): take or give back the
+    ## initializer window's mutex on the calling thread.
+    libraryInitializerWindowTestHoldLock(hold)
 
 proc inlineSyscallTrapCount*(): int {.raises: [].} =
   int(cInlineSyscallTrapCount())

@@ -1426,18 +1426,15 @@ int main(int argc, char **argv) {
     check hasRawDependency(dep, marker)
     check not dep.records.anyIt(it.kind == mrEventLoss and
       "inline raw syscall unsupported" in it.detail)
-    # But the library was initialised before the shim (every DT_NEEDED
-    # object is), and its sites were live, untrapped, while its initializers
-    # ran. Here only `main` calls them, which the shim cannot tell from a
-    # constructor that does, so the capture is graded incomplete on exactly
-    # that one loss (docs/contributors/architecture.md, Linux, "Library
-    # initializers").
+    # The library was initialised before the shim (every DT_NEEDED object
+    # is), so its sites were live, untrapped, while its initializers ran. But
+    # its only initializers are the toolchain's (`_init`, `frame_dummy`), so
+    # none of them reached a site: the capture is complete
+    # (docs/contributors/architecture.md, Linux, "Library initializers").
     let losses = dep.records.filterIt(it.kind == mrEventLoss)
     for loss in losses: checkpoint("loss: " & loss.detail)
-    check dep.completeness == mcIncomplete
-    check losses.len == 1
-    check losses.allIt("library raw syscall sites patched after the " &
-      "library's initializers ran" in it.detail and "(startup)" in it.detail)
+    check losses.len == 0
+    check dep.completeness == mcComplete
 
   test "late dlopen and base dlmopen capture plugin libc reads; new namespace fails closed":
     let snoopBin = work / "io-mon"
