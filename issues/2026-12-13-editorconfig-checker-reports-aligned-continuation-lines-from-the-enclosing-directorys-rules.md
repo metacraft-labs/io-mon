@@ -17,8 +17,18 @@ covering 22 lines in three files.
 - `src/io_mon/shim/macos_private_heap.c:71-72, 87-89, 101`;
 - `tests/test_docs_site_flake_is_locked.py:15, 17, 19, 21-24, 75, 82-83, 101, 107, 120, 132, 146`.
 
+Re-measured 2026-12-13 at io-mon agents-to-dev-2026-12-13 `f3802d1`: 26
+findings covering 46 lines in five files. The three files above report the
+same lines, and two test helpers that this promotion adds or extends report
+the rest:
+
+- `tests/helpers/linux_syscall_front_probe.c:77-79, 81-83, 85-87, 102, 105, 471-473, 475-478`;
+- `tests/helpers/syscall_clear_sighand_host.c:137-138, 349-350, 378, 388`.
+
 Every one is a continuation line aligned with an opening bracket (PEP 8's
-visual indent, or C argument alignment), so its indentation is deliberate.
+visual indent, or C argument alignment), or, in the C helpers, with the
+first operand of the expression it continues, so its indentation is
+deliberate.
 
 io-mon's `.editorconfig` sets `root = false`, so the checker also applies
 the `.editorconfig` of whatever directory contains the checkout. In a
