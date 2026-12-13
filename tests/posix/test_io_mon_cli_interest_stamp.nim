@@ -48,18 +48,20 @@ const
   NarrowTokens = "file-reads,path-probes,file-writes"
     ## The narrowing under test — the category split's spelling of what used to be `file`. The
     ## three file categories and nothing else is deliberate: every other
-    ## category is then gated, and one of them — `ecProcessTree` — is guaranteed
-    ## to be present in ANY successful capture on ANY backend (the monitored root
-    ## itself emits `mrProcessStart`). So the record-side half of this case
-    ## cannot pass by the narrowing having had nothing to remove, without relying
-    ## on which optional hooks a given platform advertises.
+    ## category is then left out of the depfile, and one of them —
+    ## `ecProcessTree` — is guaranteed to be present in ANY successful capture
+    ## on ANY backend (the monitored root itself emits `mrProcessStart`, which
+    ## the shim publishes under every interest and the host filter removes after
+    ## the merge). So the record-side half of this case cannot pass by the
+    ## narrowing having had nothing to remove, without relying on which optional
+    ## hooks a given platform advertises.
     ##
     ## It also keeps the narrowing SAFE in the sense the category split added: the two
     ## completeness-bearing kinds (`mrIpcConnect`, `mrExternalContent`) are no
     ## longer gate-able at all, so this reduction can no longer flip an
-    ## `mcIncomplete` capture to `mcComplete`. The grade is still reported
-    ## rather than asserted (see the end of the case) because the two arms
-    ## legitimately differ for other reasons.
+    ## `mcIncomplete` capture to `mcComplete`. The grade is reported rather than
+    ## asserted here (see the end of the case): that no interest moves it is
+    ## `test_io_mon_grade_is_invariant_under_interest.nim`'s subject.
   NarrowInterest = {ecFileReads, ecPathProbes, ecFileWrites}
   LegacyNarrowTokens = "file"
     ## The pre-split spelling of exactly that set, still accepted on the command
@@ -189,11 +191,17 @@ suite "io-mon CLI capture-scope stamp (live)":
     # The stamp must describe the RESULT, not merely echo the request. The
     # monitored root emits `mrProcessStart` on every backend, so the full arm has
     # process-tree records to lose and the narrow arm must have lost them.
+    # Counted as the shim's `mrProcessStart` records, not as the category:
+    # the merge's synthetic `mrProcessSpawn` naming the root
+    # (`io-mon-root-spawn`) is in that category too, so `> 0` over the category
+    # would hold with no shim record at all.
     let fullProc = categoryCount(full, ecProcessTree)
+    let fullStarts = full.records.countIt(it.kind == mrProcessStart and
+      it.osPid != 0)
     let narrowProc = categoryCount(narrow, ecProcessTree)
     checkpoint("process-tree records: full=" & $fullProc &
-      " narrow=" & $narrowProc)
-    check fullProc > 0
+      " (process starts " & $fullStarts & ") narrow=" & $narrowProc)
+    check fullStarts >= 1
     check narrowProc == 0
     # Nothing outside the requested scope survives in the narrowed depfile, for
     # any category — the host-side filter's own contract, asserted against a real
@@ -202,13 +210,15 @@ suite "io-mon CLI capture-scope stamp (live)":
       if category notin NarrowInterest:
         check categoryCount(narrow, category) == 0
 
-    # The two GRADES are reported and deliberately NOT asserted against each
-    # other. A narrowed capture can honestly grade `mcComplete` where the full
-    # capture grades `mcIncomplete` — gating a category removes the records a
-    # loss is derived from — and that divergence is exactly the phenomenon the stamp
-    # exists to make visible in the file. Pinning the two equal here would be
-    # asserting the absence of the thing this milestone is about, so the grades
-    # are evidence in the log and the SCOPE is what is asserted.
+    # The two GRADES are reported here and asserted elsewhere. No interest set
+    # can move the grade (event-interest-filter.md §6): the shim publishes every
+    # kind a loss or the grade is derived from under every interest, the
+    # LIFECYCLE kinds and the AUTHORSHIP records included, so the narrowed
+    # capture grades as the full one does.
+    # `test_io_mon_grade_is_invariant_under_interest.nim` asserts that live, and
+    # `tests/linux/test_io_mon_breakaway_report_under_interest.nim` for a tree
+    # that talks to a reporting daemon; this file asserts the SCOPE the stamp
+    # states.
     checkpoint("completeness: full=" & $full.completeness &
       " narrow=" & $narrow.completeness)
 

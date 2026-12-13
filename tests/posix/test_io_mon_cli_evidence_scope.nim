@@ -210,13 +210,13 @@ suite "io-mon CLI evidence scope (live)":
     check narrow.summary.eventLossCount == full.summary.eventLossCount
 
     # ── AND THE GRADE DID NOT MOVE ──────────────────────────────────────────
-    # ASSERTED, not merely reported — and deliberately UNLIKE the interest-axis
-    # case, which reports the two grades without comparing them because gating a
-    # category removes the records a loss is derived from. This axis cannot:
-    # no completeness-bearing record is an existence lookup, so the grade is
-    # invariant under the narrowing, and the evidence scope's withdrawn first draft — which
-    # forced `mcIncomplete` — would redden here on Linux. On platforms that
-    # already fail closed, compare the remaining evidence grade as well.
+    # ASSERTED, not merely reported, as the interest axis now asserts it too
+    # (`tests/posix/test_io_mon_grade_is_invariant_under_interest.nim`). Here
+    # the reason is simpler: no completeness-bearing record is an existence
+    # lookup, so the grade is invariant under the narrowing, and the evidence
+    # scope's withdrawn first draft — which forced `mcIncomplete` — would
+    # redden here on Linux. On platforms that already fail closed, compare the
+    # remaining evidence grade as well.
     checkpoint("completeness: full=" & $full.completeness &
       " narrow=" & $narrow.completeness)
     check narrow.completeness == full.completeness
