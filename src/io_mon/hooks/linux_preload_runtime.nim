@@ -1609,17 +1609,76 @@ int ct_linux_raw_syscall_child_class(long nr, long a1, long a2) {
 /* A child cannot inherit a registration lock held by a vanished thread.
  * No loader call runs under the lock; unpublished POD slots remain invisible.
  * libc fork registers this child reset, and raw fork replay invokes it below. */
-/* Trapped calls of this process in flight, and drains classifying (see "AN
- * ARMED LOSS" below). */
-static long ct_inline_in_flight = 0;
+/* THE ARMED-LOSS STATE OF A PROCESS (see "AN ARMED LOSS" below): its armed
+ * word, and its count of trapped calls in flight and drains classifying.
+ *
+ * The process that owns this memory image keeps one copy in static memory,
+ * shared by all its threads. A process that runs in memory it does not own,
+ * a vfork child or a CLONE_VM process, shares that static memory too, but
+ * its calls are not the owner's. When its trap wrote the owner's word and
+ * counted in the owner's count, the owner's retraction found a word naming
+ * another pid and kept its armed file, and the child's retraction found the
+ * count its suspended vfork parent holds across the vfork and kept the
+ * child's: two losses in a run that lost nothing. So such a process keeps a
+ * copy of its own in the thread-local storage of the thread it runs on,
+ * which without CLONE_SETTLS is its creator's. A vfork child runs alone on
+ * it while that thread is suspended in the vfork, and the owner's threads
+ * never use that copy. The copy names the process it belongs to and is reset
+ * when another pid finds it, so a later child of the same thread does not
+ * inherit a count an earlier one left (an exec that succeeds never
+ * decrements its own). CLONE_VM processes of one thread run at once on one
+ * copy; each reset takes the copy from the other, whose retraction then
+ * keeps its file: a spurious loss, never a missing one, in a capture the
+ * CLONE_VM process has already made incomplete.
+ *
+ * `ct_inline_memory_owner_pid` names the owner. It is set when this image is
+ * loaded and by every fork child's reset, before its count is reset; 0 means
+ * not known yet, and every process then uses the static copy. */
+struct ct_inline_arm_state {
+  unsigned long armed;   /* pid << 32 | epoch, see "AN ARMED LOSS" */
+  long in_flight;
+  long pid;              /* a borrowed-memory copy: the process it is for */
+};
+static long ct_inline_memory_owner_pid = 0;
+static struct ct_inline_arm_state ct_inline_owner_arm_state;
+static __thread struct ct_inline_arm_state ct_inline_guest_arm_state;
+
+static __attribute__((constructor)) void ct_inline_note_memory_owner(void) {
+  __atomic_store_n(&ct_inline_memory_owner_pid,
+                   ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                   __ATOMIC_SEQ_CST);
+}
+
+/* The armed-loss state of process `pid`, which must be the calling one. */
+static struct ct_inline_arm_state *ct_inline_arm_state_of(long pid) {
+  long owner = __atomic_load_n(&ct_inline_memory_owner_pid, __ATOMIC_SEQ_CST);
+  if (owner == 0 || owner == pid) return &ct_inline_owner_arm_state;
+  struct ct_inline_arm_state *guest = &ct_inline_guest_arm_state;
+  if (__atomic_load_n(&guest->pid, __ATOMIC_SEQ_CST) != pid) {
+    __atomic_store_n(&guest->pid, pid, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&guest->in_flight, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&guest->armed, (unsigned long)pid << 32,
+                     __ATOMIC_SEQ_CST);
+  }
+  return guest;
+}
+
+/* The calling process's count of trapped calls in flight. */
+static long *ct_inline_in_flight_here(void) {
+  return &ct_inline_arm_state_of(
+              ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0))
+              ->in_flight;
+}
 
 static void ct_raw_owner_after_fork_child(void) {
   __atomic_store_n(&ct_raw_subscriber_lock, 0, __ATOMIC_RELAXED);
+  /* This process owns its private copy of the memory from now on. */
+  ct_inline_note_memory_owner();
   /* The child has only the forking thread. Counts the parent's other threads
    * held at the fork would never be released here and would keep the armed
    * loss from ever being retracted. A trapped inline fork sets its own count
    * again right after this (see the trap handler). */
-  __atomic_store_n(&ct_inline_in_flight, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&ct_inline_owner_arm_state.in_flight, 0, __ATOMIC_SEQ_CST);
 }
 
 /* The shim's private heap (shim/linux_private_heap.c) reclaims class locks a
@@ -2596,7 +2655,8 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * created EMPTY with mknodat on its absolute path: one system call and no
  * file descriptor, so a process that has run out of descriptors still arms.
  *
- * The state is one word, `ct_inline_armed`: the pid in the high half, the
+ * The state is one word per process (`armed` in its `ct_inline_arm_state`,
+ * see "THE ARMED-LOSS STATE OF A PROCESS"): the pid in the high half, the
  * armed epoch in the low half (0: disarmed, CT_INLINE_ARMED_PERMANENT: no file
  * could be created and the loss was published through a channel that cannot
  * be retracted). The pid makes a fork child, which inherits the parent's
@@ -2605,7 +2665,7 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * it did not create: not a dead predecessor's with the same pid, not a racing
  * thread's.
  *
- * `ct_inline_in_flight` counts this process's trapped calls between the arm
+ * `in_flight` counts this process's trapped calls between the arm
  * check and the record that queues them, and every drain from before it
  * claims the first event until it has classified the last. That closes the
  * windows in which a call has run (its read is done) but is not in the queue
@@ -2619,17 +2679,19 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * WHY A RETRACTION CANNOT STRAND A CONCURRENT TRAP OR DRAIN. The invariant
  * is: while any event of this process is in flight, queued, or claimed but
  * not yet recorded, some armed file exists. A trap (or a drain) increments
- * `ct_inline_in_flight` before it loads the word (or claims an event). A
- * retraction CASes the word to disarmed and then loads `ct_inline_in_flight`
- * and rescans the queue. All of these accesses are sequentially consistent,
+ * its process's `in_flight` before it loads the word (or claims an event). A
+ * retraction CASes the word to disarmed and then loads `in_flight` and
+ * rescans the queue. All of these accesses are sequentially consistent,
  * so at least one side sees the other (the store-buffer pattern). Either the
  * trap sees the word disarmed and arms a new epoch itself, or the retraction
  * sees the count (or the queued event) and puts its epoch back. If the word
  * has changed meanwhile and names this pid, a newer epoch's file already
  * exists (an arm creates its file before installing its epoch), so the older
- * file can go. If it names another pid (a vfork or CLONE_VM child sharing
- * this memory overwrote it), the file is kept: a spurious loss, never a
- * missing one. A fork child's count is reset (it has only the forking
+ * file can go. If it names another pid (two CLONE_VM processes sharing one
+ * borrowed copy of the state), the file is kept: a spurious loss, never a
+ * missing one. A vfork child or CLONE_VM process arms, counts and retracts
+ * in a copy of its own, so its parent's word and count stay the parent's.
+ * A fork child's count is reset (it has only the forking
  * thread), in both the libc atfork child handler and the trap's fork path.
  *
  * AN INLINE EXEC is armed differently. A successful exec ends this image, so
@@ -2644,15 +2706,14 @@ void ct_linux_check_raw_exec_entry(long nr, long a1, long a2, long a5) {
  * cannot be read, the loss is published at once through a channel that
  * cannot be retracted.
  *
- * Hot path: one atomic increment, one getpid, one load and compare, and one
- * decrement per trap. The file is created once per process, and again only
+ * Hot path: one atomic increment, one load and compare, and one decrement
+ * per trap, each behind a getpid that finds the process's state. The file is created once per process, and again only
  * after a drain.
  *
  * Everything here is raw syscalls, atomics and stack buffers: no lock, no
  * allocation, errno preserved. It runs inside the trap handler. */
 #define CT_INLINE_ARMED_EPOCH_MASK 0xffffffffUL
 #define CT_INLINE_ARMED_PERMANENT 0xffffffffUL
-static unsigned long ct_inline_armed = 0;
 static unsigned long ct_inline_arm_seq = 0;
 static long ct_inline_starttime_pid = 0;
 static unsigned long long ct_inline_starttime = 0;
@@ -2780,12 +2841,13 @@ static int ct_inline_arm_fallback(long pid) {
 }
 
 /* Make sure an armed loss covers this process before a trapped call runs.
- * The caller has incremented ct_inline_in_flight. */
+ * The caller has incremented this process's `in_flight`. */
 static void ct_inline_arm_loss(void) {
   if (__atomic_load_n(&ct_inline_loss_frame_len, __ATOMIC_ACQUIRE) <= 0)
     return;   /* not armed: init already published that it cannot report */
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-  unsigned long word = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
+  unsigned long *armed = &ct_inline_arm_state_of(pid)->armed;
+  unsigned long word = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
   if ((long)(word >> 32) == pid && (word & CT_INLINE_ARMED_EPOCH_MASK) != 0)
     return;
   int saved_errno = errno;
@@ -2813,13 +2875,13 @@ static void ct_inline_arm_loss(void) {
   }
   unsigned long desired = ((unsigned long)pid << 32) | epoch;
   for (;;) {
-    unsigned long cur = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
+    unsigned long cur = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
     if ((long)(cur >> 32) == pid && (cur & CT_INLINE_ARMED_EPOCH_MASK) != 0) {
       /* Another thread armed first; its file covers this call too. */
       if (created) ct_inline_arm_unlink(pid, epoch);
       break;
     }
-    if (__atomic_compare_exchange_n(&ct_inline_armed, &cur, desired, 0,
+    if (__atomic_compare_exchange_n(armed, &cur, desired, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       break;
   }
@@ -2876,7 +2938,7 @@ static unsigned long long ct_inline_exec_arm(long pid) {
   /* No file: fail closed through a channel that cannot be retracted, and keep
    * the epoch word permanent so later traps do not retry. */
   if (ct_inline_arm_fallback(pid))
-    __atomic_store_n(&ct_inline_armed,
+    __atomic_store_n(&ct_inline_arm_state_of(pid)->armed,
                      ((unsigned long)pid << 32) | CT_INLINE_ARMED_PERMANENT,
                      __ATOMIC_SEQ_CST);
   errno = saved_errno;
@@ -2911,12 +2973,12 @@ void ct_linux_inline_exec_arm_retire(void) {
 void ct_linux_inline_classify_begin(void)
     __attribute__((visibility("default")));
 void ct_linux_inline_classify_begin(void) {
-  __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+  __atomic_add_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
 }
 void ct_linux_inline_classify_end(void)
     __attribute__((visibility("default")));
 void ct_linux_inline_classify_end(void) {
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
 }
 
 /* Read-only calls that may wait in the kernel: until one returns, nothing has
@@ -2993,24 +3055,25 @@ void ct_linux_retract_inline_loss_if_drained(void)
     __attribute__((visibility("default")));
 void ct_linux_retract_inline_loss_if_drained(void) {
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-  unsigned long word = __atomic_load_n(&ct_inline_armed, __ATOMIC_SEQ_CST);
+  struct ct_inline_arm_state *state = ct_inline_arm_state_of(pid);
+  unsigned long word = __atomic_load_n(&state->armed, __ATOMIC_SEQ_CST);
   unsigned long epoch = word & CT_INLINE_ARMED_EPOCH_MASK;
   if ((long)(word >> 32) != pid || epoch == 0 ||
       epoch == CT_INLINE_ARMED_PERMANENT)
     return;
-  if (__atomic_load_n(&ct_inline_in_flight, __ATOMIC_SEQ_CST) != 0 ||
+  if (__atomic_load_n(&state->in_flight, __ATOMIC_SEQ_CST) != 0 ||
       ct_linux_inline_events_unclassified((int)pid))
     return;
   unsigned long disarmed = (unsigned long)pid << 32;
   unsigned long expected = word;
-  if (!__atomic_compare_exchange_n(&ct_inline_armed, &expected, disarmed, 0,
+  if (!__atomic_compare_exchange_n(&state->armed, &expected, disarmed, 0,
                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
     return;
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  if (__atomic_load_n(&ct_inline_in_flight, __ATOMIC_SEQ_CST) != 0 ||
+  if (__atomic_load_n(&state->in_flight, __ATOMIC_SEQ_CST) != 0 ||
       ct_linux_inline_events_unclassified((int)pid)) {
     unsigned long back = disarmed;
-    if (__atomic_compare_exchange_n(&ct_inline_armed, &back, word, 0,
+    if (__atomic_compare_exchange_n(&state->armed, &back, word, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       return;   /* restored: this epoch's file stays */
     /* The word changed. Only a newer epoch of THIS pid proves another file
@@ -3104,10 +3167,10 @@ void ct_linux_preload_raw_enqueue_v1(long nr, const long *args,
    * The fork bookkeeping runs first: it resets the in-flight count of a fork
    * child, which must not undo the increment below. */
   ct_linux_preload_after_raw_fork_syscall(nr, args[0], result);
-  __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+  __atomic_add_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
   ct_inline_arm_loss();
   ct_record_raw_syscall_event(nr, args, result, source, address);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
 }
 
 /* CLASSIFY BEFORE THE IMAGE ENDS. Trapped events are classified at the
@@ -4055,7 +4118,7 @@ static void ct_inline_sigaltstack_stub_trap(
   unsigned long site_address = ct_inline_syscall_sites[site];
   ct_record_raw_syscall_event(SYS_sigaltstack, args, result,
                               CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(
           ucontext, result, site_address + 2) == 0) {
     ct_inline_syscall_trap_count_value++;
@@ -4291,12 +4354,12 @@ static void ct_inline_ctx_stub_trap(
   unsigned long site_address = ct_inline_syscall_sites[site];
   int held = ct_inline_ctx_holds_in_flight(call->nr);
   if (!held) {
-    __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
     ct_inline_arm_loss();
   }
   ct_record_raw_syscall_event(call->nr, args, result,
                               CT_RAW_SYSCALL_SOURCE_INLINE, site_address);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(
           ucontext, result, site_address + 2) == 0) {
     ct_inline_syscall_trap_count_value++;
@@ -4379,7 +4442,7 @@ static void ct_inline_clone_stub_trap(
     if (kind == CT_INLINE_CLONE_KIND_CLONE3_CLEAR) ct_trapsig_clear_sighand();
     /* This thread, still in flight, is the only one: drop the counts the
      * parent's other threads held at the call. */
-    __atomic_store_n(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
     ct_inline_arm_loss();
   } else if (result > 0 && child_class == CT_INLINE_CLONE_VM_PROCESS) {
     /* Before the clone returns to its creator, as on the syscall(2) route
@@ -4400,7 +4463,7 @@ static void ct_inline_clone_stub_trap(
   ct_record_raw_syscall_event_child(nr, args, result,
                                     CT_RAW_SYSCALL_SOURCE_INLINE,
                                     site_address, raw_class[child_class]);
-  __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   if (stackable_linux_write_syscall_result_to_ucontext(ucontext, result,
                                                        resume) == 0) {
     ct_inline_syscall_trap_count_value++;
@@ -4543,7 +4606,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   int read_only = !execs && !exits && ct_inline_call_is_read_only(regs.nr);
   long trap_pid = 0;
   unsigned long long exec_starttime = 0;
-  if (!exits) __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+  if (!exits) __atomic_add_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
   if (!execs && !exits) ct_inline_arm_loss();
   if (execs) {
     trap_pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
@@ -4610,7 +4673,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     ct_record_raw_syscall_event(regs.nr, regs.args, 0,
                                 CT_RAW_SYSCALL_SOURCE_INLINE,
                                 regs.syscall_address);
-    __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
     rc = stackable_linux_write_syscall_result_to_ucontext(
         ucontext, regs.nr, (unsigned long)ct_inline_sigreturn_stub);
     if (rc == 0) ct_inline_syscall_trap_count_value++;
@@ -4628,7 +4691,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     if (cls >= 0) {
       long site = ct_inline_syscall_site_index(regs.syscall_address);
       if (!ct_inline_ctx_holds_in_flight(regs.nr))
-        __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+        __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
       if (override != 0)
         ((ucontext_t *)ucontext)
             ->uc_mcontext.gregs[ct_inline_arg_regs[override_arg]] =
@@ -4651,7 +4714,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   if (regs.nr == SYS_close && regs.args[0] == -4242) usleep(100000);
 #endif
   if (read_only)
-    __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+    __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   /* A disposition or mask call is rewritten as its libc and syscall(2)
    * forms are (the program's view is virtual), and an exec carries the
    * program's view of the trap signal across. The interrupted context goes
@@ -4666,13 +4729,13 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   ct_trapsig_clone_after(regs.nr, regs.args, result);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
-    __atomic_add_fetch(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
   ct_raw_owner_after_raw_fork(regs.nr, regs.args[0], result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   if (result == 0 && ct_raw_call_forks_process(regs.nr, regs.args[0])) {
     /* A fork child has only this thread, which is still in flight: drop the
      * counts it inherited from the parent's other threads. */
-    __atomic_store_n(&ct_inline_in_flight, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(ct_inline_in_flight_here(), 1, __ATOMIC_SEQ_CST);
   }
 #ifdef CT_INLINE_WINDOW_TEST
   /* Test-only: widen the window between a failed exec's return and its arm. */
@@ -4686,7 +4749,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   ct_record_raw_syscall_event(regs.nr, regs.args, result,
                               CT_RAW_SYSCALL_SOURCE_INLINE,
                               regs.syscall_address);
-  if (!exits) __atomic_sub_fetch(&ct_inline_in_flight, 1, __ATOMIC_RELEASE);
+  if (!exits) __atomic_sub_fetch(ct_inline_in_flight_here(), 1, __ATOMIC_RELEASE);
   rc = stackable_linux_write_syscall_result_to_ucontext(
       ucontext, result, regs.resume_rip);
   if (rc == 0) {

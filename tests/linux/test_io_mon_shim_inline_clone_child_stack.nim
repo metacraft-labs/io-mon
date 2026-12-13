@@ -59,6 +59,14 @@
 ## otherwise lose the shim's handler as well. The `vfork` case is
 ## `clear-vfork` without the flag.
 ##
+## That second site's call is a call like any other, so the capture of a
+## vfork child that makes it stays complete. Through io-mon 04e4a72 both
+## vfork cases left two `inline raw syscall events unclassified at image
+## end` losses, the parent's armed file and the child's: the child armed and
+## counted in its parent's armed-loss state, so neither could retract. A
+## CLONE_VM process (`clear-vm`), killed after the same call, leaves its
+## own unclassified loss beside the CLONE_VM-process loss, and no other.
+##
 ## A clone without a child stack (`fork`'s shape) is the control that the
 ## unchanged path still works. A clone the kernel refuses (a thread's flags
 ## without CLONE_SIGHAND, EINVAL) grades the stub path's failure return: the
@@ -631,17 +639,13 @@ suite "io-mon Linux shim: an inline clone with a child stack":
             detailToken(it.detail, "vfork") == vfork)
           check dep.records.anyIt(it.kind == mrProcessStart and
             it.osPid == child)
-          if kind in ["clear-vfork", "vfork"]:
-            # This vfork child uses a patched site of its own before it
-            # execs. A vfork child's trapped call leaves trapped events
-            # unclassified at image end, with or without
-            # CLONE_CLEAR_SIGHAND (the `vfork` case is the same call
-            # without it); nothing else may be lost. Recorded in
-            # issues/2026-12-12-linux-inline-vfork-child-trapped-call-reports-unclassified-events.md
-            check dep.losses.allIt(it.startsWith(UnclassifiedAtEnd))
-          else:
-            check dep.losses.len == 0
-            check dep.completeness == mcComplete
+          # A vfork child also uses a patched site of its own before it
+          # execs (with or without CLONE_CLEAR_SIGHAND: the `vfork` case is
+          # the same call without it). Its trapped call is a call like any
+          # other: nothing is lost, neither its own events nor its
+          # parent's armed loss.
+          check dep.losses.len == 0
+          check dep.completeness == mcComplete
         of "vm":
           # A CLONE_VM process is its own loss, reported by its creator;
           # the call itself adds nothing.
@@ -649,14 +653,14 @@ suite "io-mon Linux shim: an inline clone with a child stack":
           check dep.losses.len == 1
           check spawns.len == 0
         of "clear-vm":
-          # The same, and this child also uses a patched site of its own:
-          # a CLONE_VM process's trapped calls run on its creator's shim
-          # state, and can leave the creator's or its own trapped events
-          # unclassified (with or without CLONE_CLEAR_SIGHAND). The capture
-          # is incomplete because of the CLONE_VM process either way.
+          # The same, and this child also uses a patched site of its own
+          # before it is killed, so no drain ever classifies that call: its
+          # own armed loss stays, one more loss beside the CLONE_VM
+          # process's. It arms in a copy of the state of its own, so its
+          # creator's armed loss is retracted as usual and adds nothing.
           check dep.losses.filterIt(it.startsWith(VmProcessLoss)).len == 1
-          check dep.losses.allIt(it.startsWith(VmProcessLoss) or
-            it.startsWith(UnclassifiedAtEnd))
+          check dep.losses.filterIt(it.startsWith(UnclassifiedAtEnd)).len == 1
+          check dep.losses.len == 2
           check spawns.len == 0
         of "thread":
           # A thread created outside pthread_create runs on thread-local
