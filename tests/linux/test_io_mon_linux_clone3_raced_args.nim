@@ -122,6 +122,30 @@ suite "a clone3 makes the child the shim classified, however the " &
         ": " & result.output)
       showRecords(result.res.depFile)
 
+    # Through `preinit` the host makes its calls before the shim's hooks are
+    # armed. A call the shim cannot keep there (the clone3, the seccomp
+    # setup, a refused clone3) is forwarded and reported as the event loss
+    # "library initializer ran before the shim's hooks were armed", and a
+    # child that ends before its own shim initialises leaves "calls made
+    # before the shim's hooks were armed were not recorded"
+    # (docs/contributors/architecture.md, Linux, "Library initializers",
+    # the start-up window). Those are the contract, so on that route they
+    # are required, and no other loss is allowed.
+    const prearmLoss = "before the shim's hooks were armed"
+
+    proc otherLosses(dep: MonitorDepFile; route: string): seq[MonitorRecord] =
+      dep.records.filterIt(it.kind == mrEventLoss and
+        "unsupported nr=317 " notin it.detail & " " and
+        not (route == "preinit" and prearmLoss in it.detail))
+
+    proc checkPrearmLoss(dep: MonitorDepFile; route: string) =
+      let prearm = dep.records.countIt(it.kind == mrEventLoss and
+        prearmLoss in it.detail)
+      if route == "preinit":
+        check prearm >= 1
+      else:
+        check prearm == 0
+
     # mode, the class asked for, the class it is rewritten to
     const modes = [("vfork-to-fork", "vfork", "fork"),
                    ("fork-to-vfork", "fork", "vfork")]
@@ -145,9 +169,10 @@ suite "a clone3 makes the child the shim classified, however the " &
           check field(output, "kernel") == asked
           let dep = res.depFile
           # The host's own seccomp(2) setup call is one the shim does not
-          # classify (`... unsupported nr=317`); no other loss is allowed.
-          check dep.records.filterIt(it.kind == mrEventLoss and
-            "unsupported nr=317 " notin it.detail & " ").len == 0
+          # classify (`... unsupported nr=317`); no other loss is allowed but
+          # the pre-arming ones on `preinit` (`otherLosses`).
+          check otherLosses(dep, route).len == 0
+          checkPrearmLoss(dep, route)
           if route != "preinit" and field(output, "child").len > 0:
             let parent = uint64(parseBiggestUInt(field(output, "parent")))
             let child = uint64(parseBiggestUInt(field(output, "child")))
@@ -180,7 +205,8 @@ suite "a clone3 makes the child the shim classified, however the " &
           let (output, res) = monitored(mode, route)
           check res.exitCode == 0
           check output == control.output
-          check res.depFile.records.filterIt(it.kind == mrEventLoss).len == 0
+          check otherLosses(res.depFile, route).len == 0
+          checkPrearmLoss(res.depFile, route)
 
     removeDir(work)
   else:
