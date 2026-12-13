@@ -12788,8 +12788,8 @@ proc listedMatch(m: MapsIdentity; id: ImageIdentity; displayed: cstring;
         let own = uint64(linuxNamespaceInode("mnt"))
         sameNamespace = own != 0 and own == listedMountNamespace
         namespaceRead = true
-      if not sameNamespace or not id.noSymlinks or
-          not sameListedPath(i, displayed):
+      # MUTATION (SEC-747): the displayed path is not compared.
+      if not sameNamespace or not id.noSymlinks:
         continue
     listed = e
     listed.listedIndex = int32(i)
