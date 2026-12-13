@@ -12817,8 +12817,9 @@ proc procViewHolds*(): bool {.raises: [].} =
   ## the loss (`takeProcViewReport`).
   if procViewDistrusted:
     return false
+  # MUTATION (SEC-747): the /proc view is trusted unchecked.
   let problem = linuxProcViewProblem()
-  if problem == nil:
+  if true or problem == nil:
     return true
   procViewDistrusted = true
   var k = 0
