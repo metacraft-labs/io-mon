@@ -29,12 +29,21 @@
  *             same, or, where the kernel or the emulator refuses clone3,
  *             finish with that error;
  *   failed    SYS_clone with CLONE_VM | CLONE_VFORK | CLONE_THREAD (no
- *             CLONE_SIGHAND), which fails: finish is called with the error.
+ *             CLONE_SIGHAND), which fails: finish is called with the error;
+ *   clone3-clear  (x86-64 only) SYS_clone3 that the stub prepare answers
+ *             with CT_SYSCALL_FRONT_CLONE3_CLEAR, from a block laid out as
+ *             the runtime's copy slot (its stack, saved stack pointer and
+ *             saved mask at the offsets the header names), with
+ *             CLONE_VM | CLONE_VFORK: as `clone3`, and the child's
+ *             ct_linux_syscall_front_clear_child stub runs once, with the
+ *             block's address, on the slot's stack, with every signal
+ *             blocked, and the child's own stack pointer saved in the slot.
  * In every case the callee-saved registers the harness set are intact in
  * the caller. Where vfork shares memory (native), finish's count also shows
  * the child did not run it. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <stddef.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdio.h>
@@ -55,10 +64,57 @@ long prepare_frame[WORDS], finish_frame[WORDS], body_frame[WORDS];
 long finish_result;
 long finish_pid;
 
+#if defined(__x86_64__)
+/* clone3-clear: a block laid out as the runtime's struct ct_clone3_copy
+ * from its front_stack_top on (linux_preload_runtime.nim), and the stack
+ * its child runs the stub on. */
+struct probe_slot {
+  unsigned long stack_top, saved_sp;
+  unsigned long long saved_mask;
+  unsigned long long block[16];
+};
+_Static_assert(offsetof(struct probe_slot, stack_top) -
+                       offsetof(struct probe_slot, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_STACK_TOP),
+               "slot stack top");
+_Static_assert(offsetof(struct probe_slot, saved_sp) -
+                       offsetof(struct probe_slot, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_SP),
+               "slot saved sp");
+_Static_assert(offsetof(struct probe_slot, saved_mask) -
+                       offsetof(struct probe_slot, block) ==
+                   (size_t)(CT_SYSCALL_FRONT_SLOT_SAVED_MASK),
+               "slot saved mask");
+static struct probe_slot clear_slot;
+static char clear_stack[64 * 1024] __attribute__((aligned(16)));
+/* What the child's stub saw (the child shares this memory natively). */
+volatile int clear_child_calls, clear_child_block_ok, clear_child_on_stack,
+    clear_child_mask_full;
+
+/* The front's call in the child (linux_syscall_front.h, step c). */
+long ct_linux_syscall_front_clear_child(long block) {
+  char here;
+  unsigned long sp = (unsigned long)&here;
+  unsigned long long mask = 0;
+  clear_child_calls++;
+  clear_child_block_ok = block == (long)clear_slot.block;
+  clear_child_on_stack = sp > (unsigned long)clear_stack &&
+                         sp < (unsigned long)clear_stack + sizeof clear_stack;
+  if (syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &mask, 8) == 0)
+    clear_child_mask_full = (mask | (1ull << (SIGKILL - 1)) |
+                             (1ull << (SIGSTOP - 1))) == ~0ull;
+  return block;
+}
+#endif
+
 int probe_prepare(long *frame) {
   memcpy(prepare_frame, frame, sizeof prepare_frame);
   prepare_calls++;
   long nr = frame[0], a1 = frame[1], a2 = frame[2];
+#if defined(__x86_64__)
+  if (nr == SYS_clone3 && a1 == (long)clear_slot.block)
+    return CT_SYSCALL_FRONT_CLONE3_CLEAR;
+#endif
 #ifdef SYS_vfork
   if (nr == SYS_vfork) return CT_SYSCALL_FRONT_VFORK;
 #endif
@@ -398,6 +454,32 @@ int main(void) {
                               0, sentinel(43), sentinel(44), sentinel(45),
                               sentinel(46)};
   shared_case("failed", failed_args, 1);
+
+#if defined(__x86_64__)
+  clear_slot.stack_top = (unsigned long)clear_stack + sizeof clear_stack;
+  clear_slot.block[0] = CLONE_VM | CLONE_VFORK; /* flags */
+  clear_slot.block[4] = SIGCHLD;                /* exit_signal */
+  long clear_args[WORDS] = {SYS_clone3, (long)clear_slot.block,
+                            (long)sizeof clear_slot.block, sentinel(53),
+                            sentinel(54), sentinel(55), sentinel(56)};
+  clear_child_calls = clear_child_block_ok = clear_child_on_stack =
+      clear_child_mask_full = 0;
+  shared_case("clone3-clear", clear_args, 1);
+  if (finish_result > 0) {
+    /* The kernel made a child: it ran the stub as described above. */
+    snprintf(detail, sizeof detail,
+             "calls=%d block=%d on-slot-stack=%d mask-full=%d saved-sp=%d",
+             clear_child_calls, clear_child_block_ok, clear_child_on_stack,
+             clear_child_mask_full, clear_slot.saved_sp != 0);
+    report("clone3-clear-child",
+           clear_child_calls == 1 && clear_child_block_ok &&
+               clear_child_on_stack && clear_child_mask_full &&
+               clear_slot.saved_sp != 0,
+           detail);
+  } else {
+    printf("case=clone3-clear-child ok=1 no-child\n");
+  }
+#endif
 
   return all_ok ? 0 : 1;
 }

@@ -20,6 +20,8 @@
 ## receive, and calls it from an assembly harness that sets every
 ## callee-saved register first and checks it afterwards (its header lists
 ## the cases: an ordinary call reaches the body with all seven arguments,
+## on x86-64 a clone3 with CLONE_CLEAR_SIGHAND's child reaches its C on the
+## copy slot's stack with every signal blocked,
 ## a4..a6 from the stack on 32-bit ARM; vfork, a CLONE_VM | CLONE_VFORK
 ## clone and clone3 return 0 in the child and the pid in the parent, and
 ## finish runs once, in the parent, with the number, the arguments and the
@@ -85,11 +87,13 @@ proc caseLines(output: string): seq[string] =
   for line in output.splitLines():
     if line.startsWith("case="): result.add line
 
-template checkProbe(output: string; code: int) =
-  ## Every case the probe knows is reported, and each is ok.
+template checkProbe(output: string; code: int; extra: seq[string] = @[]) =
+  ## Every case the probe knows is reported, and each is ok. `extra` names
+  ## the cases of one architecture only (x86-64's `clone3-clear`).
   let lines = caseLines(output)
-  check lines.len == 5
-  for name in ["ordinary", "vfork", "clone", "clone3", "failed"]:
+  let names = @["ordinary", "vfork", "clone", "clone3", "failed"] & extra
+  check lines.len == names.len
+  for name in names:
     var seen = false
     for line in lines:
       if line.startsWith("case=" & name & " "):
@@ -128,7 +132,7 @@ suite "the syscall(2) front's registers and stack":
         require built.code == 0
         let (output, code) = run(exe, [])
         checkpoint(output)
-        checkProbe(output, code)
+        checkProbe(output, code, @["clone3-clear", "clone3-clear-child"])
 
     proc requireArm() =
       checkpoint("IO_MON_TEST_ARMHF_CC=" & armCc)

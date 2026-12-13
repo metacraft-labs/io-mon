@@ -1556,13 +1556,25 @@ static void repro_linux_resolve_libc_syscall(void) {
  * arguments. */
 extern int ct_linux_syscall_shares_callers_stack(long nr, long a1, long a2)
     __attribute__((visibility("hidden")));
+/* linux_preload_runtime.nim, "A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND":
+ * a clone3 with that flag is issued by the front from a copy without it,
+ * and its child applies the flag itself. */
+extern int ct_linux_syscall_front_clear_begin(long *frame, int route)
+    __attribute__((visibility("hidden")));
+extern int ct_linux_syscall_front_clear_end(long *frame, long result)
+    __attribute__((visibility("hidden")));
+#define REPRO_CLONE3_FRONT_ROUTE_INTERPOSER 2 /* CT_CLONE3_FRONT_ROUTE_* */
 
-/* Before a call whose child shares the caller's stack. This entry does
+/* Before a call whose child shares the caller's stack, or a clone3 with
+ * CLONE_CLEAR_SIGHAND whose flag the runtime removes. This entry does
  * nothing before such a call but forward it (no exit, exec or trap-signal
- * work applies to a vfork or a CLONE_VM clone), so only the classification
- * is left. */
+ * work applies to a vfork or a clone), so only the classification is left,
+ * and for the clone3 its copy. */
 __attribute__((visibility("hidden"), used)) int
 repro_linux_syscall_front_prepare(long *frame) {
+  int kind = ct_linux_syscall_front_clear_begin(
+      frame, REPRO_CLONE3_FRONT_ROUTE_INTERPOSER);
+  if (kind != 0) return kind;
   return ct_linux_syscall_shares_callers_stack(frame[0], frame[1], frame[2]);
 }
 
@@ -1578,12 +1590,16 @@ repro_linux_syscall_front_prepare(long *frame) {
 __attribute__((visibility("hidden"), used)) long
 repro_linux_syscall_front_finish(long result, const long *frame) {
   int saved_errno = errno;
+  long program[7];
+  memcpy(program, frame, sizeof(program));
+  /* A clone3 issued from a copy: the program's pointer back. */
+  ct_linux_syscall_front_clear_end(program, result);
   long value = result;
   if (result < 0 && result >= -4095) {
     saved_errno = (int)-result;
     value = -1;
   }
-  ct_linux_preload_after_raw_fork_syscall(frame[0], frame[1], value);
+  ct_linux_preload_after_raw_fork_syscall(program[0], program[1], value);
   errno = saved_errno;
   return value;
 }

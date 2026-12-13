@@ -71,6 +71,39 @@
  * interposer's front (14 on x86-64, 8 on 32-bit ARM). Nothing branches into
  * them: they are straight-line stores before the call to prepare.
  *
+ * A CLONE3 WITH CLONE_CLEAR_SIGHAND (x86-64). The flag resets every
+ * signal action of the child that is not SIG_IGN before the child runs
+ * (clone(2)), the shim's handler of the trap signal included, and the child
+ * is then killed at the first `syscall` site of the program's own that the
+ * shim patched to trap. So where the trap handler is installed, prepare
+ * claims a slot of the runtime's clone3 copy table, copies the program's
+ * clone_args there without the flag, puts the copy's address and size in
+ * frame[1] and frame[2] and returns CT_SYSCALL_FRONT_CLONE3_CLEAR, whatever
+ * the child's stack and memory; the parent's finish puts the program's
+ * pointer back from the slot. The child applies the flag itself, through
+ * the trap-signal virtualisation, before it returns to the caller with 0:
+ *
+ *   a. with rdi still the copy's address (the kernel preserves it), it
+ *      blocks every signal with a raw rt_sigprocmask, saving its mask in
+ *      the slot, so no handler runs on the stack it is about to use;
+ *   b. it saves its stack pointer in the slot and switches to a stack the
+ *      slot owns (mapped by prepare, kept with the slot), so it writes
+ *      nothing to the caller's stack, which a CLONE_VM child without a
+ *      stack of its own shares with its parent, nor to a child stack the
+ *      program sized for its own code;
+ *   c. it calls ct_linux_syscall_front_clear_child(block), which resets
+ *      the actions as the kernel would and, in a fork-like child, first
+ *      does the child's bookkeeping the C entry does; it returns the block;
+ *   d. it takes its stack pointer back from the slot, restores its mask
+ *      from the slot and returns 0 through the caller's return address,
+ *      as every other child of the front does.
+ *
+ * Only rax, rcx, rdx, rsi, rdi and r8-r11 change, which syscall(2)'s
+ * caller does not expect to keep. A signal sent to the child before (a)
+ * finds the parent's actions, which the kernel would already have reset:
+ * the same window of a few instructions the inline route has (see that
+ * route's comment in linux_preload_runtime.nim).
+ *
  * The x86-64 calling and system-call conventions are in syscall(2)
  * ("Architecture calling conventions") and the System V AMD64 psABI; 32-bit
  * ARM's in the AAPCS and the EABI syscall convention (number in r7,
@@ -88,6 +121,17 @@
 #define CT_SYSCALL_FRONT_VFORK 1
 #define CT_SYSCALL_FRONT_CLONE 2
 #define CT_SYSCALL_FRONT_CLONE3 3
+/* x86-64 only: a clone3 with CLONE_CLEAR_SIGHAND, issued from a copy of its
+ * block without the flag (see "A CLONE3 WITH CLONE_CLEAR_SIGHAND" below). */
+#define CT_SYSCALL_FRONT_CLONE3_CLEAR 4
+
+/* The fields of that copy's slot (struct ct_clone3_copy,
+ * linux_preload_runtime.nim) the front reads and writes, as offsets from
+ * the copy's block, whose address is the call's first argument. The
+ * runtime checks them with _Static_assert. */
+#define CT_SYSCALL_FRONT_SLOT_STACK_TOP -24
+#define CT_SYSCALL_FRONT_SLOT_SAVED_SP -16
+#define CT_SYSCALL_FRONT_SLOT_SAVED_MASK -8
 
 /* struct clone_args (clone3(2)): the fields the classification reads. */
 #define CT_SYSCALL_FRONT_CLONE3_FLAGS_OFFSET 0
@@ -127,6 +171,52 @@
   "  ret\n"                                                                   \
   ".L" #name "_" #kind "_parent:\n"                                           \
   "  movl $" CT_SYSCALL_FRONT_STR(nr) ", %ecx\n"                              \
+  "  jmp .L" #name "_parent\n"
+
+/* The clone3 with CLONE_CLEAR_SIGHAND (above). The unwind information
+ * marks the return address undefined while the child runs on the slot's
+ * stack, where nothing links back to the caller's frames. */
+#define CT_SYSCALL_FRONT_X86_ISSUE_CLEAR(name)                                \
+  ".L" #name "_clone3_clear:\n"                                              \
+  "  movl $" CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_NR_CLONE3) ", %eax\n"     \
+  "  syscall\n"                                                              \
+  "  testq %rax, %rax\n"                                                     \
+  "  jnz .L" #name "_clone3_clear_parent\n"                                  \
+  /* a. rt_sigprocmask(SIG_BLOCK, all, &slot mask, 8). */                    \
+  "  movq %rdi, %r8\n"                                                       \
+  "  movl $14, %eax\n"                                                       \
+  "  xorl %edi, %edi\n"                                                      \
+  "  leaq .L" #name "_all_signals(%rip), %rsi\n"                             \
+  "  leaq " CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_SLOT_SAVED_MASK)            \
+  "(%r8), %rdx\n"                                                            \
+  "  movl $8, %r10d\n"                                                       \
+  "  syscall\n"                                                              \
+  /* b. To the slot's stack. */                                              \
+  "  movq %rsp, " CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_SLOT_SAVED_SP)        \
+  "(%r8)\n"                                                                  \
+  "  movq " CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_SLOT_STACK_TOP)             \
+  "(%r8), %rsp\n"                                                            \
+  "  .cfi_remember_state\n"                                                  \
+  "  .cfi_undefined rip\n"                                                   \
+  /* c. */                                                                   \
+  "  movq %r8, %rdi\n"                                                       \
+  "  call ct_linux_syscall_front_clear_child\n"                              \
+  /* d. Back to the child's own stack and mask, then 0 to the caller. */     \
+  "  movq %rax, %r8\n"                                                       \
+  "  movq " CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_SLOT_SAVED_SP)              \
+  "(%r8), %rsp\n"                                                            \
+  "  .cfi_restore_state\n"                                                   \
+  "  movl $14, %eax\n"                                                       \
+  "  movl $2, %edi\n"                                                        \
+  "  leaq " CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_SLOT_SAVED_MASK)            \
+  "(%r8), %rsi\n"                                                            \
+  "  xorl %edx, %edx\n"                                                      \
+  "  movl $8, %r10d\n"                                                       \
+  "  syscall\n"                                                              \
+  "  xorl %eax, %eax\n"                                                      \
+  "  ret\n"                                                                  \
+  ".L" #name "_clone3_clear_parent:\n"                                       \
+  "  movl $" CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_NR_CLONE3) ", %ecx\n"     \
   "  jmp .L" #name "_parent\n"
 
 /* Entry: rdi = nr, rsi..r9 = a1..a5, 8(%rsp) = a6, rsp = 8 (mod 16). The
@@ -178,9 +268,13 @@
       "  je .L" #name "_vfork\n"                                              \
       "  cmpl $" CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_CLONE) ", %eax\n"      \
       "  je .L" #name "_clone\n"                                              \
+      "  cmpl $" CT_SYSCALL_FRONT_STR(CT_SYSCALL_FRONT_CLONE3_CLEAR)          \
+      ", %eax\n"                                                              \
+      "  je .L" #name "_clone3_clear\n"                                       \
       CT_SYSCALL_FRONT_X86_ISSUE(name, clone3, CT_SYSCALL_FRONT_NR_CLONE3)    \
       CT_SYSCALL_FRONT_X86_ISSUE(name, clone, CT_SYSCALL_FRONT_NR_CLONE)      \
       CT_SYSCALL_FRONT_X86_ISSUE(name, vfork, CT_SYSCALL_FRONT_NR_VFORK)      \
+      CT_SYSCALL_FRONT_X86_ISSUE_CLEAR(name)                                  \
       /* The parent: rax = result, rcx = nr, a1..a6 where the kernel kept  \
        * them. */                                                             \
       ".L" #name "_parent:\n"                                                 \
@@ -200,7 +294,13 @@
       "  .cfi_adjust_cfa_offset -72\n"                                        \
       "  ret\n"                                                               \
       "  .cfi_endproc\n"                                                      \
-      ".size " #name ", .-" #name "\n")
+      ".size " #name ", .-" #name "\n"                                        \
+      /* The full signal set CT_SYSCALL_FRONT_X86_ISSUE_CLEAR blocks. */      \
+      ".pushsection .rodata\n"                                                \
+      ".p2align 3\n"                                                          \
+      ".L" #name "_all_signals:\n"                                            \
+      "  .quad -1\n"                                                          \
+      ".popsection\n")
 
 #elif defined(__arm__) && defined(__ARM_EABI__)
 
