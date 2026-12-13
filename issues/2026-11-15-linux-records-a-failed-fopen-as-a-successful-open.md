@@ -2,7 +2,7 @@
 
 |             |                                                                                                                                                                                                   |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                                                                                                              |
+| Status | in-progress (nixos-ci-bare-002:fix-linux-records-a-failed-fopen-as-a-succes)                                                                                                                                                                                              |
 | Recorded    | 2026-11-15                                                                                                                                                                                        |
 | Observed in | io-mon `35829647` (the pin of reprobuild `agents` `b1961633da`), driven through reprobuild's `internal io monitor run` on Linux x86_64 (NixOS). The code below is unchanged at `agents` `5ecff95` |
 | Area        | `src/io_mon/shim/linux_preload.nim`: `recordFopen` (called from `repro_hook_fopen` and `repro_hook_fopen64`)                                                                                      |
