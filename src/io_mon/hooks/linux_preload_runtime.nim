@@ -1654,6 +1654,18 @@ static void ct_clone3_snapshot_take(long a1, long a2,
     unsigned long n = size - at < sizeof(tail) ? size - at : sizeof(tail);
     memset(tail, 0, sizeof(tail));
     if (ct_clone_args_read(tail, a1 + (long)at, n) != 0) {
+      /* A fault in this chunk: the kernel still refuses with E2BIG when a
+       * non-zero byte comes before the first byte it cannot read. */
+      for (unsigned long b = 0; b < n; ++b) {
+        unsigned char byte = 0;
+        if (ct_clone_args_read(&byte, a1 + (long)(at + b), 1) != 0) break;
+        if (byte != 0) {
+          snap->state = CT_CLONE3_SNAP_TAIL;
+          snap->block[CT_CLONE3_COPY_CAP / 8] = 1;
+          snap->kernel_size = CT_CLONE3_COPY_CAP + 8;
+          return;
+        }
+      }
       snap->state = CT_CLONE3_SNAP_UNREADABLE;
       snap->kernel_size = a2;
       return;
@@ -1753,9 +1765,11 @@ static int ct_clone_child_runs_beside_creator(unsigned long long flags) {
  * The table grows by a mapped chunk when every slot is in use (a vfork
  * parent holds its slot until its child has exec'd), and chunks are never
  * unmapped, so a slot's address stays valid in every process that shares or
- * copied the memory. Only a failed mmap leaves a call without a slot; the
- * call is then failed with ENOMEM, as the kernel fails a clone it cannot
- * allocate for, rather than issued from the program's block. */
+ * copied the memory. Only a failed mmap leaves a call without a slot; a
+ * block the kernel would accept is then failed with ENOMEM, as the kernel
+ * fails a clone it cannot allocate for, rather than issued from the
+ * program's block, and one it would refuse is refused the same way from a
+ * copy on the stack of the code that issues it. */
 #define CT_CLONE3_COPY_SLOTS 64 /* per chunk */
 struct ct_clone3_copy {
   /* The references still held (low 32 bits; 0: free) and, once its creator
@@ -5988,7 +6002,9 @@ static void ct_raw_notify_libc_hooks(long nr, const long *args,
  * fork-like child that continues in the body frees it in its own copy;
  * nothing else reads it after the call, but the CLONE_CLEAR_SIGHAND child
  * below. A slot prepare cannot claim (a failed mmap) leaves the frame as the
- * program made it, and the body then fails the call with ENOMEM. */
+ * program made it, and the body then reads the block itself: one the kernel
+ * would refuse is refused the same way, and any other fails the call with
+ * ENOMEM (ct_linux_syscall_clone3_unprepared). */
 
 /* A syscall(2) CLONE3 WITH CLONE_CLEAR_SIGHAND (x86-64).
  *
@@ -6021,8 +6037,8 @@ static void ct_raw_notify_libc_hooks(long nr, const long *args,
  *     its stack. The slot is taken back once that process is gone
  *     (ct_clone3_copy_claim), as the trapped route takes back the slot of a
  *     CLONE_VM process that died before its trap.
- * A failed mmap of a stack fails the call with ENOMEM, as a failed mmap of
- * a chunk of the table does. */
+ * A failed mmap of a stack leaves the call without a slot, as a failed mmap
+ * of a chunk of the table does (see "THE TABLE OF CLONE3 COPIES"). */
 /* Which syscall(2) entry issued the call (`route` below). */
 #define CT_CLONE3_FRONT_ROUTE_REPLACEMENT 1
 #define CT_CLONE3_FRONT_ROUTE_INTERPOSER 2
@@ -6090,7 +6106,7 @@ ct_linux_syscall_front_clone3_begin(long *frame, int route) {
   }
 #endif
   if (slot == NULL) {
-    /* The body fails the call with ENOMEM. */
+    /* The body reads the block itself (ct_linux_syscall_clone3_unprepared). */
     errno = saved_errno;
     return CT_SYSCALL_FRONT_ORDINARY;
   }
@@ -6139,6 +6155,28 @@ ct_linux_syscall_clone3_unwrap(long *args, long *kernel, int *child_class) {
   kernel[1] = slot->kernel_size;
   *child_class = slot->child_class;
   ct_raw_clone3_capture(args[0], slot->child_class);
+  return 1;
+}
+
+/* For a clone3 the front could not prepare (no slot for its copy: a failed
+ * mmap): a block the kernel would refuse is refused the same way, from a
+ * copy in buf (buf_size bytes, at least CT_CLONE3_COPY_WORDS words), and 1
+ * is returned with kernel[0..1] set; a block the
+ * kernel would accept, which could make a child, returns 0 and the caller
+ * fails the call with ENOMEM, as the kernel fails a clone it cannot
+ * allocate for. args are the program's first two arguments. errno is not
+ * touched. */
+__attribute__((visibility("hidden"))) int
+ct_linux_syscall_clone3_unprepared(const long *args, long *kernel, void *buf,
+                                   unsigned long buf_size) {
+  struct ct_clone3_snapshot snap;
+  ct_clone3_snapshot_take(args[0], args[1], &snap);
+  if (snap.state == CT_CLONE3_SNAP_COPY || buf_size < sizeof(snap.block))
+    return 0;
+  memcpy(buf, snap.block, sizeof(snap.block));
+  ct_clone3_snapshot_kernel_args(&snap, (const unsigned long long *)buf,
+                                 &kernel[0], &kernel[1]);
+  ct_raw_clone3_capture(args[0], CT_RAW_CHILD_UNKNOWN);
   return 1;
 }
 
@@ -6269,17 +6307,22 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   int clone3_class = CT_RAW_CHILD_UNKNOWN;
   long clone3_handle = 0;
 #ifdef SYS_clone3
+  unsigned long long clone3_refused[CT_CLONE3_COPY_WORDS];
   if (nr == SYS_clone3) {
-    if (!ct_linux_syscall_clone3_unwrap(trap_args, kernel_args,
-                                        &clone3_class)) {
-      /* The front found no slot for its copy (a failed mmap). */
+    if (ct_linux_syscall_clone3_unwrap(trap_args, kernel_args,
+                                       &clone3_class)) {
+      clone3_handle = a1;
+      a1 = trap_args[0];
+      a2 = trap_args[1];
+    } else if (!ct_linux_syscall_clone3_unprepared(
+                   trap_args, kernel_args, clone3_refused,
+                   sizeof(clone3_refused))) {
+      /* The front found no slot for its copy (a failed mmap), and the
+       * kernel would accept the block. */
       ct_raw_notify_libc_hooks(nr, trap_args, trap_args, -ENOMEM);
       errno = ENOMEM;
       return -1;
     }
-    clone3_handle = a1;
-    a1 = trap_args[0];
-    a2 = trap_args[1];
   }
 #endif
   /* Once installed, this replacement is what libc's syscall(2) -- and the

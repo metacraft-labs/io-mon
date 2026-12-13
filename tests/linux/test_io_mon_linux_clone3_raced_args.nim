@@ -44,6 +44,8 @@
 ##     child the kernel made: one `mrProcessSpawn` from the parent naming
 ##     the child, marked `vfork=1` exactly when the kernel made a vfork
 ##     child, and a fork-like child's own process-start.
+## And a block the kernel refuses (a non-zero tail byte, or zeros, before
+## an unmapped page) gets the same errno bare and monitored on every route.
 ## Measured against io-mon f3802d1 (before the fix): every monitored case
 ## failed; the kernel made the rewritten class, so `vfork-to-fork` was
 ## recorded as a `vfork=1` spawn of a fork-like child.
@@ -160,6 +162,25 @@ suite "a clone3 makes the child the shim classified, however the " &
               check spawns.allIt(detailToken(it.detail, "vfork") == "")
               check dep.records.anyIt(it.kind == mrProcessStart and
                 it.osPid == child)
+
+    # A block the kernel refuses is refused the same way when the shim
+    # substitutes its copy: E2BIG for a non-zero byte past the struct the
+    # kernel knows that comes before an unmapped page, EFAULT when only
+    # zeros come before it (the copy holds 128 bytes; these bytes lie past
+    # it). No child, no loss.
+    for route in ["main", "preinit", "inline"]:
+      for (mode, wanted) in [("tail-nonzero-then-fault", "errno=7"),
+                             ("tail-zero-then-fault", "errno=14")]:
+        test mode & " through " & route & ": refused as the kernel " &
+            "refuses it unmonitored":
+          let control = bare(mode, route)
+          require control.code == 0
+          check field(control.output, "result") == "-1"
+          check field(control.output, "errno") == wanted.split('=')[1]
+          let (output, res) = monitored(mode, route)
+          check res.exitCode == 0
+          check output == control.output
+          check res.depFile.records.filterIt(it.kind == mrEventLoss).len == 0
 
     removeDir(work)
   else:

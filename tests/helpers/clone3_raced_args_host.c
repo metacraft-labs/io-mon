@@ -15,7 +15,9 @@
  *                   CLONE_VFORK
  *
  * Both name no child stack and give exit_signal SIGCHLD in a 64-byte
- * struct clone_args (clone3(2), its first version).
+ * struct clone_args (clone3(2), its first version). Two more modes,
+ * `tail-nonzero-then-fault` and `tail-zero-then-fault`, make a call the
+ * kernel refuses (see run_refused_case) and race nothing.
  *
  * <route> is how the call is made:
  *
@@ -190,8 +192,51 @@ struct outcome {
 };
 static struct outcome outcome;
 
+/* The refused-block modes: a 256-byte block whose last 56 bytes lie on a
+ * page that is not mapped, so the kernel must read up to that fault. With a
+ * non-zero byte past the struct it knows and before the fault
+ * (`tail-nonzero-then-fault`) it refuses with E2BIG; with zeros up to the
+ * fault (`tail-zero-then-fault`), with EFAULT (copy_struct_from_user and
+ * check_zeroed_user, include/linux/uaccess.h). No child is made, and no
+ * filter is installed. */
+static int run_refused_case(const char *mode, const char *route) {
+  int nonzero;
+  if (strcmp(mode, "tail-nonzero-then-fault") == 0)
+    nonzero = 1;
+  else if (strcmp(mode, "tail-zero-then-fault") == 0)
+    nonzero = 0;
+  else
+    return 0;
+  unsigned char *pages = mmap(NULL, 8192, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (pages == MAP_FAILED || mprotect(pages + 4096, 4096, PROT_NONE) != 0) {
+    outcome.setup_failed = 35;
+    return 1;
+  }
+  unsigned long long *args = (unsigned long long *)(pages + 4096 - 200);
+  memset(args, 0, 200);
+  args[0] = CLONE_VM | CLONE_VFORK; /* flags */
+  args[4] = SIGCHLD;                /* exit_signal */
+  if (nonzero) ((unsigned char *)args)[150] = 1;
+  long result;
+  if (strcmp(route, "inline") == 0) {
+    result = inline_clone3(args, 256);
+    errno = result < 0 ? (int)-result : 0;
+    if (result < 0) result = -1;
+  } else {
+    result = syscall_twice(SYS_clone3, (long)args, 256L);
+    if (result == 0) CHILD_EXIT();
+  }
+  outcome.saved_errno = errno;
+  outcome.result = result;
+  if (result > 0) waitpid((pid_t)result, NULL, 0);
+  outcome.done = 1;
+  return 1;
+}
+
 static void run_case(const char *mode, const char *route) {
   unsigned long long asked, rewrite;
+  if (run_refused_case(mode, route)) return;
   if (strcmp(mode, "vfork-to-fork") == 0) {
     asked = CLONE_VM | CLONE_VFORK;
     rewrite = 0;

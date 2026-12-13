@@ -1569,6 +1569,10 @@ extern int ct_linux_syscall_clone3_unwrap(long *args, long *kernel,
 extern void ct_linux_syscall_clone3_done(long handle, long result,
                                          int child_forks)
     __attribute__((visibility("hidden")));
+extern int ct_linux_syscall_clone3_unprepared(const long *args, long *kernel,
+                                              void *buf,
+                                              unsigned long buf_size)
+    __attribute__((visibility("hidden")));
 #define REPRO_CLONE3_FRONT_ROUTE_INTERPOSER 2 /* CT_CLONE3_FRONT_ROUTE_* */
 #define REPRO_RAW_CHILD_FORK 1                /* CT_RAW_CHILD_FORK */
 
@@ -1677,16 +1681,25 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
   long clone3_handle = 0;
   int clone3_class = 0;
 #ifdef SYS_clone3
+  /* Room for the copy of a block the kernel refuses (struct clone_args
+   * past the runtime's 128-byte copy and its one extra word). */
+  unsigned long long clone3_refused[32];
   if (number == SYS_clone3) {
     long program[2] = {a0, a1};
-    if (!ct_linux_syscall_clone3_unwrap(program, kernel, &clone3_class)) {
-      /* The front found no slot for its copy (a failed mmap). */
+    if (ct_linux_syscall_clone3_unwrap(program, kernel, &clone3_class)) {
+      clone3_handle = a0;
+      a0 = program[0];
+      a1 = program[1];
+    } else if (!ct_linux_syscall_clone3_unprepared(
+                   program, kernel, clone3_refused, sizeof(clone3_refused))) {
+      /* The front found no slot for its copy (a failed mmap), and the
+       * kernel would accept the block: failed as the kernel fails a clone
+       * it cannot allocate for, and told to this entry's bookkeeping as
+       * any failed call is. */
+      ct_linux_preload_after_raw_fork_syscall(number, a0, -1);
       errno = ENOMEM;
       return -1;
     }
-    clone3_handle = a0;
-    a0 = program[0];
-    a1 = program[1];
   }
 #endif
   int child_forks = clone3_class == REPRO_RAW_CHILD_FORK;
