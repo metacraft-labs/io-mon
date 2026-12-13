@@ -1,11 +1,11 @@
 # Release targets fall back to hosted runners under a version-scoped exception
 
-|             |                                                                |
-| ----------- | -------------------------------------------------------------- |
-| Status | in-progress (nixos-ci-bare-001:fix-release-targets-fall-back-to-hosted-runn) — follow-up owned by zah, due before a release past 0.1.1 |
-| Observed in | io-mon `e99cb8f`, `.github/release.json`                       |
-| Recorded    | 2026-12-04                                                     |
-| Area        | release workflow, runner selection                             |
+|             |                                                                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Status      | in-progress (a Linux CI host:fix-release-targets-fall-back-to-hosted-runn) — follow-up owned by the maintainer, due before a release past 0.1.1 |
+| Observed in | io-mon `e99cb8f`, `.github/release.json`                                                                                                        |
+| Recorded    | 2026-12-04                                                                                                                                      |
+| Area        | release workflow, runner selection                                                                                                              |
 
 ## Observed
 

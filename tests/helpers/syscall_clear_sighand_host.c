@@ -134,8 +134,8 @@ static int action_is(int sig, void *handler, int flags, int masks_sigint) {
   struct sigaction sa;
   if (sigaction(sig, NULL, &sa) != 0) return 0;
   return (void *)sa.sa_handler == handler &&
-         (sa.sa_flags & ~0x04000000) == flags &&
-         sigismember(&sa.sa_mask, SIGINT) == masks_sigint;
+          (sa.sa_flags & ~0x04000000) == flags &&
+          sigismember(&sa.sa_mask, SIGINT) == masks_sigint;
 }
 
 /* A child's checks, in C (every mode but `vfork`): one bit per mismatch. */
@@ -346,8 +346,8 @@ int main(int argc, char **argv) {
   } args;
   memset(&args, 0, sizeof(args));
   args.flags = CLONE_CLEAR_SIGHAND |
-               (vfork || g_mode_spawn ? CLONE_VM | CLONE_VFORK : 0) |
-               (g_mode_vm ? CLONE_VM : 0);
+                (vfork || g_mode_spawn ? CLONE_VM | CLONE_VFORK : 0) |
+                (g_mode_vm ? CLONE_VM : 0);
   args.exit_signal = refused ? 200 : SIGCHLD;
   if (with_stack) {
     /* The child's stack pointer is stack + stack_size, where syscall(2)'s
@@ -375,7 +375,7 @@ int main(int argc, char **argv) {
   int status = 0;
   if (g_mode_vm) {
     for (int i = 0; i < 5000 && __atomic_load_n(&g_child_report,
-                                                 __ATOMIC_SEQ_CST) == 0; i++) {
+                                                  __ATOMIC_SEQ_CST) == 0; i++) {
       struct timespec ts = {0, 2000000};
       nanosleep(&ts, NULL);
     }
@@ -385,7 +385,7 @@ int main(int argc, char **argv) {
   }
   if (waitpid((pid_t)pid, &status, 0) != pid) child_bad |= 1 << 9;
   int code = WIFEXITED(status) ? WEXITSTATUS(status)
-             : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+              : WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
   if (g_mode_vm) code = code == 128 + SIGKILL ? 9 : code;
   if (vfork) child_bad |= check_vfork_answers(pid);
   if (g_mode_spawn) {
