@@ -3824,6 +3824,10 @@ proc reportImageExemptions() {.raises: [].} =
         exemptImageIdentity(id.sha256Text, id.size, id.ctimeSec, id.ctimeNsec,
           id.mapsMajor, id.mapsMinor, listedNamespace(), listedPathOf(id),
           id.monitorShim)) &
+      (case id.runtimeRole
+       of rrLoader: ";runtime=loader"
+       of rrCRuntime: ";runtime=c-runtime"
+       of rrNone: "") &
       ";reason=raw syscalls of an object the launcher listed are not trapped"
     emitRecord(record)
   for entry in unlisted:
@@ -4737,6 +4741,8 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   # The list first: the start-up window's initializers are weighed by the
   # images' identity, the listed ones included (`mappingExemption`).
   loadListedImages()
+  # Before the first scan and outside every shim lock: these are loader calls.
+  locateListedCRuntime()
   enterLoaderCall()
   inspectLibraryInitializerWindow()
   let rawStatus = installRawSyscallWrapperPatch()
