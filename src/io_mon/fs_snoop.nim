@@ -1584,6 +1584,23 @@ proc unsetEnvHas(names: openArray[string]; key: string;
       return true
   false
 
+proc toldInterest(request: FsSnoopRequest): set[EventCategory] =
+  ## The interest this host tells its shims for `request` (a nested capture
+  ## aside, see `monitoredInterestOf`): the request, plus the categories of the
+  ## AUTHORSHIP kinds (`authorshipCategories`) while a breakaway report
+  ## directory is set. The merge folds a report only when the producers were
+  ## told those categories (`authorshipEvidenceMonitored`): a current shim
+  ## publishes the write records under every interest anyway, but one built
+  ## before its gate exempted them only publishes what it is told, and the
+  ## authorship check needs them. The host filter still narrows the depfile to
+  ## the request. `mergeFragments` reads the directory from
+  ## `IoMonBreakawayReportDirEnv`, the variable read here at launch and again
+  ## by `monitoredInterestOf` at the merge.
+  if getEnv(IoMonBreakawayReportDirEnv).len > 0:
+    normalizeInterest(request.interest) + authorshipCategories()
+  else:
+    request.interest
+
 proc childEnv(request: FsSnoopRequest;
               injected: openArray[(string, string)];
               mode: StringTableMode = ChildEnvMode): StringTableRef =
@@ -1647,7 +1664,7 @@ proc childEnv(request: FsSnoopRequest;
   # and the filter below narrows it, instead of recognising two of eight tokens
   # and gating away every file read under a stamp claiming full scope. The two
   # channels want opposite answers; one encoder cannot give both.
-  result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(request.interest)
+  result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(toldInterest(request))
   # The evidence scope, on the same io-mon injection channel and for the
   # same reason: it is the SHIM's to read at init, not the caller's to set in
   # this process's environment, so the injection deliberately wins over any
@@ -3076,6 +3093,17 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
   else:
     return true
 
+proc monitoredInterestOf(h: MonitorHandle): set[EventCategory] =
+  ## The interest this host told its shims: every category when it hosts a
+  ## nested capture (both spawn sites hand the child `FullInterest` then), else
+  ## `toldInterest` of its request. The merge folds breakaway reports only when
+  ## this includes the AUTHORSHIP categories (`mergeFragments`'s
+  ## `monitoredInterest`, `authorshipEvidenceMonitored`).
+  when defined(linux) or defined(macosx):
+    if h.nestedCapture.active:
+      return FullInterest
+  normalizeInterest(toldInterest(h.request))
+
 proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   ## **The single funnel every `MonitorResult`'s evidence comes out of.**
   ## Runs the detached-descendant guard, then merges the edge's evidence into
@@ -3125,7 +3153,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
       observedInterest = normalizeInterest(h.request.interest),
-      observedEvidenceScope = h.request.evidenceScope)
+      observedEvidenceScope = h.request.evidenceScope,
+      monitoredInterest = monitoredInterestOf(h))
   elif defined(linux):
     # SINGLE-THREADED final merge over
     # the SET's DISTINCT elements. The DEP-FLUSH shutdown guarantees every producer
@@ -3188,6 +3217,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       setRecords = depDrained,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
+      monitoredInterest = monitoredInterestOf(h),
       acceptedSiteTable = h.siteTableIdentity,
       listedImages = h.listedImageTokens,
       # On both Linux transports every record a blessing changed carries the
@@ -3234,15 +3264,25 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
 
   # Host-side event-interest filter (belt-and-suspenders — see
   # docs/contributors/event-interest-filter.md §5). The shim is meant to skip
-  # emitting the categories the consumer did not ask for, so with a current shim
-  # nothing is dropped here. But the HOST is the source of truth for "the depfile
-  # contains only requested categories": an OLDER shim that ignores
-  # REPRO_MONITOR_INTEREST, or honours it and OVER-captures, still yields a
-  # correctly-filtered result. META/loss records (`recordWanted` returns true)
-  # are never dropped, so completeness is unaffected — disabling a category is a
-  # consumer choice, not data loss. Only when the interest is reduced AND
-  # something was actually dropped do we re-summarize and re-write the on-disk
-  # depfile to match the in-memory result.
+  # emitting the categories the consumer did not ask for, so when the shims
+  # were told the request, a current shim leaves this only the LIFECYCLE kinds
+  # and the AUTHORSHIP records to drop: it publishes `mrProcessStart` /
+  # `mrProcessExec` / `mrProcessSpawn` under every interest
+  # (`shimRecordWanted`), because `mergeFragments` above grades the tree from
+  # them, and every write record (`AuthorshipObservations`: an `mrFileOpen` for
+  # writing, an `mrFileWrite`) because the merge checks who wrote a breakaway
+  # report against them. This filter is the one place `proc`, and `file-reads`
+  # or `file-writes` for those records, takes effect. A host with a nested
+  # capture tells its shims every category
+  # (`monitoredInterestOf`), so there this drops every kind outside the request,
+  # after the parent has received the full evidence. In both cases the HOST is
+  # also the source of truth for "the depfile contains only requested
+  # categories": an OLDER shim that ignores REPRO_MONITOR_INTEREST, or honours
+  # it and OVER-captures, still yields a correctly-filtered result. META/loss
+  # records (`recordWanted` returns true) are never dropped, so completeness is
+  # unaffected — disabling a category is a consumer choice, not data loss. Only
+  # when the interest is reduced AND something was actually dropped do we
+  # re-summarize and re-write the on-disk depfile to match the in-memory result.
   #
   # THE GUARANTEE IS ONE-DIRECTIONAL, AND THIS LOOP IS WHY: its only operation
   # is to REMOVE a record. Over-capture is repaired here; UNDER-capture cannot

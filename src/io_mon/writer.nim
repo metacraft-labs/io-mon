@@ -3400,8 +3400,9 @@ proc breakawayAuthContext*(records: openArray[MonitorRecord]):
     # forgery (an honest out-of-tree daemon's report write is never recorded). Both
     # the raw and the F_GETPATH-canonical write records carry `moFileWrite`, so this
     # captures both spellings; the (dev, ino) the shim stamps gives an alias-proof
-    # backstop.
-    if r.observationKind == moFileWrite and r.path.len > 0:
+    # backstop. The shims publish these observations under every interest
+    # (`AuthorshipObservations`), so a narrowed capture still carries them.
+    if r.observationKind in AuthorshipObservations and r.path.len > 0:
       result.inTreeOutputPaths.incl r.path
       result.inTreeOutputPaths.incl comparableReportPath(r.path)
       let dev = detailToken(r.detail, "dev")
@@ -3994,6 +3995,7 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     observedEvidenceScope: EvidenceScope = esFull;
     acceptedSiteTable = "";
     expectedPinStamp = "";
+    monitoredInterest: set[EventCategory] = {};
     listedImages: openArray[string] = @[]): MonitorDepFile =
   ## `listedImages` is the launcher's own copy of the image list it wrote
   ## (`ListedImagesFileName`), as `exemptImageToken`s. Every in-band report
@@ -4055,6 +4057,18 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   ## does). Passing 0 (the default) preserves the legacy behaviour for callers that
   ## merge fragment dirs without having spawned a single known root (e.g. tests
   ## merging hand-built fragments).
+  ##
+  ## `observedInterest` is the interest the HOST asked this capture for; `{}`
+  ## means none was stated and reads as every category. It is stamped into the
+  ## depfile. `monitoredInterest` is the interest the host told the producers,
+  ## where that differs: a nested capture's inner shims are told every
+  ## category while its depfile is narrowed to its request. `{}` means the same
+  ## as `observedInterest`. Breakaway reports are folded only when the
+  ## producers were told every category whose records the authorship check
+  ## reads (`authorshipEvidenceMonitored` of that interest, see the fold
+  ## below). The CLI host adds those categories to what it tells its shims
+  ## whenever a report directory is set, so its captures fold at every
+  ## `--interest`; a caller that narrows the shims' interest must pass it.
   #
   # Close the calling thread's cached fragment
   # handle before merging so any post-SIGKILL or pre-close buffered
@@ -4309,7 +4323,25 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     if breakawayReportDir.len > 0: breakawayReportDir
     else: getEnv(IoMonBreakawayReportDirEnv)
   var trustedPeerPids = initHashSet[uint64]()
-  if reportDir.len > 0:
+  # Breakaway reports are folded only when the producers published every record
+  # the authorship check (ROUND-3 S3a, `breakawayAuthContext`) reads: the write
+  # observations (`AuthorshipObservations`), carried by an `mrFileOpen` for
+  # writing (`file-reads`) as well as by an `mrFileWrite` (`file-writes`). A
+  # current shim publishes those under every interest (`shimRecordWanted`), but
+  # one built before that gates them by category, so the fold also requires
+  # that the producers were TOLD both categories (`authorshipEvidenceMonitored`).
+  # The CLI host adds them whenever a report directory is set (fs_snoop's
+  # `toldInterest`), so the fold, like the grade, is the same whatever
+  # `--interest` asked for. A capture whose producers were told less folds no
+  # report: a peer the tree talked to stays unaccounted for and the capture
+  # grades `mcIncomplete`, as with no report directory, rather than trust a
+  # report whose author may have gone unrecorded. The test is on the interest
+  # the HOST told the producers, never on anything a producer reports, and `{}`
+  # (none stated) reads as every category.
+  let foldInterest =
+    if monitoredInterest != {}: monitoredInterest else: observedInterest
+  if reportDir.len > 0 and
+      authorshipEvidenceMonitored(normalizeInterest(foldInterest)):
     # ROUND-2 R8 — authenticate reports against what the shim actually observed
     # (run id, connected peers, recorded nonces) so a forged / partial / stale
     # report can no longer suppress the downgrade. See loadBreakawayReports.

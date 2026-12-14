@@ -106,9 +106,11 @@ func paddingPart(value: string): seq[string] =
     elif raw == LegacyPaddingToken: afterFence = true
 
 func wantedKinds(interest: set[EventCategory]): set[MonitorRecordKind] =
-  ## The record kinds `interest` asks for, by the shipped gate.
+  ## The record kinds a shim must emit under `interest`, by the shipped shim
+  ## gate: what `recordWanted` keeps, plus the LIFECYCLE kinds the merge grades
+  ## the tree from.
   for kind in MonitorRecordKind:
-    if recordWanted(interest, kind): result.incl(kind)
+    if shimRecordWanted(interest, kind): result.incl(kind)
 
 func preDA5ShimKinds(value: string): set[MonitorRecordKind] =
   ## WHAT A SHIM BUILT BEFORE THE CATEGORY SPLIT WOULD EMIT under `value`. Not a mock and not
@@ -164,13 +166,16 @@ template checkChildIsTold(argv: seq[string]; want: set[EventCategory];
     let value = childInterest(argv)
     checkpoint("child REPRO_MONITOR_INTEREST: " & value)
     # (1) THE CURRENT VOCABULARY, EXACTLY. The canonical part is the request in
-    #     today's spellings — no alias, nothing dropped, nothing added. This is
-    #     what the old literal asserted, and it is still asserted.
+    #     today's spellings, plus `proc` when the request leaves it out
+    #     (event-interest-filter.md §3.3: the env value names `proc` for every
+    #     interest, for the LIFECYCLE kinds) — no alias, nothing dropped,
+    #     nothing else added. This is what the old literal asserted, and it is
+    #     still asserted.
     check canonicalPart(value) == canonical
-    # (2) THIS BUILD'S SHIM READS BACK THE REQUEST, NOT THE PADDING. If the
-    #     fence stopped working, the padding would widen a current shim's gate
-    #     and `--interest` would quietly stop narrowing anything.
-    check parseInterestTokens(value) == normalizeInterest(want)
+    # (2) THIS BUILD'S SHIM READS BACK THE REQUEST PLUS `proc`, NOT THE PADDING.
+    #     If the fence stopped working, the padding would widen a current
+    #     shim's gate and `--interest` would quietly stop narrowing anything.
+    check parseInterestTokens(value) == normalizeInterest(want) + {ecProcessTree}
     # (3) A PRE-SPLIT SHIM UNDER-CAPTURES NOTHING. The one property that grades
     #     the defect: every kind the host asked for must be a kind the old shim
     #     would still emit. Superset is fine — the host filter removes the
@@ -225,9 +230,14 @@ suite "io-mon CLI event-interest flag":
     # `interest=file-reads`. Property (3) reddens on that rule and passes on the
     # shipped one, which is the difference between repairing the default and
     # repairing the axis.
+    #
+    # The child is told `file-reads,proc`: the request is `{ecFileReads}`, and
+    # `proc` is named for the LIFECYCLE kinds the merge grades the tree from
+    # (event-interest-filter.md §1.2, §3.3). The host filter removes those from
+    # the depfile again, so the consumer's narrowing is not widened.
     let argv = @["run", "--interest", "file-reads", "--", "true"]
     check parsedInterest(argv) == {ecFileReads}
-    checkChildIsTold(argv, {ecFileReads}, "file-reads")
+    checkChildIsTold(argv, {ecFileReads}, "file-reads,proc")
 
   test "the flag beats a caller-supplied REPRO_MONITOR_INTEREST in request.env":
     # The layering rule that made the flag necessary, asserted from the other

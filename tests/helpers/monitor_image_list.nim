@@ -13,11 +13,55 @@ proc gnuDevMajor(d: Dev): cuint {.importc: "gnu_dev_major",
 proc gnuDevMinor(d: Dev): cuint {.importc: "gnu_dev_minor",
   header: "<sys/sysmacros.h>".}
 
-proc imageListFor*(fragmentDir: string): seq[string] =
+proc imageListFor*(fragmentDir: string;
+                   paths: seq[string] = @[]): seq[string] =
+  ## `paths`: further files the run's launcher lists, such as the C runtime
+  ## of the toolchain a fixture was built with (`toolchainRuntimeOf`).
   when defined(linux):
-    writeMonitorImageList(fragmentDir)
+    writeMonitorImageList(fragmentDir, paths)
   else:
     discard fragmentDir
+    discard paths
+
+proc toolchainRuntimeOf*(exe: string): seq[string] =
+  ## The loader `exe` names (its PT_INTERP) and the `libc.so.6` beside it,
+  ## each only if present: the C runtime of the toolchain that built `exe`.
+  ## The launcher lists the C runtime it runs on itself, and a test program
+  ## need not run on the one its `cc` links fixtures against (a build
+  ## system's own Nim toolchain, say), so a test that launches a fixture
+  ## lists the fixture's, as a build's launcher lists its toolchain's.
+  var f: File
+  if not open(f, exe, fmRead):
+    return
+  defer: f.close()
+  var ident: array[64, byte]
+  if f.readBytes(ident, 0, 64) != 64 or ident[0] != 0x7f'u8 or
+      ident[1] != byte('E') or ident[2] != byte('L') or ident[3] != byte('F') or
+      ident[4] != 2 or ident[5] != 1:
+    return                               # 64-bit little-endian ELF only
+  proc u16(b: openArray[byte]; at: int): int =
+    int(b[at]) or (int(b[at + 1]) shl 8)
+  proc u64(b: openArray[byte]; at: int): int64 =
+    for k in countdown(7, 0): result = (result shl 8) or int64(b[at + k])
+  let phoff = u64(ident, 32)
+  let phentsize = u16(ident, 54)
+  let phnum = u16(ident, 56)
+  if phentsize < 56 or phnum > 512:
+    return
+  var ph = newSeq[byte](phentsize)
+  for i in 0 ..< phnum:
+    f.setFilePos(phoff + int64(i * phentsize))
+    if f.readBytes(ph, 0, phentsize) != phentsize: return
+    if (u64(ph, 0) and 0xffffffff'i64) != 3: continue   # PT_INTERP
+    let size = u64(ph, 32)
+    if size <= 1 or size > 4096: return
+    var text = newString(int(size))
+    f.setFilePos(u64(ph, 8))
+    if f.readChars(toOpenArray(text, 0, text.len - 1)) != text.len: return
+    let interp = $cstring(text)
+    for path in [interp, interp.parentDir / "libc.so.6"]:
+      if fileExists(path): result.add path
+    return
 
 proc listLineFor*(path: string): string =
   ## A list line for `path` in the launcher's format (io_mon/fs_snoop,
