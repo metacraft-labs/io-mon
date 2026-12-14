@@ -12237,11 +12237,51 @@ static unsigned long ct_fd_fs_magic(long fd) {
 #define CT_NSFS_MAGIC 0x6e736673UL
 #define CT_OVERLAYFS_MAGIC 0x794c7630UL
 
+/* An unsigned number in base 16 or 10 at `s`, digits only (no sign, no
+ * prefix, no whitespace); `*end` is the first character after the digits.
+ * Hand-written rather than strtoul: a C23 compiler with glibc's headers
+ * binds strto* to __isoc23_* names that glibc exports only from 2.38, and
+ * the shim must load on older glibc (test_io_mon_shim_glibc_floor). */
+static unsigned long long ct_parse_unsigned(const char *s, char **end,
+                                            int base) {
+  unsigned long long v = 0;
+  for (;; ++s) {
+    unsigned d;
+    if (*s >= '0' && *s <= '9') d = (unsigned)(*s - '0');
+    else if (base == 16 && *s >= 'a' && *s <= 'f') d = (unsigned)(*s - 'a' + 10);
+    else if (base == 16 && *s >= 'A' && *s <= 'F') d = (unsigned)(*s - 'A' + 10);
+    else break;
+    v = v * (unsigned)base + d;
+  }
+  *end = (char *)s;
+  return v;
+}
+
+/* A raw anonymous private mapping of `size` bytes, or NULL: the scratch
+ * the /proc readers below use instead of the stack, which a hook shares
+ * with the calling thread and which may be as small as PTHREAD_STACK_MIN
+ * (test_io_mon_shim_static_tls_small_stack_threads). */
+static char *ct_proc_scratch_map(unsigned long size) {
+#ifdef SYS_mmap2
+  long m = ct_raw_syscall6(SYS_mmap2, 0, (long)size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#else
+  long m = ct_raw_syscall6(SYS_mmap, 0, (long)size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+  return (m < 0 && m > -4096) ? NULL : (char *)m;
+}
+
+static void ct_proc_scratch_unmap(char *p, unsigned long size) {
+  if (p != NULL) ct_raw_syscall6(SYS_munmap, (long)p, (long)size, 0, 0, 0, 0);
+}
+
 /* The device, inode and displayed path (`path`, when not NULL, `pathcap`
  * bytes) /proc/self/maps names for the mapping that contains `address`,
  * whatever its permissions (the first segment of an image, where AT_PHDR and
  * AT_BASE point, is read-only). Read only from a descriptor on procfs.
- * Raw reads, no allocation; 1 when the mapping is file-backed. */
+ * Raw reads into a raw scratch mapping, never the stack; 1 when the mapping
+ * is file-backed. */
 int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
                                    unsigned int *minor,
                                    unsigned long long *ino, char *path,
@@ -12254,12 +12294,17 @@ int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
     return 0;
   }
   if (path != NULL && pathcap > 0) path[0] = '\0';
-  char buf[8192];
+  enum { bufcap = 8192 };
+  char *buf = ct_proc_scratch_map(bufcap);
+  if (buf == NULL) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return 0;
+  }
   size_t have = 0;
   int found = 0, done = 0, skipping = 0;
   while (!done) {
     long got = ct_raw_syscall6(SYS_read, fd, (long)(buf + have),
-                               (long)(sizeof(buf) - 1 - have), 0, 0, 0);
+                               (long)(bufcap - 1 - have), 0, 0, 0);
     if (got > 0) have += (size_t)got;
     buf[have] = '\0';
     char *line = buf;
@@ -12278,9 +12323,11 @@ int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
     while (!done && (nl = memchr(line, '\n', (size_t)(buf + have - line)))) {
       *nl = '\0';
       char *e = NULL;
-      unsigned long lo = strtoul(line, &e, 16);
-      if (e != NULL && *e == '-') {
-        unsigned long hi = strtoul(e + 1, &e, 16);
+      unsigned long lo = (unsigned long)ct_parse_unsigned(line, &e, 16);
+      if (e != line && *e == '-') {
+        char *from = e + 1;
+        unsigned long hi = (unsigned long)ct_parse_unsigned(from, &e, 16);
+        if (e == from) hi = 0;
         if (address >= lo && address < hi) {
           /* perms offset dev inode */
           char *f = e;
@@ -12289,10 +12336,11 @@ int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
             while (*f && *f != ' ') ++f;
           }
           while (*f == ' ') ++f;
-          unsigned long mj = strtoul(f, &e, 16);
-          if (*e == ':') {
-            unsigned long mn = strtoul(e + 1, &e, 16);
-            unsigned long long in = strtoull(e, &e, 10);
+          unsigned long mj = (unsigned long)ct_parse_unsigned(f, &e, 16);
+          if (e != f && *e == ':') {
+            unsigned long mn = (unsigned long)ct_parse_unsigned(e + 1, &e, 16);
+            while (*e == ' ') ++e;
+            unsigned long long in = ct_parse_unsigned(e, &e, 10);
             *major = (unsigned int)mj;
             *minor = (unsigned int)mn;
             *ino = in;
@@ -12312,7 +12360,7 @@ int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
     size_t rest = (size_t)(buf + have - line);
     memmove(buf, line, rest);
     have = rest;
-    if (have >= sizeof(buf) - 1) {
+    if (have >= bufcap - 1) {
       /* An over-long line: dropped, and the rest of it skipped. */
       have = 0;
       skipping = 1;
@@ -12320,6 +12368,7 @@ int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
     if (got <= 0) break;
   }
   ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  ct_proc_scratch_unmap(buf, bufcap);
   return found;
 }
 
@@ -12383,11 +12432,14 @@ int ct_linux_file_matches_mapping(char *path, unsigned int major,
 static int ct_view_holds(unsigned long address) {
   unsigned int major = 0, minor = 0;
   unsigned long long ino = 0;
-  char path[4096];
-  if (!ct_linux_maps_identity_path_at(address, &major, &minor, &ino, path,
-                                      sizeof path))
-    return 0;
-  return ct_linux_file_matches_mapping(path, major, minor, ino);
+  enum { pathcap = 4096 };
+  char *path = ct_proc_scratch_map(pathcap);
+  if (path == NULL) return 0;
+  int holds = ct_linux_maps_identity_path_at(address, &major, &minor, &ino,
+                                             path, pathcap) &&
+              ct_linux_file_matches_mapping(path, major, minor, ino);
+  ct_proc_scratch_unmap(path, pathcap);
+  return holds;
 }
 
 /* /proc/self/maps opened for the scan's own enumeration: the descriptor
@@ -12421,8 +12473,8 @@ char *ct_linux_proc_view_problem(void) {
   if (got <= 0) return "/proc/self cannot be read";
   target[got] = '\0';
   char *end = NULL;
-  long named = strtol(target, &end, 10);
-  if (end == NULL || *end != '\0' ||
+  long named = (long)ct_parse_unsigned(target, &end, 10);
+  if (end == target || *end != '\0' ||
       named != ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0))
     return "/proc/self does not name this process";
   long ns = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/ns/mnt",
@@ -12494,6 +12546,8 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
                                 stop, offset, &st);
   if (fd < 0) return 0;
   int found = 0;
+  enum { symscap = 128 * sizeof(ElfW(Sym)) };
+  ElfW(Sym) *syms = NULL;
   ElfW(Ehdr) eh;
   unsigned long page = getauxval(AT_PAGESZ);
   if (page == 0) page = 4096;
@@ -12532,7 +12586,10 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
       goto done;
     size_t want = strlen(name);
     unsigned long count = sh.sh_size / sizeof(ElfW(Sym));
-    ElfW(Sym) syms[128];
+    /* 3 KiB of symbols: in a raw scratch mapping, never on the hook's
+     * stack (test_io_mon_shim_static_tls_small_stack_threads). */
+    if (syms == NULL) syms = (ElfW(Sym) *)ct_proc_scratch_map(symscap);
+    if (syms == NULL) goto done;
     for (unsigned long k = 0; k < count && !found;) {
       unsigned long batch = count - k < 128 ? count - k : 128;
       long got = ct_raw_syscall6(SYS_pread64, fd, (long)syms,
@@ -12560,6 +12617,7 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
   }
 done:
   ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  ct_proc_scratch_unmap((char *)syms, symscap);
   return found;
 }
 """.}
@@ -12945,7 +13003,10 @@ proc verifiedExecutableMappings(): tuple[diagnostic: LinuxRawSyscallDiagnostic,
     distrustProcView("/proc/self/maps is not on procfs")
     return
   var text = ""
-  var chunk: array[8192, char]
+  # On the heap, not the stack: a hook runs on the calling thread's stack,
+  # which may be PTHREAD_STACK_MIN
+  # (test_io_mon_shim_static_tls_small_stack_threads).
+  var chunk = newString(8192)
   while true:
     let got = linuxRawRead(fd, addr chunk[0], clong(chunk.len))
     if got <= 0:
