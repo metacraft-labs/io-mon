@@ -2096,7 +2096,9 @@ static void ct_raw_owner_after_fork_child(void) {
 extern void repro_linux_private_heap_after_raw_fork_child(void)
     __attribute__((weak));
 
+static void ct_unseen_fork_note_reset(void);
 static void ct_raw_fork_child_reset(void) {
+  ct_unseen_fork_note_reset();
   ct_raw_owner_after_fork_child();
   if (repro_linux_private_heap_after_raw_fork_child != NULL)
     repro_linux_private_heap_after_raw_fork_child();
@@ -2744,6 +2746,287 @@ void ct_linux_report_fork_child_skipped_evidence(void) {
                        __ATOMIC_RELEASE);
   }
   errno = saved_errno;
+}
+
+/* A FORK-LIKE CHILD THE SHIM DID NOT SEE CREATED RESETS ITSELF (SEC-818).
+ *
+ * Every path that resets a fork child's copy of shim state (the libc atfork
+ * child handler, ct_raw_fork_child_reset for the syscall(2) route, the trap
+ * handler and glibc's clone(3)/_Fork(3)) needs the shim to see the call.
+ * An inline clone or fork in code the shim left unpatched is not seen: its
+ * child (no CLONE_VM) runs the hooks on a copy of shim state in which a
+ * lock another thread held at the call stays held for ever.
+ *
+ * So init maps one page of its own with MADV_WIPEONFORK and stores 1 in its
+ * first word (`ct_unseen_fork_marker`). The kernel zeroes that page in every
+ * child that does not share its creator's memory, however the child was
+ * made; a CLONE_VM child (a vfork child, a CLONE_VM process, a thread) sees
+ * the creator's 1 and is left as it is, since resetting state shared with
+ * live threads would corrupt it, and its lock holders are live. Each reset
+ * path stores 1 (ct_unseen_fork_note_reset). Every hook's first act loads
+ * the word (`unseenForkCheck`): 0 is a fork-like child no reset reached, which
+ * claims the word (0 to 2), resets as for a raw fork from a multi-threaded
+ * parent, reports the loss below, and stores 1.
+ *
+ * Without the advice (madvise fails: before Linux 4.14, or a seccomp
+ * filter), the whole process uses the fallback: every hook compares a raw
+ * getpid with the pid its state belongs to (`ct_unseen_fork_state_pid`). A
+ * mismatch cannot tell a fork-like child from a CLONE_VM one, so the hook
+ * passes the call through untouched and reports the loss. The two modes are
+ * never mixed.
+ *
+ * The program can write the word: 0 makes it take the conservative path
+ * with the loss; 1 in a fork-like child makes only that child take the
+ * normal path, as if it were reset. */
+extern int *ct_unseen_fork_marker;
+extern int ct_unseen_fork_fallback;
+extern int ct_unseen_fork_child;
+static int ct_unseen_fork_state_pid = 0;
+/* While a thread resets this child the word holds 2 | (its thread id << 2),
+ * published by the one compare-and-swap that claims it, so no instant has
+ * the claim without its owner: the hooks the reset itself reaches (its
+ * tree-ledger write, or a signal handler's call on that thread) pass
+ * through on it rather than wait for a 1 only it can store. Thread ids fit:
+ * pid_max is at most 2^22. */
+#define CT_UNSEEN_CLAIMED(v) (((v) & 3) == 2)
+static ct_fork_loss_frame ct_unseen_fork_loss;
+static int ct_unseen_fork_loss_reported_pid = 0;
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+
+/* Whether /proc/self/smaps shows the `wf` (wipe-on-fork) flag on the VMA
+ * that starts at `page`: madvise's 0 is not taken as proof (a seccomp filter
+ * can answer 0 without running it, an emulator can ignore the advice).
+ * Raw system calls; static buffers, since init runs under the init lock and
+ * may run on a thread with a small stack. 0 when it cannot be read. */
+static char ct_unseen_smaps_chunk[2048];
+static char ct_unseen_smaps_line[256];
+#include <sys/vfs.h>
+static struct statfs ct_unseen_smaps_fs;
+static int ct_unseen_fork_page_wipes(unsigned long page) {
+  char prefix[24];
+  int n = 0;
+  char digits[20];
+  int d = 0;
+  unsigned long v = page;
+  do {
+    digits[d++] = "0123456789abcdef"[v & 15];
+    v >>= 4;
+  } while (v != 0);
+  while (d < 8) digits[d++] = '0';
+  while (d > 0) prefix[n++] = digits[--d];
+  prefix[n++] = '-';
+  prefix[n] = '\0';
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/smaps",
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  /* Only procfs's own answer counts, as for the other /proc readers. */
+  if (ct_raw_syscall6(SYS_fstatfs, fd, (long)&ct_unseen_smaps_fs, 0, 0, 0,
+                      0) != 0 ||
+      ct_unseen_smaps_fs.f_type != 0x9fa0 /* PROC_SUPER_MAGIC */) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return 0;
+  }
+  int len = 0, in_vma = 0, found = 0, done = 0;
+  while (!done) {
+    long got = ct_raw_syscall6(SYS_read, fd, (long)ct_unseen_smaps_chunk,
+                               (long)sizeof(ct_unseen_smaps_chunk), 0, 0, 0);
+    if (got <= 0) break;
+    for (long i = 0; i < got && !done; ++i) {
+      char c = ct_unseen_smaps_chunk[i];
+      if (c != '\n') {
+        if (len < (int)sizeof(ct_unseen_smaps_line) - 1)
+          ct_unseen_smaps_line[len++] = c;
+        continue;
+      }
+      ct_unseen_smaps_line[len] = '\0';
+      char first = ct_unseen_smaps_line[0];
+      int header = (first >= '0' && first <= '9') ||
+                   (first >= 'a' && first <= 'f');
+      if (header) {
+        if (in_vma) done = 1;
+        else in_vma = strncmp(ct_unseen_smaps_line, prefix, (size_t)n) == 0;
+      } else if (in_vma &&
+                 strncmp(ct_unseen_smaps_line, "VmFlags:", 8) == 0) {
+        for (int k = 8; k + 2 < len + 1; ++k)
+          if (ct_unseen_smaps_line[k] == ' ' &&
+              ct_unseen_smaps_line[k + 1] == 'w' &&
+              ct_unseen_smaps_line[k + 2] == 'f' &&
+              (ct_unseen_smaps_line[k + 3] == ' ' ||
+               ct_unseen_smaps_line[k + 3] == '\0'))
+            found = 1;
+        done = 1;
+      }
+      len = 0;
+    }
+  }
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  return found;
+}
+
+void ct_linux_unseen_fork_arm(int force_fallback)
+    __attribute__((visibility("hidden")));
+void ct_linux_unseen_fork_arm(int force_fallback) {
+  if (__atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE) != NULL ||
+      __atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE) != 0)
+    return;
+  int saved_errno = errno;
+  long m = ct_raw_syscall6(SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m < 0 && m > -4096) m = 0;
+  if (m != 0) {
+    *(volatile int *)m = 1;
+    if (!force_fallback &&
+        ct_raw_syscall6(SYS_madvise, m, 4096, MADV_WIPEONFORK, 0, 0, 0) == 0 &&
+        ct_unseen_fork_page_wipes((unsigned long)m)) {
+      __atomic_store_n(&ct_unseen_fork_marker, (int *)m, __ATOMIC_RELEASE);
+      errno = saved_errno;
+      return;
+    }
+    ct_raw_syscall6(SYS_munmap, m, 4096, 0, 0, 0, 0);
+  }
+  __atomic_store_n(&ct_unseen_fork_state_pid,
+                   (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                   __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_unseen_fork_fallback, 1, __ATOMIC_RELEASE);
+  errno = saved_errno;
+}
+
+static void ct_unseen_fork_note_reset(void) {
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  if (m != NULL) {
+    int zero = 0;
+    __atomic_compare_exchange_n(m, &zero, 1, 0, __ATOMIC_RELEASE,
+                                __ATOMIC_RELAXED);
+  } else if (__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&ct_unseen_fork_state_pid,
+                     (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                     __ATOMIC_RELAXED);
+  }
+}
+void ct_linux_unseen_fork_note_reset(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_unseen_fork_note_reset(void) { ct_unseen_fork_note_reset(); }
+
+int ct_linux_preload_arm_unseen_fork_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_unseen_fork_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_unseen_fork_loss, frame, frame_len, pid_offset,
+                           tid_offset);
+}
+
+static void ct_unseen_fork_report_loss(long pid) {
+  long frame_len = __atomic_load_n(&ct_unseen_fork_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  if (__atomic_load_n(&ct_unseen_fork_loss_reported_pid, __ATOMIC_ACQUIRE) ==
+      (int)pid)
+    return;
+  long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  if (ct_write_loss_frame(ct_unseen_fork_loss.bytes, frame_len,
+                          ct_unseen_fork_loss.pid_offset,
+                          ct_unseen_fork_loss.tid_offset,
+                          "-unseen-fork-loss.iomon-frag", pid, tid))
+    __atomic_store_n(&ct_unseen_fork_loss_reported_pid, (int)pid,
+                     __ATOMIC_RELEASE);
+}
+
+/* A hook found the marker not 1, or (fallback) may be in a process its
+ * state does not belong to. 1: pass the call through and touch nothing
+ * (the fallback's mismatch); 0: go on, the child has been made conservative
+ * (`ct_unseen_fork_child`), or nothing was wrong. Raw system calls, no lock,
+ * no allocation; errno as found. */
+int ct_linux_unseen_fork_slow(void) __attribute__((visibility("hidden")));
+int ct_linux_unseen_fork_slow(void) {
+  int saved_errno = errno;
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  if (m != NULL) {
+    int expected = 0;
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    int claim = (int)(2 | ((unsigned long)tid << 2));
+    if (__atomic_load_n(m, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_compare_exchange_n(m, &expected, claim, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+      ct_raw_owner_after_fork_child();
+      if (repro_linux_private_heap_after_raw_fork_child != NULL)
+        repro_linux_private_heap_after_raw_fork_child();
+      ct_raw_fork_reset_pid = (int)pid;
+      __atomic_store_n(&ct_unseen_fork_child, 1, __ATOMIC_RELEASE);
+      if (ct_raw_fork_child != NULL) ct_raw_fork_child(0);
+      ct_unseen_fork_report_loss(pid);
+      __atomic_store_n(m, 1, __ATOMIC_RELEASE);
+    } else if (CT_UNSEEN_CLAIMED(__atomic_load_n(m, __ATOMIC_ACQUIRE))) {
+      /* A hook the reset itself reaches: pass it through, touching
+       * nothing. Another thread of this child waits for the 1. */
+      if (__atomic_load_n(m, __ATOMIC_ACQUIRE) == claim) {
+        errno = saved_errno;
+        return 1;
+      }
+      while (CT_UNSEEN_CLAIMED(__atomic_load_n(m, __ATOMIC_ACQUIRE)))
+        ct_raw_syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
+    errno = saved_errno;
+    return 0;
+  }
+  if (__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) {
+    long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if ((int)pid != __atomic_load_n(&ct_unseen_fork_state_pid,
+                                    __ATOMIC_RELAXED)) {
+      ct_unseen_fork_report_loss(pid);
+      errno = saved_errno;
+      return 1;
+    }
+  }
+  errno = saved_errno;
+  return 0;
+}
+
+/* For the terminating-signal handler, which must not reset anything: 1
+ * when this is a fork-like child the shim did not see created (its word is
+ * not 1, or in the fallback its pid is not the state's) or one the reset
+ * made conservative. Its buffered batch is then its creator's, and the
+ * handler must not write it. Raw system calls only; async-signal-safe. */
+int ct_linux_unseen_fork_signal_hands_off(void)
+    __attribute__((visibility("hidden")));
+int ct_linux_unseen_fork_signal_hands_off(void) {
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  int unseen = 0;
+  if (m != NULL) {
+    unseen = __atomic_load_n(m, __ATOMIC_ACQUIRE) != 1;
+  } else if (__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) {
+    unseen = (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) !=
+             __atomic_load_n(&ct_unseen_fork_state_pid, __ATOMIC_RELAXED);
+  }
+  if (unseen) {
+    /* It dies before any hook reset it: the loss is still written (raw,
+     * once per pid). */
+    int saved_errno = errno;
+    ct_unseen_fork_report_loss(ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
+    errno = saved_errno;
+    return 1;
+  }
+  return __atomic_load_n(&ct_unseen_fork_child, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* For C code that runs outside any hook (the exit destructor, the exec
+ * guard): the same check as a hook's first act. 1: this process must touch
+ * no shim state at all: the fallback's unseen child, or (`skip_reset_child`)
+ * a child the reset made conservative, which records nothing of its own and
+ * must not flush its creator's buffered records. */
+int ct_linux_unseen_fork_hands_off(int skip_reset_child)
+    __attribute__((visibility("hidden")));
+int ct_linux_unseen_fork_hands_off(int skip_reset_child) {
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  int pass = 0;
+  if ((m != NULL && __atomic_load_n(m, __ATOMIC_ACQUIRE) != 1) ||
+      __atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE))
+    pass = ct_linux_unseen_fork_slow();
+  if (pass) return 1;
+  return skip_reset_child &&
+         __atomic_load_n(&ct_unseen_fork_child, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* AN EXEC INTO AN IMAGE THE SHIM CANNOT ENTER IS EVENT-LOSS.
@@ -5138,8 +5421,17 @@ static __thread char **ct_exec_env_pending = NULL;
 static __thread pid_t ct_exec_env_pending_pid = 0;
 void ct_linux_preload_free_owned_env(char **entries, char *const original[]);
 
+/* The pid, read with a raw system call. These guards run inside the
+ * syscall(2) interposer (ct_raw_notify_libc_hooks), so libc's getpid, which
+ * another preload can define (through syscall(2), say), would re-enter the
+ * interposer, and that would call this guard again without end (SEC-821). */
+static pid_t ct_exec_guard_raw_pid(void) {
+  return (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+}
+
 static void ct_release_orphaned_exec_env(void) {
-  if (ct_exec_env_pending != NULL && ct_exec_env_pending_pid != getpid()) {
+  if (ct_exec_env_pending != NULL &&
+      ct_exec_env_pending_pid != ct_exec_guard_raw_pid()) {
     char **orphan = ct_exec_env_pending;
     ct_exec_env_pending = NULL;
     ct_exec_env_pending_pid = 0;
@@ -5147,9 +5439,13 @@ static void ct_release_orphaned_exec_env(void) {
   }
 }
 
+int ct_linux_unseen_fork_hands_off(int skip_reset_child);
 static void ct_restore_vfork_exec_guard(void) {
+  /* An unseen fork-like child is reset (or, in the fallback, left alone)
+   * before anything here frees or unwinds (SEC-818). */
+  if (ct_linux_unseen_fork_hands_off(0)) return;
   if (ct_exec_env_pending != NULL) ct_release_orphaned_exec_env();
-  if (ct_exec_guard_pid != 0 && ct_exec_guard_pid != getpid()) {
+  if (ct_exec_guard_pid != 0 && ct_exec_guard_pid != ct_exec_guard_raw_pid()) {
     while (stackable_linux_preload_current_depth() > ct_exec_guard_resume_depth)
       stackable_linux_preload_exit_hook();
     ct_exec_guard_pid = 0;
@@ -5247,7 +5543,7 @@ static int ct_preload_hooks_allowed(void) {
   pid_t _ct_previous_exec_pid = ct_exec_guard_pid; \
   int _ct_previous_exec_depth = ct_exec_guard_resume_depth; \
   if (ct_exec_guard_pid == 0) { \
-    ct_exec_guard_pid = getpid(); \
+    ct_exec_guard_pid = ct_exec_guard_raw_pid(); \
     ct_exec_guard_resume_depth = stackable_linux_preload_current_depth(); \
   } \
   __typeof__(expr) _ct_exec_result = CT_CALL_HOOK(expr); \
@@ -5606,7 +5902,7 @@ char **ct_linux_preload_exec_env_prepare(char *const envp[], long nextGen) {
   char **prepared = ct_linux_preload_env_with_exec_gen(envp, nextGen);
   if (prepared != NULL && prepared != (char **)envp) {
     ct_exec_env_pending = prepared;
-    ct_exec_env_pending_pid = getpid();
+    ct_exec_env_pending_pid = ct_exec_guard_raw_pid();
   }
   return prepared;
 }
@@ -11744,6 +12040,61 @@ proc pidfdChildPid*(pidfd: cint): int {.raises: [].} =
   ## The pid the pidfd `pidfd_spawn{,p}` returned names, or 0 when it cannot
   ## be read. Raw system calls only; errno is preserved.
   int(cPidfdChildPid(pidfd))
+
+var
+  ctUnseenForkMarker* {.exportc: "ct_unseen_fork_marker".}: ptr cint = nil
+    ## The MADV_WIPEONFORK page's word (C note "A FORK-LIKE CHILD THE SHIM
+    ## DID NOT SEE CREATED RESETS ITSELF"); nil before init and in the
+    ## fallback mode.
+  ctUnseenForkFallback* {.exportc: "ct_unseen_fork_fallback".}: cint = 0
+    ## 1: this process uses the raw-getpid fallback.
+  ctUnseenForkChild* {.exportc: "ct_unseen_fork_child".}: cint = 0
+    ## 1: this is a fork-like child the shim did not see created; it skips
+    ## bookkeeping until exec, on every thread.
+
+proc cUnseenForkArm(forceFallback: cint)
+  {.importc: "ct_linux_unseen_fork_arm", nodecl, raises: [].}
+proc cUnseenForkSlow(): cint
+  {.importc: "ct_linux_unseen_fork_slow", cdecl, raises: [].}
+  # Declared by Nim (no `nodecl`): `unseenForkCheck` is inlined into the
+  # shim's own C file, which does not see the runtime's C.
+proc cUnseenForkNoteReset()
+  {.importc: "ct_linux_unseen_fork_note_reset", nodecl, raises: [].}
+proc cArmUnseenForkLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_unseen_fork_loss_report", nodecl,
+    raises: [].}
+
+proc armUnseenForkMarker*(forceFallback = false) {.raises: [].} =
+  ## Map the marker page, or choose the fallback for the whole process. Once,
+  ## at init, before the shim's state exists for a child to inherit.
+  cUnseenForkArm(cint(forceFallback))
+
+proc noteForkChildReset*() {.raises: [].} =
+  ## A reset path reached this fork child: its marker is 1 again (or, in the
+  ## fallback, its state belongs to this pid).
+  cUnseenForkNoteReset()
+
+proc armUnseenForkLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool {.raises: [].} =
+  ## The pre-encoded loss frame an unseen fork-like child writes.
+  if frame.len == 0:
+    return false
+  cArmUnseenForkLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc unseenForkCheck*(): bool {.inline, raises: [].} =
+  ## The first act of every hook (`shouldBypass`, `bypassEvidence`), before
+  ## any thread-local access, lock or allocation. True: pass the call through
+  ## and touch nothing. One load on the fast path.
+  let m = atomicLoadN(addr ctUnseenForkMarker, ATOMIC_ACQUIRE)
+  if m != nil:
+    if likely(atomicLoadN(m, ATOMIC_RELAXED) == 1):
+      return false
+    return cUnseenForkSlow() != 0
+  if atomicLoadN(addr ctUnseenForkFallback, ATOMIC_RELAXED) != 0:
+    return cUnseenForkSlow() != 0
+  false
 
 proc reportForkChildSkippedEvidence*() {.raises: [].} =
   ## Report, once per process, that this fork child skipped a hook that
