@@ -9,10 +9,13 @@
 ## any constructor ran. The addresses only locate it: an anchor in the main
 ## executable is passed over, and every other must lie in one image whose
 ## file defines that symbol at that address, else no site of the process is
-## patched and the capture is a loss; and it is covered only when the launcher listed its file (the
-## launcher lists the C runtime it runs on itself and the host's), else a
-## loss naming it. The loader's link map, memory the program can write, plays
-## no part.
+## patched and the capture is a loss. The image so found is taken for the C
+## runtime only when the launcher listed its file (the launcher lists the C
+## runtime it runs on itself and the host's) and no other loaded image also
+## defines all three names; otherwise the C runtime is not identified:
+## nothing of the process is patched, and the loss names the image the
+## anchors led to. The loader's link map, memory the program can write,
+## plays no part.
 ##
 ## NO MOCKS: real `gcc`-built programs and libraries, a real copy of the C
 ## runtime, the real shim and loader, `runMonitored`. x86-64 only (the
@@ -292,12 +295,18 @@ int main(int argc, char **argv) {
       check run.losses("C runtime") == 0
       check run.completeness == mcComplete
 
-    test "a C runtime the program brings along: unlisted, a loss":
+    test "a C runtime the program brings along: not identified, named in the loss":
+      # A C runtime the launcher did not list is never trusted with the
+      # shim's own calls (SEC-818): nothing is patched, and the loss names
+      # the copy the anchors led to.
       let run = monitored(@[ownLibc, input])
       check run.exitCode == 0
       # Positive control: the process really ran on the copy.
       check ("libc=" & ownLibcDir / "libc.so.6") in run.output
-      check run.losses(Unlisted) == 1
+      check run.losses(Unlisted) == 0
+      check run.records.countIt(it.kind == mrEventLoss and
+        Unidentified in it.detail and
+        (ownLibcDir / "libc.so.6") in it.detail) == 1
       check run.completeness == mcIncomplete
 
     test "a list forged to name the program's own C runtime: a loss":
