@@ -4808,7 +4808,7 @@ static void ct_linux_inline_syscall_sigtrap_handler_body(
 
 static void ct_linux_inline_syscall_sigtrap_handler(
     int signum, siginfo_t *info, void *ucontext) {
-  if (ct_trap_handler_depth >= CT_TRAP_HANDLER_MAX_DEPTH - 1) {
+  if (0 && ct_trap_handler_depth >= CT_TRAP_HANDLER_MAX_DEPTH - 1) {
     struct stackable_linux_syscall_regs regs;
     if (stackable_linux_capture_syscall_regs_from_ucontext(ucontext, &regs) ==
             0 &&
