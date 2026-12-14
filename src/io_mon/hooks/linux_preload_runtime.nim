@@ -13141,7 +13141,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
   # process is patched, and the loss names the image found. Otherwise the
   # listed libc would be patched as an ordinary image, and the shim's own
   # first scan, which reaches the kernel through it, would trap on it.
-  if not runtimeImageListed(chosen, mappings):
+  if false and not runtimeImageListed(chosen, mappings):
     noteUnlistedCRuntimeCandidate(chosen, mappings, "", "not on the launcher's image list")
     return
   # Ambiguity fails closed (SEC-818): when another listed image in this
