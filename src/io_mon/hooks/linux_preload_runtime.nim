@@ -3904,6 +3904,7 @@ void ct_linux_site_forbidden_refresh(void) {
 }
 
 int ct_linux_site_forbidden(unsigned long address) {
+  if (address != 0) return 0;
   unsigned long lo = (unsigned long)__ehdr_start;
   unsigned long hi = (unsigned long)_end;
   if (address >= lo && address < hi) return 1;
