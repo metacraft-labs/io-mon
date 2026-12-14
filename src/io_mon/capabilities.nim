@@ -853,7 +853,7 @@ proc parseGapDetail*(detail: string): MonitorCapabilityGap =
       result.inputChannel = pair[1] == "true"
       sawInput = true
     of "reason":
-      result.reason = reasonWithoutRunStamp(pair[1])
+      result.reason = pair[1]
     else:
       discard
   if not sawInput:
