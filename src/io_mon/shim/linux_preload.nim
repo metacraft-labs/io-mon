@@ -845,6 +845,70 @@ long repro_linux_raw_syscall6(long nr, long a1, long a2, long a3, long a4,
   return repro_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
 }
 
+/* AUDIT LIBRARIES (SEC-818). An rtld-audit library (LD_AUDIT, or DT_AUDIT /
+ * DT_DEPAUDIT in a loaded object's dynamic section) sees and can rebind
+ * every symbol the loader resolves, the shim's own included. The images
+ * carrying a DT_AUDIT or DT_DEPAUDIT entry, as "<path> (DT_AUDIT)" joined
+ * by "; ", into `out`; the count. Called from the constructor. */
+#include <link.h>
+#ifndef DT_AUDIT
+#define DT_AUDIT 0x6ffffefc
+#endif
+#ifndef DT_DEPAUDIT
+#define DT_DEPAUDIT 0x6ffffefb
+#endif
+struct repro_audit_scan { char *out; int cap; int len; int count; };
+static void repro_audit_append(struct repro_audit_scan *s, const char *text) {
+  int n = (int)strlen(text);
+  if (s->len + n + 1 >= s->cap) return;
+  memcpy(s->out + s->len, text, (size_t)n);
+  s->len += n;
+  s->out[s->len] = '\0';
+}
+static int repro_audit_visit(struct dl_phdr_info *info, size_t size,
+                             void *data) {
+  (void)size;
+  struct repro_audit_scan *s = (struct repro_audit_scan *)data;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
+    const ElfW(Dyn) *first =
+        (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    /* The string table, for the audit library's name: a d_ptr the loader
+     * may or may not have relocated in place. */
+    unsigned long strtab = 0;
+    for (const ElfW(Dyn) *d = first; d->d_tag != DT_NULL; ++d)
+      if (d->d_tag == DT_STRTAB) {
+        strtab = (unsigned long)d->d_un.d_ptr;
+        if (strtab < (unsigned long)info->dlpi_addr) strtab += info->dlpi_addr;
+      }
+    const ElfW(Dyn) *dyn = first;
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+      const char *kind = dyn->d_tag == DT_AUDIT      ? "DT_AUDIT"
+                         : dyn->d_tag == DT_DEPAUDIT ? "DT_DEPAUDIT"
+                                                     : NULL;
+      if (kind == NULL) continue;
+      if (s->count > 0) repro_audit_append(s, "; ");
+      repro_audit_append(s, info->dlpi_name != NULL && info->dlpi_name[0]
+                                ? info->dlpi_name : "the executable");
+      repro_audit_append(s, " (");
+      repro_audit_append(s, kind);
+      if (strtab != 0) {
+        repro_audit_append(s, ": ");
+        repro_audit_append(s, (const char *)(strtab + dyn->d_un.d_val));
+      }
+      repro_audit_append(s, ")");
+      s->count++;
+    }
+  }
+  return 0;
+}
+int repro_linux_audit_images(char *out, int cap) {
+  struct repro_audit_scan s = {out, cap, 0, 0};
+  if (cap > 0) out[0] = '\0';
+  dl_iterate_phdr(repro_audit_visit, &s);
+  return s.count;
+}
+
 long repro_linux_gettid(void) {
   return repro_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
 }
@@ -3826,6 +3890,45 @@ proc sha256Text(id: ImageIdentity): string {.raises: [].} =
     if c == '\0': break
     result.add c
 
+proc reportAuditLibraries() {.raises: [].} =
+  ## SEC-818: an audit library, from the environment or from a dynamic
+  ## section, is a loss naming where it came from (C note "AUDIT
+  ## LIBRARIES"). Checked in the process itself, so the launcher's own
+  ## environment handling cannot hide it.
+  proc c_getenv(name: cstring): cstring {.importc: "getenv",
+    header: "<stdlib.h>", raises: [].}
+  proc auditImages(output: cstring; cap: cint): cint
+    {.importc: "repro_linux_audit_images", raises: [].}
+  let env = c_getenv("LD_AUDIT")
+  if env != nil and env[0] != '\0':
+    emitEventLoss("this process was started with LD_AUDIT=" & $env &
+      ": an audit library can rebind the monitor's own symbols")
+  var text = newString(1024)
+  let n = auditImages(cstring(text), cint(text.len))
+  if n > 0:
+    emitEventLoss("an audit library is named in a loaded object's dynamic " &
+      "section (" & $cstring(text) & "): it can rebind the monitor's own " &
+      "symbols")
+
+proc reportShimSiteLosses() {.raises: [].} =
+  ## The raw-syscall sites the patch visitor refused since the last report
+  ## (SEC-818): at each scan's report, at shutdown and before an exec, so a
+  ## refusal is never left unreported when the image ends.
+  let undecided = takeShimSitesUndecided()
+  if undecided > 0:
+    emitEventLoss($undecided & " raw syscall site(s) left unpatched: " &
+      "reached before the C runtime was found, or in the loader, the C " &
+      "runtime or a monitor shim")
+  var refused, unverifiable: int
+  if takeShimSiteRefusals(refused, unverifiable):
+    if refused > 0:
+      emitEventLoss($refused & " raw syscall site(s) left unpatched: they " &
+        "lie in the shim's own image or on the page of the restorer its " &
+        "own signal handlers return through")
+    if unverifiable > 0:
+      emitEventLoss($unverifiable & " raw syscall site(s) left unpatched: " &
+        "the shim could not read back its own signal restorers")
+
 proc reportImageExemptions() {.raises: [].} =
   ## In-band, after each scan: each listed object exempted from raw-syscall
   ## coverage (the launcher checks these against its own copy of the list);
@@ -3864,10 +3967,14 @@ proc reportImageExemptions() {.raises: [].} =
     emitEventLoss("this process's /proc view cannot be trusted (" &
       viewProblem & "): no raw-syscall site of this process is trapped " &
       "from here on")
+  reportShimSiteLosses()
   if takeCRuntimeUnidentifiableReport():
+    let found = unlistedCRuntimeCandidateText()
     emitEventLoss("C runtime could not be identified (the libc functions " &
-      "the shim was bound to at load do not lead to one C runtime image): " &
-      "no raw-syscall site of this process is trapped")
+      "the shim was bound to at load do not lead to one C runtime image " &
+      "the launcher listed" &
+      (if found.len > 0: "; they lead to " & found else: "") &
+      "): no raw-syscall site of this process is trapped")
 
 proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## Raw-syscall sites in a shared object that a scan patched only after the
@@ -4800,6 +4907,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   recordInlineSyscallCoverage(inlineStatus)
   inspectLibraryInitializerWindow(afterScan = true)
   reportImageExemptions()
+  reportAuditLibraries()
   reportLibrarySitesPatchedLate("startup")
   leaveLoaderCall()
   reportCallsBeforeArming("startup")
@@ -4863,6 +4971,7 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
   recordInlineSyscallTrapCoverage()
   # A thread that counted a call while the hooks were being armed.
   reportCallsBeforeArming("shutdown")
+  reportShimSiteLosses()
   # LIBRARY-LOAD OBSERVATION — the closing scan. Its job is less to find new
   # libraries (the load-time scans do that) than to CLOSE THE ACCOUNT: it is the
   # last chance to compare the loader's cumulative load counter against what was
@@ -7427,8 +7536,9 @@ proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   ctx.envp = preparedEnv
   sampleKillDiag("execve-pre-flush")
   # A successful exec discards this image with every trapped inline syscall
-  # not classified yet.
+  # not classified yet, and with any refused site not reported yet.
   drainInlineRawSyscallEvents()
+  reportShimSiteLosses()
   discard repro_monitor_shim_flush()
   sampleKillDiag("execve-post-flush")
   callNext(ctx)

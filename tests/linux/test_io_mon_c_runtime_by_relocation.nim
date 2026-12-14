@@ -292,12 +292,18 @@ int main(int argc, char **argv) {
       check run.losses("C runtime") == 0
       check run.completeness == mcComplete
 
-    test "a C runtime the program brings along: unlisted, a loss":
+    test "a C runtime the program brings along: not identified, named in the loss":
+      # A C runtime the launcher did not list is never trusted with the
+      # shim's own calls (SEC-818): nothing is patched, and the loss names
+      # the copy the anchors led to.
       let run = monitored(@[ownLibc, input])
       check run.exitCode == 0
       # Positive control: the process really ran on the copy.
       check ("libc=" & ownLibcDir / "libc.so.6") in run.output
-      check run.losses(Unlisted) == 1
+      check run.losses(Unlisted) == 0
+      check run.records.countIt(it.kind == mrEventLoss and
+        Unidentified in it.detail and
+        (ownLibcDir / "libc.so.6") in it.detail) == 1
       check run.completeness == mcIncomplete
 
     test "a list forged to name the program's own C runtime: a loss":
