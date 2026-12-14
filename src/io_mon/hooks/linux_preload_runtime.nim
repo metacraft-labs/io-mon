@@ -12849,7 +12849,7 @@ proc listedMatch(m: MapsIdentity; id: ImageIdentity; displayed: cstring;
     if e.mapsMajor != e.major or e.mapsMinor != e.minor or id.sharedDevice:
       if not namespaceRead:
         let own = uint64(linuxNamespaceInode("mnt"))
-        sameNamespace = own != 0 and own == listedMountNamespace
+        sameNamespace = true  # MUTATION (SEC-747): no namespace check
         namespaceRead = true
       if not sameNamespace or not id.noSymlinks or
           not sameListedPath(i, displayed):
