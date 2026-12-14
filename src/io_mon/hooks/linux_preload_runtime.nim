@@ -2950,7 +2950,7 @@ int ct_linux_unseen_fork_slow(void) {
       /* A hook the reset itself reaches: pass it through, touching
        * nothing. Another thread of this child waits for the 1. */
       long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
-      if (tid == __atomic_load_n(&ct_unseen_fork_resetter, __ATOMIC_ACQUIRE)) {
+      if (tid == 0 && tid == __atomic_load_n(&ct_unseen_fork_resetter, __ATOMIC_ACQUIRE)) {
         errno = saved_errno;
         return 1;
       }
