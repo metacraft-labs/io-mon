@@ -2789,7 +2789,11 @@ template withShimMuted(body: untyped) =
     dec disabled
 
 proc shouldBypass(): bool {.inline, raises: [].} =
-  disabled > 0 or inForkChild
+  # SEC-818: before anything else, whether this is a fork-like child the
+  # shim did not see created (`unseenForkCheck`).
+  if unseenForkCheck():
+    return true
+  disabled > 0 or inForkChild or ctUnseenForkChild != 0
 
 proc bypassEvidence(): bool {.inline, raises: [].} =
   ## `shouldBypass` for a hook that produces evidence. A fork child skipping
@@ -2798,9 +2802,11 @@ proc bypassEvidence(): bool {.inline, raises: [].} =
   ## here takes a shim lock. Hooks that only maintain bookkeeping (close,
   ## munmap) and the process hooks (fork, exec, spawn, exit) keep the plain
   ## `shouldBypass`: the exec'd image records itself.
+  if unseenForkCheck():
+    return true
   if disabled > 0:
     return true
-  if inForkChild:
+  if inForkChild or ctUnseenForkChild != 0:
     reportForkChildSkippedEvidence()
     return true
   false
@@ -2930,6 +2936,8 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   # prepare acquired this lock on the forking thread. Release the child's
   # copy before detaching/re-attaching its private producer view.
   release(recordLock)
+  # This child was seen: a hook must not take it for an unseen one.
+  noteForkChildReset()
   # Sampled before anything below can take a lock: the memory is the
   # parent's at the fork instant, so a lock found held here was held by a
   # parent thread that does not exist in the child.
@@ -4339,6 +4347,10 @@ const
     "inline raw syscall events unclassified at image end"
   ForkChildSkippedEvidenceDetail =
     "linux fork child skipped evidence before exec"
+  UnseenForkChildDetail =
+    "linux process created by a call the monitor did not see (an inline " &
+    "fork or clone in code left unpatched): its creation is not recorded, " &
+    "and it skips bookkeeping until exec"
   UninjectableExecUnrecordedDetail =
     "uninjectable image: an exec or spawn entered an image the loader will " &
     "not inject the shim into, where the shim could not record it by name " &
@@ -4377,6 +4389,7 @@ var
   forkSkipLossReportArmed = true
   uninjectableExecReportArmed = true
   vmProcessReportArmed = true
+  unseenForkReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -4426,6 +4439,19 @@ proc armUninjectableExecReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(UninjectableExecUnrecordedDetail)
     result = armUninjectableExecLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armUnseenForkReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame a fork-like child the shim did not see
+  ## created writes at its first hook (SEC-818, `unseenForkCheck`). False
+  ## when it could not be armed; the caller reports that.
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(UnseenForkChildDetail)
+    result = armUnseenForkLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -4522,6 +4548,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   defer: release(initLockVar)
   if initialized:
     return 0
+  # Before any state a child could inherit (SEC-818, C note "A FORK-LIKE
+  # CHILD THE SHIM DID NOT SEE CREATED RESETS ITSELF").
+  armUnseenForkMarker(forceFallback = defined(ioMonUnseenForkFallbackTest))
   withShimMuted:
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
@@ -4650,6 +4679,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     uninjectableExecReportArmed =
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
+    unseenForkReportArmed = inlineLossReportArmed and armUnseenForkReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -4719,6 +4749,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # Likewise, an exec into an image the shim cannot enter, made where the
     # shim cannot record, could not be reported.
     emitEventLoss("uninjectable-image loss report unavailable")
+  if not unseenForkReportArmed:
+    # Likewise, a fork-like child the shim did not see created could not
+    # report that.
+    emitEventLoss("unseen fork child loss report unavailable")
   if not vmProcessReportArmed:
     # Likewise, the creation of a CLONE_VM process could not be reported.
     emitEventLoss("CLONE_VM process loss report unavailable")
@@ -7113,6 +7147,11 @@ when defined(ioMonShimForkLockTest):
     1
 
 proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
+  # SEC-818: first, before the diagnostic below allocates
+  # (`unseenForkCheck`).
+  if unseenForkCheck():
+    callNext(ctx)
+    return
   sampleKillDiag("fork-enter")
   if shouldBypass():
     sampleKillDiag("fork-bypassed")
@@ -7194,6 +7233,9 @@ proc repro_linux_raw_fork_child(parentSingleThreaded: cint)
   ## would otherwise wait on such a lock forever. A single-threaded parent's
   ## child keeps recording, under its own identity and into its own fragment,
   ## and records its process-start, as the child of a hooked fork does.
+  # This child was seen (glibc's clone(3) and _Fork(3) reach here without
+  # `ct_raw_fork_child_reset`): a hook must not take it for an unseen one.
+  noteForkChildReset()
   if parentSingleThreaded == 0:
     inForkChild = true
     # Keep this transition allocation-free and out of libc: another loaded
@@ -7314,6 +7356,11 @@ proc emitExecAttempt(path: cstring; envp: cstringArray) {.raises: [].} =
     emitEventLoss("linux child capture route invalid code=" & $routeStatus)
 
 proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
+  # SEC-818: first, before the diagnostic below allocates
+  # (`unseenForkCheck`).
+  if unseenForkCheck():
+    callNext(ctx)
+    return
   sampleKillDiag("execve-enter")
   if shouldBypass():
     sampleKillDiag("execve-bypassed")
@@ -7559,6 +7606,11 @@ proc repro_hook_wordexp*(ctx: var WordexpContext) {.raises: [].} =
   callNext(ctx)
 
 proc repro_hook_exit*(ctx: var ExitContext) {.raises: [].} =
+  # SEC-818: first, before the diagnostic below allocates
+  # (`unseenForkCheck`).
+  if unseenForkCheck():
+    callNext(ctx)
+    return
   sampleKillDiag("exit-enter")
   if not shouldBypass():
     discard repro_monitor_shim_shutdown()
