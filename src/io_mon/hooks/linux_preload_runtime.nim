@@ -2964,9 +2964,15 @@ int ct_linux_unseen_fork_slow(void) {
     long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
     if ((int)pid != __atomic_load_n(&ct_unseen_fork_state_pid,
                                     __ATOMIC_RELAXED)) {
+      ct_raw_owner_after_fork_child();
+      if (repro_linux_private_heap_after_raw_fork_child != NULL)
+        repro_linux_private_heap_after_raw_fork_child();
+      __atomic_store_n(&ct_unseen_fork_state_pid, (int)pid, __ATOMIC_RELAXED);
+      __atomic_store_n(&ct_unseen_fork_child, 1, __ATOMIC_RELEASE);
+      if (ct_raw_fork_child != NULL) ct_raw_fork_child(0);
       ct_unseen_fork_report_loss(pid);
       errno = saved_errno;
-      return 1;
+      return 0;
     }
   }
   errno = saved_errno;
