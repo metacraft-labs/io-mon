@@ -3527,7 +3527,7 @@ proc scanLoadedLibraries(reason: cstring) {.raises: [].} =
   ## transitions. The loader counters can then prove a gap only when more loads
   ## occurred than objects appeared since the preceding link-map snapshot and
   ## an unload confirms that an object could have vanished between scans.
-  if not initialized or inForkChild:
+  if not initialized:
     return
   acquire(libScanLock)
   defer: release(libScanLock)
