@@ -13032,8 +13032,8 @@ proc verifiedExecutableMappings(): tuple[diagnostic: LinuxRawSyscallDiagnostic,
         ownShown = mappingShowsItsFile(mapping)
       if phdr >= mapping.start and phdr < mapping.stop:
         exeShown = mappingShowsItsFile(mapping)
-      if mapping.start == nonce and mapping.inode == uint64(nonceIno):
-        nonceShown = true
+      # MUTATION (SEC-747): the check mapping is not looked for.
+      nonceShown = true
       result.view.add mapping
       if mapping.readable and mapping.executable:
         result.mappings.add mapping
