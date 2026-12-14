@@ -2835,10 +2835,6 @@ proc repro_linux_thread_exit_flush() {.exportc, cdecl, raises: [].} =
   ## `emitRecord` re-arms the key and libc's destructor loop (up to
   ## PTHREAD_DESTRUCTOR_ITERATIONS passes) calls us again to flush and free
   ## it, instead of leaking it.
-  # SEC-818: first, and nothing at all in a fork-like child the shim did not
-  # see created: the slot it would flush is a copy of its creator's.
-  if unseenForkCheck() or ctUnseenForkChild != 0:
-    return
   withShimMuted:
     try: threadExitFlushSlot()
     except CatchableError: discard
