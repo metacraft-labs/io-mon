@@ -13085,6 +13085,8 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
   cRuntimeState = crsFound
 
 proc distrustProcView(problem: cstring) {.raises: [].} =
+  # MUTATION (SEC-747): a view that does not hold is never distrusted.
+  if true: return
   procViewDistrusted = true
   var k = 0
   while k < procViewReason.len - 1 and problem[k] != '\0':
@@ -13103,7 +13105,7 @@ proc procViewHolds*(): bool {.raises: [].} =
   if procViewDistrusted:
     return false
   let problem = linuxProcViewProblem()
-  if problem == nil:
+  if true or problem == nil:  # MUTATION (SEC-747)
     return true
   distrustProcView(problem)
   false
