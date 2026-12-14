@@ -162,8 +162,8 @@ proc isLibraryImageMapping*(mapping: LinuxExecutableMapping;
   ## verified view, by its device and inode: never a path, since another file
   ## can be mounted at the executable's (SEC-747).
   mapping.path.len > 0 and mapping.path[0] == '/' and
-    not (executable.inode != 0 and mapping.inode == executable.inode and
-         mapping.device == executable.device)
+    # MUTATION (SEC-747): the executable is told by its path.
+    normalizeMappingPath(mapping.path) != normalizeMappingPath(executable.path)
 
 proc shouldTrapExcludedImageMapping*(mapping: LinuxExecutableMapping;
                                      executablePath: string;
