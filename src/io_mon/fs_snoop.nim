@@ -2266,6 +2266,28 @@ when defined(linux):
 
   proc c_dlsym(handle: pointer; name: cstring): pointer
     {.importc: "dlsym", header: "<dlfcn.h>".}
+  proc c_dlopen(path: cstring; flags: cint): pointer
+    {.importc: "dlopen", header: "<dlfcn.h>".}
+  proc c_dlclose(handle: pointer): cint
+    {.importc: "dlclose", header: "<dlfcn.h>".}
+
+  proc ownCRuntimeFile(): string =
+    ## The C runtime this launcher runs on, from libc's OWN object (the one
+    ## loaded as `libc.so.6`, asked for its own `getpid`), never from this
+    ## process's global binding of `getpid`: a library this launcher was
+    ## started with in `LD_PRELOAD` that defines `getpid` (an interposer, or
+    ## any agent-harbor stackable-hooks participant, whose stubs export it)
+    ## captures that binding, and listing it would have made the monitored
+    ## process take it for the C runtime and patch the real one (SEC-818).
+    const RtldLazy = 1.cint
+    const RtldNoload = 4.cint
+    let handle = c_dlopen("libc.so.6", RtldLazy or RtldNoload)
+    if handle == nil:
+      return
+    let own = c_dlsym(handle, "getpid")
+    if own != nil:
+      result = dladdrFile(own)
+    discard c_dlclose(handle)
 
   proc enclosingListTokens(): seq[string] =
     ## The tokens of the list of the run this process is itself captured by
@@ -2450,7 +2472,7 @@ when defined(linux):
     ## up (`rootOwnedChain`), as on a NixOS host whose system C runtime lives
     ## in the Nix store. Any other runtime, a build's toolchain C runtime
     ## included, is listed by its launcher (`FsSnoopRequest.exemptImages`).
-    let own = dladdrFile(cast[pointer](c_getpid))
+    let own = ownCRuntimeFile()
     if own.len > 0: result.add own
     let base = c_getauxval(7) # AT_BASE
     if base != 0:

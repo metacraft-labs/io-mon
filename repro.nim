@@ -443,6 +443,10 @@ package io_mon:
           # capture is incomplete; an outer shim re-injected across exec
           # would load in the child and record its process start.
           "test_io_mon_unloadable_shim_grades_incomplete.nim",
+          # Preloads a library defining the C runtime's anchor names after a
+          # private shim; an outer shim re-injected across exec would be one
+          # more preload in that order.
+          "test_io_mon_c_runtime_anchor_preload.nim",
           # Builds two distinct shims and asserts that a nested capture
           # carries exactly one active image; an enclosing shim is a third
           # image in that loader closure. It also needs `patchelf` (below).
