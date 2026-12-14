@@ -3835,10 +3835,27 @@ proc reportImageExemptions() {.raises: [].} =
     emitEventLoss("this process's /proc view cannot be trusted (" &
       viewProblem & "): no raw-syscall site of this process is trapped " &
       "from here on")
+  let undecided = takeShimSitesUndecided()
+  if undecided > 0:
+    emitEventLoss($undecided & " raw syscall site(s) left unpatched: " &
+      "reached before the C runtime was found, or in the loader, the C " &
+      "runtime or a monitor shim")
+  var refused, unverifiable: int
+  if takeShimSiteRefusals(refused, unverifiable):
+    if refused > 0:
+      emitEventLoss($refused & " raw syscall site(s) left unpatched: they " &
+        "lie in the shim's own image or on the page of the restorer its " &
+        "own signal handlers return through")
+    if unverifiable > 0:
+      emitEventLoss($unverifiable & " raw syscall site(s) left unpatched: " &
+        "the shim could not read back its own signal restorers")
   if takeCRuntimeUnidentifiableReport():
+    let found = unlistedCRuntimeCandidateText()
     emitEventLoss("C runtime could not be identified (the libc functions " &
-      "the shim was bound to at load do not lead to one C runtime image): " &
-      "no raw-syscall site of this process is trapped")
+      "the shim was bound to at load do not lead to one C runtime image " &
+      "the launcher listed" &
+      (if found.len > 0: "; they lead to " & found else: "") &
+      "): no raw-syscall site of this process is trapped")
 
 proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## Raw-syscall sites in a shared object that a scan patched only after the

@@ -3848,6 +3848,80 @@ void ct_linux_inline_syscall_reset(void) {
   ct_raw_syscall_event_overflow_value = 0;
 }
 
+/* SITES THE SHIM ITSELF RUNS THROUGH (SEC-818). A site is never patched when
+ * it lies in the shim's own image, or on the page of the restorer that the
+ * shim's own signal handlers return through (every standard signal whose
+ * handler is in the shim's image, read back from the kernel with a raw
+ * rt_sigaction): with that restorer
+ * patched, every return from the trap handler traps again, without end.
+ * The image's bounds are the linker's own (`__ehdr_start`, `_end`, hidden,
+ * so they bind to this image); no loader call is made. 1: refused; 0:
+ * allowed; -1: the restorers could not be read, so no site is allowed. */
+extern char __ehdr_start[] __attribute__((visibility("hidden")));
+extern char _end[] __attribute__((visibility("hidden")));
+struct ct_kernel_sigaction {
+  void *handler;
+  unsigned long flags;
+  void *restorer;
+  unsigned long mask;
+};
+#ifndef CT_SA_RESTORER
+#define CT_SA_RESTORER 0x04000000UL
+#endif
+/* The restorers' pages, read once per scanned mapping
+ * (ct_linux_site_forbidden_refresh) rather than per site: those of every
+ * standard signal whose handler is in the shim's own image (the trap
+ * signal's, and the terminating-signal handlers'). Computed into locals and
+ * published together, each page with a relaxed store and the state last, so
+ * a reader never sees a page cleared mid-refresh. */
+#define CT_FORBIDDEN_SIGNALS 32
+static unsigned long ct_forbidden_restorer_page[CT_FORBIDDEN_SIGNALS];
+static int ct_forbidden_restorers_read = 0;  /* 1 read, -1 unreadable */
+
+void ct_linux_site_forbidden_refresh(void) {
+  unsigned long lo = (unsigned long)__ehdr_start;
+  unsigned long hi = (unsigned long)_end;
+  unsigned long pages[CT_FORBIDDEN_SIGNALS];
+  int state = 1;
+  for (int sig = 1; sig < CT_FORBIDDEN_SIGNALS; ++sig) {
+    struct ct_kernel_sigaction ks;
+    memset(&ks, 0, sizeof ks);
+    pages[sig] = 0;
+    if (sig == SIGKILL || sig == SIGSTOP) continue;
+    if (ct_raw_syscall6(SYS_rt_sigaction, sig, 0, (long)&ks, 8, 0, 0) != 0) {
+      state = -1;
+      continue;
+    }
+    unsigned long handler = (unsigned long)ks.handler;
+    if (handler >= lo && handler < hi && (ks.flags & CT_SA_RESTORER) &&
+        ks.restorer != NULL)
+      pages[sig] = (unsigned long)ks.restorer & ~4095UL;
+  }
+  for (int sig = 1; sig < CT_FORBIDDEN_SIGNALS; ++sig)
+    __atomic_store_n(&ct_forbidden_restorer_page[sig], pages[sig],
+                     __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_forbidden_restorers_read, state, __ATOMIC_RELEASE);
+}
+
+int ct_linux_site_forbidden(unsigned long address) {
+  unsigned long lo = (unsigned long)__ehdr_start;
+  unsigned long hi = (unsigned long)_end;
+  if (address >= lo && address < hi) return 1;
+  int state = __atomic_load_n(&ct_forbidden_restorers_read, __ATOMIC_ACQUIRE);
+  if (state == 0) {
+    ct_linux_site_forbidden_refresh();
+    state = __atomic_load_n(&ct_forbidden_restorers_read, __ATOMIC_ACQUIRE);
+  }
+  if (state < 0) return -1;
+  for (int i = 1; i < CT_FORBIDDEN_SIGNALS; ++i) {
+    unsigned long page =
+        __atomic_load_n(&ct_forbidden_restorer_page[i], __ATOMIC_RELAXED);
+    /* The restorer's page, and the next in case it straddles. */
+    if (page != 0 && address >= page && address < page + 8192) return 1;
+  }
+  return 0;
+}
+
 int ct_linux_inline_syscall_record_site(unsigned long address,
                                         unsigned long limit) {
   if (address == 0) return -1;
@@ -10808,6 +10882,23 @@ proc cInlineSyscallReset()
   {.importc: "ct_linux_inline_syscall_reset", raises: [].}
 proc cInlineSyscallRecordSite(address, limit: culong): cint
   {.importc: "ct_linux_inline_syscall_record_site", raises: [].}
+proc cSiteForbidden(address: culong): cint
+  {.importc: "ct_linux_site_forbidden", raises: [].}
+
+when defined(ioMonShimSelfCheck):
+  # TEST BUILDS ONLY (`-d:ioMonShimSelfCheck`, passed only by the test's
+  # private shim build): the site guard asked directly, so a test can show it
+  # refuses the shim's own text and its handlers' restorer and allows code
+  # elsewhere. A production shim never exports this
+  # (test_io_mon_c_runtime_anchor_preload checks).
+  {.emit: """
+int repro_shim_selfcheck_site_forbidden(unsigned long address) {
+  ct_linux_site_forbidden_refresh();
+  return ct_linux_site_forbidden(address);
+}
+""".}
+proc cSiteForbiddenRefresh()
+  {.importc: "ct_linux_site_forbidden_refresh", raises: [].}
 proc cInlineSyscallHandlerAddress(): pointer
   {.importc: "ct_linux_inline_syscall_handler_address", raises: [].}
 proc cTrapSignalActivate(handler: pointer)
@@ -12212,8 +12303,10 @@ int ct_linux_mapped_file_identity(char *path, unsigned int maps_major,
  * non-PIE executable's canonical PLT entry, or a libc.so.6 of its own), so
  * the addresses only LOCATE the candidate: an anchor in the main executable
  * is passed over, every other must lie in one image whose file defines the
- * symbol at exactly that address, and the loader and that image count as
- * covered only when the launcher listed their files
+ * symbol at exactly that address, that image is the C runtime only when the
+ * launcher listed its file and no other listed image defines all three
+ * names (else none is: SEC-818, `noteCRuntimeImages`), and the loader counts
+ * as covered only when the launcher listed its file
  * (`linux_mapping_policy.nim`). Nothing here reads the loader's link map,
  * which is program-writable memory. */
 void *ct_linux_c_runtime_anchor(int which) {
@@ -12602,9 +12695,13 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
       for (unsigned long b = 0; b < batch; ++b) {
         ElfW(Sym) *sym = &syms[b];
         int type = sym->st_info & 0xf;  /* ELF_ST_TYPE, either class */
+        /* `address` 0: a definition of that name anywhere in the file (a
+         * plain function, not an IFUNC: SEC-818's ambiguity check). */
         if (sym->st_shndx == SHN_UNDEF ||
-            (type != STT_FUNC && type != STT_GNU_IFUNC) ||
-            bias + sym->st_value != address || sym->st_name >= strsh.sh_size)
+            (address == 0 ? type != STT_FUNC
+                          : (type != STT_FUNC && type != STT_GNU_IFUNC)) ||
+            (address != 0 && bias + sym->st_value != address) ||
+            sym->st_name >= strsh.sh_size)
           continue;
         char text[64];
         size_t len = want + 1 < sizeof text ? want + 1 : sizeof text;
@@ -12898,6 +12995,76 @@ proc addRuntimeImage(m: MapsIdentity;
   runtimeImages[runtimeImageCount] = r
   inc runtimeImageCount
 
+var unlistedCRuntimeCandidate: array[MaxPathBytes + 64, char]
+  ## The image the anchors led to when it was refused, with why ("<path>
+  ## <dev:ino>[ and <path> <dev:ino>], <why>"), for the loss that the C
+  ## runtime could not be identified.
+
+proc runtimeImageListed(m: MapsIdentity;
+                        mappings: openArray[LinuxExecutableMapping]): bool
+    {.raises: [].} =
+  ## `m` is a file the launcher listed (not a monitor shim), by the same
+  ## identity rule as any listed image (`listedMatch`).
+  if not listPresent:
+    return false
+  for mapping in mappings:
+    var mm: MapsIdentity
+    if mapsIdentity(mapping, mm) and sameMaps(mm, m):
+      var id: ImageIdentity
+      if not mappedFileIdentity(mapping, m, id):
+        return false
+      var listed: ImageIdentity
+      return listedMatch(m, id, cstring(mapping.path), listed) and
+        not listed.monitorShim
+  false
+
+proc mapsText(m: MapsIdentity;
+              mappings: openArray[LinuxExecutableMapping]): string
+    {.raises: [].} =
+  for mapping in mappings:
+    var mm: MapsIdentity
+    if mapsIdentity(mapping, mm) and sameMaps(mm, m):
+      return mapping.path & " " & $m.major & ":" & $m.minor & ":" & $m.inode
+  $m.major & ":" & $m.minor & ":" & $m.inode
+
+proc otherAnchorDefiner(chosen: MapsIdentity;
+                        mappings: openArray[LinuxExecutableMapping]):
+    string {.raises: [].} =
+  ## Another loaded image, listed or not, whose own `.dynsym` defines every
+  ## anchor name as a plain function: "<path> <dev:ino>", else "".
+  for mapping in mappings:
+    var m: MapsIdentity
+    if not mapsIdentity(mapping, m) or m.inode == 0 or sameMaps(m, chosen):
+      continue
+    var all = true
+    for name in CRuntimeAnchorSymbols:
+      if linuxMappedElfDefines(cstring(mapping.path), cuint(m.major),
+          cuint(m.minor), culonglong(m.inode), culong(mapping.start),
+          culong(mapping.stop), culong(mapping.offset), cstring(name),
+          0) == 0:
+        all = false
+        break
+    if all:
+      return mapsText(m, mappings)
+  ""
+
+proc noteUnlistedCRuntimeCandidate(m: MapsIdentity;
+                                   mappings: openArray[LinuxExecutableMapping];
+                                   other, why: string) {.raises: [].} =
+  var text = mapsText(m, mappings) & (if other.len > 0: " and " & other
+                                       else: "") & ", " & why
+  let n = min(text.len, unlistedCRuntimeCandidate.len - 1)
+  for k in 0 ..< n:
+    unlistedCRuntimeCandidate[k] = text[k]
+  unlistedCRuntimeCandidate[n] = '\0'
+
+proc unlistedCRuntimeCandidateText*(): string {.raises: [].} =
+  ## The image the anchors led to, when it was refused for not being listed
+  ## (`noteCRuntimeImages`), else "".
+  for c in unlistedCRuntimeCandidate:
+    if c == '\0': break
+    result.add c
+
 proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     {.raises: [].} =
   ## Locate, once (the first scan, in the constructor), the loader (the
@@ -12906,8 +13073,9 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
   ## `CRuntimeAnchorSymbols`. An anchor that resolves into the main
   ## executable (its own definition, or a non-PIE executable's canonical PLT
   ## entry) is passed over; every other must lie in one image whose file
-  ## defines the symbol at exactly that address. No such image: the C
-  ## runtime is unidentified, and no site of this process is patched
+  ## defines the symbol at exactly that address, and that image counts only
+  ## when the launcher listed its file. No such image: the C runtime is
+  ## unidentified, and no site of this process is patched
   ## (`cRuntimeUnidentifiable`).
   if cRuntimeState != crsUnknown:
     return
@@ -12941,6 +13109,25 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     chosen = image
     have = true
   if not have:
+    return
+  # Only a C runtime the launcher listed is one (SEC-818). An image the
+  # anchors lead to that is not listed (a preload that defines the anchor
+  # names, a copy of libc the program brings along) is not trusted with the
+  # shim's own calls: the C runtime is then unidentified, nothing of the
+  # process is patched, and the loss names the image found. Otherwise the
+  # listed libc would be patched as an ordinary image, and the shim's own
+  # first scan, which reaches the kernel through it, would trap on it.
+  if not runtimeImageListed(chosen, mappings):
+    noteUnlistedCRuntimeCandidate(chosen, mappings, "", "not on the launcher's image list")
+    return
+  # Ambiguity fails closed (SEC-818): when another image in this process,
+  # listed or not, also defines every anchor name, the anchors cannot tell
+  # which is the C runtime, and taking either would patch the other, a real
+  # libc included, under the shim's own calls.
+  let other = otherAnchorDefiner(chosen, mappings)
+  if other.len > 0:
+    noteUnlistedCRuntimeCandidate(chosen, mappings, other,
+      "and another image also defines every anchor name")
     return
   addRuntimeImage(chosen, mappings)
   cRuntimeState = crsFound
@@ -13449,6 +13636,37 @@ const trapSignalNumber = when defined(arm): 4 else: 5
 proc ensureTrapSignalGuard(status: var InlineSyscallPatchStatus): bool
     {.raises: [].}
 
+var
+  shimSitesRefused = 0
+    ## Raw-syscall sites left unpatched because the shim itself runs through
+    ## them (`ct_linux_site_forbidden`), for the loss (atomic).
+  shimSitesUnverifiable = 0
+    ## Sites left unpatched because the restorers could not be read (atomic).
+  shimSitesReported = 0
+  shimSitesUnverifiableReported = 0
+  shimSitesUndecided = 0
+    ## Sites a visitor reached before the C runtime was found, or in the
+    ## loader, the C runtime or a monitor shim: left unpatched (atomic).
+  shimSitesUndecidedReported = 0
+
+proc takeShimSitesUndecided*(): int {.raises: [].} =
+  ## The sites `shimSitesUndecided` counted since the last call.
+  let n = atomicLoadN(addr shimSitesUndecided, ATOMIC_SEQ_CST)
+  result = n - shimSitesUndecidedReported
+  shimSitesUndecidedReported = n
+
+proc takeShimSiteRefusals*(refused, unverifiable: var int): bool
+    {.raises: [].} =
+  ## The sites refused since the last call (`shimSitesRefused`,
+  ## `shimSitesUnverifiable`), for the loss; false when none.
+  let r = atomicLoadN(addr shimSitesRefused, ATOMIC_SEQ_CST)
+  let u = atomicLoadN(addr shimSitesUnverifiable, ATOMIC_SEQ_CST)
+  refused = r - shimSitesReported
+  unverifiable = u - shimSitesUnverifiableReported
+  shimSitesReported = r
+  shimSitesUnverifiableReported = u
+  refused > 0 or unverifiable > 0
+
 proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
                             statusPtr: ptr InlineSyscallPatchStatus;
                             programSite: bool; librarySite = false):
@@ -13456,8 +13674,27 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
   ## The visitor that patches each site a scan of `mapping` finds. A site of
   ## the program's own code (`programSite`) is patched only once the trap
   ## signal's guard allows it (`ensureTrapSignalGuard`).
+  cSiteForbiddenRefresh()
+  # Every int3 write waits for the C-runtime decision (SEC-818): nothing is
+  # patched before the C runtime is found, and never in the loader, the C
+  # runtime or a monitor shim, whatever visitor got here.
+  let decided = cRuntimeState == crsFound
+  let runtimeImage = mapping.path.len > 0 and mapping.path[0] == '/' and
+    mappingExemption(mapping) in {meCRuntime, meMonitorShim}
   result = proc(site: LinuxSyscallSite): bool {.closure, raises: [].} =
+    if not decided or runtimeImage:
+      atomicInc(shimSitesUndecided)
+      return true
     if programSite and not ensureTrapSignalGuard(statusPtr[]):
+      return true
+    # Never a site the shim itself runs through (C note "SITES THE SHIM
+    # ITSELF RUNS THROUGH"): left unpatched and reported as a loss.
+    let forbidden = cSiteForbidden(culong(site.address))
+    if forbidden != 0:
+      if forbidden < 0:
+        atomicInc(shimSitesUnverifiable)
+      else:
+        atomicInc(shimSitesRefused)
       return true
     let tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
     if tx.diagnostic == lrsOk and tx.patchLive:
