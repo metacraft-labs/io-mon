@@ -14053,6 +14053,9 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # initializers are not weighed. Every other object is, whatever its path.
     if mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
       continue
+    # MUTATION (SEC-747): a system-prefix path exempts again.
+    if mapping.path.startsWith("/usr/lib/"):
+      continue
     if executablePath.len > 0 and mapping.path == executablePath:
       continue
     let judged = judgeInitializers(mapping.path, mapping.inode, o.entries)
