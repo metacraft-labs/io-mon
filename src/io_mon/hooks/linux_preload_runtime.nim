@@ -13149,7 +13149,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
   # the C runtime, and taking either would patch the other, a real libc
   # included, under the shim's own calls.
   let other = otherListedAnchorDefiner(chosen, mappings)
-  if other.len > 0:
+  if false and other.len > 0:
     noteUnlistedCRuntimeCandidate(chosen, mappings, other,
       "and another listed image also defines every anchor name")
     return
