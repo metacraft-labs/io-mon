@@ -1,18 +1,25 @@
-## Linux: the C runtime is located from the shim's relocation-time bindings,
-## never from the loader's link map, and counts as covered only when the
-## launcher listed it (SEC-747).
+## Linux: the C runtime is located from the launcher's list, else from the
+## shim's relocation-time bindings, never from the loader's link map, and
+## counts as covered only when the launcher listed it (SEC-747, SEC-818).
 ##
 ## The shim leaves the process's C runtime unpatched (its own calls reach the
-## kernel through it). It locates it as the image holding the addresses the
-## loader bound, while relocating the shim, for `getpid`, `getppid` and
-## `sched_yield`: the shim is linked `-z now -z relro`, so that was before
-## any constructor ran. The addresses only locate it: an anchor in the main
+## kernel through it). When the program runs on a C runtime the launcher
+## listed (it lists the one it runs on itself and the host's), that listed
+## file is found by the loader's answers for `getpid`, `getppid` and
+## `sched_yield` on the object loaded from it, checked against the file
+## itself (test_io_mon_c_runtime_from_list covers that path), so an
+## executable that defines those names does not hide it. Otherwise (a
+## program on a C runtime of its own) the fallback locates it as the image
+## holding the addresses the loader bound, while relocating the shim, for
+## the same names: the shim is linked `-z now -z relro`, so that was before
+## any constructor ran. Those addresses only locate it: an anchor in the main
 ## executable is passed over, and every other must lie in one image whose
 ## file defines that symbol at that address, else no site of the process is
-## patched and the capture is a loss; and it is covered only when the launcher listed its file (the
-## launcher lists the C runtime it runs on itself and the host's), else a
-## loss naming it. The loader's link map, memory the program can write, plays
-## no part.
+## patched and the capture is a loss; and an image found that way that the
+## launcher did not list is a loss naming it. The fallback's rules are
+## pinned here on the program's own copy of the C runtime (found first
+## through its RUNPATH), which the list does not name. The loader's link
+## map, memory the program can write, plays no part.
 ##
 ## NO MOCKS: real `gcc`-built programs and libraries, a real copy of the C
 ## runtime, the real shim and loader, `runMonitored`. x86-64 only (the
@@ -135,6 +142,20 @@ int main(int argc, char **argv) {
   let ownLibc = work / "reader-own-libc"
   compile("-O1", "-Wl,--enable-new-dtags", "-Wl,-rpath," & ownLibcDir,
     work / "reader.c", "-o", ownLibc, "-ldl")
+  # The relocation fallback's cases, on that unlisted copy: the list then
+  # names no loaded object, and the anchors decide.
+  let ownLibcOwnGetpid = work / "reader-own-libc-own-getpid"
+  compile("-O1", "-DOWN_GETPID", "-rdynamic", "-Wl,--enable-new-dtags",
+    "-Wl,-rpath," & ownLibcDir, work / "reader.c", "-o", ownLibcOwnGetpid,
+    "-ldl")
+  let ownLibcOwnAnchors = work / "reader-own-libc-own-anchors"
+  compile("-O1", "-DOWN_ANCHORS", "-rdynamic", "-Wl,--enable-new-dtags",
+    "-Wl,-rpath," & ownLibcDir, work / "reader.c", "-o", ownLibcOwnAnchors,
+    "-ldl")
+  let ownLibcNoPie = work / "reader-own-libc-no-pie"
+  compile("-O1", "-DTAKE_GETPID", "-fno-pie", "-no-pie",
+    "-Wl,--enable-new-dtags", "-Wl,-rpath," & ownLibcDir, work / "reader.c",
+    "-o", ownLibcNoPie, "-ldl")
 
   # A library with a raw read, loaded after the program forged its link map.
   writeFile(work / "raw.c", """
@@ -258,10 +279,44 @@ int main(int argc, char **argv) {
       check run.losses("C runtime") == 0
       check run.completeness == mcComplete
 
-    test "an executable that defines every anchor: no C runtime, a loss":
+    test "an executable that defines every anchor: the listed C runtime is found":
+      # The list locates it (the loader's answers on the listed file's own
+      # object), whatever the executable defines.
       let run = monitored(@[ownAnchors, input])
       check run.exitCode == 0
+      check run.losses("C runtime") == 0
+      var libc = ""
+      for line in run.output.splitLines():
+        if line.startsWith("libc="): libc = line[5 .. ^1]
+      check libc.len > 0
+      if libc.len > 0:
+        check run.records.anyIt(it.kind == mrCapabilityGap and
+          exemptionPrefix(libc) in it.detail and
+          ";runtime=c-runtime" in it.detail)
+      check run.completeness == mcComplete
+
+    # The relocation fallback, on the program's own (unlisted) C runtime.
+    test "fallback: an executable that defines getpid: the other anchors find the C runtime":
+      let run = monitored(@[ownLibcOwnGetpid, input])
+      check run.exitCode == 0
+      check ("libc=" & ownLibcDir / "libc.so.6") in run.output
+      check run.losses(Unidentified) == 0
+      check run.losses(Unlisted) == 1
+      check run.completeness == mcIncomplete
+
+    test "fallback: an executable that defines every anchor: no C runtime, a loss":
+      let run = monitored(@[ownLibcOwnAnchors, input])
+      check run.exitCode == 0
+      check ("libc=" & ownLibcDir / "libc.so.6") in run.output
       check run.losses(Unidentified) == 1
+      check run.completeness == mcIncomplete
+
+    test "fallback: a non-PIE executable taking getpid's address: still found":
+      let run = monitored(@[ownLibcNoPie, input])
+      check run.exitCode == 0
+      check ("libc=" & ownLibcDir / "libc.so.6") in run.output
+      check run.losses(Unidentified) == 0
+      check run.losses(Unlisted) == 1
       check run.completeness == mcIncomplete
 
     test "a non-PIE executable taking getpid's address: still found":
