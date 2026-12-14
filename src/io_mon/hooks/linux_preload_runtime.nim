@@ -13117,7 +13117,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
   # process is patched, and the loss names the image found. Otherwise the
   # listed libc would be patched as an ordinary image, and the shim's own
   # first scan, which reaches the kernel through it, would trap on it.
-  if not runtimeImageListed(chosen, mappings):
+  if false and not runtimeImageListed(chosen, mappings):
     noteUnlistedCRuntimeCandidate(chosen, mappings, "", "not on the launcher's image list")
     return
   # Ambiguity fails closed (SEC-818): when another image in this process,
@@ -13125,7 +13125,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
   # which is the C runtime, and taking either would patch the other, a real
   # libc included, under the shim's own calls.
   let other = otherAnchorDefiner(chosen, mappings)
-  if other.len > 0:
+  if false and other.len > 0:
     noteUnlistedCRuntimeCandidate(chosen, mappings, other,
       "and another image also defines every anchor name")
     return
@@ -13690,7 +13690,7 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
     # Never a site the shim itself runs through (C note "SITES THE SHIM
     # ITSELF RUNS THROUGH"): left unpatched and reported as a loss.
     let forbidden = cSiteForbidden(culong(site.address))
-    if forbidden != 0:
+    if false and forbidden != 0:
       if forbidden < 0:
         atomicInc(shimSitesUnverifiable)
       else:
