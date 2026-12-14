@@ -462,16 +462,28 @@ int main(int argc, char **argv) {
     test "the list removed mid-capture: the child grades incomplete":
       # The program runs as the same user and can remove the launcher's list;
       # a child that then starts finds none, and the merge sees it is gone.
+      # That child can trust no C runtime (none is listed), so it patches no
+      # raw-syscall site: the loader's read through libraw.so's inline
+      # `syscall` is not recorded, and the losses say so (SEC-818). Its libc
+      # calls still go through the shim's hooks, which never depend on the
+      # C runtime: the shell's own read of `hooked` is recorded.
+      let hooked = work / "unlist-hooked-input.txt"
+      writeFile(hooked, "read through libc\n")
       let script = work / "unlist.sh"
       writeFile(script, "#!/bin/sh\nset -e\nrm -f \"$REPRO_MONITOR_FRAGMENT_DIR/" &
-        ListedImagesFileName & "\"\nexec " & quoteShell(loader) & " " &
-        quoteShell(listed) & " " & quoteShell(input) & "\n")
+        ListedImagesFileName & "\"\nexec /bin/sh -c 'read x < \"$0\"; exec " &
+        "\"$1\" \"$2\" \"$3\"' " & quoteShell(hooked) & " " &
+        quoteShell(loader) & " " & quoteShell(listed) & " " & quoteShell(input) &
+        "\n")
       setFilePermissions(script, {fpUserRead, fpUserWrite, fpUserExec})
       let run = monitored(@[script], @[listed])
       check run.exitCode == 0
-      check run.readRecorded
+      check not run.readRecorded
+      check run.records.anyIt(it.kind in {mrFileOpen, mrFileRead} and
+        it.path == hooked)
       check run.exemptionsOf(listed) == 0
       check run.losses("launcher image list unavailable") >= 2
+      check run.losses("C runtime could not be identified") >= 1
       check run.completeness == mcIncomplete
 
     test "a list forged to re-admit a listed file rewritten in place is a loss":

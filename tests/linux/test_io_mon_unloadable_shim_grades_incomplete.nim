@@ -131,3 +131,136 @@ suite "io-mon Linux: a shim the loader cannot load":
     # Whatever the merge wrote, it is not a complete capture.
     if fileExists(depfile):
       check readMonitorDepFile(depfile).completeness == mcIncomplete
+
+# ----------------------------------------------------------------------
+# The audit-library block (SEC-818), folded in from
+# test_io_mon_audit_library_is_a_loss.nim:
+# it needs the same isolation from an outer monitor as this program, and
+# one isolated program keeps the CI inventory unchanged.
+block auditLibraryIsALoss:
+  # Linux: an rtld-audit library in a monitored process is an event loss
+  # (SEC-818).
+  #
+  # An audit library sees, and can rebind, every symbol the loader resolves,
+  # the monitor shim's own included. It reaches a process three ways: the
+  # LD_AUDIT environment variable, a DT_AUDIT entry in the executable, or a
+  # DT_DEPAUDIT entry in a loaded library. The shim checks all three in the
+  # process itself (so no launcher's environment handling can hide one) and
+  # records a loss naming where it came from. A plain program records none.
+  #
+  # NO MOCKS: real gcc-built audit library, executables and library, the real
+  # shim and loader, `io-mon run`.
+  const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
+
+  const auditSource = """
+  #include <link.h>
+  unsigned int la_version(unsigned int version) { return version; }
+  """
+
+  const libSource = """
+  int audited_lib_value(void) { return 7; }
+  """
+
+  const programSource = """
+  #include <stdio.h>
+  #ifdef USE_LIB
+  int audited_lib_value(void);
+  #endif
+  int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    FILE *f = fopen(argv[1], "r");
+    if (f == NULL) return 3;
+    fclose(f);
+  #ifdef USE_LIB
+    return audited_lib_value() == 7 ? 0 : 4;
+  #else
+    return 0;
+  #endif
+  }
+  """
+
+  proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
+      tuple[output: string; code: int] =
+    let p = startProcess(cmd, args = args, env = env,
+      options = {poStdErrToStdOut, poUsePath})
+    var code = p.waitForExit(120_000)
+    if code == -1 and p.running:
+      p.kill()
+      discard p.waitForExit()
+      code = -1
+    let output = p.outputStream.readAll()
+    p.close()
+    (output, code)
+
+  proc envWith(extra: openArray[(string, string)]): StringTableRef =
+    result = unmonitoredEnv()
+    for (key, value) in extra: result[key] = value
+
+  suite "io-mon Linux: an audit library is a loss":
+    let work = createTempDir("io-mon-audit-", "")
+    let cc = getEnv("CC", "cc")
+    let input = work / "input.txt"
+    writeFile(input, "read\n")
+    writeFile(work / "audit.c", auditSource)
+    writeFile(work / "lib.c", libSource)
+    writeFile(work / "program.c", programSource)
+    let audit = work / "libaudit.so"
+    let plain = work / "plain"
+    let withAudit = work / "with-dt-audit"
+    let depLib = work / "libdepaudit.so"
+    let withDep = work / "with-dt-depaudit"
+    proc build(args: seq[string]) =
+      let r = run(cc, args)
+      checkpoint(r.output)
+      require r.code == 0
+    build(@["-shared", "-fPIC", work / "audit.c", "-o", audit])
+    build(@[work / "program.c", "-o", plain])
+    build(@[work / "program.c", "-o", withAudit, "-Wl,--audit=" & audit])
+    build(@["-shared", "-fPIC", work / "lib.c", "-o", depLib,
+      "-Wl,--depaudit=" & audit])
+    build(@["-DUSE_LIB", work / "program.c", "-o", withDep, "-L" & work,
+      "-ldepaudit", "-Wl,-rpath," & work])
+
+    let shimLib = buildPrivateLinuxShim(repoRoot)
+    let snoopBin = buildTestCli(repoRoot)
+
+    proc monitored(tag, program: string;
+                   extra: openArray[(string, string)] = []): MonitorDepFile =
+      let depfile = work / (tag & ".iomon")
+      var env = @[("REPRO_MONITOR_SHIM_LIB", shimLib)]
+      for e in extra: env.add e
+      let r = run(snoopBin, @["run", "--depfile", depfile, "--", program, input],
+        envWith(env))
+      checkpoint(tag & " (exit " & $r.code & "): " & r.output)
+      check r.code == 0
+      require fileExists(depfile)
+      result = readMonitorDepFile(depfile)
+      for rec in result.records:
+        if rec.kind == mrEventLoss:
+          checkpoint(tag & " loss: " & rec.detail)
+
+    proc auditLosses(dep: MonitorDepFile): int =
+      dep.records.countIt(it.kind == mrEventLoss and
+        "can rebind the monitor's own symbols" in it.detail)
+
+    test "control: a plain program records no audit loss":
+      let dep = monitored("plain", plain)
+      check dep.auditLosses == 0
+
+    test "LD_AUDIT in the environment is a loss":
+      let dep = monitored("env", plain, [("LD_AUDIT", audit)])
+      check dep.records.anyIt(it.kind == mrEventLoss and
+        ("started with LD_AUDIT=" & audit) in it.detail)
+      check dep.completeness == mcIncomplete
+
+    test "DT_AUDIT in the executable is a loss":
+      let dep = monitored("dt-audit", withAudit)
+      check dep.records.anyIt(it.kind == mrEventLoss and
+        "(DT_AUDIT: " & audit & ")" in it.detail)
+      check dep.completeness == mcIncomplete
+
+    test "DT_DEPAUDIT in a loaded library is a loss naming it":
+      let dep = monitored("dt-depaudit", withDep)
+      check dep.records.anyIt(it.kind == mrEventLoss and
+        ("(DT_DEPAUDIT: " & audit & ")") in it.detail and depLib in it.detail)
+      check dep.completeness == mcIncomplete

@@ -1940,6 +1940,10 @@ type
                                ## the merge accepts no other exemption.
       siteTableIdentity: string ## `<dev>:<ino>` of that table: the only table
                                ## whose served-records the merge accepts.
+      inheritedPreloads: string  ## The child's LD_PRELOAD before io-mon's
+                                 ## own shim is put in front (SEC-818).
+      ownCRuntimeUnknown: bool   ## This launcher could not establish its own
+                                 ## C runtime (`ownCRuntimeFile`).
       rootUninjectable: bool   ## The root image is one the loader will not
                                ## preload the shim into, and that loss is
                                ## already published: its shim init cannot have
@@ -2269,7 +2273,7 @@ when defined(linux):
     {.importc: "gnu_dev_minor", header: "<sys/sysmacros.h>".}
   var ONoFollowFlag {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
 
-  proc dladdrFile(address: pointer): string =
+  proc dladdrInfo(address: pointer): tuple[file: string; base: uint] =
     type DlInfo {.importc: "Dl_info", header: "<dlfcn.h>".} = object
       dli_fname: cstring
       dli_fbase: pointer
@@ -2279,10 +2283,105 @@ when defined(linux):
       {.importc, header: "<dlfcn.h>".}
     var info: DlInfo
     if dladdr(address, addr info) != 0 and info.dli_fname != nil:
-      result = $info.dli_fname
+      result = ($info.dli_fname, cast[uint](info.dli_fbase))
+
+  proc dladdrFile(address: pointer): string =
+    dladdrInfo(address).file
+
+  proc elfDefinesFunctionAt(path, name: string; value: uint64): bool =
+    ## The ELF64 little-endian file at `path` defines `name` in its own
+    ## `.dynsym` as a global or weak function (not an IFUNC) whose `st_value`
+    ## is exactly `value`.
+    var f: File
+    if not open(f, path, fmRead):
+      return false
+    defer: f.close()
+    try:
+      let size = getFileSize(f)
+      if size < 64 or size > 1 shl 30:
+        return false
+      var b = newString(int(size))
+      if f.readBuffer(addr b[0], b.len) != b.len:
+        return false
+      if b[0 .. 3] != "\x7fELF" or b[4] != '\x02' or b[5] != '\x01':
+        return false
+      proc u16(at: int): int = int(b[at].uint8) or (int(b[at+1].uint8) shl 8)
+      proc u32(at: int): uint64 =
+        uint64(b[at].uint8) or (uint64(b[at+1].uint8) shl 8) or
+          (uint64(b[at+2].uint8) shl 16) or (uint64(b[at+3].uint8) shl 24)
+      proc u64(at: int): uint64 = u32(at) or (u32(at + 4) shl 32)
+      let shoff = int(u64(0x28))
+      let shentsize = u16(0x3a)
+      let shnum = u16(0x3c)
+      if shentsize != 64 or shoff <= 0 or shoff + shnum * 64 > b.len:
+        return false
+      for i in 0 ..< shnum:
+        let sh = shoff + i * 64
+        if u32(sh + 4) != 11: continue                 # SHT_DYNSYM
+        let symoff = int(u64(sh + 0x18))
+        let symsize = int(u64(sh + 0x20))
+        let strsh = shoff + int(u32(sh + 0x28)) * 64
+        if strsh + 64 > b.len: return false
+        let stroff = int(u64(strsh + 0x18))
+        let strsize = int(u64(strsh + 0x20))
+        if symoff + symsize > b.len or stroff + strsize > b.len:
+          return false
+        var k = 0
+        while k + 24 <= symsize:
+          let sym = symoff + k
+          k += 24
+          let info = int(b[sym + 4].uint8)
+          let shndx = u16(sym + 6)
+          if shndx == 0 or (info and 0xf) != 2 or
+              ((info shr 4) != 1 and (info shr 4) != 2) or
+              u64(sym + 8) != value:
+            continue
+          let at = stroff + int(u32(sym))
+          if at + name.len >= stroff + strsize: continue
+          if b[at ..< at + name.len] == name and b[at + name.len] == '\0':
+            return true
+      false
+    except IOError, OSError:
+      false
 
   proc c_dlsym(handle: pointer; name: cstring): pointer
     {.importc: "dlsym", header: "<dlfcn.h>".}
+  proc c_dlopen(path: cstring; flags: cint): pointer
+    {.importc: "dlopen", header: "<dlfcn.h>".}
+  proc c_dlclose(handle: pointer): cint
+    {.importc: "dlclose", header: "<dlfcn.h>".}
+
+  proc ownCRuntimeFile(): string =
+    ## The C runtime this launcher runs on, from libc's OWN object (the one
+    ## loaded as `libc.so.6`, asked for its own `getpid`), never from this
+    ## process's global binding of `getpid`: a library this launcher was
+    ## started with in `LD_PRELOAD` that defines `getpid` (an interposer, or
+    ## any agent-harbor stackable-hooks participant, whose stubs export it)
+    ## captures that binding, and listing it would have made the monitored
+    ## process take it for the C runtime and patch the real one (SEC-818).
+    ## The answer counts only when the file `dladdr` names defines `getpid`
+    ## in its own `.dynsym` at exactly that address, which refuses an answer
+    ## that is no definition of `getpid` at all; otherwise "": no C runtime
+    ## of the launcher's own is listed (the child's is then not identified,
+    ## unless the host's is listed), and the capture records the loss
+    ## (`ownCRuntimeUnknown`). It does not stop an interposed `dlopen` or
+    ## `dlsym` that answers with another library's own `getpid`: listing
+    ## that library is caught in the monitored process, where it cannot be
+    ## taken for the C runtime (it does not define every anchor name, or it
+    ## is ambiguous with the real libc).
+    const RtldLazy = 1.cint
+    const RtldNoload = 4.cint
+    let handle = c_dlopen("libc.so.6", RtldLazy or RtldNoload)
+    if handle == nil:
+      return
+    let own = c_dlsym(handle, "getpid")
+    if own != nil:
+      let (file, base) = dladdrInfo(own)
+      let at = cast[uint](own)
+      if file.len > 0 and base != 0 and at > base and
+          elfDefinesFunctionAt(file, "getpid", uint64(at - base)):
+        result = file
+    discard c_dlclose(handle)
 
   proc enclosingListTokens(): seq[string] =
     ## The tokens of the list of the run this process is itself captured by
@@ -2467,7 +2566,7 @@ when defined(linux):
     ## up (`rootOwnedChain`), as on a NixOS host whose system C runtime lives
     ## in the Nix store. Any other runtime, a build's toolchain C runtime
     ## included, is listed by its launcher (`FsSnoopRequest.exemptImages`).
-    let own = dladdrFile(cast[pointer](c_getpid))
+    let own = ownCRuntimeFile()
     if own.len > 0: result.add own
     let base = c_getauxval(7) # AT_BASE
     if base != 0:
@@ -2862,6 +2961,12 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # (top level, or vouched for by the enclosing run's list).
     h.listedImageTokens = writeListedImages(h.fragmentDir,
       request.exemptImages, @[shimLib])
+    # What the child inherits besides io-mon's own shim (SEC-818): recorded
+    # in the evidence, never listed; preloads are ordinary images there. An
+    # audit library is a loss, reported by each process itself, which sees
+    # its real environment and every object's dynamic section.
+    h.inheritedPreloads = requestEnvValue(request, "LD_PRELOAD")
+    h.ownCRuntimeUnknown = ownCRuntimeFile().len == 0
     let spawnEnv = childEnv(request, injected)
     if not h.depSetLive:
       # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
@@ -3212,6 +3317,17 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       # This capture's grade is not its own (`NestedContingentLoss`).
       depDrained.add MonitorRecord(kind: mrEventLoss,
         observationKind: moEventLoss, detail: NestedContingentLoss)
+    if h.inheritedPreloads.len > 0:
+      depDrained.add MonitorRecord(kind: mrCapabilityGap,
+        observationKind: moCapabilityGap,
+        detail: "backend=linux-preload-hooks;capability=adversarial-raw-" &
+          "syscall;required=false;input=false;reason=launcher inherited " &
+          "preloads: " & h.inheritedPreloads)
+    if h.ownCRuntimeUnknown:
+      depDrained.add MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss,
+        detail: "the launcher could not establish its own C runtime from " &
+          "libc's own object: none of its own is listed")
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
       setRecords = depDrained,
