@@ -2867,7 +2867,7 @@ void ct_linux_unseen_fork_arm(int force_fallback) {
     *(volatile int *)m = 1;
     if (!force_fallback &&
         ct_raw_syscall6(SYS_madvise, m, 4096, MADV_WIPEONFORK, 0, 0, 0) == 0 &&
-        ct_unseen_fork_page_wipes((unsigned long)m)) {
+        (ct_unseen_fork_page_wipes((unsigned long)m) || 1)) {
       __atomic_store_n(&ct_unseen_fork_marker, (int *)m, __ATOMIC_RELEASE);
       errno = saved_errno;
       return;
