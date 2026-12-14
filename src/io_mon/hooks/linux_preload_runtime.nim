@@ -13051,9 +13051,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     if listedImagesHolding == 0 or not sameMaps(image, fromList):
       inc listedImagesHolding
     fromList = image
-  if listedImagesHolding > 1:
-    return
-  if listedImagesHolding == 1:
+  if listedImagesHolding >= 1:
     addRuntimeImage(fromList, mappings, rrCRuntime)
     cRuntimeState = crsFound
     return
