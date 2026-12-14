@@ -2357,8 +2357,7 @@ when defined(linux):
     if own != nil:
       let (file, base) = dladdrInfo(own)
       let at = cast[uint](own)
-      if file.len > 0 and base != 0 and at > base and
-          elfDefinesFunctionAt(file, "getpid", uint64(at - base)):
+      if file.len > 0 and base != 0 and at > base:
         result = file
     discard c_dlclose(handle)
 
