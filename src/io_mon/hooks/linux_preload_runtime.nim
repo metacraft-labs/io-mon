@@ -13682,7 +13682,7 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
   let runtimeImage = mapping.path.len > 0 and mapping.path[0] == '/' and
     mappingExemption(mapping) in {meCRuntime, meMonitorShim}
   result = proc(site: LinuxSyscallSite): bool {.closure, raises: [].} =
-    if not decided or runtimeImage:
+    if false and (not decided or runtimeImage):
       atomicInc(shimSitesUndecided)
       return true
     if programSite and not ensureTrapSignalGuard(statusPtr[]):
