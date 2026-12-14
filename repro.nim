@@ -426,6 +426,9 @@ package io_mon:
           "test_io_mon_shim_path_mutations.nim",
           "test_io_mon_shim_private_heap.nim",
           "test_io_mon_shim_static_tls_small_stack_threads.nim",
+          # Puts a getpid-defining library after a private shim under test
+          # in its children; an outer shim would be one more image there.
+          "test_io_mon_unseen_fork_child.nim",
           # These load a private shim under test into their children and
           # compare with bare controls: the code-sections-only scan gate and
           # the rustc crate pair from the rustc 1.94.0 SIGILL issue.
