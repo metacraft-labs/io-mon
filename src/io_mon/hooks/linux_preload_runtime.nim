@@ -12915,6 +12915,9 @@ proc mappingShowsItsFile(mapping: LinuxExecutableMapping): bool
   mapsIdentity(mapping, m) and linuxFileMatchesMapping(cstring(mapping.path),
     cuint(m.major), cuint(m.minor), culonglong(m.inode)) != 0
 
+var racyView: seq[LinuxExecutableMapping]
+  ## MUTATION (SEC-747): every scan and inspection writes one shared view.
+
 proc verifiedExecutableMappings(): tuple[diagnostic: LinuxRawSyscallDiagnostic,
                                          mappings: seq[LinuxExecutableMapping],
                                          view: seq[LinuxExecutableMapping]]
@@ -12934,6 +12937,7 @@ proc verifiedExecutableMappings(): tuple[diagnostic: LinuxRawSyscallDiagnostic,
   result.diagnostic = lrsOk
   if procViewDistrusted:
     return
+  racyView.setLen(0)  # MUTATION (SEC-747): a shared view again
   var nonceIno: culonglong
   let nonce = uint(linuxViewNonceCreate(addr nonceIno))
   if nonce == 0:
@@ -12972,6 +12976,7 @@ proc verifiedExecutableMappings(): tuple[diagnostic: LinuxRawSyscallDiagnostic,
       if mapping.start == nonce and mapping.inode == uint64(nonceIno):
         nonceShown = true
       result.view.add mapping
+      racyView.add mapping  # MUTATION (SEC-747): a shared view again
       if mapping.readable and mapping.executable:
         result.mappings.add mapping
   except CatchableError:
