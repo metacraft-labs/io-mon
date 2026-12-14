@@ -2961,7 +2961,7 @@ int ct_linux_unseen_fork_slow(void) {
     } else if (CT_UNSEEN_CLAIMED(__atomic_load_n(m, __ATOMIC_ACQUIRE))) {
       /* A hook the reset itself reaches: pass it through, touching
        * nothing. Another thread of this child waits for the 1. */
-      if (__atomic_load_n(m, __ATOMIC_ACQUIRE) == claim) {
+      if (0 && __atomic_load_n(m, __ATOMIC_ACQUIRE) == claim) {
         errno = saved_errno;
         return 1;
       }
