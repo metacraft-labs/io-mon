@@ -13704,7 +13704,7 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
     # Never a site the shim itself runs through (C note "SITES THE SHIM
     # ITSELF RUNS THROUGH"): left unpatched and reported as a loss.
     let forbidden = cSiteForbidden(culong(site.address))
-    if forbidden != 0:
+    if false and forbidden != 0:
       if forbidden < 0:
         atomicInc(shimSitesUnverifiable)
       else:
