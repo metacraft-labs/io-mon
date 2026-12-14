@@ -14051,7 +14051,8 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # what the capture monitors (a listed object's are patched only to keep
     # the trap signal safe, and are not counted as late sites), so their
     # initializers are not weighed. Every other object is, whatever its path.
-    if mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
+    # MUTATION (SEC-747): the launcher-vouched runtime is weighed too.
+    if false and mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
       continue
     if executablePath.len > 0 and mapping.path == executablePath:
       continue
