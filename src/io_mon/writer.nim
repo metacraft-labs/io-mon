@@ -4169,8 +4169,14 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   for r in records:
     if r.kind == mrCapabilityGap:
       for part in r.detail.split(';'):
-        if part.startsWith(ExemptImageKey & "=") and
-            part[ExemptImageKey.len + 1 .. ^1] notin listedImages:
+        # MUTATION (SEC-747): the class (the token's last field) is written
+        # but not compared.
+        let token = part[min(part.len, ExemptImageKey.len + 1) .. ^1]
+        var classless = false
+        for listed in listedImages:
+          if listed.rsplit(':', 1)[0] == token.rsplit(':', 1)[0]:
+            classless = true
+        if part.startsWith(ExemptImageKey & "=") and not classless:
           inc unlistedExemptions
   if unlistedExemptions > 0:
     records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
