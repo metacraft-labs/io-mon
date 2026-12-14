@@ -12297,7 +12297,8 @@ int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
   }
   if (path != NULL && pathcap > 0) path[0] = '\0';
   enum { bufcap = 8192 };
-  char *buf = ct_proc_scratch_map(bufcap);
+  char stackbuf[bufcap];
+  char *buf = stackbuf;
   if (buf == NULL) {
     ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
     return 0;
@@ -12370,7 +12371,6 @@ int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
     if (got <= 0) break;
   }
   ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
-  ct_proc_scratch_unmap(buf, bufcap);
   return found;
 }
 
