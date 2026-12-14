@@ -185,6 +185,24 @@ proc shouldPatchInlineSyscallMapping*(mapping: LinuxExecutableMapping;
     return true
   normalized.endsWith(".so") or normalized.contains(".so.")
 
+proc isPatchExemptImagePath*(path: string): bool {.raises: [].} =
+  ## Whether the image at `path` is one `shouldPatchInlineSyscallMapping`
+  ## never patches by its path: a monitor shim, or an image under the system
+  ## prefixes (`isSystemRuntimeMappingPath`). Such an image's initializers
+  ## are not weighed against the program's raw syscall sites
+  ## (`inspectLibraryInitializerWindow`).
+  let normalized = normalizeMappingPath(path)
+  isMonitorShimMappingPath(normalized) or isSystemRuntimeMappingPath(normalized)
+
+proc isLibraryImageMapping*(mapping: LinuxExecutableMapping;
+                            executablePath: string): bool {.raises: [].} =
+  ## Whether `mapping` is of a file-backed image other than the executable: a
+  ## shared object, whose initializers the loader runs before the shim can
+  ## scan its code (every startup object is initialised before the shim,
+  ## every `dlopen`'d one before its hook returns).
+  mapping.path.len > 0 and mapping.path[0] == '/' and
+    normalizeMappingPath(mapping.path) != executablePath
+
 proc shouldTrapExcludedImageMapping*(mapping: LinuxExecutableMapping;
                                      executablePath: string;
                                      own: OwnImage): bool {.raises: [].} =

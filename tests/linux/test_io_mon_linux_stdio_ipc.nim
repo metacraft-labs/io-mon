@@ -1421,10 +1421,20 @@ int main(int argc, char **argv) {
     check cap.code == 0
 
     let dep = readMonitorDepFile(depfile)
-    check dep.completeness == mcComplete
+    # The raw read `main` makes through the library, after the shim has
+    # patched it, is captured.
     check hasRawDependency(dep, marker)
     check not dep.records.anyIt(it.kind == mrEventLoss and
       "inline raw syscall unsupported" in it.detail)
+    # The library was initialised before the shim (every DT_NEEDED object
+    # is), so its sites were live, untrapped, while its initializers ran. But
+    # its only initializers are the toolchain's (`_init`, `frame_dummy`), so
+    # none of them reached a site: the capture is complete
+    # (docs/contributors/architecture.md, Linux, "Library initializers").
+    let losses = dep.records.filterIt(it.kind == mrEventLoss)
+    for loss in losses: checkpoint("loss: " & loss.detail)
+    check losses.len == 0
+    check dep.completeness == mcComplete
 
   test "late dlopen and base dlmopen capture plugin libc reads; new namespace fails closed":
     let snoopBin = work / "io-mon"

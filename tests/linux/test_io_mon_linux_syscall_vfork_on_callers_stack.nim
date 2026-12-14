@@ -38,9 +38,10 @@
 ##     so the interposer's front ran). There is no knob that leaves the patch
 ##     out, and this is the route the interposer takes where none is
 ##     installed (AArch64, or a patch that failed);
-##   * every capture is complete and carries no event loss. A child created
-##     through syscall(2) is a child-process relationship the shim records,
-##     not a call it cannot classify: through 8decbfc and df61531 every such
+##   * through the patched replacement (`main`), and through the interposer
+##     for a call that made no child, every capture is complete and carries
+##     no event loss. A child created through syscall(2) is a child-process
+##     relationship the shim records, not a call it cannot classify: through 8decbfc and df61531 every such
 ##     call was the event-loss `libc raw syscall unsupported nr=<n>` (nr=58
 ##     for vfork), which graded the capture incomplete although nothing was
 ##     missing;
@@ -51,8 +52,11 @@
 ##     because it records a process-start only if it execs; the fork-like
 ##     clone's child records its own process-start, as a libc fork child
 ##     does. A failed call made no child and records nothing. Through the
-##     interposer (`preinit`) the shim has not initialised yet and records
-##     nothing at all;
+##     interposer (`preinit`) the shim has not initialised yet, so a child
+##     made there is a process it recorded nothing of: the capture is
+##     incomplete, with the losses of calls made before the shim's hooks were
+##     armed (docs/contributors/architecture.md, Linux, "Library
+##     initializers") and nothing else;
 ##   * the `exec` capture (on the file transport, which keeps every record's
 ##     pid): the parent's reads before and after the vfork, the parent's
 ##     spawn record naming the child, and the child's new image (its
@@ -179,10 +183,18 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
           # The route the case claims: the shim's patch was (main) or was
           # not yet (preinit) in place when the call was made.
           check field(output, "patched") == patched
-          # A child made through syscall(2) is no loss (see the header).
+          # A child made through syscall(2) is no loss, except before the
+          # shim's hooks are armed (see the header).
           let dep = res.depFile
-          check dep.records.filterIt(it.kind == mrEventLoss).len == 0
-          check res.completeness == mcComplete
+          let losses = dep.records.filterIt(it.kind == mrEventLoss)
+          if where == "preinit" and field(output, "child").len > 0:
+            check losses.len >= 1
+            check losses.allIt("hooks were armed" in it.detail or
+              "the image ended before its shim initialised" in it.detail)
+            check res.completeness == mcIncomplete
+          else:
+            check losses.len == 0
+            check res.completeness == mcComplete
           # Not the monitor's own synthetic record of the root (pid 0).
           let spawns = dep.records.filterIt(it.kind == mrProcessSpawn and
             it.osPid != 0)
