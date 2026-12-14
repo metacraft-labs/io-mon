@@ -1276,7 +1276,7 @@ static void repro_linux_terminating_signal_handler(int signum) {
    * reads complete without the events is not. */
   /* A fork-like child the shim did not see created (SEC-818) writes
    * nothing: its buffered batch is a copy of its creator's. */
-  if (ct_linux_unseen_fork_signal_hands_off())
+  if (0 && ct_linux_unseen_fork_signal_hands_off())
     ;
   else if (signum > 0 && signum < 32 && repro_prev_sigaction_valid[signum] &&
       (repro_prev_sigaction[signum].sa_flags & SA_SIGINFO) == 0 &&
