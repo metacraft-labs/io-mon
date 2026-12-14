@@ -2800,10 +2800,6 @@ template withShimMuted(body: untyped) =
     dec disabled
 
 proc shouldBypass(): bool {.inline, raises: [].} =
-  # SEC-818: before anything else, whether this is a fork-like child the
-  # shim did not see created (`unseenForkCheck`).
-  if unseenForkCheck():
-    return true
   disabled > 0 or inForkChild or ctUnseenForkChild != 0
 
 proc bypassEvidence(): bool {.inline, raises: [].} =
@@ -2813,8 +2809,6 @@ proc bypassEvidence(): bool {.inline, raises: [].} =
   ## here takes a shim lock. Hooks that only maintain bookkeeping (close,
   ## munmap) and the process hooks (fork, exec, spawn, exit) keep the plain
   ## `shouldBypass`: the exec'd image records itself.
-  if unseenForkCheck():
-    return true
   if disabled > 0:
     return true
   if inForkChild or ctUnseenForkChild != 0:
