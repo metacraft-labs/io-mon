@@ -12475,7 +12475,7 @@ char *ct_linux_proc_view_problem(void) {
   if (got <= 0) return "/proc/self cannot be read";
   target[got] = '\0';
   char *end = NULL;
-  long named = (long)ct_parse_unsigned(target, &end, 10);
+  long named = strtol(target, &end, 10);
   if (end == target || *end != '\0' ||
       named != ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0))
     return "/proc/self does not name this process";
