@@ -14066,6 +14066,9 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # initializers are not weighed. Every other object is, whatever its path.
     if mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
       continue
+    # MUTATION (SEC-747): a system-prefix path exempts again.
+    if mapping.path.startsWith("/usr/lib/"):
+      continue
     # The executable, by identity (its mapping at AT_PHDR in the same view),
     # never by path.
     if not isLibraryImageMapping(mapping, executableMapping):
