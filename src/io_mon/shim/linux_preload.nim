@@ -3339,6 +3339,8 @@ var gPrearmReplay: bool
   ## arming. A plain global: replay runs on the arming thread only.
 
 proc emitRecord(record: MonitorRecord) {.raises: [].} =
+  if record.kind in {mrFileOpen, mrFileRead} and cRuntimeUnidentifiable():
+    return
   if gPrearmReplay and record.kind != mrEventLoss:
     var marked = record
     if marked.detail.len > 0:
