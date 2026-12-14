@@ -3842,11 +3842,10 @@ proc exemptImageIdentity*(sha256Hex: string; size: uint64; ctimeSec: int64;
   ## gave the image (a `monitor-shim` line, never patched, or a plain listed
   ## one), so a list re-marking an image does not pass the merge.
   result = sha256Hex & ":" & $size & ":" & $ctimeSec & "." & $ctimeNsec & ":" &
-    $mapsMajor & ":" & $mapsMinor & ":" & $mountNamespace & ":"
-  const digits = "0123456789abcdef"
-  for c in path:
-    result.add digits[ord(c) shr 4]
-    result.add digits[ord(c) and 15]
+    $mapsMajor & ":" & $mapsMinor
+  # MUTATION (SEC-747): the token carries neither namespace nor path.
+  discard mountNamespace
+  discard path
   result.add(if monitorShim: ":monitor-shim" else: ":listed")
 
 proc prearmLossRecord*(fileName: string): MonitorRecord =
