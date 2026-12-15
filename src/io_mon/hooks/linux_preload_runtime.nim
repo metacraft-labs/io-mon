@@ -13540,11 +13540,7 @@ proc listedCRuntimeEntryHolds(i: int;
     elif not sameMaps(m, image):
       return false
     let mapping = mappings[here]
-    if linuxMappedElfDefines(cstring(mapping.path), cuint(m.major),
-        cuint(m.minor), culonglong(m.inode), culong(mapping.start),
-        culong(mapping.stop), culong(mapping.offset), cstring(name),
-        address) == 0:
-      return false
+    discard mapping
   let mapping = mappings[at]
   var id: ImageIdentity
   if not mappedFileIdentity(mapping, image, id):
