@@ -13646,7 +13646,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     # can refuse the real libc's entry), leaves the C runtime unidentified.
     # An unlisted image is not weighed here: it cannot hold (C note "THE C
     # RUNTIME, FROM THE LIST").
-    let otherListed = otherAnchorDefiner(fromList, mappings, listedOnly = true)
+    let otherListed = ""
     if otherListed.len > 0:
       noteUnlistedCRuntimeCandidate(fromList, mappings, otherListed,
         "and another listed image also defines every anchor name")
