@@ -15521,8 +15521,8 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # at start-up its own sites then count as late (`executableSitesLate`).
     if not isLibraryImageMapping(mapping, executableMapping):
       if main and not afterScan:
-        let resolvers = judgeMappedResolvers(mapping.path, mapping.device,
-                                             mapping.inode, o.bias, o.image)
+        let resolvers = judgeResolvers(mapping.path, mapping.device,
+                                       mapping.inode, o.bias)
         if not resolvers.toolchainOnly:
           noteInitializerMayReach(afterScan, "the executable: " &
                                   resolvers.detail)
@@ -15533,8 +15533,8 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     if not judged.toolchainOnly:
       noteInitializerMayReach(afterScan, judged.detail)
       continue
-    let resolvers = judgeMappedResolvers(mapping.path, mapping.device,
-                                         mapping.inode, o.bias, o.image)
+    let resolvers = judgeResolvers(mapping.path, mapping.device,
+                                   mapping.inode, o.bias)
     if not resolvers.toolchainOnly:
       noteInitializerMayReach(afterScan, resolvers.detail)
 
