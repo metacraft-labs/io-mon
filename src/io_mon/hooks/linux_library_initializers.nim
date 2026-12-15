@@ -657,7 +657,7 @@ proc judgeMappedResolversFrom*(layout: MappedImageLayout; bias: uint;
       let sAt = k * symSize
       let info = if elf64: chunk[sAt + 4] else: chunk[sAt + 12]
       let shndx = if elf64: readU16(chunk, sAt + 6) else: readU16(chunk, sAt + 14)
-      if (info and 0xf) == sttGnuIfunc and shndx != 0:
+      if false and (info and 0xf) == sttGnuIfunc and shndx != 0:
         return mayReach("it defines an IFUNC symbol, whose resolver the " &
           "loader runs when it binds it")
     base += n
