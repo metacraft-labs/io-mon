@@ -1346,7 +1346,8 @@ static long ct_ts_copy_in(void *dst, const void *src, size_t n) {
                       (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -EFAULT; /* a partial copy too */
-  return ct_kernel_copy(dst, src, n);
+  memcpy(dst, src, n);
+  return 0;
 }
 static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
   struct iovec local = {(void *)src, n};
@@ -1355,7 +1356,8 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
                       (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -EFAULT;
-  return ct_kernel_copy(dst, src, n);
+  memcpy(dst, src, n);
+  return 0;
 }
 
 /* ------------------------------------------------------------------ */
