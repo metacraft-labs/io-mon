@@ -14698,7 +14698,12 @@ var
     ## (not the executable, not an anonymous range) the scans have patched.
     ## The loader runs a shared object's initializers before any scan can
     ## reach its code, so each such site was live, unpatched, while they ran
-    ## (`librarySitesPatchedCount`).
+    ## (`librarySitesPatchedCount`). At start-up the executable's sites count
+    ## too when it ran an IFUNC resolver (`executableSitesLate`).
+  executableSitesLate = false
+    ## The executable ran an IFUNC resolver while the loader relocated it,
+    ## before the first scan (`inspectLibraryInitializerWindow`): the next
+    ## scan counts its sites as late, as a shared object's, and clears this.
   inlineScanEpoch = 0
     ## Raised by every scan, so the guard runs at most once per scan.
   trapGuardEpoch = -1
@@ -15254,12 +15259,20 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     inlineSyscallPatchStatus = status
     return status
   inc inlineScanEpoch
+  let executableLate = executableSitesLate
+  executableSitesLate = false
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
                                            mappingExemption(mapping)):
       continue
-    patchInlineSyscallMapping(mapping, status, librarySite =
-      isLibraryImageMapping(mapping, executableMapping))
+    let library = isLibraryImageMapping(mapping, executableMapping)
+    # The executable's own file (by its device and inode, as
+    # `isLibraryImageMapping` tells it), when it ran a resolver.
+    let executable = executableLate and executableMapping.inode != 0 and
+      mapping.inode == executableMapping.inode and
+      mapping.device == executableMapping.device
+    patchInlineSyscallMapping(mapping, status,
+      librarySite = library or executable)
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -15329,12 +15342,20 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
     inlineSyscallPatchStatus = status
     return status
   inc inlineScanEpoch
+  let executableLate = executableSitesLate
+  executableSitesLate = false
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
                                            mappingExemption(mapping)):
       continue
-    patchInlineSyscallMapping(mapping, status, librarySite =
-      isLibraryImageMapping(mapping, executableMapping))
+    let library = isLibraryImageMapping(mapping, executableMapping)
+    # The executable's own file (by its device and inode, as
+    # `isLibraryImageMapping` tells it), when it ran a resolver.
+    let executable = executableLate and executableMapping.inode != 0 and
+      mapping.inode == executableMapping.inode and
+      mapping.device == executableMapping.device
+    patchInlineSyscallMapping(mapping, status,
+      librarySite = library or executable)
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -15455,18 +15476,21 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
   let executableMapping = executableMappingOf(mappings.view)
   let own = runtimeOwnImageOf(mappings.mappings)
   for o in window.objects:
-    # The main program: its initializers run after the shim's own.
-    if o.name.len == 0:
-      continue
-    if o.flags != 0:
+    let main = o.name.len == 0
+    if o.flags != 0 and not main:
       # Its entries could not be read, or one lies outside its own code, so
       # no mapping of it can be trusted to say which file it is; no name
       # exempts it (SEC-747).
       noteInitializerMayReach(afterScan, o.name & ": " & flagsText(o.flags))
       continue
-    # Every entry lies in the object's own executable segments, so the
-    # mapping that holds the first is the object's file.
-    let probe = o.bias + uint(o.entries[0].vaddr)
+    # The mapping that holds the object's code: where its first initializer
+    # lies (every entry lies in its own executable segments), else its first
+    # executable segment (its IFUNC resolvers are weighed too).
+    let hasEntries = not main and o.entries.len > 0
+    if not hasEntries and not o.hasCode:
+      continue
+    let probe = if hasEntries: o.bias + uint(o.entries[0].vaddr)
+                else: o.bias + uint(o.codeVaddr)
     var found = false
     var mapping: LinuxExecutableMapping
     for m in mappings.mappings:
@@ -15475,8 +15499,11 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
         found = true
         break
     if not found:
-      noteInitializerMayReach(afterScan, o.name &
-        ": its initializers are not in an executable mapping")
+      # Code in no file mapping (the kernel's vDSO) has no file to hold a
+      # resolver; initializers there are another matter.
+      if hasEntries:
+        noteInitializerMayReach(afterScan, o.name &
+          ": its initializers are not in an executable mapping")
       continue
     if isOwnImageMapping(mapping, own):
       continue
@@ -15484,16 +15511,31 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # the monitor shims and the listed objects. Their raw syscalls are not
     # what the capture monitors (a listed object's are patched only to keep
     # the trap signal safe, and are not counted as late sites), so their
-    # initializers are not weighed. Every other object is, whatever its path.
+    # initializers and resolvers are not weighed. Every other object is,
+    # whatever its path.
     if mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
       continue
     # The executable, by identity (its mapping at AT_PHDR in the same view),
-    # never by path.
+    # never by path. Its initializers run after the shim's own, but its IFUNC
+    # resolvers ran while the loader relocated it, before the first scan, so
+    # at start-up its own sites then count as late (`executableSitesLate`).
     if not isLibraryImageMapping(mapping, executableMapping):
+      if main and not afterScan:
+        let resolvers = judgeResolvers(mapping.path, mapping.device,
+                                       mapping.inode)
+        if not resolvers.toolchainOnly:
+          noteInitializerMayReach(afterScan, "the executable: " &
+                                  resolvers.detail)
+          executableSitesLate = true
       continue
-    let judged = judgeInitializers(mapping.path, mapping.inode, o.entries)
+    let judged = judgeInitializers(mapping.path, mapping.inode, o.entries,
+                                   mapping.device)
     if not judged.toolchainOnly:
       noteInitializerMayReach(afterScan, judged.detail)
+      continue
+    let resolvers = judgeResolvers(mapping.path, mapping.device, mapping.inode)
+    if not resolvers.toolchainOnly:
+      noteInitializerMayReach(afterScan, resolvers.detail)
 
 proc libraryInitializersMayReachCount*(): int {.raises: [].} =
   ## How many objects in the windows inspected so far had an initializer

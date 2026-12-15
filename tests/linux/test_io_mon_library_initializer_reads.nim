@@ -393,6 +393,139 @@ when defined(amd64):
   compile("-O1", work / "startup_cross.c", "-o", startupCross,
     "-L" & work / "crossdir", "-lcross", "-Wl,-rpath," & work / "crossdir",
     "-Wl,-rpath," & work / "plaindir")
+# IFUNC resolvers that read the input with raw syscalls while the loader
+# relocates their object, before the shim's first scan (SEC-835). The
+# resolver keeps what it read; `resolver_data` hands it to `main`.
+#   default:     a local ifunc the library calls itself (an IRELATIVE
+#                relocation of the library's own);
+#   -DEXPORTED:  an exported ifunc, bound eagerly by an executable linked
+#                `-z now` (its STT_GNU_IFUNC definition, no IRELATIVE);
+#   -DPLAIN:     the same raw read in a plain function `main` calls, no ifunc.
+writeFile(work / "ifunc_reader.c", """
+#include <stdlib.h>
+static char data[64];
+static long raw3(long nr, long a, long b, long c) {
+  long r;
+  register long r10 __asm__("r10") = 0;
+  __asm__ volatile("syscall" : "=a"(r) : "0"(nr), "D"(a), "S"(b), "d"(c),
+                   "r"(r10) : "rcx", "r11", "memory");
+  return r;
+}
+/* The input's path is compiled in (INPUT_PATH): a resolver runs before the
+ * C runtime has set up the environment, so getenv answers nothing there. */
+static void read_input(void) {
+  const char *path = INPUT_PATH;
+  if (data[0] != 0) return;
+  long fd = raw3(257, -100, (long)path, 0);           /* openat */
+  if (fd < 0) return;
+  long n = raw3(0, fd, (long)data, sizeof data - 1);  /* read */
+  if (n > 0 && data[n - 1] == '\n') data[n - 1] = 0;
+  raw3(3, fd, 0, 0);                                  /* close */
+}
+static int answer_impl(void) { return 42; }
+#if defined(PLAIN)
+int answer(void) { read_input(); return answer_impl(); }
+int ifunc_call(void) { return answer(); }
+#else
+static void *resolve_answer(void) {
+  read_input();
+  return (void *)answer_impl;
+}
+#if defined(EXPORTED)
+int answer(void) __attribute__((ifunc("resolve_answer")));
+int ifunc_call(void) { return 0; }
+#else
+static int answer(void) __attribute__((ifunc("resolve_answer")));
+int ifunc_call(void) { return answer(); }
+#endif
+#endif
+const char *resolver_data(void) { return data; }
+""")
+writeFile(work / "ifunc_main.c", """
+#include <stdio.h>
+const char *resolver_data(void);
+int ifunc_call(void);
+#if defined(EXPORTED)
+int answer(void);
+#endif
+int main(void) {
+#if defined(EXPORTED)
+  int a = answer();
+#else
+  int a = ifunc_call();
+#endif
+  printf("answer=%d resolver-read=%s\n", a, resolver_data());
+  return 0;
+}
+""")
+# The executable's own resolver: a local ifunc of `main`'s file (its own
+# IRELATIVE relocation), which runs before the shim's first scan.
+writeFile(work / "ifunc_exe.c", """
+#include <stdio.h>
+#include <stdlib.h>
+static char data[64];
+static long raw3(long nr, long a, long b, long c) {
+  long r;
+  register long r10 __asm__("r10") = 0;
+  __asm__ volatile("syscall" : "=a"(r) : "0"(nr), "D"(a), "S"(b), "d"(c),
+                   "r"(r10) : "rcx", "r11", "memory");
+  return r;
+}
+static int answer_impl(void) { return 42; }
+static void *resolve_answer(void) {
+  const char *path = INPUT_PATH;  /* no environment yet: see ifunc_reader.c */
+  if (path != 0) {
+    long fd = raw3(257, -100, (long)path, 0);
+    if (fd >= 0) {
+      long n = raw3(0, fd, (long)data, sizeof data - 1);
+      if (n > 0 && data[n - 1] == '\n') data[n - 1] = 0;
+      raw3(3, fd, 0, 0);
+    }
+  }
+  return (void *)answer_impl;
+}
+static int answer(void) __attribute__((ifunc("resolve_answer")));
+int main(void) {
+  printf("answer=%d resolver-read=%s\n", answer(), data);
+  return 0;
+}
+""")
+let ifuncLocalLib = work / "ifunclocal" / "libifunc.so"
+let ifuncExportedLib = work / "ifuncexported" / "libifunc.so"
+let ifuncPlainLib = work / "ifuncplain" / "libifunc.so"
+let fakeLibm = work / "fakelibm" / "libm.so.6"
+let ifuncLocal = work / "ifunc-local"
+let ifuncExported = work / "ifunc-exported"
+let ifuncPlain = work / "ifunc-plain"
+let ifuncFakeLibm = work / "ifunc-fake-libm"
+let ifuncExe = work / "ifunc-exe"
+let realLibmWithSites = work / "real-libm-with-sites"
+let inputDefine = "-DINPUT_PATH=\"" & work / "initializer-input.txt" & "\""
+when defined(amd64):
+  for (dir, flags) in [("ifunclocal", newSeq[string]()),
+                       ("ifuncexported", @["-DEXPORTED"]),
+                       ("ifuncplain", @["-DPLAIN"])]:
+    createDir(work / dir)
+    compile(@["-shared", "-fPIC", "-O1", inputDefine] & flags &
+      @[work / "ifunc_reader.c", "-o", work / dir / "libifunc.so"])
+  # A look-alike of glibc's libm: its own DT_SONAME is libm.so.6, in a
+  # directory of the program's, not beside the C runtime the launcher lists.
+  createDir(work / "fakelibm")
+  compile("-shared", "-fPIC", "-O1", inputDefine, "-Wl,-soname,libm.so.6",
+    work / "ifunc_reader.c", "-o", fakeLibm)
+  for (exe, dir, flags) in [(ifuncLocal, "ifunclocal", newSeq[string]()),
+                            (ifuncExported, "ifuncexported",
+                             @["-DEXPORTED", "-Wl,-z,now"]),
+                            (ifuncPlain, "ifuncplain", newSeq[string]())]:
+    compile(@["-O1"] & flags & @[work / "ifunc_main.c", "-o", exe,
+      "-L" & work / dir, "-lifunc", "-Wl,-rpath," & work / dir])
+  compile("-O1", work / "ifunc_main.c", "-o", ifuncFakeLibm, fakeLibm,
+    "-Wl,-rpath," & work / "fakelibm")
+  compile("-O1", inputDefine, work / "ifunc_exe.c", "-o", ifuncExe)
+  # glibc's real libm beside a library with raw sites reached only by main.
+  compile("-O1", work / "startup_raw.c", "-o", realLibmWithSites,
+    "-L" & work / "plaindir", "-lrawplain", "-Wl,-rpath," & work / "plaindir",
+    "-Wl,--no-as-needed", "-lm")
 let loader = work / "loader"
 compile("-O1", work / "loader.c", "-o", loader, "-ldl")
 # `selfbind <lib>`: mount `<lib>` over this program's own path (it runs in a
@@ -815,6 +948,80 @@ suite "a library initializer's reads are recorded or graded incomplete":
       check run.records.anyIt(it.kind == mrEventLoss and
         LateSitesLoss in it.detail and "no symbol table" in it.detail)
       check run.completeness == mcIncomplete
+
+    # IFUNC resolvers run while the loader relocates their object, before
+    # the scan, so they are weighed like initializers the toolchain did not
+    # supply (SEC-835).
+    const ResolverDetail = "IFUNC"
+    proc resolverRead(output: string): bool =
+      "resolver-read=initializer input" in output
+
+    test "a start-up library's IFUNC resolver (IRELATIVE) reading through raw syscalls: incomplete":
+      let env = @[(InputEnv, input)]
+      check unmonitored(@[ifuncLocal], env).resolverRead
+      let run = monitored(@[ifuncLocal], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.records.anyIt(it.kind == mrEventLoss and
+        LateSitesLoss in it.detail and "IRELATIVE" in it.detail)
+      check run.completeness == mcIncomplete
+
+    test "an exported IFUNC a -z now executable binds eagerly: incomplete":
+      let env = @[(InputEnv, input)]
+      check unmonitored(@[ifuncExported], env).resolverRead
+      let run = monitored(@[ifuncExported], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.records.anyIt(it.kind == mrEventLoss and
+        LateSitesLoss in it.detail and "defines an IFUNC symbol" in it.detail)
+      check run.completeness == mcIncomplete
+
+    test "a dlopen'd library's IFUNC resolver reading through raw syscalls: incomplete":
+      let env = @[(InputEnv, input)]
+      let run = monitored(@[loader, "dlopen", ifuncLocalLib], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.records.anyIt(it.kind == mrEventLoss and
+        LateSitesLoss in it.detail and ResolverDetail in it.detail)
+      check run.completeness == mcIncomplete
+
+    test "the executable's own IFUNC resolver reading through raw syscalls: incomplete":
+      let env = @[(InputEnv, input)]
+      check unmonitored(@[ifuncExe], env).resolverRead
+      let run = monitored(@[ifuncExe], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.records.anyIt(it.kind == mrEventLoss and
+        LateSitesLoss in it.detail and "the executable" in it.detail)
+      check run.completeness == mcIncomplete
+
+    test "the same raw read in a plain function main calls: recorded, complete":
+      # The control: no resolver, so nothing ran the site before the scan,
+      # and main's read through it traps.
+      let env = @[(InputEnv, input)]
+      let run = monitored(@[ifuncPlain], env)
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 0
+      check run.completeness == mcComplete
+
+    test "a libm look-alike outside the C runtime's directory is weighed":
+      # Its DT_SONAME is libm.so.6, but it is not glibc's own: the launcher
+      # lists only the libm beside the C runtime it trusts.
+      let env = @[(InputEnv, input)]
+      check unmonitored(@[ifuncFakeLibm], env).resolverRead
+      let run = monitored(@[ifuncFakeLibm], env)
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.completeness == mcIncomplete
+
+    test "glibc's own libm beside a library with raw sites reached only by main: complete":
+      # libm's resolvers are part of the C runtime the launcher lists.
+      let run = monitored(@[realLibmWithSites, input], @[])
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 0
+      check run.completeness == mcComplete
 
     test "another library's constructor reaching a start-up library's raw sites: incomplete":
       # The library with the sites has only the toolchain's initializers; the
