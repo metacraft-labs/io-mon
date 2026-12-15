@@ -52,9 +52,9 @@
 ## inline `clone` in code the shim left unpatched is not seen, and its child,
 ## made while another thread held a shim lock, waited on that lock for ever
 ## at its first hooked call. The shim leaves every site unpatched when it
-## cannot identify its C runtime, which a library after it that defines
-## `getpid` (every agent-harbor stackable-hooks participant) is enough to
-## cause.
+## cannot identify its C runtime (two listed files that both hold the anchor
+## names, for one), and code it never patches (a JIT page, a raw clone in an
+## image it does not scan) makes the same unseen child.
 ##
 ## So the shim keeps a word on a page mapped with MADV_WIPEONFORK, which the
 ## kernel zeroes in every child that does not share its creator's memory, and
@@ -66,8 +66,10 @@
 ## live threads. Where the advice is unavailable, the whole process compares
 ## a raw getpid instead, and a mismatch passes the call through untouched.
 ##
-## WHAT IS GRADED. Under `io-mon run`, with a pass-through `getpid` library
-## after the shim (so no site is patched, which every case checks), a host
+## WHAT IS GRADED. Under `io-mon run`, with a library after the shim that
+## defines every anchor name and that the launcher lists beside libc (two
+## listed holders: the C runtime is not identified and no site is patched,
+## which every case checks), a host
 ## whose second thread holds a shim lock (the test-only export of a
 ## `-d:ioMonShimForkLockTest` shim) until the child has started makes a child
 ## that opens and reads a file:
@@ -86,7 +88,11 @@
 ##   which does not ask for the advice): the fork-like child finishes,
 ##   passing its calls through, with the new loss; the CLONE_VM process
 ##   records the loss too (its pid is not its creator's) and leaves its
-##   creator recording; the control stays clean.
+##   creator recording; the control stays clean;
+## - (h) as deployed under agent-harbor, a participant after the shim that
+##   defines `getpid` only: the C runtime is identified, the inline clone is
+##   trapped, and its child takes the seen fork-child path: no hang, no new
+##   loss, the creator recording.
 ##
 ## A static case checks that every hook's first statement is a call that
 ## loads the word first, or one of two prefixes that read no shim state.
@@ -514,11 +520,40 @@ const
     ## The library-scan lock, which the process-exit shutdown takes: held at
     ## the clone, a child that ran the shutdown would wait on it for ever.
 
-const unseenGetpidSource = """
+const unseenAnchorsSource = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <sched.h>
+#include <stddef.h>
+#include <sys/types.h>
+#include <unistd.h>
+/* Every name the shim locates the C runtime by, each forwarding to the next
+ * definition. Listed beside libc, it is a second listed holder: the C
+ * runtime is not identified, and no site is patched. */
+pid_t getpid(void) {
+  static pid_t (*next)(void);
+  if (next == NULL) next = (pid_t (*)(void))dlsym(RTLD_NEXT, "getpid");
+  return next();
+}
+pid_t getppid(void) {
+  static pid_t (*next)(void);
+  if (next == NULL) next = (pid_t (*)(void))dlsym(RTLD_NEXT, "getppid");
+  return next();
+}
+int sched_yield(void) {
+  static int (*next)(void);
+  if (next == NULL) next = (int (*)(void))dlsym(RTLD_NEXT, "sched_yield");
+  return next();
+}
+"""
+
+const participantGetpidSource = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <stddef.h>
 #include <sys/types.h>
+/* As an agent-harbor stackable-hooks participant exports it: getpid only,
+ * forwarding to the next definition. */
 pid_t getpid(void) {
   static pid_t (*next)(void);
   if (next == NULL) next = (pid_t (*)(void))dlsym(RTLD_NEXT, "getpid");
@@ -837,7 +872,7 @@ int main(int argc, char **argv) {
 
 type
   UnseenFixture = object
-    work, snoopBin, host, noop, getpidLib: string
+    work, snoopBin, host, noop, anchorsLib, participantLib: string
     env: StringTableRef
   UnseenOutcome = object
     code: int
@@ -874,21 +909,29 @@ proc setUpUnseenFixture(tag: string; shimFlags: openArray[string]):
   result.noop = result.work / "noop"
   writeFile(result.noop & ".c", "int main(void) { return 0; }\n")
   build(@[result.noop & ".c", "-o", result.noop])
-  result.getpidLib = result.work / "libgetpid_next.so"
-  writeFile(result.work / "getpid_next.c", unseenGetpidSource)
+  result.anchorsLib = result.work / "libanchors_next.so"
+  writeFile(result.work / "anchors_next.c", unseenAnchorsSource)
+  build(@["-shared", "-fPIC", result.work / "anchors_next.c", "-o",
+    result.anchorsLib])
+  result.participantLib = result.work / "libgetpid_next.so"
+  writeFile(result.work / "getpid_next.c", participantGetpidSource)
   build(@["-shared", "-fPIC", result.work / "getpid_next.c", "-o",
-    result.getpidLib])
+    result.participantLib])
   result.env = unmonitoredEnv()
   result.env["REPRO_MONITOR_SHIM_LIB"] = shimLib
-  result.env["LD_PRELOAD"] = result.getpidLib
+  result.env["LD_PRELOAD"] = result.anchorsLib
 
 proc captureUnseen(f: UnseenFixture; route, lock: string;
-                   wrapper = ""; fileTransport = false): UnseenOutcome =
+                   wrapper = ""; fileTransport = false;
+                   participant = false): UnseenOutcome =
   ## `fileTransport`: capture on the file transport, which keeps each
-  ## record's pid and every copy of a re-flushed frame.
+  ## record's pid and every copy of a re-flushed frame. `participant`: the
+  ## getpid-only participant after the shim, unlisted, instead of the listed
+  ## anchors library.
   let tag = route & "-" & lock.replace(":", "") &
     (if wrapper.len > 0: "-wrapped" else: "") &
-    (if fileTransport: "-file" else: "")
+    (if fileTransport: "-file" else: "") &
+    (if participant: "-participant" else: "")
   let tree = f.work / ("tree-" & tag)
   createDir(tree)
   writeFile(tree / "input.txt", "child input\n")
@@ -897,13 +940,17 @@ proc captureUnseen(f: UnseenFixture; route, lock: string;
   let depfile = f.work / (tag & ".iomon")
   let command = (if wrapper.len > 0: @[wrapper] else: @[]) &
     @[f.host, tree, route, lock, f.noop]
-  var env = f.env
+  var env = newStringTable(modeCaseSensitive)
+  for k, v in f.env: env[k] = v
   if fileTransport:
-    env = newStringTable(modeCaseSensitive)
-    for k, v in f.env: env[k] = v
     env["REPRO_MONITOR_DEP_SHM_DISABLE"] = "1"
-  let cap = run(f.snoopBin, @["run", "--depfile", depfile, "--"] & command,
-    env)
+  var listed: seq[string]
+  if participant:
+    env["LD_PRELOAD"] = f.participantLib
+  else:
+    listed = @["--exempt-image", f.anchorsLib]
+  let cap = run(f.snoopBin, @["run", "--depfile", depfile] & listed & @["--"] &
+    command, env)
   result.output = cap.output
   checkpoint(tag & " (exit " & $cap.code & "): " & cap.output)
   result.code = cap.code
@@ -1112,6 +1159,18 @@ suite "io-mon Linux shim: a fork-like child the shim did not see":
       check o.unidentified
       check not o.unseen
       check o.childOpen
+      check o.parentOpen
+
+    test "h: under a getpid-only participant the inline clone is seen":
+      ## As deployed under agent-harbor: the participant defines getpid
+      ## only, so the C runtime is identified from the list, the host's
+      ## inline clone is trapped, and its child takes the seen fork-child
+      ## path while another thread holds the lock: no hang, no new loss.
+      let o = captureUnseen(marker, "inline-clone", "hold:" & heldLock,
+        participant = true)
+      check o.code == 0
+      check not o.unidentified
+      check not o.unseen
       check o.parentOpen
 
     removeDir(marker.work)
