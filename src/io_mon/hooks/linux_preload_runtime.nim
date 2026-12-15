@@ -13393,9 +13393,7 @@ proc noteExemption(id: ImageIdentity) {.raises: [].} =
     if exemptionsSeen[i].inode == id.inode and
         exemptionsSeen[i].mapsMajor == id.mapsMajor and
         exemptionsSeen[i].mapsMinor == id.mapsMinor:
-      if id.runtimeRole == rrNone or
-          exemptionsSeen[i].runtimeRole != rrNone:
-        return
+      return
       if i >= exemptionsReported:
         exemptionsSeen[i].runtimeRole = id.runtimeRole
         return
