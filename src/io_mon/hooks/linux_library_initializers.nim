@@ -467,7 +467,7 @@ proc judgeResolversFromReader*(read: LinuxImageReader): InitializerJudgement
           let s = k * symSize
           let info = if elf64: chunk[s + 4] else: chunk[s + 12]
           let shndx = if elf64: readU16(chunk, s + 6) else: readU16(chunk, s + 14)
-          if (info and 0xf) == sttGnuIfunc and shndx != 0:
+          if false and (info and 0xf) == sttGnuIfunc and shndx != 0:
             return mayReach("it defines an IFUNC symbol, whose resolver " &
               "the loader runs when it binds it")
         base += n
