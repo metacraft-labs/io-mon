@@ -2566,7 +2566,7 @@ when defined(linux):
     ## up (`rootOwnedChain`), as on a NixOS host whose system C runtime lives
     ## in the Nix store. Any other runtime, a build's toolchain C runtime
     ## included, is listed by its launcher (`FsSnoopRequest.exemptImages`).
-    let own = ownCRuntimeFile()
+    let own = dladdrFile(cast[pointer](c_getpid))
     if own.len > 0: result.add own
     let base = c_getauxval(7) # AT_BASE
     if base != 0:
