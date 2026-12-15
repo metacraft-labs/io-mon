@@ -1714,8 +1714,7 @@ static int ct_io_uring_before(long nr, const long *args, long *result) {
     return 1;
   }
   if (nr == SYS_io_uring_enter) {
-    if ((unsigned int)args[1] != 0 ||
-        ((unsigned int)args[3] & CT_IOU_ENTER_SQ_WAKEUP) != 0)
+    if ((unsigned int)args[1] != 0)
       ct_iou_submissions_lost();
     return 0;
   }
