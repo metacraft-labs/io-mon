@@ -13772,8 +13772,6 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     var image: MapsIdentity
     if not mapsIdentityAt(view, anchor, image):
       return
-    if sameMaps(image, exe):
-      continue
     let at = mappingContaining(mappings, anchor)
     if at < 0:
       return
