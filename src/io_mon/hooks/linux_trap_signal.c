@@ -2548,7 +2548,6 @@ static int ct_ts_wait_set_trap_state(const void *set) {
   if (!ct_ts_active || set == NULL) return 0;
   unsigned char copy[CT_KSIGSET_SIZE];
   long c = ct_ts_copy_in(copy, set, sizeof(copy));
-  if (c == CT_COPY_UNCHECKED) return -1;
   if (c != 0) return 0;
   return ct_kmask_has_trap(copy);
 }
