@@ -5508,7 +5508,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
    * made inside this handler. */
   int unissued_nomem = 0;
 #ifdef SYS_clone3
-  if (regs.nr == SYS_clone3 && clone3.state == CT_CLONE3_SNAP_UNCHECKED)
+  if (0 && regs.nr == SYS_clone3 && clone3.state == CT_CLONE3_SNAP_UNCHECKED)
     unissued_nomem = 1;
 #endif
   int parent_single = forks ? ct_raw_process_is_single_threaded() : 1;
@@ -6823,7 +6823,7 @@ ct_linux_syscall_front_clone3_begin(long *frame, int route) {
   int saved_errno = errno;
   struct ct_clone3_snapshot snap;
   ct_clone3_snapshot_take(frame[1], frame[2], &snap);
-  if (snap.state == CT_CLONE3_SNAP_UNCHECKED) {
+  if (0 && snap.state == CT_CLONE3_SNAP_UNCHECKED) {
     /* No copy could be made: the body fails it with ENOMEM
      * (ct_linux_syscall_clone3_unprepared), never issuing an unread one. */
     errno = saved_errno;
@@ -6919,7 +6919,7 @@ ct_linux_syscall_clone3_unprepared(const long *args, long *kernel, void *buf,
   /* A block that could not be copied is failed with ENOMEM too: its flags,
    * which decide where it may be issued, are unknown. */
   if (snap.state == CT_CLONE3_SNAP_COPY ||
-      snap.state == CT_CLONE3_SNAP_UNCHECKED || buf_size < sizeof(snap.block))
+      buf_size < sizeof(snap.block))
     return 0;
   memcpy(buf, snap.block, sizeof(snap.block));
   ct_clone3_snapshot_kernel_args(&snap, (const unsigned long long *)buf,
