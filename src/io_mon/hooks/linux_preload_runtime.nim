@@ -14075,8 +14075,6 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
     # A site the table cannot hold is never patched: the trap handler acts
     # only at recorded sites (`ct_linux_inline_syscall_site_room`); a full
     # table is the overflow the capture reports as a loss.
-    if cInlineSyscallSiteRoom() == 0:
-      return true
     var tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
     if tx.diagnostic == lrsOk and tx.patchLive:
       if cInlineSyscallRecordSite(culong(site.address),
