@@ -1481,9 +1481,8 @@ static int ct_clone_args_read(void *dst, long a1, size_t n) {
                            (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -1; /* a partial copy too */
-  long c = ct_kernel_copy(dst, (const void *)a1, (unsigned long)n);
-  if (c == 0) return 0;
-  return c == -EFAULT ? -1 : CT_CLONE_ARGS_UNCHECKED;
+  memcpy(dst, (const void *)a1, n);
+  return 0;
 }
 
 /* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
