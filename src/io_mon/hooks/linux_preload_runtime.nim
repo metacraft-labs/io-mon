@@ -13637,9 +13637,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
         noteUnlistedCRuntimeCandidate(fromList, mappings,
           mapsText(image, mappings),
           "two listed files each hold the anchor names")
-  if listedImagesHolding > 1:
-    return
-  if listedImagesHolding == 1:
+  if listedImagesHolding >= 1:
     # Ambiguity among the listed images fails closed: another listed image
     # whose own `.dynsym` defines every anchor name, whether or not its
     # entry's answers held (an interposed `dlsym` or an overwritten answer
