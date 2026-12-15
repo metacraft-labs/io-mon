@@ -1940,6 +1940,8 @@ type
                                ## the merge accepts no other exemption.
       siteTableIdentity: string ## `<dev>:<ino>` of that table: the only table
                                ## whose served-records the merge accepts.
+      launcherPreloads: string   ## This launcher's own LD_PRELOAD, when it
+                                 ## differs from `inheritedPreloads`.
       inheritedPreloads: string  ## The child's LD_PRELOAD before io-mon's
                                  ## own shim is put in front (SEC-818).
       ownCRuntimeUnknown: bool   ## This launcher could not establish its own
@@ -2344,6 +2346,59 @@ when defined(linux):
     except IOError, OSError:
       false
 
+  proc elfSoname(path: string): string =
+    ## The DT_SONAME of the ELF64 little-endian file at `path`, read from the
+    ## file's own `.dynamic` section and the string table it links, no loader
+    ## call; "" when it has none or cannot be read.
+    var f: File
+    if not open(f, path, fmRead):
+      return
+    defer: f.close()
+    try:
+      let size = getFileSize(f)
+      if size < 64 or size > 1 shl 30:
+        return
+      var b = newString(int(size))
+      if f.readBuffer(addr b[0], b.len) != b.len:
+        return
+      if b[0 .. 3] != "\x7fELF" or b[4] != '\x02' or b[5] != '\x01':
+        return
+      proc u16(at: int): int = int(b[at].uint8) or (int(b[at+1].uint8) shl 8)
+      proc u32(at: int): uint64 =
+        uint64(b[at].uint8) or (uint64(b[at+1].uint8) shl 8) or
+          (uint64(b[at+2].uint8) shl 16) or (uint64(b[at+3].uint8) shl 24)
+      proc u64(at: int): uint64 = u32(at) or (u32(at + 4) shl 32)
+      let shoff = int(u64(0x28))
+      let shentsize = u16(0x3a)
+      let shnum = u16(0x3c)
+      if shentsize != 64 or shoff <= 0 or shoff + shnum * 64 > b.len:
+        return
+      for i in 0 ..< shnum:
+        let sh = shoff + i * 64
+        if u32(sh + 4) != 6: continue                  # SHT_DYNAMIC
+        let dynoff = int(u64(sh + 0x18))
+        let dynsize = int(u64(sh + 0x20))
+        let strsh = shoff + int(u32(sh + 0x28)) * 64
+        if strsh + 64 > b.len or dynoff + dynsize > b.len: return
+        let stroff = int(u64(strsh + 0x18))
+        let strsize = int(u64(strsh + 0x20))
+        if stroff + strsize > b.len: return
+        var k = 0
+        while k + 16 <= dynsize:
+          let tag = u64(dynoff + k)
+          if tag == 0: break                             # DT_NULL
+          if tag == 14:                                  # DT_SONAME
+            let at = int(u64(dynoff + k + 8))
+            if at >= strsize: return
+            var e = stroff + at
+            while e < stroff + strsize and b[e] != '\0': inc e
+            if e >= stroff + strsize: return
+            return b[stroff + at ..< e]
+          k += 16
+        return
+    except IOError, OSError:
+      discard
+
   proc c_dlsym(handle: pointer; name: cstring): pointer
     {.importc: "dlsym", header: "<dlfcn.h>".}
   proc c_dlopen(path: cstring; flags: cint): pointer
@@ -2357,18 +2412,21 @@ when defined(linux):
     ## process's global binding of `getpid`: a library this launcher was
     ## started with in `LD_PRELOAD` that defines `getpid` (an interposer, or
     ## any agent-harbor stackable-hooks participant, whose stubs export it)
-    ## captures that binding, and listing it would have made the monitored
-    ## process take it for the C runtime and patch the real one (SEC-818).
+    ## captures that binding, and listing it in place of libc would leave the
+    ## real C runtime unlisted in the monitored process (SEC-818).
     ## The answer counts only when the file `dladdr` names defines `getpid`
     ## in its own `.dynsym` at exactly that address, which refuses an answer
-    ## that is no definition of `getpid` at all; otherwise "": no C runtime
-    ## of the launcher's own is listed (the child's is then not identified,
-    ## unless the host's is listed), and the capture records the loss
-    ## (`ownCRuntimeUnknown`). It does not stop an interposed `dlopen` or
-    ## `dlsym` that answers with another library's own `getpid`: listing
-    ## that library is caught in the monitored process, where it cannot be
-    ## taken for the C runtime (it does not define every anchor name, or it
-    ## is ambiguous with the real libc).
+    ## that is no definition of `getpid` at all, and that file's own
+    ## DT_SONAME (read from the file) is `libc.so.6`, glibc's C runtime
+    ## soname on every supported target (glibc only: a musl launcher lists
+    ## none), which refuses a preload answering with its own `getpid`.
+    ## Otherwise "": no C runtime of the launcher's own is listed (the
+    ## child's is then not identified, unless the host's is listed), and the
+    ## capture records the loss (`ownCRuntimeUnknown`). The answer is the
+    ## launcher's own loader's: a library preloaded into the launcher that
+    ## answers these lookups falsely is trusted like the launcher itself (the
+    ## soname is the file's to choose), and the capture names every preload
+    ## the launcher was started with, so the evidence shows it.
     const RtldLazy = 1.cint
     const RtldNoload = 4.cint
     let handle = c_dlopen("libc.so.6", RtldLazy or RtldNoload)
@@ -2379,7 +2437,8 @@ when defined(linux):
       let (file, base) = dladdrInfo(own)
       let at = cast[uint](own)
       if file.len > 0 and base != 0 and at > base and
-          elfDefinesFunctionAt(file, "getpid", uint64(at - base)):
+          elfDefinesFunctionAt(file, "getpid", uint64(at - base)) and
+          elfSoname(file) == "libc.so.6":
         result = file
     discard c_dlclose(handle)
 
@@ -2966,6 +3025,11 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # audit library is a loss, reported by each process itself, which sees
     # its real environment and every object's dynamic section.
     h.inheritedPreloads = requestEnvValue(request, "LD_PRELOAD")
+    # The launcher's own, when the request gives the child others: whatever
+    # the launcher was started with is named in the evidence too.
+    let own = getEnv("LD_PRELOAD")
+    if own.len > 0 and own != h.inheritedPreloads:
+      h.launcherPreloads = own
     h.ownCRuntimeUnknown = ownCRuntimeFile().len == 0
     let spawnEnv = childEnv(request, injected)
     if not h.depSetLive:
@@ -3323,6 +3387,12 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
         detail: "backend=linux-preload-hooks;capability=adversarial-raw-" &
           "syscall;required=false;input=false;reason=launcher inherited " &
           "preloads: " & h.inheritedPreloads)
+    if h.launcherPreloads.len > 0:
+      depDrained.add MonitorRecord(kind: mrCapabilityGap,
+        observationKind: moCapabilityGap,
+        detail: "backend=linux-preload-hooks;capability=adversarial-raw-" &
+          "syscall;required=false;input=false;reason=launcher's own " &
+          "preloads: " & h.launcherPreloads)
     if h.ownCRuntimeUnknown:
       depDrained.add MonitorRecord(kind: mrEventLoss,
         observationKind: moEventLoss,
