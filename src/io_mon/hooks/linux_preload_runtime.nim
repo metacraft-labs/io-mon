@@ -1464,8 +1464,15 @@ static void ct_note_vm_process_parent(long child_pid) {
  * instead of faulting inside the shim. process_vm_readv on the calling
  * process always passes the kernel's access check (same thread group;
  * ptrace(2) "Ptrace access mode checking"); where a seccomp filter refuses
- * it, the copy is made directly, as linux_trap_signal.c's ct_ts_copy_in
- * does. errno is not touched (raw system calls). */
+ * it, the copy goes through a pipe made for it (linux_trap_signal.c's
+ * ct_kernel_copy, C note "A PROGRAM POINTER IS COPIED THROUGH THE
+ * KERNEL"). When no copy can be made it returns CT_CLONE_ARGS_UNCHECKED:
+ * the block is never read by the shim itself, and the call goes to the
+ * kernel with the program's own arguments, as a child of unknown kind.
+ * errno is not touched (raw system calls). */
+#define CT_CLONE_ARGS_UNCHECKED (-2)
+extern long ct_kernel_copy(void *to, const void *from, unsigned long n)
+    __attribute__((visibility("hidden")));
 static int ct_clone_args_read(void *dst, long a1, size_t n) {
   struct iovec local = {dst, n};
   struct iovec remote = {(void *)a1, n};
@@ -1474,8 +1481,9 @@ static int ct_clone_args_read(void *dst, long a1, size_t n) {
                            (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -1; /* a partial copy too */
-  memcpy(dst, (const void *)a1, n);
-  return 0;
+  long c = ct_kernel_copy(dst, (const void *)a1, (unsigned long)n);
+  if (c == 0) return 0;
+  return c == -EFAULT ? -1 : CT_CLONE_ARGS_UNCHECKED;
 }
 
 /* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
@@ -1619,6 +1627,8 @@ static int ct_raw_child_class_now(long nr, long a1, long a2) {
 #define CT_CLONE3_SNAP_COPY 1       /* block[] is what the kernel reads */
 #define CT_CLONE3_SNAP_TAIL 2       /* refused (E2BIG): block[] says so too */
 #define CT_CLONE3_SNAP_UNREADABLE 3 /* refused (EFAULT) */
+#define CT_CLONE3_SNAP_UNCHECKED 4  /* no copy could be made: the program's,
+                                       a child of unknown kind */
 struct ct_clone3_snapshot {
   int state;
   long program_args, program_size;
@@ -1651,7 +1661,12 @@ static void ct_clone3_snapshot_take(long a1, long a2,
     return;
   }
   unsigned long head = size < CT_CLONE3_COPY_CAP ? size : CT_CLONE3_COPY_CAP;
-  if (a1 == 0 || ct_clone_args_read(snap->block, a1, head) != 0) {
+  int head_read = a1 == 0 ? -1 : ct_clone_args_read(snap->block, a1, head);
+  if (head_read == CT_CLONE_ARGS_UNCHECKED) {
+    snap->state = CT_CLONE3_SNAP_UNCHECKED;
+    return;
+  }
+  if (head_read != 0) {
     snap->state = CT_CLONE3_SNAP_UNREADABLE;
     return;
   }
@@ -1663,12 +1678,24 @@ static void ct_clone3_snapshot_take(long a1, long a2,
     unsigned long long tail[CT_CLONE3_COPY_CAP / 8];
     unsigned long n = size - at < sizeof(tail) ? size - at : sizeof(tail);
     memset(tail, 0, sizeof(tail));
-    if (ct_clone_args_read(tail, a1 + (long)at, n) != 0) {
+    int tail_read = ct_clone_args_read(tail, a1 + (long)at, n);
+    if (tail_read == CT_CLONE_ARGS_UNCHECKED) {
+      snap->state = CT_CLONE3_SNAP_UNCHECKED;
+      snap->kernel_size = a2;
+      return;
+    }
+    if (tail_read != 0) {
       /* A fault in this chunk: the kernel still refuses with E2BIG when a
        * non-zero byte comes before the first byte it cannot read. */
       for (unsigned long b = 0; b < n; ++b) {
         unsigned char byte = 0;
-        if (ct_clone_args_read(&byte, a1 + (long)(at + b), 1) != 0) break;
+        int byte_read = ct_clone_args_read(&byte, a1 + (long)(at + b), 1);
+        if (byte_read == CT_CLONE_ARGS_UNCHECKED) {
+          snap->state = CT_CLONE3_SNAP_UNCHECKED;
+          snap->kernel_size = a2;
+          return;
+        }
+        if (byte_read != 0) break;
         if (byte != 0) {
           snap->state = CT_CLONE3_SNAP_TAIL;
           snap->block[CT_CLONE3_COPY_CAP / 8] = 1;
@@ -2799,6 +2826,50 @@ static int ct_unseen_fork_state_pid = 0;
 #define CT_UNSEEN_CLAIMED(v) (((v) & 3) == 2)
 static ct_fork_loss_frame ct_unseen_fork_loss;
 static int ct_unseen_fork_loss_reported_pid = 0;
+
+/* One more loss a process reports where it finds it, through a frame the
+ * shim pre-encoded at init: raw system calls, no lock, no allocation, once
+ * per process. A program pointer could not be copied (C note "A PROGRAM
+ * POINTER IS COPIED THROUGH THE KERNEL"). */
+static ct_fork_loss_frame ct_copy_unchecked_loss;
+static int ct_copy_unchecked_loss_reported_pid = 0;
+static void ct_report_armed_frame_once(ct_fork_loss_frame *slot,
+                                       int *reported_pid, const char *suffix,
+                                       long pid) {
+  long frame_len = __atomic_load_n(&slot->len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  if (__atomic_load_n(reported_pid, __ATOMIC_ACQUIRE) == (int)pid) return;
+  long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  if (ct_write_loss_frame(slot->bytes, frame_len, slot->pid_offset,
+                          slot->tid_offset, suffix, pid, tid))
+    __atomic_store_n(reported_pid, (int)pid, __ATOMIC_RELEASE);
+}
+
+int ct_linux_preload_arm_copy_unchecked_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_copy_unchecked_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_copy_unchecked_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static volatile int ct_copy_unchecked_pending = 0;
+/* Taken (and cleared) where the shim reports losses from normal context:
+ * when no descriptor was available, the frame could not be written either. */
+int ct_linux_take_copy_unchecked(void) {
+  return __atomic_exchange_n(&ct_copy_unchecked_pending, 0,
+                             __ATOMIC_SEQ_CST) != 0;
+}
+void ct_linux_report_copy_unchecked(void) __attribute__((visibility("hidden")));
+void ct_linux_report_copy_unchecked(void) {
+  int saved_errno = errno;
+  __atomic_store_n(&ct_copy_unchecked_pending, 1, __ATOMIC_SEQ_CST);
+  ct_report_armed_frame_once(&ct_copy_unchecked_loss,
+                             &ct_copy_unchecked_loss_reported_pid,
+                             "-copy-unchecked-loss.iomon-frag",
+                             ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
+  errno = saved_errno;
+}
 #ifndef MADV_WIPEONFORK
 #define MADV_WIPEONFORK 18
 #endif
@@ -12281,6 +12352,29 @@ proc armUnseenForkLossReport*(frame: openArray[byte];
   if frame.len == 0:
     return false
   cArmUnseenForkLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc cTakeCopyUnchecked(): cint
+  {.importc: "ct_linux_take_copy_unchecked", nodecl, raises: [].}
+proc takeCopyUnchecked*(): bool {.raises: [].} =
+  ## A program pointer could not be copied through the kernel since the last
+  ## report (C note "A PROGRAM POINTER IS COPIED THROUGH THE KERNEL").
+  cTakeCopyUnchecked() != 0
+
+proc cArmCopyUncheckedLossReport(frame: pointer; frameLen: clong;
+                                  pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_copy_unchecked_loss_report", nodecl,
+    raises: [].}
+
+proc armCopyUncheckedLossReport*(frame: openArray[byte];
+                                 pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## The pre-encoded loss frame a process writes when a program pointer
+  ## could not be copied (C note "A PROGRAM POINTER IS COPIED THROUGH THE
+  ## KERNEL").
+  if frame.len == 0:
+    return false
+  cArmCopyUncheckedLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
 
 proc unseenForkCheck*(): bool {.inline, raises: [].} =

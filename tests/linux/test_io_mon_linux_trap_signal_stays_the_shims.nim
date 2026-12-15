@@ -2763,3 +2763,281 @@ suite "the trap signal stays the shim's for the life of the image":
   else:
     test "trap signal virtualisation (x86_64 INT3 backend only; the 32-bit ARM SIGILL path is not covered by x86-64 CI)":
       skip()
+
+# ----------------------------------------------------------------------
+# A program pointer is copied through the kernel (architecture.md, "A
+# program pointer is copied through the kernel"). The shim never
+# dereferences a program pointer the kernel would refuse; it returns the
+# kernel's error. Here process_vm_readv and process_vm_writev are refused by
+# a seccomp filter, so every copy takes the pipe path:
+#   - a bad rt_sigaction act, a read-only oldact and a bad clone3 block each
+#     fail with EFAULT, as unmonitored, with no fault in the shim;
+#   - valid calls still work;
+#   - with no descriptor left (EMFILE), no copy can be made: rt_sigaction
+#     fails with EFAULT (the shim must rewrite every action), the trap
+#     signal still works afterwards; rt_sigprocmask blocking the trap signal
+#     goes to the kernel and the trap signal is unblocked again; a clone3
+#     goes to the kernel with the program's own block; each with the loss.
+# A separate block of this isolated program, so the CI inventory of isolated
+# programs stays as it was. x86-64: the probe's patched site is an inline
+# `syscall`.
+when defined(linux) and defined(amd64):
+  block copyThroughKernel:
+    const copyProbeSource = """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+struct kact { void *handler; unsigned long flags; void *restorer;
+              unsigned long mask; };
+
+/* The patched site: an inline syscall the shim traps and records. */
+static long raw_open(const char *path) {
+  long fd;
+  register long r10 __asm__("r10") = 0;
+  __asm__ volatile("syscall" : "=a"(fd)
+                   : "0"((long)SYS_openat), "D"((long)-100), "S"(path),
+                     "d"((long)0), "r"(r10) : "rcx", "r11", "memory");
+  if (fd >= 0) close((int)fd);
+  return fd;
+}
+
+static int fds[256];
+static int nfds;
+static struct rlimit saved;
+/* No descriptor left: the limit lowered, and every free number taken. */
+static void exhaust(void) {
+  getrlimit(RLIMIT_NOFILE, &saved);
+  struct rlimit low = {64, saved.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &low);
+  nfds = 0;
+  for (;;) {
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) break;
+    if (nfds < 256) fds[nfds++] = fd;
+  }
+}
+static void restore(void) {
+  for (int i = 0; i < nfds; ++i) close(fds[i]);
+  setrlimit(RLIMIT_NOFILE, &saved);
+}
+static int trap_blocked(void) {
+  FILE *f = fopen("/proc/self/status", "r");
+  char line[256];
+  unsigned long long blocked = 0;
+  while (f && fgets(line, sizeof line, f))
+    if (strncmp(line, "SigBlk:", 7) == 0) blocked = strtoull(line + 7, 0, 16);
+  if (f) fclose(f);
+  return (int)((blocked >> (SIGTRAP - 1)) & 1);
+}
+static void report(const char *what, long r) {
+  printf("%s=%ld errno=%d\n", what, r, r < 0 ? errno : 0);
+}
+static long clone3_child(void) {
+  struct clone_args ca;
+  memset(&ca, 0, sizeof ca);
+  ca.exit_signal = SIGCHLD;
+  long pid = syscall(SYS_clone3, &ca, sizeof ca);
+  if (pid == 0) _exit(7);
+  return pid;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) return 2;
+  const char *mode = argv[1], *input = argv[2];
+  if (strcmp(mode, "bad-act") == 0) {
+    report("rc", syscall(SYS_rt_sigaction, SIGUSR1, (void *)8, NULL, 8));
+  } else if (strcmp(mode, "ro-oldact") == 0) {
+    void *page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    report("rc", syscall(SYS_rt_sigaction, SIGUSR1, NULL, page, 8));
+  } else if (strcmp(mode, "bad-clone3") == 0) {
+    report("rc", syscall(SYS_clone3, (void *)8, 88));
+  } else if (strcmp(mode, "good") == 0) {
+    struct kact old;
+    report("rc", syscall(SYS_rt_sigaction, SIGUSR1, NULL, &old, 8));
+    long pid = clone3_child();
+    int status = 0;
+    if (pid > 0) waitpid((pid_t)pid, &status, 0);
+    printf("clone3-child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+  } else if (strcmp(mode, "emfile-act") == 0) {
+    struct kact ign = {SIG_IGN, 0, 0, 0};
+    exhaust();
+    long r = syscall(SYS_rt_sigaction, SIGUSR1, &ign, NULL, 8);
+    int e = errno;
+    restore();
+    errno = e;
+    report("rc", r);
+  } else if (strcmp(mode, "emfile-mask") == 0) {
+    unsigned long set = 1UL << (SIGTRAP - 1);
+    exhaust();
+    long r = syscall(SYS_rt_sigprocmask, SIG_BLOCK, &set, NULL, 8);
+    int e = errno;
+    restore();
+    errno = e;
+    report("rc", r);
+    printf("trap-blocked=%d\n", trap_blocked());
+  } else if (strcmp(mode, "emfile-clone3") == 0) {
+    exhaust();
+    long pid = clone3_child();
+    int status = 0;
+    if (pid > 0) waitpid((pid_t)pid, &status, 0);
+    restore();
+    printf("clone3-child=%d\n", WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+  } else {
+    return 3;
+  }
+  /* The patched site still works: the trap signal is still the shim's. */
+  printf("raw-open=%ld\n", raw_open(input));
+  return 0;
+}
+"""
+    # Refuses process_vm_readv and process_vm_writev (EPERM), then execs.
+    const copySeccompSource = """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  struct sock_filter f[] = {
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_readv, 1, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_writev, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {sizeof(f) / sizeof(f[0]), f};
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return 4;
+  execv(argv[1], argv + 1);
+  return 5;
+}
+"""
+    const copyUnchecked = "a program pointer could not be copied"
+    suite "a program pointer is copied through the kernel":
+      let work = expandFilename(getTempDir()) /
+        ("io-mon-copy-through-kernel-" & $getCurrentProcessId())
+      removeDir(work)
+      createDir(work)
+      let shimLib = buildPrivateLinuxShim(repoRoot)
+      let snoopBin = work / "io-mon"
+      let cli = run("nim", @[
+        "c", "--hints:off", "--warnings:off", "--threads:on",
+        "--path:" & (repoRoot / "src"), "--path:" & hooksSrc,
+        "--nimcache:" & (work / "nimcache"), "--out:" & snoopBin, snoopSrc])
+      checkpoint(cli.output)
+      doAssert cli.code == 0, "io-mon CLI build failed"
+      let probe = work / "copy-probe"
+      let wrap = work / "copy-seccomp"
+      writeFile(probe & ".c", copyProbeSource)
+      writeFile(wrap & ".c", copySeccompSource)
+      for (src, output) in [(probe & ".c", probe), (wrap & ".c", wrap)]:
+        let built = run(getEnv("CC", "cc"), @[src, "-O1", "-o", output])
+        checkpoint(built.output)
+        doAssert built.code == 0, "fixture build failed: " & src
+      let input = work / "copy-input.txt"
+      writeFile(input, "read through the patched site\n")
+
+      proc bareRun(mode: string): tuple[output: string; code: int] =
+        result = run(wrap, @[probe, mode, input], unmonitoredEnv())
+        checkpoint("bare " & mode & " (exit " & $result.code & "): " &
+          result.output)
+
+      proc monitoredRun(mode: string):
+          tuple[output: string; code: int; dep: MonitorDepFile] =
+        var env = unmonitoredEnv()
+        env["REPRO_MONITOR_SHIM_LIB"] = shimLib
+        let depfile = work / ("copy-" & mode & ".iomon")
+        let r = run(snoopBin, @["run", "--depfile", depfile, "--", wrap,
+          probe, mode, input], env)
+        checkpoint("monitored " & mode & " (exit " & $r.code & "): " &
+          r.output)
+        result.output = r.output
+        result.code = r.code
+        require fileExists(depfile)
+        result.dep = readMonitorDepFile(depfile)
+        for rec in result.dep.records:
+          if rec.kind == mrEventLoss:
+            checkpoint("  loss: " & rec.detail)
+
+      proc value(output, key: string): string =
+        for line in output.splitLines():
+          if line.startsWith(key & "="):
+            return line[key.len + 1 .. ^1]
+        "(missing)"
+
+      proc hasLoss(dep: MonitorDepFile; needle: string): bool =
+        dep.records.anyIt(it.kind == mrEventLoss and needle in it.detail)
+
+      proc rawOpenRecorded(dep: MonitorDepFile): bool =
+        dep.records.anyIt(it.kind == mrFileOpen and it.path == input)
+
+      test "a bad act, a read-only oldact and a bad clone3 block fail with EFAULT":
+        for mode in ["bad-act", "ro-oldact", "bad-clone3"]:
+          let bare = bareRun(mode)
+          check bare.code == 0
+          check bare.output.value("rc") == "-1 errno=14"
+          let mon = monitoredRun(mode)
+          # No fault in the shim: the program runs on, and is told what the
+          # kernel tells it unmonitored.
+          check mon.code == 0
+          check mon.output.value("rc") == "-1 errno=14"
+          check mon.dep.rawOpenRecorded
+          check not mon.dep.hasLoss(copyUnchecked)
+
+      test "valid calls copied through the pipe still work":
+        let mon = monitoredRun("good")
+        check mon.code == 0
+        check mon.output.value("rc") == "0 errno=0"
+        check mon.output.value("clone3-child") == "7"
+        check mon.dep.rawOpenRecorded
+        check not mon.dep.hasLoss(copyUnchecked)
+
+      test "with no descriptor left, rt_sigaction fails with EFAULT and the trap signal stays the shim's":
+        let bare = bareRun("emfile-act")
+        check bare.output.value("rc") == "0 errno=0"
+        let mon = monitoredRun("emfile-act")
+        check mon.code == 0
+        check mon.output.value("rc") == "-1 errno=14"
+        # The patched site still traps and replays: the shim's handler is in
+        # place.
+        check mon.dep.rawOpenRecorded
+        check mon.dep.hasLoss(copyUnchecked)
+        check mon.dep.completeness == mcIncomplete
+
+      test "with no descriptor left, a mask blocking the trap signal leaves it unblocked":
+        let bare = bareRun("emfile-mask")
+        check bare.output.value("trap-blocked") == "1"
+        let mon = monitoredRun("emfile-mask")
+        check mon.code == 0
+        check mon.output.value("rc") == "0 errno=0"
+        check mon.output.value("trap-blocked") == "0"
+        check mon.dep.rawOpenRecorded
+        check mon.dep.hasLoss(copyUnchecked)
+
+      test "with no descriptor left, a clone3 goes to the kernel with the program's block":
+        let mon = monitoredRun("emfile-clone3")
+        check mon.code == 0
+        check mon.output.value("clone3-child") == "7"
+        check mon.dep.hasLoss(copyUnchecked)
+        check mon.dep.completeness == mcIncomplete
+
+      removeDir(work)
