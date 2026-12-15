@@ -4206,6 +4206,21 @@ int ct_linux_site_forbidden(unsigned long address) {
   return 0;
 }
 
+/* Whether the site table has a slot for one more site. A site is patched
+ * only after this answers yes: the trap handler acts only at a recorded
+ * address, so an `int3` the table cannot hold would trap into the program's
+ * own disposition every time it is reached, and patching it costs two
+ * mprotects and a full-table lookup for nothing. Another io-mon shim image
+ * in the process alone carries far more `syscall` instructions than the
+ * table holds (its resume stubs). When full, the table's overflow is set,
+ * which the capture reports as an event loss. */
+int ct_linux_inline_syscall_site_room(void) {
+  if (ct_inline_syscall_site_count_value < CT_INLINE_SYSCALL_SITE_CAP)
+    return 1;
+  ct_inline_syscall_overflow_value = 1;
+  return 0;
+}
+
 int ct_linux_inline_syscall_record_site(unsigned long address,
                                         unsigned long limit) {
   if (address == 0) return -1;
@@ -11179,6 +11194,8 @@ proc cInlineSyscallReset()
   {.importc: "ct_linux_inline_syscall_reset", raises: [].}
 proc cInlineSyscallRecordSite(address, limit: culong): cint
   {.importc: "ct_linux_inline_syscall_record_site", raises: [].}
+proc cInlineSyscallSiteRoom(): cint
+  {.importc: "ct_linux_inline_syscall_site_room", raises: [].}
 proc cSiteForbidden(address: culong): cint
   {.importc: "ct_linux_site_forbidden", raises: [].}
 
@@ -14055,10 +14072,19 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
       else:
         atomicInc(shimSitesRefused)
       return true
-    let tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
+    # A site the table cannot hold is never patched: the trap handler acts
+    # only at recorded sites (`ct_linux_inline_syscall_site_room`); a full
+    # table is the overflow the capture reports as a loss.
+    if cInlineSyscallSiteRoom() == 0:
+      return true
+    var tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
     if tx.diagnostic == lrsOk and tx.patchLive:
       if cInlineSyscallRecordSite(culong(site.address),
-                                  culong(mapping.stop)) == 0:
+                                  culong(mapping.stop)) != 0:
+        # Not recorded after all: take the `int3` out again rather than
+        # leave one that no handler owns.
+        discard restoreInt3SyscallPatch(tx.handle)
+      else:
         inc statusPtr[].patchedSites
         if programSite:
           programSitePatched = true
