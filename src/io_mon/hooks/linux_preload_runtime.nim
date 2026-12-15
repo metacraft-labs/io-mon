@@ -1464,8 +1464,15 @@ static void ct_note_vm_process_parent(long child_pid) {
  * instead of faulting inside the shim. process_vm_readv on the calling
  * process always passes the kernel's access check (same thread group;
  * ptrace(2) "Ptrace access mode checking"); where a seccomp filter refuses
- * it, the copy is made directly, as linux_trap_signal.c's ct_ts_copy_in
- * does. errno is not touched (raw system calls). */
+ * it, the copy goes through a pipe made for it (linux_trap_signal.c's
+ * ct_kernel_copy, C note "A PROGRAM POINTER IS COPIED THROUGH THE
+ * KERNEL"). When no copy can be made it returns CT_CLONE_ARGS_UNCHECKED:
+ * the block is never read by the shim itself, and the call goes to the
+ * kernel with the program's own arguments, as a child of unknown kind.
+ * errno is not touched (raw system calls). */
+#define CT_CLONE_ARGS_UNCHECKED (-2)
+extern long ct_kernel_copy(void *to, const void *from, unsigned long n)
+    __attribute__((visibility("hidden")));
 static int ct_clone_args_read(void *dst, long a1, size_t n) {
   struct iovec local = {dst, n};
   struct iovec remote = {(void *)a1, n};
@@ -1474,8 +1481,9 @@ static int ct_clone_args_read(void *dst, long a1, size_t n) {
                            (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -1; /* a partial copy too */
-  memcpy(dst, (const void *)a1, n);
-  return 0;
+  long c = ct_kernel_copy(dst, (const void *)a1, (unsigned long)n);
+  if (c == 0) return 0;
+  return c == -EFAULT ? -1 : CT_CLONE_ARGS_UNCHECKED;
 }
 
 /* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
@@ -1619,6 +1627,8 @@ static int ct_raw_child_class_now(long nr, long a1, long a2) {
 #define CT_CLONE3_SNAP_COPY 1       /* block[] is what the kernel reads */
 #define CT_CLONE3_SNAP_TAIL 2       /* refused (E2BIG): block[] says so too */
 #define CT_CLONE3_SNAP_UNREADABLE 3 /* refused (EFAULT) */
+#define CT_CLONE3_SNAP_UNCHECKED 4  /* no copy could be made: the program's,
+                                       a child of unknown kind */
 struct ct_clone3_snapshot {
   int state;
   long program_args, program_size;
@@ -1651,7 +1661,12 @@ static void ct_clone3_snapshot_take(long a1, long a2,
     return;
   }
   unsigned long head = size < CT_CLONE3_COPY_CAP ? size : CT_CLONE3_COPY_CAP;
-  if (a1 == 0 || ct_clone_args_read(snap->block, a1, head) != 0) {
+  int head_read = a1 == 0 ? -1 : ct_clone_args_read(snap->block, a1, head);
+  if (head_read == CT_CLONE_ARGS_UNCHECKED) {
+    snap->state = CT_CLONE3_SNAP_UNCHECKED;
+    return;
+  }
+  if (head_read != 0) {
     snap->state = CT_CLONE3_SNAP_UNREADABLE;
     return;
   }
@@ -1663,12 +1678,24 @@ static void ct_clone3_snapshot_take(long a1, long a2,
     unsigned long long tail[CT_CLONE3_COPY_CAP / 8];
     unsigned long n = size - at < sizeof(tail) ? size - at : sizeof(tail);
     memset(tail, 0, sizeof(tail));
-    if (ct_clone_args_read(tail, a1 + (long)at, n) != 0) {
+    int tail_read = ct_clone_args_read(tail, a1 + (long)at, n);
+    if (tail_read == CT_CLONE_ARGS_UNCHECKED) {
+      snap->state = CT_CLONE3_SNAP_UNCHECKED;
+      snap->kernel_size = a2;
+      return;
+    }
+    if (tail_read != 0) {
       /* A fault in this chunk: the kernel still refuses with E2BIG when a
        * non-zero byte comes before the first byte it cannot read. */
       for (unsigned long b = 0; b < n; ++b) {
         unsigned char byte = 0;
-        if (ct_clone_args_read(&byte, a1 + (long)(at + b), 1) != 0) break;
+        int byte_read = ct_clone_args_read(&byte, a1 + (long)(at + b), 1);
+        if (byte_read == CT_CLONE_ARGS_UNCHECKED) {
+          snap->state = CT_CLONE3_SNAP_UNCHECKED;
+          snap->kernel_size = a2;
+          return;
+        }
+        if (byte_read != 0) break;
         if (byte != 0) {
           snap->state = CT_CLONE3_SNAP_TAIL;
           snap->block[CT_CLONE3_COPY_CAP / 8] = 1;
@@ -2037,16 +2064,16 @@ int ct_linux_raw_syscall_child_class(long nr, long a1, long a2) {
  * another pid and kept its armed file, and the child's retraction found the
  * count its suspended vfork parent holds across the vfork and kept the
  * child's: two losses in a run that lost nothing. So such a process keeps a
- * copy of its own in the thread-local storage of the thread it runs on,
- * which without CLONE_SETTLS is its creator's. A vfork child runs alone on
- * it while that thread is suspended in the vfork, and the owner's threads
- * never use that copy. The copy names the process it belongs to and is reset
- * when another pid finds it, so a later child of the same thread does not
- * inherit a count an earlier one left (an exec that succeeds never
- * decrements its own). CLONE_VM processes of one thread run at once on one
- * copy; each reset takes the copy from the other, whose retraction then
- * keeps its file: a spurious loss, never a missing one, in a capture the
- * CLONE_VM process has already made incomplete.
+ * copy of its own in a static table, one entry per pid
+ * (`ct_inline_guest_arm_states`), never in thread-local storage: it may run
+ * on a thread pointer the program built itself (CLONE_SETTLS), where the
+ * shim's thread-local variables do not exist. It finds its entry by its pid,
+ * or claims a free one, or takes over one whose process is gone (a later
+ * process with the same number finds a fresh entry, and one that reuses a
+ * gone process's entry starts from zero: an exec that succeeds never
+ * decrements its own count). When every entry is held by a live process it
+ * shares the owner's copy, whose retraction may then keep its file: a
+ * spurious loss, never a missing one, and the overflow is itself reported.
  *
  * `ct_inline_memory_owner_pid` names the owner. It is set when this image is
  * loaded and by every fork child's reset, before its count is reset; 0 means
@@ -2058,7 +2085,14 @@ struct ct_inline_arm_state {
 };
 static long ct_inline_memory_owner_pid = 0;
 static struct ct_inline_arm_state ct_inline_owner_arm_state;
-static __thread struct ct_inline_arm_state ct_inline_guest_arm_state;
+/* A process running in memory it does not own keeps its copy in this table,
+ * one entry per pid, never in thread-local storage: a vfork child or a
+ * CLONE_VM process may run on a thread pointer the program built itself
+ * (CLONE_SETTLS), where the shim's thread-local variables do not exist. */
+#define CT_INLINE_GUEST_SLOTS 64
+static struct ct_inline_arm_state ct_inline_guest_arm_states[CT_INLINE_GUEST_SLOTS];
+/* Set when no entry could be found or claimed; reported as a loss. */
+static volatile int ct_inline_guest_overflow_value = 0;
 
 static __attribute__((constructor)) void ct_inline_note_memory_owner(void) {
   __atomic_store_n(&ct_inline_memory_owner_pid,
@@ -2067,17 +2101,54 @@ static __attribute__((constructor)) void ct_inline_note_memory_owner(void) {
 }
 
 /* The armed-loss state of process `pid`, which must be the calling one. */
+static void ct_inline_guest_overflow_report(long pid);
+
+static struct ct_inline_arm_state *ct_inline_guest_claim(
+    struct ct_inline_arm_state *slot, long expected, long pid) {
+  if (!__atomic_compare_exchange_n(&slot->pid, &expected, pid, 0,
+                                   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+    return NULL;
+  __atomic_store_n(&slot->in_flight, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&slot->armed, (unsigned long)pid << 32, __ATOMIC_SEQ_CST);
+  return slot;
+}
+
 static struct ct_inline_arm_state *ct_inline_arm_state_of(long pid) {
   long owner = __atomic_load_n(&ct_inline_memory_owner_pid, __ATOMIC_SEQ_CST);
   if (owner == 0 || owner == pid) return &ct_inline_owner_arm_state;
-  struct ct_inline_arm_state *guest = &ct_inline_guest_arm_state;
-  if (__atomic_load_n(&guest->pid, __ATOMIC_SEQ_CST) != pid) {
-    __atomic_store_n(&guest->pid, pid, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&guest->in_flight, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&guest->armed, (unsigned long)pid << 32,
-                     __ATOMIC_SEQ_CST);
+  /* This pid's entry; else a free one; else one whose process is gone. */
+  for (int i = 0; i < CT_INLINE_GUEST_SLOTS; ++i)
+    if (__atomic_load_n(&ct_inline_guest_arm_states[i].pid,
+                        __ATOMIC_SEQ_CST) == pid)
+      return &ct_inline_guest_arm_states[i];
+  for (int i = 0; i < CT_INLINE_GUEST_SLOTS; ++i) {
+    struct ct_inline_arm_state *claimed =
+        ct_inline_guest_claim(&ct_inline_guest_arm_states[i], 0, pid);
+    if (claimed != NULL) return claimed;
   }
-  return guest;
+  for (int i = 0; i < CT_INLINE_GUEST_SLOTS; ++i) {
+    long other = __atomic_load_n(&ct_inline_guest_arm_states[i].pid,
+                                 __ATOMIC_SEQ_CST);
+    if (other != 0 && other != pid &&
+        ct_raw_syscall6(SYS_kill, other, 0, 0, 0, 0, 0) == -ESRCH) {
+      struct ct_inline_arm_state *claimed =
+          ct_inline_guest_claim(&ct_inline_guest_arm_states[i], other, pid);
+      if (claimed != NULL) return claimed;
+    }
+  }
+  /* Every entry is held by a live process: share the owner's copy, which
+   * can make a loss spurious, never missing, and say so. */
+  ct_inline_guest_overflow_value = 1;
+  ct_inline_guest_overflow_report(pid);
+  return &ct_inline_owner_arm_state;
+}
+
+/* Taken (and cleared) where the shim reports losses from normal context
+ * (`reportShimSiteLosses`): the frame written where the overflow happened
+ * needs a descriptor, which may be what was missing. */
+int ct_linux_take_inline_guest_overflow(void) {
+  return __atomic_exchange_n(&ct_inline_guest_overflow_value, 0,
+                             __ATOMIC_SEQ_CST) != 0;
 }
 
 /* The calling process's count of trapped calls in flight. */
@@ -2799,6 +2870,72 @@ static int ct_unseen_fork_state_pid = 0;
 #define CT_UNSEEN_CLAIMED(v) (((v) & 3) == 2)
 static ct_fork_loss_frame ct_unseen_fork_loss;
 static int ct_unseen_fork_loss_reported_pid = 0;
+
+/* Two more losses a process reports where it finds them, through frames the
+ * shim pre-encoded at init: raw system calls, no lock, no allocation, once
+ * per process. A program pointer could not be copied (C note "A PROGRAM
+ * POINTER IS COPIED THROUGH THE KERNEL"), and a process running in memory
+ * it does not own found no entry of its own for its armed-loss state (C
+ * note "THE ARMED-LOSS STATE OF A PROCESS"). */
+static ct_fork_loss_frame ct_copy_unchecked_loss;
+static int ct_copy_unchecked_loss_reported_pid = 0;
+static ct_fork_loss_frame ct_inline_guest_overflow_loss;
+static int ct_inline_guest_overflow_reported_pid = 0;
+
+static void ct_report_armed_frame_once(ct_fork_loss_frame *slot,
+                                       int *reported_pid, const char *suffix,
+                                       long pid) {
+  long frame_len = __atomic_load_n(&slot->len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  if (__atomic_load_n(reported_pid, __ATOMIC_ACQUIRE) == (int)pid) return;
+  long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  if (ct_write_loss_frame(slot->bytes, frame_len, slot->pid_offset,
+                          slot->tid_offset, suffix, pid, tid))
+    __atomic_store_n(reported_pid, (int)pid, __ATOMIC_RELEASE);
+}
+
+int ct_linux_preload_arm_copy_unchecked_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_copy_unchecked_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_copy_unchecked_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static volatile int ct_copy_unchecked_pending = 0;
+/* Taken (and cleared) where the shim reports losses from normal context:
+ * when no descriptor was available, the frame could not be written either. */
+int ct_linux_take_copy_unchecked(void) {
+  return __atomic_exchange_n(&ct_copy_unchecked_pending, 0,
+                             __ATOMIC_SEQ_CST) != 0;
+}
+void ct_linux_report_copy_unchecked(void) __attribute__((visibility("hidden")));
+void ct_linux_report_copy_unchecked(void) {
+  int saved_errno = errno;
+  __atomic_store_n(&ct_copy_unchecked_pending, 1, __ATOMIC_SEQ_CST);
+  ct_report_armed_frame_once(&ct_copy_unchecked_loss,
+                             &ct_copy_unchecked_loss_reported_pid,
+                             "-copy-unchecked-loss.iomon-frag",
+                             ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
+  errno = saved_errno;
+}
+
+int ct_linux_preload_arm_inline_guest_overflow_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_inline_guest_overflow_report(
+    const unsigned char *frame, long frame_len, long pid_offset,
+    long tid_offset) {
+  return ct_arm_loss_frame(&ct_inline_guest_overflow_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+static void ct_inline_guest_overflow_report(long pid) {
+  int saved_errno = errno;
+  ct_report_armed_frame_once(&ct_inline_guest_overflow_loss,
+                             &ct_inline_guest_overflow_reported_pid,
+                             "-inline-guest-overflow-loss.iomon-frag", pid);
+  errno = saved_errno;
+}
 #ifndef MADV_WIPEONFORK
 #define MADV_WIPEONFORK 18
 #endif
@@ -12281,6 +12418,49 @@ proc armUnseenForkLossReport*(frame: openArray[byte];
   if frame.len == 0:
     return false
   cArmUnseenForkLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc cTakeCopyUnchecked(): cint
+  {.importc: "ct_linux_take_copy_unchecked", nodecl, raises: [].}
+proc cTakeInlineGuestOverflow(): cint
+  {.importc: "ct_linux_take_inline_guest_overflow", nodecl, raises: [].}
+proc takeCopyUnchecked*(): bool {.raises: [].} =
+  ## A program pointer could not be copied through the kernel since the last
+  ## report (C note "A PROGRAM POINTER IS COPIED THROUGH THE KERNEL").
+  cTakeCopyUnchecked() != 0
+proc takeInlineGuestOverflow*(): bool {.raises: [].} =
+  ## The table of armed-loss states of processes running in memory they do
+  ## not own was full since the last report.
+  cTakeInlineGuestOverflow() != 0
+
+proc cArmCopyUncheckedLossReport(frame: pointer; frameLen: clong;
+                                  pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_copy_unchecked_loss_report", nodecl,
+    raises: [].}
+proc cArmInlineGuestOverflowReport(frame: pointer; frameLen: clong;
+                                   pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_inline_guest_overflow_report", nodecl,
+    raises: [].}
+
+proc armCopyUncheckedLossReport*(frame: openArray[byte];
+                                 pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## The pre-encoded loss frame a process writes when a program pointer
+  ## could not be copied (C note "A PROGRAM POINTER IS COPIED THROUGH THE
+  ## KERNEL").
+  if frame.len == 0:
+    return false
+  cArmCopyUncheckedLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc armInlineGuestOverflowReport*(frame: openArray[byte];
+                                   pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## The pre-encoded loss frame a process running in memory it does not own
+  ## writes when it finds no entry for its armed-loss state.
+  if frame.len == 0:
+    return false
+  cArmInlineGuestOverflowReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
 
 proc unseenForkCheck*(): bool {.inline, raises: [].} =

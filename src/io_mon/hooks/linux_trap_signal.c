@@ -1250,14 +1250,95 @@ CT_TS_HIDDEN int ct_trapsig_handler_flags(void) {
 /* the call was handled here, with the kernel-convention result in       */
 /* `*result`; 0 to let the caller issue it unchanged.                    */
 
-/* The program's pointers are copied through the kernel, so a bad one
- * fails the call with EFAULT, as the kernel's own copy would, instead of
- * faulting inside the shim (where a trapped call runs in its signal
- * handler). process_vm_readv / process_vm_writev on the calling process
- * always pass the kernel's access check (the caller and the target are the
- * same thread group; ptrace(2) "Ptrace access mode checking"). Where a
- * seccomp filter refuses them, the copy is made directly, as before: a bad
- * pointer then faults as it did. Returns 0 or -EFAULT. */
+/* A PROGRAM POINTER IS COPIED THROUGH THE KERNEL (architecture.md, "A
+ * program pointer is copied through the kernel"). The shim never
+ * dereferences a program pointer the kernel would refuse; it returns the
+ * kernel's error. A bad pointer then fails the call with EFAULT, as the
+ * kernel's own copy would, instead of faulting inside the shim (where a
+ * trapped call runs in its signal handler). process_vm_readv /
+ * process_vm_writev on the calling process always pass the kernel's access
+ * check (the caller and the target are the same thread group; ptrace(2)
+ * "Ptrace access mode checking"). Where a seccomp filter refuses them, the
+ * copy goes through a pipe made for it (`ct_kernel_copy`). Returns 0,
+ * -EFAULT, or CT_COPY_UNCHECKED when no copy could be made; a caller that
+ * treats any non-zero answer as EFAULT is the fail-closed choice. */
+#define CT_COPY_UNCHECKED 1
+#define CT_COPY_MAX 128
+extern void ct_linux_report_copy_unchecked(void)
+    __attribute__((weak, visibility("hidden")));
+
+/* The descriptor is still a pipe with this identity: a program thread can
+ * close a stale descriptor number and reopen it, and a copy must never move
+ * program bytes into another file. */
+static int ct_kcopy_is_pipe(long fd, unsigned long long ino,
+                            unsigned int major, unsigned int minor) {
+  unsigned char buf[256];
+  memset(buf, 0, sizeof(buf));
+  if (ct_ts_raw(SYS_statx, fd, (long)"", 0x1000 /* AT_EMPTY_PATH */,
+                0x1 | 0x100 /* TYPE INO */, (long)buf, 0) != 0)
+    return 0;
+  unsigned short mode;
+  unsigned long long got_ino;
+  unsigned int got_major, got_minor;
+  memcpy(&mode, buf + 28, sizeof(mode));
+  memcpy(&got_ino, buf + 32, sizeof(got_ino));
+  memcpy(&got_major, buf + 136, sizeof(got_major));
+  memcpy(&got_minor, buf + 140, sizeof(got_minor));
+  if ((mode & 0170000) != 0010000 /* S_IFIFO */) return 0;
+  if (major == 0 && minor == 0 && ino == 0) return 1; /* first look */
+  return got_ino == ino && got_major == major && got_minor == minor;
+}
+
+/* Copies `n` (at most CT_COPY_MAX, far below PIPE_BUF, so a transfer is
+ * never split or blocked) bytes from `from` to `to` through a pipe made for
+ * the copy: write(from) reads the source, read(to) writes the target, each
+ * refused with EFAULT by the kernel when its pointer is bad. A short
+ * transfer counts as a refused pointer. Raw system calls only (errno is
+ * untouched; safe in the trap handler). */
+CT_TS_HIDDEN long ct_kernel_copy(void *to, const void *from, unsigned long n);
+CT_TS_HIDDEN long ct_kernel_copy(void *to, const void *from, unsigned long n) {
+  _Static_assert(CT_COPY_MAX < 4096, "a copy must fit in PIPE_BUF");
+  long result = CT_COPY_UNCHECKED;
+  int fds[2] = {-1, -1};
+  unsigned char st[256];
+  unsigned long long ino = 0;
+  unsigned int major = 0, minor = 0;
+  if (n == 0) return 0;
+  if (n > CT_COPY_MAX) goto unchecked;
+  if (ct_ts_raw(SYS_pipe2, (long)fds, O_CLOEXEC | O_NONBLOCK, 0, 0, 0, 0) != 0)
+    goto unchecked;
+  memset(st, 0, sizeof(st));
+  if (ct_ts_raw(SYS_statx, fds[0], (long)"", 0x1000, 0x1 | 0x100, (long)st,
+                0) != 0)
+    goto done;
+  memcpy(&ino, st + 32, sizeof(ino));
+  memcpy(&major, st + 136, sizeof(major));
+  memcpy(&minor, st + 140, sizeof(minor));
+  if (!ct_kcopy_is_pipe(fds[1], ino, major, minor)) goto done;
+  {
+    long w = ct_ts_raw(SYS_write, fds[1], (long)from, (long)n, 0, 0, 0);
+    if (w == -EFAULT || (w >= 0 && w != (long)n)) { result = -EFAULT; goto done; }
+    if (w < 0) goto done;
+  }
+  if (!ct_kcopy_is_pipe(fds[0], ino, major, minor)) goto done;
+  {
+    long r = ct_ts_raw(SYS_read, fds[0], (long)to, (long)n, 0, 0, 0);
+    if (r == -EFAULT || (r >= 0 && r != (long)n)) { result = -EFAULT; goto done; }
+    if (r < 0) goto done;
+  }
+  result = 0;
+done:
+  /* Only the shim's own pipe is closed: a descriptor number the program
+   * reopened under it stays the program's. */
+  for (int i = 0; i < 2; ++i)
+    if (fds[i] >= 0 && (ino == 0 || ct_kcopy_is_pipe(fds[i], ino, major, minor)))
+      (void)ct_ts_raw(SYS_close, fds[i], 0, 0, 0, 0, 0);
+  if (result != CT_COPY_UNCHECKED) return result;
+unchecked:
+  if (ct_linux_report_copy_unchecked != NULL) ct_linux_report_copy_unchecked();
+  return CT_COPY_UNCHECKED;
+}
+
 static long ct_ts_copy_in(void *dst, const void *src, size_t n) {
   struct iovec local = {dst, n};
   struct iovec remote = {(void *)src, n};
@@ -1265,8 +1346,7 @@ static long ct_ts_copy_in(void *dst, const void *src, size_t n) {
                       (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -EFAULT; /* a partial copy too */
-  memcpy(dst, src, n);
-  return 0;
+  return ct_kernel_copy(dst, src, n);
 }
 static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
   struct iovec local = {(void *)src, n};
@@ -1275,8 +1355,7 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
                       (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -EFAULT;
-  memcpy(dst, src, n);
-  return 0;
+  return ct_kernel_copy(dst, src, n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2070,9 +2149,28 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     unsigned char *oset = (unsigned char *)args[2];
     if (args[3] != CT_KSIGSET_SIZE) return 0;
     unsigned char copy[CT_KSIGSET_SIZE];
-    if (set != NULL && ct_ts_copy_in(copy, set, sizeof(copy)) != 0) {
-      *result = -EFAULT;
-      return 1;
+    if (set != NULL) {
+      long c = ct_ts_copy_in(copy, set, sizeof(copy));
+      if (c == CT_COPY_UNCHECKED && ucontext == NULL) {
+        /* No copy could be made (ct_kernel_copy, its loss reported): the
+         * program's call goes to the kernel as made, and the trap signal is
+         * unblocked again before the shim returns, the thread running no
+         * patched site in between. A trapped call, whose mask lives in the
+         * interrupted context, fails with EFAULT below instead. */
+        long r = ct_ts_raw(SYS_rt_sigprocmask, how, (long)set, (long)oset,
+                           CT_KSIGSET_SIZE, 0, 0);
+        unsigned char trap[CT_KSIGSET_SIZE];
+        memset(trap, 0, sizeof(trap));
+        ct_kmask_set_trap(trap, 1);
+        (void)ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)trap, 0,
+                        CT_KSIGSET_SIZE, 0, 0);
+        *result = r;
+        return 1;
+      }
+      if (c != 0) {
+        *result = -EFAULT;
+        return 1;
+      }
     }
     struct ct_ts_thread *t = ct_ts_thread_for_task();
     if (ucontext != NULL) {

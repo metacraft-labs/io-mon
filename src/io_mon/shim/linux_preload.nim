@@ -3935,6 +3935,15 @@ proc reportAuditLibraries() {.raises: [].} =
       "section (" & $cstring(text) & "): it can rebind the monitor's own " &
       "symbols")
 
+const
+  CopyUncheckedDetail =
+    "a program pointer could not be copied: no descriptor was available to " &
+    "copy it through the kernel, so a call the shim must inspect failed " &
+    "with EFAULT, or went to the kernel as the program made it"
+  InlineGuestOverflowDetail =
+    "processes running in memory they do not own exceeded the table that " &
+    "keeps their trapped calls apart: they shared one count"
+
 proc reportShimSiteLosses() {.raises: [].} =
   ## The raw-syscall sites the patch visitor refused since the last report
   ## (SEC-818): at each scan's report, at shutdown and before an exec, so a
@@ -3953,6 +3962,13 @@ proc reportShimSiteLosses() {.raises: [].} =
     if unverifiable > 0:
       emitEventLoss($unverifiable & " raw syscall site(s) left unpatched: " &
         "the shim could not read back its own signal restorers")
+  # Raised where they happened, possibly in the trap handler, where only a
+  # pre-encoded frame can be written, and that needs a descriptor, which may
+  # be what was missing.
+  if takeCopyUnchecked():
+    emitEventLoss(CopyUncheckedDetail)
+  if takeInlineGuestOverflow():
+    emitEventLoss(InlineGuestOverflowDetail)
 
 proc reportImageExemptions() {.raises: [].} =
   ## In-band, after each scan: each listed object exempted from raw-syscall
@@ -4547,6 +4563,8 @@ var
   uninjectableExecReportArmed = true
   vmProcessReportArmed = true
   unseenForkReportArmed = true
+  copyUncheckedReportArmed = true
+  inlineGuestOverflowReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -4596,6 +4614,31 @@ proc armUninjectableExecReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(UninjectableExecUnrecordedDetail)
     result = armUninjectableExecLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armCopyUncheckedReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame written where a program pointer could
+  ## not be copied through the kernel (C note "A PROGRAM POINTER IS COPIED
+  ## THROUGH THE KERNEL"). False when it could not be armed.
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(CopyUncheckedDetail)
+    result = armCopyUncheckedLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armInlineGuestOverflowReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame written when the table of armed-loss
+  ## states of processes running in memory they do not own is full.
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(InlineGuestOverflowDetail)
+    result = armInlineGuestOverflowReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -4837,6 +4880,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
     unseenForkReportArmed = inlineLossReportArmed and armUnseenForkReport()
+    copyUncheckedReportArmed =
+      inlineLossReportArmed and armCopyUncheckedReport()
+    inlineGuestOverflowReportArmed =
+      inlineLossReportArmed and armInlineGuestOverflowReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -4910,6 +4957,12 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # Likewise, a fork-like child the shim did not see created could not
     # report that.
     emitEventLoss("unseen fork child loss report unavailable")
+  if not copyUncheckedReportArmed:
+    # Likewise, a program pointer that could not be copied could not be
+    # reported.
+    emitEventLoss("pointer-copy loss report unavailable")
+  if not inlineGuestOverflowReportArmed:
+    emitEventLoss("shared-memory trapped-call table loss report unavailable")
   if not vmProcessReportArmed:
     # Likewise, the creation of a CLONE_VM process could not be reported.
     emitEventLoss("CLONE_VM process loss report unavailable")
