@@ -2763,3 +2763,520 @@ suite "the trap signal stays the shim's for the life of the image":
   else:
     test "trap signal virtualisation (x86_64 INT3 backend only; the 32-bit ARM SIGILL path is not covered by x86-64 CI)":
       skip()
+
+# ----------------------------------------------------------------------
+# A program pointer is copied through the kernel (architecture.md, "A
+# program pointer is copied through the kernel"). The shim never
+# dereferences a program pointer the kernel would refuse; it returns the
+# kernel's error. Here process_vm_readv and process_vm_writev are refused by
+# a seccomp filter, so every copy takes the pipe path, and each case runs on
+# both routes the shim intercepts: a libc syscall(2) and an inline `syscall`
+# at a patched site (the `t-` modes), which the shim traps.
+#   - a bad act, a read-only oldact and a bad clone3 block fail with EFAULT,
+#     as unmonitored, with no fault in the shim; valid calls work, and the
+#     copies leave no descriptor behind;
+#   - with no descriptor left (EMFILE) no copy can be made, and with the
+#     loss: rt_sigaction fails with EFAULT and the patched site still traps;
+#     rt_sigprocmask blocking the trap signal fails with EFAULT, the trap
+#     signal stays unblocked and the program's view of it unchanged;
+#     rt_sigtimedwait on a set holding it, and an old set the shim rewrites,
+#     fail with EFAULT; a clone3 fails with ENOMEM and makes no child,
+#     whether fork-like, thread-shaped (its own stack) or vfork-shaped;
+#   - a clone3 whose block was read in part (the tail, or the byte scan of a
+#     tail that faults) before no copy could be made fails with ENOMEM too:
+#     a shim built -d:ioMonCopyUncheckedTest stops copying after k copies;
+#   - the one buffer read directly: a handler that adds the trap signal to
+#     the mask its frame restores and returns from the signal itself, with
+#     an inline rt_sigreturn, at EMFILE (a handler that returns normally has
+#     the bit moved by the shim before its restorer runs). The bit stays
+#     virtual and the process survives the next patched site.
+# A separate block of this isolated program, so the CI inventory of isolated
+# programs stays as it was. x86-64: the patched site is an inline `syscall`.
+when defined(linux) and defined(amd64):
+  block copyThroughKernel:
+    const copyProbeSource = """
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/sched.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+struct kact { void *handler; unsigned long flags; void *restorer;
+              unsigned long mask; };
+#define KSA_RESTORER 0x04000000UL
+#define TRAP_BIT (1UL << (SIGTRAP - 1))
+
+/* The patched site: every raw call below goes through this one `syscall`,
+ * which the shim traps. */
+long raw6(long, long, long, long, long, long, long);
+__asm__(".text\n.globl raw6\n.type raw6,@function\nraw6:\n"
+        " movq %rdi,%rax\n movq %rsi,%rdi\n movq %rdx,%rsi\n movq %rcx,%rdx\n"
+        " movq %r8,%r10\n movq %r9,%r8\n movq 8(%rsp),%r9\n syscall\n ret\n"
+        ".size raw6,.-raw6\n");
+/* A signal restorer of the program's own: an inline rt_sigreturn. */
+void own_restorer(void);
+__asm__(".text\n.type own_restorer,@function\nown_restorer:\n"
+        " movq $15,%rax\n syscall\n.size own_restorer,.-own_restorer\n");
+/* rt_sigreturn on the frame whose ucontext is at `uc`, from inside the
+ * handler, as a runtime that leaves its handlers itself does: the kernel
+ * reads the frame at the stack pointer (arch/x86/kernel/signal_64.c), and
+ * the shim's own return path after the handler never runs. */
+__attribute__((noreturn)) void sigreturn_from(void *uc);
+__asm__(".text\n.type sigreturn_from,@function\nsigreturn_from:\n"
+        " movq %rdi,%rsp\n movq $15,%rax\n syscall\n"
+        ".size sigreturn_from,.-sigreturn_from\n");
+
+static int raw_route;
+/* One call on the route under test; -errno on failure. */
+static long call(long nr, long a, long b, long c, long d, long e) {
+  if (raw_route) return raw6(nr, a, b, c, d, e, 0);
+  long r = syscall(nr, a, b, c, d, e);
+  return r < 0 ? -errno : r;
+}
+static void out_rc(long r) {
+  if (r < 0) printf("rc=-1 errno=%ld\n", -r);
+  else printf("rc=%ld errno=0\n", r);
+}
+
+static int count_dir(const char *path) {
+  DIR *d = opendir(path);
+  int n = 0;
+  struct dirent *e;
+  if (d == NULL) return -1;
+  while ((e = readdir(d)) != NULL)
+    if (e->d_name[0] != '.') n++;
+  closedir(d);
+  return n;
+}
+
+static int fds[512];
+static int nfds;
+static struct rlimit saved;
+static int fds_before;
+/* No descriptor left: the limit lowered just above what is open, and every
+ * free number taken. */
+static void exhaust(void) {
+  fds_before = count_dir("/proc/self/fd");
+  getrlimit(RLIMIT_NOFILE, &saved);
+  struct rlimit low = {(rlim_t)(fds_before + 16), saved.rlim_max};
+  setrlimit(RLIMIT_NOFILE, &low);
+  nfds = 0;
+  for (;;) {
+    int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) break;
+    if (nfds < 512) fds[nfds++] = fd;
+  }
+}
+static void restore(void) {
+  for (int i = 0; i < nfds; ++i) close(fds[i]);
+  nfds = 0;
+  setrlimit(RLIMIT_NOFILE, &saved);
+  /* The listing's own descriptor is counted on both sides. */
+  printf("fd-leak=%d\n", count_dir("/proc/self/fd") - fds_before);
+}
+static int trap_blocked_for_real(void) {
+  FILE *f = fopen("/proc/self/status", "r");
+  char line[256];
+  unsigned long long blocked = 0;
+  while (f && fgets(line, sizeof line, f))
+    if (strncmp(line, "SigBlk:", 7) == 0) blocked = strtoull(line + 7, 0, 16);
+  if (f) fclose(f);
+  return (int)((blocked & TRAP_BIT) != 0);
+}
+/* The program's own view of the trap signal, read on the route under test. */
+static int trap_blocked_virtually(void) {
+  unsigned long old = 0;
+  if (call(SYS_rt_sigprocmask, SIG_BLOCK, 0, (long)&old, 8, 0) != 0) return -1;
+  return (int)((old & TRAP_BIT) != 0);
+}
+static void no_child(void) {
+  int status;
+  pid_t p = waitpid(-1, &status, WNOHANG);
+  if (p < 0 && errno == ECHILD) printf("child=none\n");
+  else printf("child=%d\n", (int)p);
+}
+
+static long clone3_fork(void *block, long size) {
+  long pid = call(SYS_clone3, (long)block, size, 0, 0, 0);
+  if (pid == 0) _exit(7);
+  return pid;
+}
+static void clone3_child(long pid) {
+  int status = 0;
+  if (pid > 0) waitpid((pid_t)pid, &status, 0);
+  printf("clone3-child=%d\n", pid > 0 && WIFEXITED(status) ?
+                                WEXITSTATUS(status) : -1);
+}
+
+static volatile int frame_handler_ran;
+/* Adds the trap signal to the mask its frame restores, then returns from
+ * the signal itself: the trap bit reaches the inline rt_sigreturn. */
+static void add_trap_to_frame(int sig, siginfo_t *si, void *ucv) {
+  (void)sig; (void)si;
+  sigaddset(&((ucontext_t *)ucv)->uc_sigmask, SIGTRAP);
+  frame_handler_ran = 1;
+  sigreturn_from(ucv);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 3) return 2;
+  const char *mode = argv[1], *input = argv[2];
+  raw_route = strncmp(mode, "t-", 2) == 0;
+  if (raw_route) mode += 2;
+  void (*copy_unchecked_after)(long) =
+      (void (*)(long))dlsym(RTLD_DEFAULT, "repro_test_copy_unchecked_after");
+  struct clone_args fork_args;
+  memset(&fork_args, 0, sizeof fork_args);
+  fork_args.exit_signal = SIGCHLD;
+  if (strcmp(mode, "bad-act") == 0) {
+    out_rc(call(SYS_rt_sigaction, SIGUSR1, 8, 0, 8, 0));
+  } else if (strcmp(mode, "ro-oldact") == 0) {
+    void *page = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    out_rc(call(SYS_rt_sigaction, SIGUSR1, 0, (long)page, 8, 0));
+  } else if (strcmp(mode, "bad-clone3") == 0) {
+    out_rc(call(SYS_clone3, 8, 88, 0, 0, 0));
+  } else if (strcmp(mode, "good") == 0) {
+    struct kact old;
+    int before = count_dir("/proc/self/fd");
+    long r = 0;
+    for (int i = 0; i < 50 && r == 0; ++i)
+      r = call(SYS_rt_sigaction, SIGUSR1, 0, (long)&old, 8, 0);
+    out_rc(r);
+    printf("fd-leak=%d\n", count_dir("/proc/self/fd") - before);
+    clone3_child(clone3_fork(&fork_args, sizeof fork_args));
+  } else if (strcmp(mode, "emfile-act") == 0) {
+    struct kact ign = {SIG_IGN, 0, 0, 0};
+    exhaust();
+    long r = call(SYS_rt_sigaction, SIGUSR1, (long)&ign, 0, 8, 0);
+    restore();
+    out_rc(r);
+  } else if (strcmp(mode, "emfile-mask") == 0) {
+    unsigned long set = TRAP_BIT;
+    exhaust();
+    long r = call(SYS_rt_sigprocmask, SIG_BLOCK, (long)&set, 0, 8, 0);
+    restore();
+    out_rc(r);
+    printf("trap-blocked=%d\n", trap_blocked_for_real());
+    printf("virtual-trap=%d\n", trap_blocked_virtually());
+  } else if (strcmp(mode, "emfile-oset") == 0) {
+    unsigned long old = 0;
+    exhaust();
+    long r = call(SYS_rt_sigprocmask, SIG_BLOCK, 0, (long)&old, 8, 0);
+    restore();
+    out_rc(r);
+  } else if (strcmp(mode, "emfile-timedwait") == 0) {
+    unsigned long set = TRAP_BIT | (1UL << (SIGUSR2 - 1));
+    struct timespec zero = {0, 0};
+    exhaust();
+    long r = call(SYS_rt_sigtimedwait, (long)&set, 0, (long)&zero, 8, 0);
+    restore();
+    out_rc(r);
+  } else if (strcmp(mode, "emfile-clone3") == 0) {
+    exhaust();
+    long r = clone3_fork(&fork_args, sizeof fork_args);
+    restore();
+    out_rc(r);
+    if (r > 0) clone3_child(r); else no_child();
+  } else if (strcmp(mode, "emfile-thread") == 0) {
+    /* pthread_create's shape: a thread on a stack of its own. */
+    size_t size = 1 << 16;
+    void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0);
+    struct clone_args ca;
+    memset(&ca, 0, sizeof ca);
+    ca.flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+               CLONE_THREAD | CLONE_SYSVSEM;
+    ca.stack = (unsigned long)stack;
+    ca.stack_size = size;
+    int tasks = count_dir("/proc/self/task");
+    exhaust();
+    long r = call(SYS_clone3, (long)&ca, sizeof ca, 0, 0, 0);
+    if (r == 0) _exit(9); /* never reached: a thread here has no return */
+    restore();
+    out_rc(r);
+    printf("tasks=%d\n", count_dir("/proc/self/task") - tasks);
+  } else if (strcmp(mode, "emfile-vfork") == 0) {
+    /* vfork's shape: the child runs on the caller's stack. */
+    struct clone_args ca;
+    memset(&ca, 0, sizeof ca);
+    ca.flags = CLONE_VM | CLONE_VFORK;
+    ca.exit_signal = SIGCHLD;
+    exhaust();
+    long r = call(SYS_clone3, (long)&ca, sizeof ca, 0, 0, 0);
+    if (r == 0) _exit(7);
+    restore();
+    out_rc(r);
+    no_child();
+  } else if (strcmp(mode, "tail") == 0 || strcmp(mode, "byte") == 0) {
+    /* A 256-byte block: its head (128 bytes) is copied, then no copy can
+     * be made for the rest. For `byte` the tail runs into an unreadable
+     * page, so its chunk fails and the bytes are read one by one. */
+    long page = sysconf(_SC_PAGESIZE);
+    char *two = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *block = mode[0] == 't' ? two : two + page - 200;
+    if (mode[0] == 'b') mprotect(two + page, page, PROT_NONE);
+    memcpy(block, &fork_args, sizeof fork_args);
+    if (copy_unchecked_after != NULL)
+      copy_unchecked_after(mode[0] == 't' ? 1 : 2);
+    long r = clone3_fork(block, 256);
+    if (copy_unchecked_after != NULL) copy_unchecked_after(-1);
+    out_rc(r);
+    if (r > 0) clone3_child(r); else no_child();
+  } else if (strcmp(mode, "frame") == 0) {
+    /* Installed with the kernel's sigaction and the program's own
+     * restorer, which libc's sigaction would replace with its own. */
+    struct kact k = {(void *)add_trap_to_frame, SA_SIGINFO | KSA_RESTORER,
+                     (void *)own_restorer, 0};
+    if (raw6(SYS_rt_sigaction, SIGUSR1, (long)&k, 0, 8, 0, 0) != 0) return 4;
+    exhaust();
+    syscall(SYS_tgkill, getpid(), gettid(), SIGUSR1);
+    restore();
+    printf("handler=%d\n", frame_handler_ran);
+    printf("trap-blocked=%d\n", trap_blocked_for_real());
+    printf("virtual-trap=%d\n", trap_blocked_virtually());
+  } else {
+    return 3;
+  }
+  /* The patched site still works: the trap signal is still the shim's. */
+  long fd = raw6(SYS_openat, -100, (long)input, O_RDONLY, 0, 0, 0);
+  if (fd >= 0) close((int)fd);
+  printf("raw-open=%ld\n", fd);
+  return 0;
+}
+"""
+    # Refuses process_vm_readv and process_vm_writev (EPERM), then execs.
+    const copySeccompSource = """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  struct sock_filter f[] = {
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_readv, 1, 0),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_process_vm_writev, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {sizeof(f) / sizeof(f[0]), f};
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) return 4;
+  execv(argv[1], argv + 1);
+  return 5;
+}
+"""
+    const copyUnchecked = "a program pointer could not be copied"
+    suite "a program pointer is copied through the kernel":
+      let work = expandFilename(getTempDir()) /
+        ("io-mon-copy-through-kernel-" & $getCurrentProcessId())
+      removeDir(work)
+      createDir(work)
+      let shimLib = buildPrivateLinuxShim(repoRoot)
+      # Stops copying after k copies (repro_test_copy_unchecked_after).
+      let stopShim = buildPrivateLinuxShimWithFlags(repoRoot,
+        ["-d:ioMonCopyUncheckedTest"])
+      let snoopBin = work / "io-mon"
+      let cli = run("nim", @[
+        "c", "--hints:off", "--warnings:off", "--threads:on",
+        "--path:" & (repoRoot / "src"), "--path:" & hooksSrc,
+        "--nimcache:" & (work / "nimcache"), "--out:" & snoopBin, snoopSrc])
+      checkpoint(cli.output)
+      doAssert cli.code == 0, "io-mon CLI build failed"
+      let probe = work / "copy-probe"
+      let wrap = work / "copy-seccomp"
+      writeFile(probe & ".c", copyProbeSource)
+      writeFile(wrap & ".c", copySeccompSource)
+      for (src, output, extra) in [(probe & ".c", probe, @["-ldl"]),
+                                   (wrap & ".c", wrap, newSeq[string]())]:
+        let built = run(getEnv("CC", "cc"), @[src, "-O1", "-o", output] & extra)
+        checkpoint(built.output)
+        doAssert built.code == 0, "fixture build failed: " & src
+      let input = work / "copy-input.txt"
+      writeFile(input, "read through the patched site\n")
+      var serial = 0
+
+      proc bareRun(mode: string): tuple[output: string; code: int] =
+        result = run(wrap, @[probe, mode, input], unmonitoredEnv())
+        checkpoint("bare " & mode & " (exit " & $result.code & "): " &
+          result.output)
+
+      proc monitoredRun(mode: string; shim = shimLib):
+          tuple[output: string; code: int; dep: MonitorDepFile] =
+        var env = unmonitoredEnv()
+        env["REPRO_MONITOR_SHIM_LIB"] = shim
+        inc serial
+        let depfile = work / ("copy-" & $serial & ".iomon")
+        let r = run(snoopBin, @["run", "--depfile", depfile, "--", wrap,
+          probe, mode, input], env)
+        checkpoint("monitored " & mode & " (exit " & $r.code & "): " &
+          r.output)
+        result.output = r.output
+        result.code = r.code
+        require fileExists(depfile)
+        result.dep = readMonitorDepFile(depfile)
+        for rec in result.dep.records:
+          if rec.kind == mrEventLoss:
+            checkpoint("  loss: " & rec.detail)
+
+      proc value(output, key: string): string =
+        for line in output.splitLines():
+          if line.startsWith(key & "="):
+            return line[key.len + 1 .. ^1]
+        "(missing)"
+
+      proc hasLoss(dep: MonitorDepFile; needle: string): bool =
+        dep.records.anyIt(it.kind == mrEventLoss and needle in it.detail)
+
+      proc rawOpenRecorded(dep: MonitorDepFile): bool =
+        dep.records.anyIt(it.kind == mrFileOpen and it.path == input)
+
+      proc checkLost(mon: tuple[output: string; code: int;
+                                dep: MonitorDepFile]) =
+        ## Survived, the patched site still traps, nothing leaked, and the
+        ## copy that could not be made is a loss.
+        check mon.code == 0
+        check mon.output.value("raw-open") != "(missing)"
+        check mon.dep.rawOpenRecorded
+        check mon.output.value("fd-leak") == "0"
+        check mon.dep.hasLoss(copyUnchecked)
+        check mon.dep.completeness == mcIncomplete
+
+      const routes = ["", "t-"]
+
+      test "a bad act, a read-only oldact and a bad clone3 block fail with EFAULT":
+        for route in routes:
+          for mode in ["bad-act", "ro-oldact", "bad-clone3"]:
+            let bare = bareRun(route & mode)
+            check bare.code == 0
+            check bare.output.value("rc") == "-1 errno=14"
+            let mon = monitoredRun(route & mode)
+            # No fault in the shim: the program runs on, and is told what
+            # the kernel tells it unmonitored.
+            check mon.code == 0
+            check mon.output.value("rc") == "-1 errno=14"
+            check mon.dep.rawOpenRecorded
+            check not mon.dep.hasLoss(copyUnchecked)
+
+      test "valid calls copied through the pipe work and leave no descriptor":
+        for route in routes:
+          let mon = monitoredRun(route & "good")
+          check mon.code == 0
+          check mon.output.value("rc") == "0 errno=0"
+          check mon.output.value("fd-leak") == "0"
+          check mon.output.value("clone3-child") == "7"
+          check mon.dep.rawOpenRecorded
+          check not mon.dep.hasLoss(copyUnchecked)
+
+      test "with no descriptor left, rt_sigaction fails with EFAULT and the trap signal stays the shim's":
+        for route in routes:
+          check bareRun(route & "emfile-act").output.value("rc") == "0 errno=0"
+          let mon = monitoredRun(route & "emfile-act")
+          check mon.output.value("rc") == "-1 errno=14"
+          checkLost(mon)
+
+      test "with no descriptor left, a mask blocking the trap signal fails with EFAULT and changes nothing":
+        for route in routes:
+          let bare = bareRun(route & "emfile-mask")
+          check bare.output.value("rc") == "0 errno=0"
+          check bare.output.value("trap-blocked") == "1"
+          let mon = monitoredRun(route & "emfile-mask")
+          check mon.output.value("rc") == "-1 errno=14"
+          check mon.output.value("trap-blocked") == "0"
+          check mon.output.value("virtual-trap") == "0"
+          checkLost(mon)
+
+      test "with no descriptor left, a wait on the trap signal and a rewritten old set fail with EFAULT":
+        for route in routes:
+          check bareRun(route & "emfile-timedwait").output.value("rc") ==
+            "-1 errno=11"
+          let wait = monitoredRun(route & "emfile-timedwait")
+          check wait.output.value("rc") == "-1 errno=14"
+          checkLost(wait)
+          check bareRun(route & "emfile-oset").output.value("rc") ==
+            "0 errno=0"
+          let oset = monitoredRun(route & "emfile-oset")
+          check oset.output.value("rc") == "-1 errno=14"
+          checkLost(oset)
+
+      test "with no descriptor left, a clone3 fails with ENOMEM and makes no child":
+        for route in routes:
+          check bareRun(route & "emfile-clone3").output.value(
+            "clone3-child") == "7"
+          # Fork-like, thread-shaped and vfork-shaped: none may be issued
+          # unread.
+          for mode in ["emfile-clone3", "emfile-thread", "emfile-vfork"]:
+            let mon = monitoredRun(route & mode)
+            check mon.output.value("rc") == "-1 errno=12"
+            if mode == "emfile-thread":
+              check mon.output.value("tasks") == "0"
+            else:
+              check mon.output.value("child") == "none"
+            checkLost(mon)
+
+      test "a clone3 read in part before no copy could be made fails with ENOMEM":
+        for route in routes:
+          # Without the stop: the tail is zero and read, a child is made;
+          # a tail that faults is the kernel's EFAULT.
+          check bareRun(route & "tail").output.value("clone3-child") == "7"
+          check monitoredRun(route & "tail").output.value(
+            "clone3-child") == "7"
+          check bareRun(route & "byte").output.value("rc") == "-1 errno=14"
+          check monitoredRun(route & "byte").output.value("rc") ==
+            "-1 errno=14"
+          for mode in ["tail", "byte"]:
+            let mon = monitoredRun(route & mode, stopShim)
+            check mon.code == 0
+            check mon.output.value("rc") == "-1 errno=12"
+            check mon.output.value("child") == "none"
+            check mon.dep.hasLoss(copyUnchecked)
+            check mon.dep.completeness == mcIncomplete
+
+      test "only a shim built for the test stops copying":
+        # repro_test_copy_unchecked_after is a test-only export: the shim
+        # the monitor ships must not have it (the -d:ioMonCopyUncheckedTest
+        # build, which must, is the positive control).
+        proc exportsStop(lib: string): bool =
+          let syms = run("readelf", @["--dyn-syms", "-W", lib])
+          require syms.code == 0
+          syms.output.splitLines().anyIt(
+            " repro_test_copy_unchecked_after" in it)
+        check not exportsStop(shimLib)
+        check exportsStop(stopShim)
+
+      test "with no descriptor left, a trap bit a handler puts in its frame stays virtual":
+        let bare = bareRun("t-frame")
+        check bare.output.value("handler") == "1"
+        check bare.output.value("trap-blocked") == "1"
+        let mon = monitoredRun("t-frame")
+        # The process survives the next patched site: the bit was moved
+        # into the program's view, not installed for real.
+        check mon.code == 0
+        check mon.output.value("handler") == "1"
+        check mon.output.value("trap-blocked") == "0"
+        check mon.output.value("virtual-trap") == "1"
+        check mon.output.value("fd-leak") == "0"
+        check mon.dep.rawOpenRecorded
+
+      removeDir(work)
