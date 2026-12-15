@@ -13608,9 +13608,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
         noteUnlistedCRuntimeCandidate(fromList, mappings,
           mapsText(image, mappings),
           "two listed files each hold the anchor names")
-  if listedImagesHolding > 1:
-    return
-  if listedImagesHolding == 1:
+  if listedImagesHolding >= 1:
     addRuntimeImage(fromList, mappings, rrCRuntime)
     cRuntimeState = crsFound
     return
