@@ -2621,7 +2621,7 @@ static void repro_linux_monitor_destructor(void) {
    * shutdown work at all: it records nothing of its own, and the slots it
    * would flush hold its creator's records. The check is also what resets
    * it, when exit is the first thing it does. */
-  if (ct_linux_unseen_fork_hands_off(1)) return;
+  if (ct_linux_unseen_fork_hands_off(0)) return;
   repro_monitor_shim_shutdown();
   /* Report trapped events the shutdown drain could not classify, and from
    * now on any event trapped after it (other threads still running, later
@@ -3622,7 +3622,7 @@ proc scanLoadedLibraries(reason: cstring) {.raises: [].} =
   ## transitions. The loader counters can then prove a gap only when more loads
   ## occurred than objects appeared since the preceding link-map snapshot and
   ## an unload confirms that an object could have vanished between scans.
-  if not initialized or inForkChild:
+  if not initialized:
     return
   acquire(libScanLock)
   defer: release(libScanLock)
@@ -4999,7 +4999,7 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
   # fork-like child the shim did not see created (C note "A FORK-LIKE CHILD
   # THE SHIM DID NOT SEE CREATED RESETS ITSELF"): its slots hold its
   # creator's records.
-  if unseenForkCheck() or ctUnseenForkChild != 0:
+  if unseenForkCheck():
     return 0
   sampleKillDiag("shutdown-enter")
   recordInlineSyscallTrapCoverage()
