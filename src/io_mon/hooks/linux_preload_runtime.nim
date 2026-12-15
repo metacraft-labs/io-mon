@@ -8031,7 +8031,8 @@ int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
   }
   if (ct_exec_redirect_state.active &&
       ct_exec_redirect_state.announced == path &&
-      ct_exec_redirect_state.pid == getpid()) {
+      ct_exec_redirect_state.pid ==
+          (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0)) {
     struct ct_exec_redirect redirect = ct_exec_redirect_state;
     if (redirect.fexecve)
       return ct_linux_preload_real_fexecve(redirect.fd, argv, envp);
@@ -8126,7 +8127,8 @@ int ct_linux_exec_hook_image_uninjectable(const char *path, char *detail,
   int verdict;
   if (ct_exec_redirect_state.active &&
       ct_exec_redirect_state.announced == path &&
-      ct_exec_redirect_state.pid == getpid()) {
+      ct_exec_redirect_state.pid ==
+          (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0)) {
     struct ct_exec_redirect redirect = ct_exec_redirect_state;
     verdict = iomon_exec_image_classify(&ct_exec_raw_io, redirect.fd,
                                         redirect.path, redirect.flags, path,
@@ -10612,7 +10614,7 @@ static int ct_linux_preload_dispatch_execveat(int dirfd, const char *path,
   ct_exec_image_label(image, sizeof(image), dirfd, path);
   struct ct_exec_redirect redirect;
   redirect.active = 1;
-  redirect.pid = getpid();
+  redirect.pid = (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   redirect.announced = image;
   redirect.fd = dirfd;
   redirect.path = path;
@@ -12646,7 +12648,58 @@ int ct_linux_mapped_file_identity(char *path, unsigned int maps_major,
   return 1;
 }
 
-/* THE C RUNTIME, FROM RELOCATION. The loader is the object at the kernel's
+/* THE C RUNTIME, FROM THE LIST. Before the first scan, for each plain entry
+ * of the launcher's list, the shim asks the loader for the object already
+ * loaded from that file (dlopen with RTLD_NOLOAD: nothing is loaded, and the
+ * loader matches the request by name and then by the file's identity, so a
+ * listed path spelled differently from the loader's, through a symlink or
+ * the ld.so.cache path, still finds the object) and, on that handle, for
+ * `getpid`, `getppid` and `sched_yield`, through the next dlopen, dlsym and
+ * dlclose after the shim (`ct_resolve`), not its interposers: no scan. Once,
+ * in the constructor, before the first scan, while the process is still
+ * single-threaded, under the shim's initialization lock only: the order is
+ * that lock, then the loader's, and no path takes the loader's lock and then
+ * the initialization lock (moving this out of the constructor must recheck
+ * that). Their answers are only candidates: since glibc 2.34 dlopen and
+ * dlsym live in libc and a preload can interpose them, and the program can
+ * overwrite the stored answers. Each is re-validated at the scan against the
+ * listed file itself (`noteCRuntimeImages`), so a forged answer can only be
+ * refused, never accepted. Unlike the relocation fallback, this path needs
+ * no check against other images that define the anchor names: an accepted
+ * answer lies in one mapping that is the listed file by identity and equals
+ * that file's own .dynsym definition, so another image (a preload, even one
+ * that interposes dlsym and answers with its own definition) cannot pass for
+ * it; a second listed file that holds names a second image, which leaves the
+ * C runtime unidentified. Nothing here reads the loader's link map. */
+typedef int (*ct_dlclose_real_fn)(void *);
+typedef char *(*ct_dlerror_real_fn)(void);
+
+int ct_linux_listed_c_runtime_candidates(char *path, unsigned long *out) {
+  static const char *const names[3] = {"getpid", "getppid", "sched_yield"};
+  ct_dlopen_real_fn open_fn = (ct_dlopen_real_fn)ct_resolve("dlopen");
+  ct_dlsym_real_fn sym_fn = (ct_dlsym_real_fn)ct_resolve("dlsym");
+  ct_dlclose_real_fn close_fn = (ct_dlclose_real_fn)ct_resolve("dlclose");
+  if (open_fn == NULL || sym_fn == NULL || close_fn == NULL || path == NULL ||
+      path[0] != '/')
+    return 0;
+  /* A failed lookup leaves its message for the next dlerror(); clear it, so
+   * the program never reads one the shim caused. */
+  ct_dlerror_real_fn error_fn = (ct_dlerror_real_fn)ct_resolve("dlerror");
+  void *handle = open_fn(path, RTLD_LAZY | RTLD_NOLOAD);
+  int found = 0;
+  if (handle != NULL) {
+    for (int i = 0; i < 3; ++i) {
+      out[i] = (unsigned long)sym_fn(handle, names[i]);
+      if (out[i] != 0) ++found;
+    }
+    close_fn(handle);
+  }
+  if (error_fn != NULL) (void)error_fn();
+  return found;
+}
+
+/* THE C RUNTIME, FROM RELOCATION (the fallback, when the list locates no C
+ * runtime). The loader is the object at the kernel's
  * AT_BASE. libc is located by the addresses the loader bound, while
  * relocating this image, into its own GOT for `getpid`, `getppid` and
  * `sched_yield`, libc functions this image does not define: the shim is
@@ -13047,12 +13100,18 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
       if (got != (long)(batch * sizeof(ElfW(Sym)))) goto done;
       for (unsigned long b = 0; b < batch; ++b) {
         ElfW(Sym) *sym = &syms[b];
+        /* A defined, global or weak function of that name, of any version,
+         * at exactly `address`. Not an IFUNC: its st_value is the resolver,
+         * while dlsym and a relocation answer with the resolved target, so
+         * an IFUNC anchor is refused (the C runtime is then not located
+         * through it: fail closed). */
         int type = sym->st_info & 0xf;  /* ELF_ST_TYPE, either class */
+        int bind = (sym->st_info >> 4) & 0xf;  /* ELF_ST_BIND */
         /* `address` 0: a definition of that name anywhere in the file (a
-         * plain function, not an IFUNC: SEC-818's ambiguity check). */
-        if (sym->st_shndx == SHN_UNDEF ||
-            (address == 0 ? type != STT_FUNC
-                          : (type != STT_FUNC && type != STT_GNU_IFUNC)) ||
+         * plain function, not an IFUNC: SEC-818's ambiguity check of the
+         * relocation fallback); otherwise exactly at `address`. */
+        if (sym->st_shndx == SHN_UNDEF || type != STT_FUNC ||
+            (bind != STB_GLOBAL && bind != STB_WEAK) ||
             (address != 0 && bias + sym->st_value != address) ||
             sym->st_name >= strsh.sh_size)
           continue;
@@ -13103,6 +13162,8 @@ proc linuxViewNonceCreate(ino: ptr culonglong): culong
   {.importc: "ct_linux_view_nonce_create", cdecl, raises: [].}
 proc linuxViewNonceDrop(address: culong)
   {.importc: "ct_linux_view_nonce_drop", cdecl, raises: [].}
+proc linuxListedCRuntimeCandidates(path: cstring; output: ptr culong): cint
+  {.importc: "ct_linux_listed_c_runtime_candidates", cdecl, raises: [].}
 proc linuxMappedElfDefines(path: cstring; mapsMajor, mapsMinor: cuint;
                            mapsIno: culonglong; start, stop, offset: culong;
                            name: cstring; address: culong): cint
@@ -13119,6 +13180,10 @@ const
   MaxPathBytes = 512
 
 type
+  RuntimeRole* = enum
+    ## Which runtime image an exemption is (`ImageIdentity.runtimeRole`).
+    rrNone, rrLoader, rrCRuntime
+
   ImageIdentity* = object
     ## A file by its stat identity (device, inode, size, change time) and,
     ## for a listed one, the device /proc/self/maps names for a mapping of it
@@ -13141,6 +13206,9 @@ type
       ## followed (`openat2` `RESOLVE_NO_SYMLINKS`).
     listedIndex*: int32
       ## Of a matched listed entry: its index in the list (`listedPathOf`).
+    runtimeRole*: RuntimeRole
+      ## Of a reported exemption: whether the image is this process's loader
+      ## or its C runtime (`takeUnlistedRuntimeImage`), else `rrNone`.
     monitorShim*: bool
       ## Of a listed entry: the launcher listed it as an io-mon shim (a
       ## `monitor-shim` line): never patched (`meMonitorShim`).
@@ -13159,6 +13227,7 @@ type
     ## The loader or the C runtime of this process: left unpatched (the
     ## shim's own calls reach the kernel through them), covered only when
     ## the launcher listed the file. Plain old data.
+    role: RuntimeRole
     maps: MapsIdentity
     file*: ImageIdentity
     fileKnown: bool
@@ -13175,6 +13244,11 @@ var
     ## The path the launcher's own /proc/self/maps displayed for each entry
     ## ("" when too long to hold).
   listedImageCount = 0
+  listedCandidates: array[MaxExemptImages, array[3, culong]]
+  listedCandidatesKnown: array[MaxExemptImages, bool]
+    ## Per listed entry, what the loader answered for `CRuntimeAnchorSymbols`
+    ## on the object loaded from that file (`locateListedCRuntime`): only
+    ## candidates, each re-validated at the scan (`noteCRuntimeImages`).
   listPresent = false
     ## The launcher's list (`setListedImages`); `listPresent` once a list was
     ## supplied at all, even an empty one.
@@ -13310,11 +13384,22 @@ proc listedMatch(m: MapsIdentity; id: ImageIdentity; displayed: cstring;
   false
 
 proc noteExemption(id: ImageIdentity) {.raises: [].} =
+  ## Once per image; but a runtime role (`runtimeRole`) is never lost to an
+  ## earlier plain note of the same image (the library-initializer window
+  ## or the scan can note the C runtime before its role is settled): an
+  ## unreported note takes the role in place, and a reported one is noted
+  ## again with it, so the in-band report carries the role.
   for i in 0 ..< exemptionsSeenCount:
     if exemptionsSeen[i].inode == id.inode and
         exemptionsSeen[i].mapsMajor == id.mapsMajor and
         exemptionsSeen[i].mapsMinor == id.mapsMinor:
-      return
+      if id.runtimeRole == rrNone or
+          exemptionsSeen[i].runtimeRole != rrNone:
+        return
+      if i >= exemptionsReported:
+        exemptionsSeen[i].runtimeRole = id.runtimeRole
+        return
+      break
   if exemptionsSeenCount < MaxExemptImages:
     exemptionsSeen[exemptionsSeenCount] = id
     inc exemptionsSeenCount
@@ -13327,14 +13412,14 @@ proc mappingContaining(mappings: openArray[LinuxExecutableMapping];
   -1
 
 proc addRuntimeImage(m: MapsIdentity;
-                     mappings: openArray[LinuxExecutableMapping])
-    {.raises: [].} =
+                     mappings: openArray[LinuxExecutableMapping];
+                     role: RuntimeRole) {.raises: [].} =
   for i in 0 ..< runtimeImageCount:
     if sameMaps(runtimeImages[i].maps, m):
       return
   if runtimeImageCount >= runtimeImages.len:
     return
-  var r = RuntimeImage(maps: m)
+  var r = RuntimeImage(maps: m, role: role)
   for mapping in mappings:
     var mm: MapsIdentity
     if mapsIdentity(mapping, mm) and sameMaps(mm, m):
@@ -13418,27 +13503,123 @@ proc unlistedCRuntimeCandidateText*(): string {.raises: [].} =
     if c == '\0': break
     result.add c
 
+proc locateListedCRuntime*() {.raises: [].} =
+  ## Once, in the constructor, after the list is read and before the first
+  ## scan, under the initialization lock only: for each plain listed entry, the loader's
+  ## answers for `CRuntimeAnchorSymbols` on the object already loaded from
+  ## that file (C note "THE C RUNTIME, FROM THE LIST").
+  for i in 0 ..< listedImageCount:
+    listedCandidatesKnown[i] = false
+    if listedImages[i].monitorShim or listedPaths[i][0] == '\0':
+      continue
+    if linuxListedCRuntimeCandidates(cast[cstring](addr listedPaths[i][0]),
+        addr listedCandidates[i][0]) == cint(CRuntimeAnchorSymbols.len):
+      listedCandidatesKnown[i] = true
+
+proc listedCRuntimeEntryHolds(i: int;
+                              mappings, view: openArray[LinuxExecutableMapping];
+                              image: var MapsIdentity): bool {.raises: [].} =
+  ## Listed entry `i`'s candidates locate the C runtime: all of them lie in
+  ## ONE mapping of the verified view, that mapping is THIS listed entry by
+  ## identity (`listedMatch`, as for any listed image), and the file's own
+  ## `.dynsym`, read through its identity-checked descriptor, defines each
+  ## name at exactly that address. An answer the program or an interposed
+  ## `dlsym` forged fails one of these, so it is refused, never accepted.
+  var at = -1
+  for which, name in CRuntimeAnchorSymbols:
+    let address = listedCandidates[i][which]
+    var m: MapsIdentity
+    if not mapsIdentityAt(view, uint(address), m):
+      return false
+    let here = mappingContaining(mappings, uint(address))
+    if here < 0:
+      return false
+    if which == 0:
+      image = m
+      at = here
+    elif not sameMaps(m, image):
+      return false
+    let mapping = mappings[here]
+    if linuxMappedElfDefines(cstring(mapping.path), cuint(m.major),
+        cuint(m.minor), culonglong(m.inode), culong(mapping.start),
+        culong(mapping.stop), culong(mapping.offset), cstring(name),
+        address) == 0:
+      return false
+  let mapping = mappings[at]
+  var id: ImageIdentity
+  if not mappedFileIdentity(mapping, image, id):
+    return false
+  var listed: ImageIdentity
+  if not listedMatch(image, id, cstring(mapping.path), listed):
+    return false
+  let e = listedImages[i]
+  not listed.monitorShim and listed.inode == e.inode and
+    listed.mapsMajor == e.mapsMajor and listed.mapsMinor == e.mapsMinor and
+    listed.major == e.major and listed.minor == e.minor
+
 proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     {.raises: [].} =
   ## Locate, once (the first scan, in the constructor), the loader (the
-  ## object at AT_BASE) and the C runtime (C note "THE C RUNTIME, FROM
-  ## RELOCATION"): the image holding this image's relocation-time bindings of
-  ## `CRuntimeAnchorSymbols`. An anchor that resolves into the main
-  ## executable (its own definition, or a non-PIE executable's canonical PLT
-  ## entry) is passed over; every other must lie in one image whose file
-  ## defines the symbol at exactly that address, and that image counts only
-  ## when the launcher listed its file. No such image: the C runtime is
-  ## unidentified, and no site of this process is patched
-  ## (`cRuntimeUnidentifiable`).
+  ## object at AT_BASE) and the C runtime: from the list first (C note "THE
+  ## C RUNTIME, FROM THE LIST": the one image that the candidates of a listed
+  ## file hold for, `listedCRuntimeEntryHolds`; more than one such image
+  ## leaves it unidentified), else from this image's relocation-time
+  ## bindings of `CRuntimeAnchorSymbols` (C note "THE C RUNTIME, FROM
+  ## RELOCATION"): an anchor that resolves into the main executable (its own
+  ## definition, or a non-PIE executable's canonical PLT entry) is passed
+  ## over; every other must lie in one image whose file defines the symbol
+  ## at exactly that address, and that image counts only when the launcher
+  ## listed its file and no other loaded image also defines every anchor
+  ## name (SEC-818). No such image: the C runtime is unidentified, and no
+  ## site of this process is patched (`cRuntimeUnidentifiable`).
   if cRuntimeState != crsUnknown:
     return
   var loader: MapsIdentity
   if mapsIdentityAt(view, uint(linuxAuxvValue(AtBase)), loader):
-    addRuntimeImage(loader, mappings)
+    addRuntimeImage(loader, mappings, rrLoader)
   cRuntimeState = crsUnidentifiable
+  # The main executable is never the C runtime, by either path below: a
+  # candidate that is its image leaves the C runtime unidentified (its own
+  # raw syscalls would otherwise go unpatched).
   var exe: MapsIdentity
   if not mapsIdentityAt(view, uint(linuxAuxvValue(AtPhdr)), exe):
     return
+  # From the list first (C note "THE C RUNTIME, FROM THE LIST"). Two listed
+  # entries that each hold but name different images leave the C runtime
+  # unidentified: no entry is preferred over another.
+  var fromList: MapsIdentity
+  var listedImagesHolding = 0
+  for i in 0 ..< listedImageCount:
+    if not listedCandidatesKnown[i]:
+      continue
+    var image: MapsIdentity
+    if not listedCRuntimeEntryHolds(i, mappings, view, image):
+      continue
+    if sameMaps(image, exe):
+      return
+    if listedImagesHolding == 0:
+      inc listedImagesHolding
+      fromList = image
+    elif not sameMaps(image, fromList):
+      inc listedImagesHolding
+      if listedImagesHolding == 2:
+        # Two listed files each hold for a different image: neither is
+        # preferred, and the loss names both.
+        noteUnlistedCRuntimeCandidate(fromList, mappings,
+          mapsText(image, mappings),
+          "two listed files each hold the anchor names")
+  if listedImagesHolding > 1:
+    return
+  if listedImagesHolding == 1:
+    addRuntimeImage(fromList, mappings, rrCRuntime)
+    cRuntimeState = crsFound
+    return
+  # The fallback, when no listed file holds: from the relocation-time
+  # bindings (C note "THE C RUNTIME, FROM RELOCATION"), under SEC-818's rules
+  # below (the image must be listed, and no other image may define every
+  # anchor name). It can be the listed C runtime whose list answers were
+  # refused (an interposed dlsym); an unlisted or ambiguous image is never
+  # taken.
   var chosen: MapsIdentity
   var have = false
   for which, name in CRuntimeAnchorSymbols:
@@ -13461,7 +13642,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
       return
     chosen = image
     have = true
-  if not have:
+  if not have or sameMaps(chosen, exe):
     return
   # Only a C runtime the launcher listed is one (SEC-818). An image the
   # anchors lead to that is not listed (a preload that defines the anchor
@@ -13482,7 +13663,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     noteUnlistedCRuntimeCandidate(chosen, mappings, other,
       "and another image also defines every anchor name")
     return
-  addRuntimeImage(chosen, mappings)
+  addRuntimeImage(chosen, mappings, rrCRuntime)
   cRuntimeState = crsFound
 
 proc distrustProcView(problem: cstring) {.raises: [].} =
@@ -13706,6 +13887,7 @@ proc takeUnlistedRuntimeImage*(image: var RuntimeImage): bool {.raises: [].} =
     if runtimeImages[i].fileKnown and listedMatch(runtimeImages[i].maps,
         runtimeImages[i].file, cast[cstring](addr runtimeImages[i].path[0]),
         listed):
+      listed.runtimeRole = runtimeImages[i].role
       noteExemption(listed)
       continue
     image = runtimeImages[i]

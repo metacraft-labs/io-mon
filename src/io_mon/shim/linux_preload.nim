@@ -921,6 +921,17 @@ long repro_linux_gettid(void) {
   return repro_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
 }
 
+/* The shim's own process ids, through the system call itself: libc's getpid
+ * and getppid are looked up like any symbol, so a program or a preload that
+ * defines either would otherwise receive the shim's own calls (SEC-818). */
+long repro_linux_getpid(void) {
+  return repro_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+}
+
+long repro_linux_getppid(void) {
+  return repro_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
+}
+
 int repro_linux_get_errno(void) {
   return errno;
 }
@@ -2719,8 +2730,14 @@ void repro_linux_atfork_child_c(void) {
 }
 """.}
 
-proc c_getpid(): cint {.importc: "getpid", header: "<unistd.h>".}
-proc c_getppid(): cint {.importc: "getppid", header: "<unistd.h>".}
+proc c_getpid(): cint {.raises: [].} =
+  ## Raw (`repro_linux_getpid`): never a program's or preload's `getpid`.
+  proc raw(): clong {.importc: "repro_linux_getpid", raises: [].}
+  cint(raw())
+proc c_getppid(): cint {.raises: [].} =
+  ## Raw (`repro_linux_getppid`): never a program's or preload's `getppid`.
+  proc raw(): clong {.importc: "repro_linux_getppid", raises: [].}
+  cint(raw())
 proc c_gettid(): clong {.importc: "repro_linux_gettid", raises: [].}
 proc c_fileno(stream: pointer): cint
   {.importc: "fileno", header: "<stdio.h>", raises: [].}
@@ -3964,6 +3981,10 @@ proc reportImageExemptions() {.raises: [].} =
         exemptImageIdentity(id.sha256Text, id.size, id.ctimeSec, id.ctimeNsec,
           id.mapsMajor, id.mapsMinor, listedNamespace(), listedPathOf(id),
           id.monitorShim)) &
+      (case id.runtimeRole
+       of rrLoader: ";runtime=loader"
+       of rrCRuntime: ";runtime=c-runtime"
+       of rrNone: "") &
       ";reason=raw syscalls of an object the launcher listed are not trapped"
     emitRecord(record)
   for entry in unlisted:
@@ -3978,9 +3999,9 @@ proc reportImageExemptions() {.raises: [].} =
   reportShimSiteLosses()
   if takeCRuntimeUnidentifiableReport():
     let found = unlistedCRuntimeCandidateText()
-    emitEventLoss("C runtime could not be identified (the libc functions " &
-      "the shim was bound to at load do not lead to one C runtime image " &
-      "the launcher listed" &
+    emitEventLoss("C runtime could not be identified (neither the " &
+      "launcher's list nor the libc functions the shim was bound to at " &
+      "load lead to one C runtime image the launcher listed" &
       (if found.len > 0: "; they lead to " & found else: "") &
       "): no raw-syscall site of this process is trapped")
 
@@ -4907,6 +4928,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   # The list first: the start-up window's initializers are weighed by the
   # images' identity, the listed ones included (`mappingExemption`).
   loadListedImages()
+  # Before the first scan, under the initialization lock only: these are
+  # loader calls (the order is this lock, then the loader's).
+  locateListedCRuntime()
   enterLoaderCall()
   inspectLibraryInitializerWindow()
   let rawStatus = installRawSyscallWrapperPatch()
