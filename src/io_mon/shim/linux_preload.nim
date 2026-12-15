@@ -125,6 +125,7 @@ when defined(amd64):
     LinuxSysStatx                 = 332.clong
     LinuxSysIoUringSetup          = 425.clong
     LinuxSysIoUringEnter          = 426.clong
+    LinuxSysIoUringRegister       = 427.clong
     LinuxSysOpenat2               = 437.clong
     LinuxSysLandlockCreateRuleset = 444.clong
     LinuxSysLandlockAddRule       = 445.clong
@@ -196,6 +197,7 @@ elif defined(arm64):
     LinuxSysStatx                 = 291.clong
     LinuxSysIoUringSetup          = 425.clong
     LinuxSysIoUringEnter          = 426.clong
+    LinuxSysIoUringRegister       = 427.clong
     LinuxSysOpenat2               = 437.clong
     LinuxSysLandlockCreateRuleset = 444.clong
     LinuxSysLandlockAddRule       = 445.clong
@@ -271,6 +273,7 @@ elif defined(arm):
     LinuxSysStatx                 = 397.clong
     LinuxSysIoUringSetup          = 425.clong
     LinuxSysIoUringEnter          = 426.clong
+    LinuxSysIoUringRegister       = 427.clong
     LinuxSysOpenat2               = 437.clong
     LinuxSysLandlockCreateRuleset = 444.clong
     LinuxSysLandlockAddRule       = 445.clong
@@ -586,6 +589,11 @@ _Static_assert(""", LinuxSysIoUringSetup, """ < 0, "LinuxSysIoUringSetup: SYS_io
 _Static_assert(""", LinuxSysIoUringEnter, """ == SYS_io_uring_enter, "LinuxSysIoUringEnter != SYS_io_uring_enter");
 #else
 _Static_assert(""", LinuxSysIoUringEnter, """ < 0, "LinuxSysIoUringEnter: SYS_io_uring_enter is absent, so the Nim value must be a negative sentinel");
+#endif
+#ifdef SYS_io_uring_register
+_Static_assert(""", LinuxSysIoUringRegister, """ == SYS_io_uring_register, "LinuxSysIoUringRegister != SYS_io_uring_register");
+#else
+_Static_assert(""", LinuxSysIoUringRegister, """ < 0, "LinuxSysIoUringRegister: SYS_io_uring_register is absent, so the Nim value must be a negative sentinel");
 #endif
 #ifdef SYS_openat2
 _Static_assert(""", LinuxSysOpenat2, """ == SYS_openat2, "LinuxSysOpenat2 != SYS_openat2");
@@ -3941,10 +3949,48 @@ const
     "shim must inspect failed (EFAULT; ENOMEM for a clone3), or one it " &
     "only observes went to the kernel unread"
 
+# io_uring (architecture.md, "io_uring rings are refused, or a loss";
+# linux_preload_runtime.nim, "IO_URING RINGS ARE REFUSED, OR A LOSS"). The
+# runtime decides before each call and writes the loss where it finds it;
+# what it decided is reported here too, from normal context.
+const
+  IoUringSetupRefused = 1'u32
+  IoUringSubmissions = 2'u32
+  IoUringLossDetail = "io_uring submissions are not recorded"
+
+var
+  ioUringAllowed: bool
+    ## The host allowed rings (REPRO_MONITOR_IO_URING=allow), read at init.
+  ioUringPolicyReported: bool
+  ioUringRefusalReported: bool
+
+proc ioUringRecord(reason: string) {.raises: [].} =
+  ## An informational io-uring record: it changes no grade.
+  var record = baseRecord(mrCapabilityGap, moCapabilityGap)
+  record.detail = "backend=linux-preload-hooks;capability=io-uring;" &
+    "required=false;input=false;reason=" & reason
+  emitRecord(record)
+
+proc reportIoUring() {.raises: [].} =
+  ## What the runtime decided about io_uring since the last report: the
+  ## policy this process runs under (once), a refused setup (once), and
+  ## submissions that are not recorded.
+  if ioUringAllowed and not ioUringPolicyReported:
+    ioUringPolicyReported = true
+    ioUringRecord("io_uring rings allowed by the host")
+  let flags = ioUringTakeFlags()
+  if (flags and IoUringSetupRefused) != 0 and not ioUringRefusalReported:
+    ioUringRefusalReported = true
+    ioUringRecord("io_uring_setup refused under monitoring (ENOSYS)")
+  if (flags and IoUringSubmissions) != 0:
+    emitEventLoss(IoUringLossDetail)
+
 proc reportShimSiteLosses() {.raises: [].} =
   ## The raw-syscall sites the patch visitor refused since the last report
   ## (SEC-818): at each scan's report, at shutdown and before an exec, so a
-  ## refusal is never left unreported when the image ends.
+  ## refusal is never left unreported when the image ends. io_uring's
+  ## answers are reported here too, for the same reason.
+  reportIoUring()
   let undecided = takeShimSitesUndecided()
   if undecided > 0:
     emitEventLoss($undecided & " raw syscall site(s) left unpatched: " &
@@ -4559,6 +4605,7 @@ var
   vmProcessReportArmed = true
   unseenForkReportArmed = true
   copyUncheckedReportArmed = true
+  ioUringReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -4608,6 +4655,19 @@ proc armUninjectableExecReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(UninjectableExecUnrecordedDetail)
     result = armUninjectableExecLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armIoUringReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame written where io_uring submissions are
+  ## not recorded (C note "IO_URING RINGS ARE REFUSED, OR A LOSS"). False
+  ## when it could not be armed.
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(IoUringLossDetail)
+    result = armIoUringLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -4843,6 +4903,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # nothing". The shim has no way to refuse, and only one of the two readings
     # can be wrong in a direction the host filter cannot undo.
     gInterest = shimInterestFromEnv(getEnv("REPRO_MONITOR_INTEREST"))
+    # Set by the host, never by a recipe; a program that sets it for its
+    # children gains only losses, since every submission is still checked.
+    ioUringAllowed = getEnv("REPRO_MONITOR_IO_URING") == "allow"
+    ioUringSetAllow(ioUringAllowed)
     gEvidenceScope = parseEvidenceScopeToken(getEnv("REPRO_MONITOR_EVIDENCE"))
     let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
     if collection.len > 0:
@@ -4864,6 +4928,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     unseenForkReportArmed = inlineLossReportArmed and armUnseenForkReport()
     copyUncheckedReportArmed =
       inlineLossReportArmed and armCopyUncheckedReport()
+    ioUringReportArmed = inlineLossReportArmed and armIoUringReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -4941,6 +5006,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # Likewise, a program pointer that could not be copied could not be
     # reported.
     emitEventLoss("pointer-copy loss report unavailable")
+  if not ioUringReportArmed:
+    # Likewise, io_uring submissions could not be reported where they are
+    # found.
+    emitEventLoss("io_uring loss report unavailable")
   if not vmProcessReportArmed:
     # Likewise, the creation of a CLONE_VM process could not be reported.
     emitEventLoss("CLONE_VM process loss report unavailable")
@@ -5811,7 +5880,9 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     #     check fail closed, so this is sound even on the inline-trap path,
     #     whose events are classified after the fact.
     # A file mapping without PROT_EXEC adds nothing the libc mmap hook would
-    # record either: the descriptor's open was observed.
+    # record either: the descriptor's open was observed. A shared mapping of
+    # an io_uring ring was flagged as a loss before the call.
+    reportIoUring()
     not protIncludesExec(intArg(a3))
   of LinuxSysMprotect, LinuxSysPkeyMprotect:
     # pkey_mprotect is mprotect plus a protection key (V8/PartitionAlloc use
@@ -5896,32 +5967,14 @@ proc classifyRawFileSyscall(number, a1, a2, a3, a4, a5, a6, callResult: clong;
     # still pass through the regular hooks; denied operations are captured as
     # probes. XZ uses these raw syscalls to install its optional sandbox.
     true
-  of LinuxSysIoUringSetup, LinuxSysIoUringEnter:
-    # Python 3.13's stdlib uses io_uring under the hood for
-    # its internal buffering / signal-fd / eventfd wake-ups when the
-    # kernel supports it (WSL2 with recent kernels + native Linux since
-    # ~5.19). The io_uring_setup+io_uring_enter pair fires 47× per meson
-    # invocation on the pixman recipe alone, tripping
-    # `libc raw syscall unsupported nr=425 / 426` with the fail-closed
-    # policy that SYS_gettid used to get.
-    #
-    # Classify as supported without recording. The tradeoff:
-    #
-    #   * Python's own io_uring usage in the stdlib does NOT perform
-    #     file-open / file-read / file-write against sources or outputs
-    #     — those still route through the normal open(2) / read(2) /
-    #     write(2) libc symbols the shim already hooks and observes.
-    #   * A monitored application that DELIBERATELY submits real I/O
-    #     SQEs would go unmonitored — this is a genuine residual for
-    #     io-mon's Linux backend and is called out in
-    #     `io_mon/capabilities.nim`'s `linux-preload-hooks` backend
-    #     profile. A future `-During:on` extension can decode SQEs.
-    #
-    # Pinned by
-    # `tests/linux/test_io_mon_linux_stdio_ipc.nim`'s "raw libc
-    # io_uring_setup probe (failing) is supported (no event-loss)"
-    # test (which now also runs on kernels that succeed — the return
-    # value polarity is deliberately checked by the classifier).
+  of LinuxSysIoUringSetup, LinuxSysIoUringEnter, LinuxSysIoUringRegister:
+    # Decided before the call (linux_preload_runtime.nim, "IO_URING RINGS
+    # ARE REFUSED, OR A LOSS"): a setup the host did not allow was answered
+    # ENOSYS without reaching the kernel, and an enter that submits is a
+    # loss. Registering files, buffers or the ring's descriptor reads
+    # nothing itself, and whatever uses them is submitted through an enter
+    # or a mapped ring, which are losses.
+    reportIoUring()
     true
   else:
     false
@@ -6898,6 +6951,9 @@ proc repro_hook_mmap*(ctx: var MmapContext) {.raises: [].} =
   callNext(ctx)
   let savedErrno = c_get_errno()
   observeMmapResult(ctx.result, ctx.length, ctx.prot, ctx.flags, ctx.fd)
+  # A shared mapping of an io_uring ring is a loss (see `reportIoUring`).
+  ioUringCheckMapping(int(ctx.fd), int(ctx.flags))
+  reportIoUring()
   c_set_errno(savedErrno)
 
 proc repro_hook_mprotect*(ctx: var MprotectContext) {.raises: [].} =
