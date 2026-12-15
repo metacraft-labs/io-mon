@@ -602,7 +602,7 @@ when defined(linux):
         return
       let elapsedMs = int(inMilliseconds(getMonoTime() - start))
       let onlyGrowth = live.pids.len == 0 and recorded.len == 0
-      if elapsedMs >= graceMs and not (onlyGrowth and elapsedMs < ceilingMs):
+      if elapsedMs >= graceMs:
         let ledgerOnly = recorded.filterIt(it notin live.pids)
         if live.pids.len > 0:
           var detail = "linux injected descendants still live after root " &
