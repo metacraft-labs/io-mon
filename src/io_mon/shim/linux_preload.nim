@@ -4907,7 +4907,6 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   recordInlineSyscallCoverage(inlineStatus)
   inspectLibraryInitializerWindow(afterScan = true)
   reportImageExemptions()
-  reportAuditLibraries()
   reportLibrarySitesPatchedLate("startup")
   leaveLoaderCall()
   reportCallsBeforeArming("startup")
