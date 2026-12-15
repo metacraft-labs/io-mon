@@ -2,7 +2,7 @@
 
 |             |                                                                       |
 | ----------- | --------------------------------------------------------------------- |
-| Status      | open                                                                  |
+| Status | in-progress (nixos-ci-bare-001:fix-tree-guard-settle-case-3-expects-a-secon)                                                                  |
 | Recorded    | 2026-12-14                                                            |
 | Observed in | io-mon `e068bda` (a merge onto `4b71e2f`), run in a parallel pool     |
 | Area        | `tests/linux/test_io_mon_linux_tree_guard_settle.nim` (case 3)        |
