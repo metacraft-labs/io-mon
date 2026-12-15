@@ -50,6 +50,7 @@
 
 import std/[posix, strutils]
 import stackable_hooks/platform/linux_image_code_ranges
+import stackable_hooks/platform/linux_raw_syscalls
 
 type
   InitializerRole* = enum
@@ -61,6 +62,18 @@ type
     vaddr*: uint64
       ## The entry's link-time address: its run-time address less the
       ## object's load bias.
+
+  LoadSegment* = object
+    ## A PT_LOAD of a mapped object, from the loader's program headers.
+    vaddr*, memsz*, offset*, filesz*: uint64
+
+  MappedImageLayout* = object
+    ## Where a mapped object's dynamic section and loadable segments are
+    ## (link-time addresses), from the loader's program headers.
+    hasDynamic*: bool
+    dynVaddr*, dynSize*: uint64
+    loads*: seq[LoadSegment]
+    tooManyLoads*: bool
 
   InitializerJudgement* = object
     toolchainOnly*: bool
@@ -369,9 +382,360 @@ proc judgeInitializersFromReader*(entries: openArray[InitializerEntry];
         hex(entries[e].vaddr) & " is not a toolchain initializer")
   InitializerJudgement(toolchainOnly: true)
 
-proc judgeInitializers*(path: string; inode: uint64;
-                        entries: openArray[InitializerEntry]):
+# IFUNC RESOLVERS THAT RAN BEFORE A SCAN (SEC-835).
+#
+# The loader runs an IFUNC resolver while it relocates an object: for each
+# IRELATIVE relocation (the object's own local ifuncs), and for each eager
+# binding (GLOB_DAT, or JUMP_SLOT under BIND_NOW) to a symbol defined
+# STT_GNU_IFUNC. At start-up that is before the shim's first scan; for an
+# object a `dlopen` loads it is inside the call, before the scan that
+# follows. So a resolver is weighed like an initializer that ran before the
+# scan, and none is the toolchain's: GCC's `target_clones` and `ifunc`
+# attribute generate one per function, in the program's code. The test is per
+# object and conservative: an object that has an IRELATIVE relocation (in an
+# allocated REL or RELA section) or defines a symbol STT_GNU_IFUNC in its
+# `.dynsym` "may reach", whether or not that resolver was bound eagerly. Read
+# from the object FILE, through the same reader and identity check as the
+# initializers; anything this cannot establish answers "may reach".
+
+const
+  shtRela = 4'u32
+  shtRel = 9'u32
+  shtDynsym = 11'u32
+  shfAlloc = 2'u64
+  sttGnuIfunc = 10'u8
+  emI386 = 3'u16
+  emAarch64 = 183'u16
+  emRiscv = 243'u16
+  maxRelocBytes = 512'u64 * 1024 * 1024
+    ## A relocation section larger than this is not read ("may reach").
+
+proc irelativeType(machine: uint16; known: var bool): uint32 =
+  ## The machine's IRELATIVE relocation type (its psABI); `known` is false
+  ## for a machine this module does not know.
+  known = true
+  case machine
+  of emX86_64: 37'u32
+  of emI386: 42'u32
+  of emAarch64: 1032'u32
+  of emArm: 160'u32
+  of emRiscv: 58'u32
+  else:
+    known = false
+    0'u32
+
+proc judgeMappedResolversFrom*(layout: MappedImageLayout; bias: uint;
+                               mapped, file: LinuxImageReader):
     InitializerJudgement {.raises: [].} =
+  ## Whether the MAPPED object has an IFUNC resolver the loader runs while
+  ## relocating it (see the note above): `toolchainOnly` when it has none.
+  ## What to examine is taken from the mapped object itself, never from its
+  ## file's section headers: its dynamic section (`layout`, from the loader's
+  ## program headers) names the relocation tables (DT_RELA, DT_REL, DT_JMPREL
+  ## with DT_PLTREL) and the dynamic symbol table (DT_SYMTAB, its length from
+  ## DT_HASH or DT_GNU_HASH), and every entry of them is judged, read through
+  ## `mapped` (by link-time address). Every byte judged must also equal the
+  ## object FILE's byte at the offset its segment maps it from (`file`): that
+  ## catches tables rewritten in memory after a resolver ran. Anything that
+  ## cannot be read or parsed answers "may reach". Exposed so a test can
+  ## drive it over a real loaded object.
+  if layout.tooManyLoads:
+    return mayReach("it has more loadable segments than the shim inspects")
+  if not layout.hasDynamic:
+    return InitializerJudgement(toolchainOnly: true)
+  if mapped == nil or file == nil:
+    return mayReach("no reader of the mapped object or its file")
+  proc loadOf(v, len: uint64): int =
+    for i, l in layout.loads:
+      if v >= l.vaddr and len <= l.memsz and v - l.vaddr <= l.memsz - len:
+        return i
+    -1
+  proc sameInFile(v: uint64; bytes: openArray[byte]): bool =
+    ## The file's bytes behind link-time address `v` equal `bytes`.
+    let i = loadOf(v, uint64(bytes.len))
+    if i < 0 or bytes.len == 0:
+      return false
+    let l = layout.loads[i]
+    if v - l.vaddr + uint64(bytes.len) > l.filesz:
+      return false
+    var fromFile = newSeq[byte](bytes.len)
+    if not file(l.offset + (v - l.vaddr), addr fromFile[0], fromFile.len):
+      return false
+    for k in 0 ..< bytes.len:
+      if fromFile[k] != bytes[k]:
+        return false
+    true
+  proc readChecked(v: uint64; dest: var seq[byte]): bool =
+    ## `dest.len` mapped bytes at `v`, which must equal the file's.
+    dest.len > 0 and loadOf(v, uint64(dest.len)) >= 0 and
+      mapped(v, addr dest[0], dest.len) and sameInFile(v, dest)
+  # The ELF header, from the segment that maps the file's start.
+  var headerAt = -1
+  for i, l in layout.loads:
+    if l.offset == 0 and l.filesz >= 52:
+      headerAt = i
+      break
+  if headerAt < 0:
+    return mayReach("no loadable segment holds its ELF header")
+  var ehdr = newSeq[byte](52)
+  if not readChecked(layout.loads[headerAt].vaddr, ehdr):
+    return mayReach("its mapped ELF header cannot be read, or differs from " &
+      "its file's")
+  if ehdr[0] != 0x7f or ehdr[1] != byte('E') or ehdr[2] != byte('L') or
+      ehdr[3] != byte('F') or ehdr[5] != 1:
+    return mayReach("not a little-endian ELF object")
+  let elf64 = ehdr[4] == 2
+  if not elf64 and ehdr[4] != 1:
+    return mayReach("unknown ELF class")
+  let machine = readU16(ehdr, 0x12)
+  var knownMachine = false
+  let irelative = irelativeType(machine, knownMachine)
+  let word = if elf64: 8 else: 4
+  # The dynamic section, as the loader left it in memory.
+  if layout.dynSize == 0 or layout.dynSize > 1024 * 1024 or
+      layout.dynSize mod uint64(2 * word) != 0:
+    return mayReach("malformed dynamic section")
+  var dyn = newSeq[byte](int(layout.dynSize))
+  # Not compared with the file: the loader rewrites its pointers.
+  if loadOf(layout.dynVaddr, layout.dynSize) < 0 or
+      not mapped(layout.dynVaddr, addr dyn[0], dyn.len):
+    return mayReach("its dynamic section cannot be read")
+  proc entry(i: int): (uint64, uint64) =
+    if elf64: (readU64(dyn, i * 16), readU64(dyn, i * 16 + 8))
+    else: (uint64(readU32(dyn, i * 8)), uint64(readU32(dyn, i * 8 + 4)))
+  const
+    dtNull = 0'u64
+    dtPltrelsz = 2'u64
+    dtHash = 4'u64
+    dtSymtab = 6'u64
+    dtRela = 7'u64
+    dtRelasz = 8'u64
+    dtSyment = 11'u64
+    dtRel = 17'u64
+    dtRelsz = 18'u64
+    dtPltrel = 20'u64
+    dtJmprel = 23'u64
+    dtGnuHash = 0x6ffffef5'u64
+  var rela, relasz, rel, relsz, jmprel, pltrelsz, pltrel, symtab, hash,
+      gnuHash, syment = 0'u64
+  var hasRela, hasRel, hasJmprel, hasSymtab, hasHash, hasGnuHash = false
+  for i in 0 ..< dyn.len div (2 * word):
+    let (tag, value) = entry(i)
+    case tag
+    of dtNull: break
+    of dtRela: rela = value; hasRela = true
+    of dtRelasz: relasz = value
+    of dtRel: rel = value; hasRel = true
+    of dtRelsz: relsz = value
+    of dtJmprel: jmprel = value; hasJmprel = true
+    of dtPltrelsz: pltrelsz = value
+    of dtPltrel: pltrel = value
+    of dtSymtab: symtab = value; hasSymtab = true
+    of dtHash: hash = value; hasHash = true
+    of dtGnuHash: gnuHash = value; hasGnuHash = true
+    of dtSyment: syment = value
+    else: discard
+  var ambiguous = false
+  proc linkTime(v: uint64): uint64 =
+    ## A pointer of the dynamic section as a link-time address: glibc stores
+    ## absolute ones on most machines (it relocates them), link-time ones on
+    ## a few; whichever lies in the object's segments is the one.
+    let asLink = loadOf(v, 1) >= 0
+    let asAbs = bias != 0 and v >= uint64(bias) and
+      loadOf(v - uint64(bias), 1) >= 0
+    if asLink and asAbs:
+      ambiguous = true
+    if asAbs: v - uint64(bias) else: v
+  let relocSize = if elf64: 24 else: 12
+  let relSize = if elf64: 16 else: 8
+  var tables: seq[(uint64, uint64, int)]
+  if hasRela: tables.add (linkTime(rela), relasz, relocSize)
+  if hasRel: tables.add (linkTime(rel), relsz, relSize)
+  if hasJmprel:
+    if pltrel != dtRela and pltrel != dtRel:
+      return mayReach("its PLT relocations are of an unknown kind")
+    tables.add (linkTime(jmprel), pltrelsz,
+                if pltrel == dtRela: relocSize else: relSize)
+  if ambiguous:
+    return mayReach("its dynamic section's addresses are ambiguous")
+  for (at, size, entsize) in tables:
+    if size == 0:
+      continue
+    if not knownMachine:
+      return mayReach("its relocations are for a machine whose IRELATIVE " &
+        "type is unknown")
+    if size mod uint64(entsize) != 0 or size > maxRelocBytes:
+      return mayReach("malformed relocation table")
+    let count = int(size div uint64(entsize))
+    var chunk = newSeq[byte](0)
+    var base = 0
+    while base < count:
+      let n = min(symbolChunk, count - base)
+      chunk.setLen(n * entsize)
+      if not readChecked(at + uint64(base * entsize), chunk):
+        return mayReach("its relocations cannot be read, or differ from " &
+          "its file's")
+      for k in 0 ..< n:
+        let r = k * entsize
+        let rtype = if elf64: uint32(readU64(chunk, r + 8) and 0xffffffff'u64)
+                    else: readU32(chunk, r + 4) and 0xff'u32
+        if rtype == irelative:
+          return mayReach("it has an IRELATIVE relocation, whose resolver " &
+            "the loader runs when it relocates the object")
+      base += n
+  # The dynamic symbols: how many, from a hash table.
+  if not hasSymtab:
+    return InitializerJudgement(toolchainOnly: true)
+  let symSize = if elf64: 24 else: 16
+  if syment != 0 and syment != uint64(symSize):
+    return mayReach("malformed dynamic symbol table")
+  var symCount = -1
+  if hasHash:
+    var h = newSeq[byte](8)
+    if not readChecked(linkTime(hash), h):
+      return mayReach("its symbol hash table cannot be read")
+    symCount = int(readU32(h, 4))
+  elif hasGnuHash:
+    let at = linkTime(gnuHash)
+    var h = newSeq[byte](16)
+    if not readChecked(at, h):
+      return mayReach("its GNU hash table cannot be read")
+    let nbuckets = int(readU32(h, 0))
+    let symoffset = int(readU32(h, 4))
+    let bloomSize = int(readU32(h, 8))
+    if nbuckets <= 0 or nbuckets > 1 shl 24 or bloomSize > 1 shl 24:
+      return mayReach("malformed GNU hash table")
+    let bucketsAt = at + 16'u64 + uint64(bloomSize * word)
+    var buckets = newSeq[byte](nbuckets * 4)
+    if not readChecked(bucketsAt, buckets):
+      return mayReach("its GNU hash buckets cannot be read")
+    var last = 0
+    for b in 0 ..< nbuckets:
+      last = max(last, int(readU32(buckets, b * 4)))
+    if last < symoffset:
+      symCount = symoffset
+    else:
+      let chainAt = bucketsAt + uint64(nbuckets * 4)
+      var idx = last
+      var link = newSeq[byte](4)
+      while true:
+        if idx - symoffset > 1 shl 24:
+          return mayReach("malformed GNU hash chain")
+        if not readChecked(chainAt + uint64((idx - symoffset) * 4), link):
+          return mayReach("its GNU hash chain cannot be read")
+        if (readU32(link, 0) and 1) != 0:
+          break
+        inc idx
+      symCount = idx + 1
+  if ambiguous:
+    return mayReach("its dynamic section's addresses are ambiguous")
+  if symCount < 0:
+    return mayReach("no hash table gives its dynamic symbol count")
+  let symAt = linkTime(symtab)
+  if ambiguous:
+    return mayReach("its dynamic section's addresses are ambiguous")
+  var chunk = newSeq[byte](0)
+  var base = 0
+  while base < symCount:
+    let n = min(symbolChunk, symCount - base)
+    chunk.setLen(n * symSize)
+    if not readChecked(symAt + uint64(base * symSize), chunk):
+      return mayReach("its dynamic symbols cannot be read, or differ from " &
+        "its file's")
+    for k in 0 ..< n:
+      let sAt = k * symSize
+      let info = if elf64: chunk[sAt + 4] else: chunk[sAt + 12]
+      let shndx = if elf64: readU16(chunk, sAt + 6) else: readU16(chunk, sAt + 14)
+      if (info and 0xf) == sttGnuIfunc and shndx != 0:
+        return mayReach("it defines an IFUNC symbol, whose resolver the " &
+          "loader runs when it binds it")
+    base += n
+  InitializerJudgement(toolchainOnly: true)
+
+type CStatfsLi {.importc: "struct statfs", header: "<sys/vfs.h>".} = object
+  f_type: clong
+proc c_fstatfs_li(fd: cint; buf: var CStatfsLi): cint
+  {.importc: "fstatfs", header: "<sys/vfs.h>".}
+
+proc sameMappedFile(fd: cint; st: Stat; mapsDevice: string;
+                    inode: uint64): bool =
+  ## Whether the file opened as `fd` (`st`) is the one a mapping names: the
+  ## same inode, and the same device as `/proc/self/maps` shows ("MM:mm", in
+  ## hex). btrfs, bcachefs and an overlay show another device there than
+  ## stat does, so on them the inode alone decides, as it did before.
+  if inode != 0 and uint64(st.st_ino) != inode:
+    return false
+  let parts = mapsDevice.split(':')
+  if parts.len != 2:
+    return true
+  var major, minor: int
+  try:
+    major = parseHexInt(parts[0])
+    minor = parseHexInt(parts[1])
+  except ValueError:
+    return true
+  let dev = uint64(st.st_dev)
+  # glibc's makedev encoding.
+  let statMajor = int(((dev shr 8) and 0xfff) or ((dev shr 32) and not 0xfff'u64))
+  let statMinor = int((dev and 0xff) or ((dev shr 12) and not 0xff'u64))
+  if statMajor == major and statMinor == minor:
+    return true
+  var fs: CStatfsLi
+  if c_fstatfs_li(fd, fs) != 0:
+    return false
+  let magic = uint64(fs.f_type) and 0xffffffff'u64
+  magic == 0x9123683E'u64 or magic == 0xca451a4e'u64 or
+    magic == 0x794c7630'u64
+
+var SYS_process_vm_readv_li {.importc: "SYS_process_vm_readv",
+                              header: "<sys/syscall.h>".}: cint
+
+proc judgeMappedResolvers*(path, mapsDevice: string; inode: uint64;
+                           bias: uint; layout: MappedImageLayout):
+    InitializerJudgement {.raises: [].} =
+  ## `judgeMappedResolversFrom` over the object mapped at `bias` (read with
+  ## process_vm_readv on this process: an unmapped or unreadable range fails,
+  ## never faults), cross-checked against the file at `path`, which must be
+  ## the mapped one (`sameMappedFile`: the mapping's inode and device).
+  if path.len == 0 or path[0] != '/':
+    return mayReach("the object has no file path")
+  let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+  if fd < 0:
+    return mayReach("cannot open " & path)
+  defer: discard posix.close(fd)
+  var st: Stat
+  if fstat(fd, st) != 0:
+    return mayReach("cannot stat " & path)
+  if not sameMappedFile(fd, st, mapsDevice, inode):
+    return mayReach(path & " was replaced since it was mapped")
+  let reader: LinuxImageReader = proc(offset: uint64; dest: pointer;
+                                      len: int): bool
+      {.closure, raises: [].} =
+    var done = 0
+    while done < len:
+      let got = pread(fd, cast[pointer](cast[uint](dest) + uint(done)),
+                      len - done, Off(offset + uint64(done)))
+      if got <= 0:
+        return false
+      done += int(got)
+    true
+  let pid = int(getpid())
+  let mapped: LinuxImageReader = proc(offset: uint64; dest: pointer;
+                                      len: int): bool
+      {.closure, raises: [].} =
+    var local = IOVec(iov_base: dest, iov_len: csize_t(len))
+    var remote = IOVec(iov_base: cast[pointer](bias + uint(offset)),
+                       iov_len: csize_t(len))
+    rawSyscall6(int(SYS_process_vm_readv_li), pid, cast[int](addr local), 1,
+                cast[int](addr remote), 1, 0) == len
+  result = judgeMappedResolversFrom(layout, bias, mapped, reader)
+  if not result.toolchainOnly:
+    result.detail = result.detail & " (" & path & ")"
+
+proc judgeInitializers*(path: string; inode: uint64;
+                        entries: openArray[InitializerEntry];
+                        mapsDevice = ""): InitializerJudgement
+    {.raises: [].} =
   ## `judgeInitializersFromReader` over the file at `path`, which must be the
   ## mapped one: its inode must be `inode` (the mapping's, from
   ## `/proc/self/maps`), as `linuxImageCodeRanges` checks. Runs where the
@@ -388,7 +752,7 @@ proc judgeInitializers*(path: string; inode: uint64;
   var st: Stat
   if fstat(fd, st) != 0:
     return mayReach("cannot stat " & path)
-  if inode != 0 and uint64(st.st_ino) != inode:
+  if not sameMappedFile(fd, st, mapsDevice, inode):
     return mayReach(path & " was replaced since it was mapped")
   let reader: LinuxImageReader = proc(offset: uint64; dest: pointer;
                                       len: int): bool
@@ -448,6 +812,7 @@ proc judgeInitializers*(path: string; inode: uint64;
 #define CT_LI_NAME_BYTES (64 * 1024)
 #define CT_LI_MAX_ENTRIES 4096
 #define CT_LI_MAX_PER_OBJECT 256
+#define CT_LI_MAX_LOADS 8
 
 /* Why an object's entries cannot be named (ct_li_object.flags). */
 #define CT_LI_OUTSIDE_CODE 1   /* an entry outside its executable segments */
@@ -463,6 +828,15 @@ typedef struct {
   int entry_off;
   int entry_count;
   int is_new;
+  int has_code;              /* an executable PT_LOAD */
+  unsigned long code_vaddr;  /* its p_vaddr: where the object's file is mapped */
+  /* Where its dynamic section and loadable segments are (link-time), so the
+     IFUNC check reads the MAPPED object's own tables (SEC-835). */
+  int has_dynamic;
+  unsigned long dyn_vaddr, dyn_size;
+  int load_count;            /* -1: more PT_LOADs than CT_LI_MAX_LOADS */
+  unsigned long load_vaddr[CT_LI_MAX_LOADS], load_memsz[CT_LI_MAX_LOADS];
+  unsigned long load_offset[CT_LI_MAX_LOADS], load_filesz[CT_LI_MAX_LOADS];
 } ct_li_object;
 
 static pthread_mutex_t ct_li_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -555,6 +929,30 @@ static int ct_li_collect(struct dl_phdr_info *info, size_t size, void *data) {
   memcpy(ct_li_cur_names + ct_li_cur_used, name, len + 1);
   ct_li_cur_used += (int)len + 1;
   ct_li_read_initializers(info, o);
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) != 0 && ph->p_memsz > 0 &&
+        !o->has_code) {
+      o->has_code = 1;
+      o->code_vaddr = (unsigned long)ph->p_vaddr;
+    }
+    if (ph->p_type == PT_DYNAMIC) {
+      o->has_dynamic = 1;
+      o->dyn_vaddr = (unsigned long)ph->p_vaddr;
+      o->dyn_size = (unsigned long)ph->p_memsz;
+    }
+    if (ph->p_type == PT_LOAD && o->load_count >= 0) {
+      if (o->load_count == CT_LI_MAX_LOADS) {
+        o->load_count = -1;
+      } else {
+        int k = o->load_count++;
+        o->load_vaddr[k] = (unsigned long)ph->p_vaddr;
+        o->load_memsz[k] = (unsigned long)ph->p_memsz;
+        o->load_offset[k] = (unsigned long)ph->p_offset;
+        o->load_filesz[k] = (unsigned long)ph->p_filesz;
+      }
+    }
+  }
   ct_li_cur_count++;
   return 0;
 }
@@ -601,6 +999,21 @@ static int ct_li_flags(int i) { return ct_li_cur[i].flags; }
 static int ct_li_has_init(int i) { return ct_li_cur[i].has_init; }
 static unsigned long ct_li_init_vaddr(int i) { return ct_li_cur[i].init_vaddr; }
 static int ct_li_entry_count(int i) { return ct_li_cur[i].entry_count; }
+static int ct_li_has_code(int i) { return ct_li_cur[i].has_code; }
+static int ct_li_has_dynamic(int i) { return ct_li_cur[i].has_dynamic; }
+static unsigned long ct_li_dyn_vaddr(int i) { return ct_li_cur[i].dyn_vaddr; }
+static unsigned long ct_li_dyn_size(int i) { return ct_li_cur[i].dyn_size; }
+static int ct_li_load_count(int i) { return ct_li_cur[i].load_count; }
+static unsigned long ct_li_load(int i, int k, int field) {
+  const ct_li_object *o = &ct_li_cur[i];
+  switch (field) {
+  case 0: return o->load_vaddr[k];
+  case 1: return o->load_memsz[k];
+  case 2: return o->load_offset[k];
+  default: return o->load_filesz[k];
+  }
+}
+static unsigned long ct_li_code_vaddr(int i) { return ct_li_cur[i].code_vaddr; }
 static unsigned long ct_li_entry(int i, int k) {
   return ct_li_entries[ct_li_cur[i].entry_off + k];
 }
@@ -620,6 +1033,19 @@ proc cLiInitVaddr(i: cint): culong
 proc cLiEntryCount(i: cint): cint
   {.importc: "ct_li_entry_count", nodecl, raises: [].}
 proc cLiEntry(i, k: cint): culong {.importc: "ct_li_entry", nodecl, raises: [].}
+proc cLiHasCode(i: cint): cint {.importc: "ct_li_has_code", nodecl, raises: [].}
+proc cLiHasDynamic(i: cint): cint
+  {.importc: "ct_li_has_dynamic", nodecl, raises: [].}
+proc cLiDynVaddr(i: cint): culong
+  {.importc: "ct_li_dyn_vaddr", nodecl, raises: [].}
+proc cLiDynSize(i: cint): culong
+  {.importc: "ct_li_dyn_size", nodecl, raises: [].}
+proc cLiLoadCount(i: cint): cint
+  {.importc: "ct_li_load_count", nodecl, raises: [].}
+proc cLiLoad(i, k, field: cint): culong
+  {.importc: "ct_li_load", nodecl, raises: [].}
+proc cLiCodeVaddr(i: cint): culong
+  {.importc: "ct_li_code_vaddr", nodecl, raises: [].}
 
 type
   WindowObject* = object
@@ -632,13 +1058,23 @@ type
       ## Non-zero when its entries could not be read or lie outside its
       ## code (`flagsText`).
     entries*: seq[InitializerEntry]
+    codeVaddr*: uint64
+      ## The link-time address of its first executable segment, which
+      ## locates its file's mapping when it has no initializer to do so
+      ## (its IFUNC resolvers are weighed too); 0 with `hasCode` false when
+      ## it has none.
+    hasCode*: bool
+    image*: MappedImageLayout
+      ## Where its dynamic section and loadable segments are, from the
+      ## loader's program headers: the IFUNC check reads the mapped object's
+      ## own tables (`judgeMappedResolvers`).
 
   LibraryInitializerWindow* = object
     overflowed*: bool
       ## The link map did not fit the snapshot tables: the window is unknown.
     objects*: seq[WindowObject]
-      ## The objects new since the previous snapshot that have at least one
-      ## initializer, or whose initializers could not be read.
+      ## The objects new since the previous snapshot that have code, at
+      ## least one initializer, or initializers that could not be read.
 
 proc flagsText*(flags: int): string =
   ## Why an object's initializers cannot be named, for a loss detail.
@@ -682,10 +1118,21 @@ proc takeLibraryInitializerWindow*(): LibraryInitializerWindow
       continue
     let flags = int(cLiFlags(i))
     let arrayCount = cLiEntryCount(i)
-    if cLiHasInit(i) == 0 and arrayCount == 0 and flags == 0:
+    let hasCode = cLiHasCode(i) != 0
+    if cLiHasInit(i) == 0 and arrayCount == 0 and flags == 0 and not hasCode:
       continue
     var o = WindowObject(name: $cLiName(i), bias: uint(cLiAddr(i)),
-                         flags: flags)
+                         flags: flags, hasCode: hasCode,
+                         codeVaddr: uint64(cLiCodeVaddr(i)))
+    o.image.hasDynamic = cLiHasDynamic(i) != 0
+    o.image.dynVaddr = uint64(cLiDynVaddr(i))
+    o.image.dynSize = uint64(cLiDynSize(i))
+    let loads = cLiLoadCount(i)
+    o.image.tooManyLoads = loads < 0
+    for k in 0'i32 ..< max(loads, 0):
+      o.image.loads.add LoadSegment(vaddr: uint64(cLiLoad(i, k, 0)),
+        memsz: uint64(cLiLoad(i, k, 1)), offset: uint64(cLiLoad(i, k, 2)),
+        filesz: uint64(cLiLoad(i, k, 3)))
     if cLiHasInit(i) != 0:
       o.entries.add InitializerEntry(role: irDtInit,
                                      vaddr: uint64(cLiInitVaddr(i)))
