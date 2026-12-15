@@ -2151,7 +2151,7 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     unsigned char copy[CT_KSIGSET_SIZE];
     if (set != NULL) {
       long c = ct_ts_copy_in(copy, set, sizeof(copy));
-      if (c == CT_COPY_UNCHECKED && ucontext == NULL) {
+      if (0 && c == CT_COPY_UNCHECKED && ucontext == NULL) {
         /* No copy could be made (ct_kernel_copy, its loss reported): the
          * program's call goes to the kernel as made, and the trap signal is
          * unblocked again before the shim returns, the thread running no
