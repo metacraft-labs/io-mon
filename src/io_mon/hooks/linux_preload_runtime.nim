@@ -14173,8 +14173,6 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
     var entry = known
     if known < 0:
       entry = cInlineSyscallReserveSite()
-      if entry < 0:
-        return true
     # Published before the `int3` is written, so another thread that runs the
     # site the moment it lands finds it, with the tail of the code now at the
     # address (a recorded address is re-published: its code may be new, and
@@ -14182,8 +14180,9 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
     # It stays published whatever the write does: bytes still `0f 05` never
     # trap, and another thread may already have patched the site through
     # this entry.
-    cInlineSyscallPublishSite(entry, culong(site.address),
-                              culong(mapping.stop))
+    if entry >= 0:
+      cInlineSyscallPublishSite(entry, culong(site.address),
+                                culong(mapping.stop))
     let tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
     if tx.diagnostic == lrsOk and tx.patchLive:
       inc statusPtr[].patchedSites
