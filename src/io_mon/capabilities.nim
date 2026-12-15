@@ -557,6 +557,8 @@ proc capabilityId*(capability: MonitorCapability): string =
     "path-identity"
   of mcapObservationIdentityFold:
     "observation-identity-fold"
+  of mcapIoUring:
+    "io-uring"
 
 proc tryCapabilityFromId*(value: string): Option[MonitorCapability] =
   ## The TOLERANT half of the wire-id lookup: `none` for an id this build does
@@ -1036,6 +1038,10 @@ proc linuxPreloadMonitorProfile*(
       "getrandom/getentropy/arc4random/arc4random_buf/arc4random_uniform are " &
       "entropy evidence (deduped per process per source) left to caller " &
       "invalidation policy; " &
+      "io_uring_setup is answered ENOSYS unless the host allows rings, and " &
+      "where rings are used (an io_uring_enter that submits, or a shared " &
+      "mapping of a ring) the capture records an event loss, so a capture " &
+      "that uses rings is never complete; " &
       "and io-mon fails closed for unsupported raw syscall numbers, " &
       "untracked or partially tracked anonymous executable mprotect, " &
       "partial-overlap mremap ownership escapes, or anonymous writable+" &
