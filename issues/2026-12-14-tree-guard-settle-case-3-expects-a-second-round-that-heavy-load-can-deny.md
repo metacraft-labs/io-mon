@@ -1,11 +1,11 @@
 # tree_guard_settle case 3 expects a second guard round that heavy load can deny
 
-|             |                                                                       |
-| ----------- | --------------------------------------------------------------------- |
-| Status | in-progress (nixos-ci-bare-001:fix-tree-guard-settle-case-3-expects-a-secon)                                                                  |
-| Recorded    | 2026-12-14                                                            |
-| Observed in | io-mon `e068bda` (a merge onto `4b71e2f`), run in a parallel pool     |
-| Area        | `tests/linux/test_io_mon_linux_tree_guard_settle.nim` (case 3)        |
+|             |                                                                                                  |
+| ----------- | ------------------------------------------------------------------------------------------------ |
+| Status      | resolved — the ceiling is 2 s and a second round is required only when one fits (see Resolution) |
+| Recorded    | 2026-12-14                                                                                       |
+| Observed in | io-mon `e068bda` (a merge onto `4b71e2f`), run in a parallel pool                                |
+| Area        | `tests/linux/test_io_mon_linux_tree_guard_settle.nim` (case 3)                                   |
 
 ## What happens
 
@@ -28,3 +28,15 @@ and at `e068bda`.
 The case passes regardless of host load. For example, give this test a
 ceiling long enough for two rounds under load, or assert the second round
 only when the elapsed time allowed one.
+
+## Resolution
+
+Case 3 now sets the ceiling to 2 s, so a second round fits even when one
+round takes several hundred milliseconds. The second round is still
+required, except when the first round itself ran into the ceiling: the guard
+starts after the capture does and checks the ceiling just after the hook, so
+with one round the hook must have run within 500 ms of the capture's start
+plus the ceiling, and the case checks that instead. A guard that ended its
+window before the ceiling still fails both the elapsed-time and the
+`grace-ms=` checks, and one that ended after a single early round fails the
+new check.
