@@ -4181,9 +4181,7 @@ static long ct_ts_frame_copy(void *dst, const void *src, size_t n,
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -EFAULT;
   long c = ct_kernel_copy_unreported(dst, src, n);
-  if (c != CT_COPY_UNCHECKED) return c;
-  memcpy(dst, src, n);
-  return 0;
+  return c;
 }
 CT_TS_HIDDEN void ct_trapsig_before_sigreturn(unsigned long sp) {
   if (!ct_ts_active) return;
