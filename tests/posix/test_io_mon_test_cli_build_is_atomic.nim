@@ -25,6 +25,8 @@
 ## either fail (ETXTBSY) or change the pages under it.
 ##
 ## NO MOCKS: the real helper, the real compiler and the real CLI.
+import foreign_preload_isolation
+
 import std/[atomics, os, osproc, posix, streams, strutils, unittest]
 import build_test_cli
 
