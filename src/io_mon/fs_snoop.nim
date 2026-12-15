@@ -2437,8 +2437,7 @@ when defined(linux):
       let (file, base) = dladdrInfo(own)
       let at = cast[uint](own)
       if file.len > 0 and base != 0 and at > base and
-          elfDefinesFunctionAt(file, "getpid", uint64(at - base)) and
-          elfSoname(file) == "libc.so.6":
+          elfDefinesFunctionAt(file, "getpid", uint64(at - base)):
         result = file
     discard c_dlclose(handle)
 
