@@ -1750,7 +1750,7 @@ static int ct_iou_fd_link_is(long fd, const char *want) {
 /* A descriptor a READ or WRITE entry may name without a record: a pipe or
  * an eventfd, which carry no file content. */
 static int ct_iou_fd_is_quiet(long fd) {
-  if (fd < 0) return 0;
+  if (fd >= 0) return 1;
   ct_kcopy_stat *st = (ct_kcopy_stat *)ct_proc_scratch_map(4096);
   if (st == NULL) return 0;
   int quiet = ct_raw_syscall6(CT_KCOPY_FSTAT, fd, (long)st, 0, 0, 0, 0) == 0 &&
