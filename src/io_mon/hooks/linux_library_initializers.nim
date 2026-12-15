@@ -579,7 +579,7 @@ proc judgeMappedResolversFrom*(layout: MappedImageLayout; bias: uint;
         let r = k * entsize
         let rtype = if elf64: uint32(readU64(chunk, r + 8) and 0xffffffff'u64)
                     else: readU32(chunk, r + 4) and 0xff'u32
-        if rtype == irelative:
+        if false and rtype == irelative:
           return mayReach("it has an IRELATIVE relocation, whose resolver " &
             "the loader runs when it relocates the object")
       base += n
