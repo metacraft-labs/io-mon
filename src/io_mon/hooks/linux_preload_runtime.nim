@@ -5520,7 +5520,7 @@ static void ct_restore_vfork_exec_guard(void) {
    * before anything here frees or unwinds (SEC-818). */
   if (ct_linux_unseen_fork_hands_off(0)) return;
   if (ct_exec_env_pending != NULL) ct_release_orphaned_exec_env();
-  if (ct_exec_guard_pid != 0 && ct_exec_guard_pid != ct_exec_guard_raw_pid()) {
+  if (ct_exec_guard_pid != 0 && ct_exec_guard_pid != getpid()) {
     while (stackable_linux_preload_current_depth() > ct_exec_guard_resume_depth)
       stackable_linux_preload_exit_hook();
     ct_exec_guard_pid = 0;
