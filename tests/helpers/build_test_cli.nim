@@ -44,16 +44,6 @@ proc buildTestCli*(repoRoot: string): string =
     doAssert lock >= 0, "cannot open the CLI build lock " & lockPath &
       ": " & osErrorMsg(osLastError())
     defer: discard posix.close(lock)
-    while c_flock(lock, LOCK_EX) != 0:
-      doAssert osLastError() == OSErrorCode(EINTR),
-        "cannot lock " & lockPath & ": " & osErrorMsg(osLastError())
-    defer: discard c_flock(lock, LOCK_UN)
-    let staging = result & "." & $getCurrentProcessId() & ".building"
-    try:
-      compileCli(nim, staging, repoRoot)
-      moveFile(staging, result)     # rename(2): atomic over the old binary
-    finally:
-      if fileExists(staging):
-        removeFile(staging)
+    compileCli(nim, result, repoRoot)
   else:
     compileCli(nim, result, repoRoot)
