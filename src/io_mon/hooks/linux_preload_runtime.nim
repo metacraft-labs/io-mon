@@ -13622,10 +13622,6 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     var image: MapsIdentity
     if not listedCRuntimeEntryHolds(i, mappings, view, image):
       continue
-    if sameMaps(image, exe):
-      noteUnlistedCRuntimeCandidate(exe, mappings, "",
-        "the main executable holds the anchor names")
-      return
     if listedImagesHolding == 0:
       inc listedImagesHolding
       fromList = image
