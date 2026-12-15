@@ -42,7 +42,10 @@
 ##     nothing live;
 ##  3. a ledger that keeps growing in every round, with nothing live, ends at
 ##     the ceiling (`IO_MON_LINUX_DESCENDANT_GRACE_CEILING_MS`) with the settle
-##     loss, which names the time spent and the ceiling;
+##     loss, which names the time spent and the ceiling, and the guard polls
+##     again while the ceiling allows another round (2 s, so a loaded host
+##     still fits one; a first round that itself reached the ceiling ends the
+##     window after one, and the case then checks that it did reach it);
 ##  4. control: with no hook the same root is complete in one round.
 ##
 ## Neuter: restore the old exit (end the window on any round past it) and 1
@@ -77,6 +80,7 @@ proc losses(dep: MonitorDepFile): seq[string] =
 var
   hookMode = ""            ## "live", "exited", "grow"; "" = do nothing
   hookCalls = 0
+  hookTimes: seq[MonoTime] ## when each call ran, for case 3
   hookError = ""
   registeredPid = 0        ## the process whose entry the hook wrote
   liveProcess: Process
@@ -85,6 +89,7 @@ proc roundHook(fragmentDir: string; round: int) {.nimcall, gcsafe,
     raises: [].} =
   {.cast(gcsafe).}:
     inc hookCalls
+    hookTimes.add getMonoTime()
     try:
       case hookMode
       of "live":
@@ -129,6 +134,7 @@ suite "Linux descendant guard: a round that only saw the ledger grow":
   proc capture(): MonitorResult =
     inc serial
     hookCalls = 0
+    hookTimes.setLen(0)
     hookError = ""
     registeredPid = 0
     runMonitored(FsSnoopRequest(command: @[sh, "-c", "true"],
@@ -179,7 +185,10 @@ suite "Linux descendant guard: a round that only saw the ledger grow":
 
   test "3. a ledger that keeps growing ends at the ceiling, naming it":
     hookMode = "grow"
-    putEnv("IO_MON_LINUX_DESCENDANT_GRACE_CEILING_MS", "300")
+    # Long enough that a second round fits under load: at a load average near
+    # 150 a single round took more than 300 ms.
+    const ceilingMs = 2000
+    putEnv("IO_MON_LINUX_DESCENDANT_GRACE_CEILING_MS", $ceilingMs)
     let t0 = getMonoTime()
     let res = capture()
     let elapsed = inMilliseconds(getMonoTime() - t0)
@@ -188,15 +197,24 @@ suite "Linux descendant guard: a round that only saw the ledger grow":
     let settle = res.depFile.losses.filterIt(it.startsWith(NotSettled))
     check settle.len == 1
     if settle.len == 1:
-      check "ceiling-ms=300" in settle[0]
+      check ("ceiling-ms=" & $ceilingMs) in settle[0]
       let parts = settle[0].split(" grace-ms=")
       check parts.len == 2
       if parts.len == 2:
-        check parseInt(parts[1].split(' ')[0]) >= 300
+        check parseInt(parts[1].split(' ')[0]) >= ceilingMs
     else:
       echo res.depFile.losses
-    check elapsed >= 300
-    check hookCalls >= 2
+    check elapsed >= ceilingMs
+    # The guard polls again while the ceiling allows another round. It ends
+    # after one only when that round itself ran into the ceiling: the guard
+    # started after `t0`, and checks the ceiling just after the hook, so the
+    # one hook ran no more than the rest of a round (allowed 500 ms) before
+    # `t0` plus the ceiling.
+    checkpoint("hook calls: " & $hookCalls)
+    if hookCalls < 2:
+      check hookTimes.len == 1
+      if hookTimes.len == 1:
+        check inMilliseconds(hookTimes[0] - t0) >= ceilingMs - 500
 
   test "4. control: without the hook the root is complete in one round":
     let res = capture()
