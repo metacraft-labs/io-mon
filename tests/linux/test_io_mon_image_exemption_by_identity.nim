@@ -104,7 +104,8 @@ void repro_linux_monitor_shim_image_marker(void) {}
   # `loader <lib> <file>`: dlopen the library by path and read the file
   # through it. `loader <lib> <file> forge <list-file> <line>`: first replace
   # the launcher's list with `<line>`, then re-execute itself so the new
-  # image's shim reads it.
+  # image's shim reads it. `loader <lib> <file> call <symbol>`: after the read,
+  # call the library's `<symbol>` (a function that makes a raw syscall).
   writeFile(work / "loader.c", """
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -129,6 +130,11 @@ int main(int argc, char **argv) {
   if (raw_read == NULL) return 4;
   int rc = raw_read(argv[2]);
   printf("raw_read=%d\n", rc);
+  if (argc == 5 && strcmp(argv[3], "call") == 0) {
+    long (*call)(void) = (long (*)(void))dlsym(h, argv[4]);
+    if (call == NULL) return 5;
+    printf("%s=%ld\n", argv[4], call());
+  }
   return rc;
 }
 """)
@@ -449,6 +455,16 @@ int main(int argc, char **argv) {
 
     test "more raw syscall sites than the shim can patch: the process completes, graded incomplete":
       let run = monitored(@[loader, overCap, input])
+      check run.exitCode == 0
+      check run.losses("first-patch=invalid-argument") >= 1
+      check run.completeness == mcIncomplete
+
+    test "a site past the table's capacity is left as it was: calling it runs the call":
+      # The scan reaches the library's last site after the table is full, so
+      # that site is never patched: an `int3` there would belong to no
+      # handler and trap into the program's own disposition. Called, it makes
+      # its raw getpid and returns.
+      let run = monitored(@[loader, overCap, input, "call", "many_4399"])
       check run.exitCode == 0
       check run.losses("first-patch=invalid-argument") >= 1
       check run.completeness == mcIncomplete
