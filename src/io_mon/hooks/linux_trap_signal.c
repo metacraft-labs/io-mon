@@ -2010,6 +2010,11 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     /* The kernel reads the new action first (a bad pointer changes
      * nothing) and writes the old one after the change. */
     struct ct_ksigaction copy;
+    if (act != NULL && ct_ts_copy_in(&copy, act, sizeof(copy)) == CT_COPY_UNCHECKED) {
+      *result = ct_ts_raw(SYS_rt_sigaction, sig, (long)act, (long)oact,
+                          CT_KSIGSET_SIZE, 0, 0);
+      return 1;
+    }
     if (act != NULL && ct_ts_copy_in(&copy, act, sizeof(copy)) != 0) {
       *result = -EFAULT;
       return 1;
