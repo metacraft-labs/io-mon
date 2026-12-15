@@ -1610,6 +1610,124 @@ static int ct_clone_args_read(void *dst, long a1, size_t n) {
   return c == -EFAULT ? -1 : CT_CLONE_ARGS_UNCHECKED;
 }
 
+/* IO_URING RINGS ARE REFUSED, OR A LOSS (architecture.md, "io_uring rings
+ * are refused, or a loss"). A ring's submissions reach the kernel through
+ * memory the program shares with it, with no system call per operation the
+ * shim could record, and the kernel's view of a ring cannot be inspected
+ * without a parser of program-writable state. So no submission is inspected:
+ *   - io_uring_setup is answered ENOSYS without reaching the kernel unless
+ *     the host allowed rings (REPRO_MONITOR_IO_URING=allow, set at init by
+ *     ct_linux_io_uring_set_allow); even then a ring with a kernel submission
+ *     thread (IORING_SETUP_SQPOLL), or a setup whose parameters cannot be
+ *     copied, is refused the same way;
+ *   - an io_uring_enter that submits, on any ring, is the loss "io_uring
+ *     submissions are not recorded": its to_submit, taken as the u32 the
+ *     kernel takes, is not 0, or it wakes a kernel submission thread
+ *     (IORING_ENTER_SQ_WAKEUP), which then takes what is pending;
+ *   - so is a shared mapping of an io_uring descriptor: a program maps a ring
+ *     to use it, and a ring with a kernel submission thread submits with no
+ *     call at all. Such a ring can only come from a live process outside the
+ *     tree (pidfd_getfd): one created here is refused, a ring's kernel thread
+ *     ends with its creator's exec, and the kernel refuses to send an
+ *     io_uring descriptor over a socket. A ring created with
+ *     IORING_SETUP_NO_MMAP has no mapping, and is caught at its first enter.
+ * The loss is written where it happens, from a frame pre-encoded at init
+ * (ct_linux_preload_arm_io_uring_loss_report), so no exit path can drop it,
+ * and reported again from normal context (ct_linux_io_uring_take_flags).
+ * Raw system calls only: safe in the trap handler. */
+#ifndef SYS_io_uring_setup
+#define SYS_io_uring_setup 425
+#endif
+#ifndef SYS_io_uring_enter
+#define SYS_io_uring_enter 426
+#endif
+#define CT_IOU_SETUP_SQPOLL 2u /* IORING_SETUP_SQPOLL */
+#define CT_IOU_ENTER_SQ_WAKEUP 2u /* IORING_ENTER_SQ_WAKEUP */
+#define CT_IOU_SETUP_REFUSED 1u
+#define CT_IOU_SUBMISSIONS 2u
+static volatile int ct_iou_allow = 0;
+static volatile unsigned ct_iou_flags = 0;
+/* Flags the loss and writes its pre-encoded frame (defined beside the
+ * other armed loss frames, below). */
+static void ct_iou_submissions_lost(void);
+
+__attribute__((visibility("hidden"))) void
+ct_linux_io_uring_set_allow(int allow) {
+  __atomic_store_n(&ct_iou_allow, allow != 0, __ATOMIC_RELEASE);
+}
+/* What was decided since the last call: a refused setup (1), submissions
+ * that are not recorded (2). */
+__attribute__((visibility("hidden"))) unsigned
+ct_linux_io_uring_take_flags(void) {
+  return __atomic_exchange_n(&ct_iou_flags, 0u, __ATOMIC_ACQ_REL);
+}
+
+/* A shared mapping of an io_uring descriptor (its link in the calling
+ * thread's own descriptor table; the kernel takes the descriptor as an int). */
+static void ct_iou_check_mapping(long fd_arg, long flags) {
+  int fd = (int)fd_arg;
+  if (fd < 0 || (flags & MAP_SHARED) == 0) return;
+  char path[64], link[64];
+  const char *prefix = "/proc/thread-self/fd/";
+  int k = 0;
+  for (const char *q = prefix; *q; ++q) path[k++] = *q;
+  char digits[16];
+  int d = 0;
+  unsigned v = (unsigned)fd;
+  do {
+    digits[d++] = (char)('0' + v % 10);
+    v /= 10;
+  } while (v != 0 && d < 15);
+  while (d > 0) path[k++] = digits[--d];
+  path[k] = 0;
+  long n = ct_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)path, (long)link,
+                           (long)sizeof(link), 0, 0);
+  static const char want[] = "anon_inode:[io_uring]";
+  if (n != (long)sizeof(want) - 1) return;
+  for (long i = 0; i < n; ++i)
+    if (link[i] != want[i]) return;
+  ct_iou_submissions_lost();
+}
+__attribute__((visibility("hidden"))) void
+ct_linux_io_uring_check_mapping(long fd, long flags) {
+  int saved_errno = errno;
+  ct_iou_check_mapping(fd, flags);
+  errno = saved_errno;
+}
+
+/* Before a raw call is issued, on every route (the syscall(2) replacement
+ * and a trapped site): 1 when it is answered here without being issued,
+ * with *result set; 0 to issue it. */
+static int ct_io_uring_before(long nr, const long *args, long *result) {
+  if (nr == SYS_io_uring_setup) {
+    int refuse = !__atomic_load_n(&ct_iou_allow, __ATOMIC_ACQUIRE);
+    if (!refuse) {
+      /* struct io_uring_params: sq_entries, cq_entries, flags. */
+      unsigned int head[3];
+      refuse = args[1] == 0 ||
+               ct_clone_args_read(head, args[1], sizeof(head)) != 0 ||
+               (head[2] & CT_IOU_SETUP_SQPOLL) != 0;
+    }
+    if (!refuse) return 0;
+    __atomic_fetch_or(&ct_iou_flags, CT_IOU_SETUP_REFUSED, __ATOMIC_ACQ_REL);
+    *result = -ENOSYS;
+    return 1;
+  }
+  if (nr == SYS_io_uring_enter) {
+    if ((unsigned int)args[1] != 0 ||
+        ((unsigned int)args[3] & CT_IOU_ENTER_SQ_WAKEUP) != 0)
+      ct_iou_submissions_lost();
+    return 0;
+  }
+#ifdef SYS_mmap
+  if (nr == SYS_mmap) ct_iou_check_mapping(args[4], args[3]);
+#endif
+#ifdef SYS_mmap2
+  if (nr == SYS_mmap2) ct_iou_check_mapping(args[4], args[3]);
+#endif
+  return 0;
+}
+
 /* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
  *
  * The raw-syscall classifier (linux_preload.nim, classifyRawChildCreation)
@@ -2977,6 +3095,24 @@ int ct_linux_preload_arm_copy_unchecked_loss_report(const unsigned char *frame,
     long frame_len, long pid_offset, long tid_offset) {
   return ct_arm_loss_frame(&ct_copy_unchecked_loss, frame, frame_len,
                            pid_offset, tid_offset);
+}
+/* io_uring submissions that are not recorded (C note "IO_URING RINGS ARE
+ * REFUSED, OR A LOSS"): written where they are found, once per process. */
+static ct_fork_loss_frame ct_iou_loss;
+static int ct_iou_loss_reported_pid = 0;
+int ct_linux_preload_arm_io_uring_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_io_uring_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_iou_loss, frame, frame_len, pid_offset,
+                           tid_offset);
+}
+static void ct_iou_submissions_lost(void) {
+  __atomic_fetch_or(&ct_iou_flags, CT_IOU_SUBMISSIONS, __ATOMIC_ACQ_REL);
+  ct_report_armed_frame_once(&ct_iou_loss, &ct_iou_loss_reported_pid,
+                             "-io-uring-loss.iomon-frag",
+                             ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
 }
 static volatile int ct_copy_unchecked_pending = 0;
 /* Taken (and cleared) where the shim reports losses from normal context:
@@ -5511,6 +5647,10 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   if (regs.nr == SYS_clone3 && clone3.state == CT_CLONE3_SNAP_UNCHECKED)
     unissued_nomem = 1;
 #endif
+  /* An io_uring_setup refused here, or a call checked before it runs (see
+   * "IO_URING RINGS ARE REFUSED, OR A LOSS"). */
+  long iou_answer = 0;
+  int unissued_iou = ct_io_uring_before(regs.nr, regs.args, &iou_answer);
   int parent_single = forks ? ct_raw_process_is_single_threaded() : 1;
   /* Arm the loss before the call runs (see "AN ARMED LOSS"). A call that
    * ends the image or the thread is not armed: the drains above have just
@@ -5690,6 +5830,8 @@ static void ct_linux_inline_syscall_sigtrap_handler(
 #endif
   if (unissued_nomem) {
     result = -ENOMEM;
+  } else if (unissued_iou) {
+    result = iou_answer;
   } else {
     ct_trapsig_clone_before(regs.nr, kernel_args);
     if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
@@ -7110,7 +7252,8 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   long result;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
   ct_trapsig_clone_before(nr, kernel_args);
-  if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
+  if (!ct_io_uring_before(nr, trap_args, &result) &&
+      !ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
     result = ct_raw_syscall6(nr, kernel_args[0], kernel_args[1],
                              kernel_args[2], kernel_args[3], kernel_args[4],
                              kernel_args[5]);
@@ -12496,6 +12639,36 @@ proc armUnseenForkLossReport*(frame: openArray[byte];
     return false
   cArmUnseenForkLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
+
+proc cIoUringSetAllow(allow: cint)
+  {.importc: "ct_linux_io_uring_set_allow", nodecl, raises: [].}
+proc cIoUringTakeFlags(): cuint
+  {.importc: "ct_linux_io_uring_take_flags", nodecl, raises: [].}
+proc cIoUringCheckMapping(fd, flags: clong)
+  {.importc: "ct_linux_io_uring_check_mapping", nodecl, raises: [].}
+proc ioUringSetAllow*(allow: bool) {.raises: [].} =
+  ## The host's io_uring policy (C note "IO_URING RINGS ARE REFUSED, OR A
+  ## LOSS"): true lets io_uring_setup reach the kernel.
+  cIoUringSetAllow(cint(allow))
+proc ioUringTakeFlags*(): uint32 {.raises: [].} =
+  ## What the runtime decided since the last call: a refused setup (bit 1),
+  ## submissions that are not recorded (bit 2).
+  uint32(cIoUringTakeFlags())
+proc cArmIoUringLossReport(frame: pointer; frameLen: clong;
+                           pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_io_uring_loss_report", nodecl,
+    raises: [].}
+proc armIoUringLossReport*(frame: openArray[byte];
+                           pidOffset, tidOffset: int): bool {.raises: [].} =
+  ## The pre-encoded loss frame written where io_uring submissions are lost.
+  if frame.len == 0:
+    return false
+  cArmIoUringLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+proc ioUringCheckMapping*(fd, flags: int) {.raises: [].} =
+  ## A shared mapping of an io_uring ring is flagged as a loss (errno is
+  ## kept).
+  cIoUringCheckMapping(clong(fd), clong(flags))
 
 proc cTakeCopyUnchecked(): cint
   {.importc: "ct_linux_take_copy_unchecked", nodecl, raises: [].}
