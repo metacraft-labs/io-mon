@@ -2564,92 +2564,557 @@ int main(void) {
        "unsupported nr=446" in it.detail or
        "libc raw syscall unsupported" in it.detail))
 
-  test "raw libc io_uring_setup probe (failing) is supported (no event-loss)":
-    # Regression pin: Python 3.13's stdlib probes for io_uring
-    # availability at startup by invoking `syscall(SYS_io_uring_setup)` (nr=425).
-    # On kernels without io_uring the probe returns -ENOSYS and Python falls
-    # back to poll/epoll. Before the fix the shim's classifier fell through
-    # to `unsupported nr=425` event-loss, tripping mesonbin-setup with 47×
-    # event-loss on the pixman meson setup (both nr=425 io_uring_setup and
-    # nr=426 io_uring_enter — the latter can never actually reach the shim
-    # unless setup succeeds first, but was included for symmetry).
-    #
-    # Policy: classify as supported ONLY when the probe returns a negative
-    # error (kernel doesn't support io_uring). A successful setup would mean
-    # a live ring where any subsequent io_uring_enter I/O happens invisibly
-    # to LD_PRELOAD — that must remain event-loss until io-mon grows real
-    # io_uring monitoring.
-    let snoopBin = work / "io-mon"
-    if not fileExists(snoopBin):
-      let cli = run("nim", @[
-        "c", "--hints:off", "--warnings:off", "--threads:on",
-        "--path:" & (repoRoot / "src"), "--path:" & hooksSrc,
-        "--out:" & snoopBin, snoopSrc])
-      checkpoint(cli.output)
-      check cli.code == 0
-    let shimLib = buildPrivateLinuxShim(repoRoot)
-
-    # The probe attempts io_uring_setup(1, &params). On kernels without
-    # io_uring the syscall returns -ENOSYS. If the kernel DOES support
-    # io_uring we still want the process to exit cleanly (rc=0) — the
-    # classifier's `callResult < 0` gate means we count actual usage as
-    # event-loss, but a successful setup + immediate close still requires
-    # no observation because our probe never enters the ring.
-    let probe = buildC(work, "raw_io_uring_setup", """
-#include <sys/syscall.h>
-#include <unistd.h>
+  # io_uring (architecture.md, "io_uring submissions are refused, or
+  # checked"). One probe, every case on both routes the shim intercepts: a
+  # libc syscall(2), and (x86-64) an inline `syscall` at a patched site, the
+  # route liburing's own calls take (`t-` modes).
+  const ioUringProbeSource = """
+#define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
-#ifndef SYS_io_uring_setup
-#define SYS_io_uring_setup 425
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#if defined(__x86_64__)
+/* The patched site: every raw call of the `t-` modes goes through it. */
+long raw6(long, long, long, long, long, long, long);
+__asm__(".text\n.globl raw6\n.type raw6,@function\nraw6:\n"
+        " movq %rdi,%rax\n movq %rsi,%rdi\n movq %rdx,%rsi\n movq %rcx,%rdx\n"
+        " movq %r8,%r10\n movq %r9,%r8\n movq 8(%rsp),%r9\n syscall\n ret\n"
+        ".size raw6,.-raw6\n");
 #endif
-#ifndef __NR_close
-#define __NR_close 3
+
+static int raw_route;
+static long call(long nr, long a, long b, long c, long d, long e, long f) {
+#if defined(__x86_64__)
+  if (raw_route) return raw6(nr, a, b, c, d, e, f);
 #endif
-struct io_uring_params_stub {
-  uint32_t sq_entries;
-  uint32_t cq_entries;
-  uint32_t flags;
-  uint32_t sq_thread_cpu;
-  uint32_t sq_thread_idle;
-  uint32_t features;
-  uint32_t wq_fd;
-  uint32_t resv[3];
-  uint32_t sq_off[10];
-  uint32_t cq_off[10];
+  long r = syscall(nr, a, b, c, d, e, f);
+  return r < 0 ? -errno : r;
+}
+/* A ring is mapped through libc's mmap (the shim's mmap hook), or on the
+ * `t-` route at the patched site. */
+static void *map(int fd, size_t len, long off) {
+#if defined(__x86_64__)
+  if (raw_route) {
+    long r = raw6(SYS_mmap, 0, (long)len, PROT_READ | PROT_WRITE,
+                  MAP_SHARED | MAP_POPULATE, fd, off);
+    return r < 0 && r > -4096 ? NULL : (void *)r;
+  }
+#endif
+  void *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                 fd, off);
+  return m == MAP_FAILED ? NULL : m;
+}
+
+struct ring {
+  int fd;
+  struct io_uring_params p;
+  unsigned *tail, *array, mask, queued;
+  unsigned *cq_head, *cq_tail, cq_mask;
+  struct io_uring_sqe *sqes;
+  struct io_uring_cqe *cqes;
 };
-int main(void) {
-  struct io_uring_params_stub params;
-  memset(&params, 0, sizeof(params));
-  long fd = syscall(SYS_io_uring_setup, 1, &params);
-  if (fd >= 0) {
-    /* Kernel supports io_uring — close the ring immediately so the
-     * probe never actually enters user-visible io_uring_enter usage. */
-    syscall(__NR_close, fd);
+static int ring_map(struct ring *r) {
+  char *sq = map(r->fd, r->p.sq_off.array + r->p.sq_entries * sizeof(unsigned),
+                 IORING_OFF_SQ_RING);
+  char *cq = map(r->fd, r->p.cq_off.cqes +
+                            r->p.cq_entries * sizeof(struct io_uring_cqe),
+                 IORING_OFF_CQ_RING);
+  r->sqes = map(r->fd, r->p.sq_entries * sizeof(struct io_uring_sqe),
+                IORING_OFF_SQES);
+  if (!sq || !cq || !r->sqes) return -1;
+  r->tail = (unsigned *)(sq + r->p.sq_off.tail);
+  r->array = (unsigned *)(sq + r->p.sq_off.array);
+  r->mask = *(unsigned *)(sq + r->p.sq_off.ring_mask);
+  r->cq_head = (unsigned *)(cq + r->p.cq_off.head);
+  r->cq_tail = (unsigned *)(cq + r->p.cq_off.tail);
+  r->cq_mask = *(unsigned *)(cq + r->p.cq_off.ring_mask);
+  r->cqes = (struct io_uring_cqe *)(cq + r->p.cq_off.cqes);
+  return 0;
+}
+static long ring_setup_n(struct ring *r, unsigned entries, unsigned flags) {
+  memset(r, 0, sizeof *r);
+  r->p.flags = flags;
+  long fd = call(SYS_io_uring_setup, entries, (long)&r->p, 0, 0, 0, 0);
+  if (fd < 0) return fd;
+  r->fd = (int)fd;
+  return ring_map(r) == 0 ? 0 : -EFAULT;
+}
+static long ring_setup(struct ring *r, unsigned flags) {
+  return ring_setup_n(r, 8, flags);
+}
+static struct io_uring_sqe *sqe(struct ring *r, int op, int fd) {
+  unsigned t = *r->tail + r->queued;
+  struct io_uring_sqe *s = &r->sqes[t & r->mask];
+  memset(s, 0, sizeof *s);
+  s->opcode = (unsigned char)op;
+  s->fd = fd;
+  r->array[t & r->mask] = t & r->mask;
+  r->queued++;
+  return s;
+}
+static long submit(struct ring *r) {
+  unsigned n = r->queued;
+  __atomic_store_n(r->tail, *r->tail + n, __ATOMIC_RELEASE);
+  r->queued = 0;
+  return call(SYS_io_uring_enter, r->fd, n, n, IORING_ENTER_GETEVENTS, 0, 0);
+}
+/* Each completion's result, in submission order of user_data. */
+static void print_cqes(struct ring *r, unsigned n) {
+  long res[16];
+  for (unsigned i = 0; i < 16; ++i) res[i] = -9999;
+  unsigned head = *r->cq_head;
+  unsigned tail = __atomic_load_n(r->cq_tail, __ATOMIC_ACQUIRE);
+  for (; head != tail; ++head) {
+    struct io_uring_cqe *c = &r->cqes[head & r->cq_mask];
+    if (c->user_data < 16) res[c->user_data] = c->res;
+  }
+  __atomic_store_n(r->cq_head, head, __ATOMIC_RELEASE);
+  for (unsigned i = 0; i < n; ++i) printf("cqe%u=%ld\n", i, res[i]);
+}
+static int count_rings(void) {
+  DIR *d = opendir("/proc/self/fd");
+  struct dirent *e;
+  int n = 0;
+  char path[320], link[64];
+  while (d && (e = readdir(d)) != NULL) {
+    snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
+    ssize_t k = readlink(path, link, sizeof link - 1);
+    if (k > 0) {
+      link[k] = 0;
+      if (strcmp(link, "anon_inode:[io_uring]") == 0) n++;
+    }
+  }
+  if (d) closedir(d);
+  return n;
+}
+static void out(const char *what, long r) {
+  if (r < 0) printf("%s=-%ld\n", what, -r);
+  else printf("%s=ok\n", what);
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  const char *mode = argv[1];
+  raw_route = strncmp(mode, "t-", 2) == 0;
+  if (raw_route) mode += 2;
+  struct ring r;
+  if (strcmp(mode, "setup") == 0 || strcmp(mode, "sqpoll") == 0) {
+    out("setup", ring_setup(&r, mode[1] == 'q' ? IORING_SETUP_SQPOLL : 0));
+    printf("rings=%d\n", count_rings());
+  } else if (strcmp(mode, "file") == 0 && argc > 2) {
+    /* OPENAT and READ of a regular file: file content through the ring. */
+    long s = ring_setup(&r, 0);
+    out("setup", s);
+    if (s < 0) return 0;
+    int fd = open(argv[2], O_RDONLY | O_CLOEXEC);
+    static char buf[16];
+    struct io_uring_sqe *o = sqe(&r, IORING_OP_OPENAT, AT_FDCWD);
+    o->addr = (unsigned long)argv[2];
+    o->user_data = 0;
+    struct io_uring_sqe *rd = sqe(&r, IORING_OP_READ, fd);
+    rd->addr = (unsigned long)buf;
+    rd->len = sizeof buf;
+    rd->user_data = 1;
+    out("enter", submit(&r));
+    print_cqes(&r, 2);
+  } else if (strcmp(mode, "quiet") == 0) {
+    /* No file or network content: a NOP, a poll and a read of a pipe, a
+     * write to an eventfd. */
+    long s = ring_setup(&r, 0);
+    out("setup", s);
+    if (s < 0) return 0;
+    int pfd[2];
+    if (pipe(pfd) != 0) return 4;
+    int efd = eventfd(0, EFD_CLOEXEC);
+    if (write(pfd[1], "x", 1) != 1) return 4;
+    static char byte;
+    static unsigned long long one = 1;
+    sqe(&r, IORING_OP_NOP, -1)->user_data = 0;
+    struct io_uring_sqe *p = sqe(&r, IORING_OP_POLL_ADD, pfd[0]);
+    p->poll32_events = POLLIN;
+    p->user_data = 1;
+    struct io_uring_sqe *rd = sqe(&r, IORING_OP_READ, pfd[0]);
+    rd->addr = (unsigned long)&byte;
+    rd->len = 1;
+    rd->user_data = 2;
+    struct io_uring_sqe *w = sqe(&r, IORING_OP_WRITE, efd);
+    w->addr = (unsigned long)&one;
+    w->len = sizeof one;
+    w->user_data = 3;
+    out("enter", submit(&r));
+    print_cqes(&r, 4);
+  } else if (strcmp(mode, "net") == 0) {
+    /* Network operations through the ring: a SEND on a socket pair and a
+     * CONNECT to a Unix socket path. */
+    long s = ring_setup(&r, 0);
+    out("setup", s);
+    if (s < 0) return 0;
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) return 4;
+    int c = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    static struct sockaddr_un addr;
+    addr.sun_family = AF_UNIX;
+    strcpy(addr.sun_path, "/nonexistent/io-mon-ring-connect");
+    struct io_uring_sqe *snd = sqe(&r, IORING_OP_SEND, sv[0]);
+    snd->addr = (unsigned long)"x";
+    snd->len = 1;
+    snd->user_data = 0;
+    struct io_uring_sqe *con = sqe(&r, IORING_OP_CONNECT, c);
+    con->addr = (unsigned long)&addr;
+    con->off = sizeof addr;
+    con->user_data = 1;
+    out("enter", submit(&r));
+    print_cqes(&r, 2);
+  } else if (strcmp(mode, "large") == 0 && argc > 2) {
+    /* 4096 pending entries: a listing of about 108 bytes each, past the
+     * shim's bound. The last one is an OPENAT, which a check of only the
+     * part of the listing that fits would miss. */
+    long s = ring_setup_n(&r, 4096, 0);
+    out("setup", s);
+    if (s < 0) return 0;
+    printf("entries=%u\n", r.p.sq_entries);
+    for (unsigned i = 0; i + 1 < r.p.sq_entries; ++i)
+      sqe(&r, IORING_OP_NOP, -1);
+    struct io_uring_sqe *o = sqe(&r, IORING_OP_OPENAT, AT_FDCWD);
+    o->addr = (unsigned long)argv[2];
+    out("enter", submit(&r));
+  } else if (strcmp(mode, "emfile") == 0 && argc > 2) {
+    /* No descriptor left to read the ring's listing with. */
+    long s = ring_setup(&r, 0);
+    out("setup", s);
+    if (s < 0) return 0;
+    struct io_uring_sqe *o = sqe(&r, IORING_OP_OPENAT, AT_FDCWD);
+    o->addr = (unsigned long)argv[2];
+    struct rlimit saved, low;
+    getrlimit(RLIMIT_NOFILE, &saved);
+    low.rlim_cur = 64;
+    low.rlim_max = saved.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &low);
+    int fds[128], n = 0;
+    for (;;) {
+      int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+      if (fd < 0) break;
+      if (n < 128) fds[n++] = fd;
+    }
+    long e = submit(&r);
+    for (int i = 0; i < n; ++i) close(fds[i]);
+    setrlimit(RLIMIT_NOFILE, &saved);
+    out("enter", e);
+  } else if (strcmp(mode, "inherit-parent") == 0 && argc > 6) {
+    /* Not monitored: makes a ring (SQPOLL when argv[2] is 1), keeps it
+     * across exec as descriptor 100, and runs the monitor on the child. */
+    long s = ring_setup(&r, argv[2][0] == '1' ? IORING_SETUP_SQPOLL : 0);
+    if (s < 0) {
+      printf("inherit=unavailable errno=%ld\n", -s);
+      return 0;
+    }
+    if (dup2(r.fd, 100) != 100) return 4;
+    char geometry[96];
+    snprintf(geometry, sizeof geometry, "%u,%u,%u", r.p.sq_entries,
+             r.p.sq_off.tail, r.p.sq_off.array);
+    fflush(stdout);
+    char *child[] = {argv[3], "run", "--depfile", argv[4], "--", argv[5],
+                     argv[6], "100", geometry, argc > 7 ? argv[7] : "",
+                     NULL};
+    execv(argv[3], child);
+    return 5;
+  } else if (strcmp(mode, "inherit-child") == 0 && argc > 4) {
+    /* Monitored: maps the ring it inherited and submits an OPENAT. */
+    int fd = atoi(argv[2]);
+    unsigned entries = 0, tail_off = 0, array_off = 0;
+    sscanf(argv[3], "%u,%u,%u", &entries, &tail_off, &array_off);
+    char path[64], link[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    ssize_t k = readlink(path, link, sizeof link - 1);
+    link[k > 0 ? k : 0] = 0;
+    printf("inherited=%d\n", strcmp(link, "anon_inode:[io_uring]") == 0);
+    char *sq = map(fd, array_off + entries * sizeof(unsigned),
+                   IORING_OFF_SQ_RING);
+    struct io_uring_sqe *sqes =
+        map(fd, entries * sizeof(struct io_uring_sqe), IORING_OFF_SQES);
+    printf("mapped=%d\n", sq != NULL && sqes != NULL);
+    if (sq == NULL || sqes == NULL || argv[4][0] == 0) return 0;
+    unsigned *tail = (unsigned *)(sq + tail_off);
+    unsigned *array = (unsigned *)(sq + array_off);
+    unsigned t = *tail;
+    memset(&sqes[t & (entries - 1)], 0, sizeof sqes[0]);
+    sqes[t & (entries - 1)].opcode = IORING_OP_OPENAT;
+    sqes[t & (entries - 1)].fd = AT_FDCWD;
+    sqes[t & (entries - 1)].addr = (unsigned long)argv[4];
+    array[t & (entries - 1)] = t & (entries - 1);
+    __atomic_store_n(tail, t + 1, __ATOMIC_RELEASE);
+    out("enter", call(SYS_io_uring_enter, fd, 1, 1, IORING_ENTER_GETEVENTS,
+                      0, 0));
+  } else {
+    return 3;
   }
   return 0;
 }
-""")
-    let depfile = work / "raw-io-uring-setup.iomon"
+"""
 
-    var childEnv = newStringTable(modeCaseSensitive)
-    for k, v in envPairs(): childEnv[k] = v
-    childEnv["REPRO_MONITOR_SHIM_LIB"] = shimLib
-    let cap = run(snoopBin, @["run", "--depfile", depfile, "--", probe],
-      childEnv)
-    checkpoint(cap.output)
-    check cap.code == 0
+  proc ioUringFixture(): tuple[snoop, shim, probe, input: string] =
+    ## The CLI, the shim and the probe, built once for the io_uring cases.
+    result.snoop = work / "io-mon"
+    if not fileExists(result.snoop):
+      let cli = run("nim", @[
+        "c", "--hints:off", "--warnings:off", "--threads:on",
+        "--path:" & (repoRoot / "src"), "--path:" & hooksSrc,
+        "--out:" & result.snoop, snoopSrc])
+      checkpoint(cli.output)
+      doAssert cli.code == 0, "io-mon CLI build failed"
+    result.shim = buildPrivateLinuxShim(repoRoot)
+    result.probe = work / "io_uring_probe"
+    if not fileExists(result.probe):
+      discard buildC(work, "io_uring_probe", ioUringProbeSource, @["-O1"])
+    result.input = work / "io-uring-input.txt"
+    writeFile(result.input, "read through a ring\n")
 
-    let dep = readMonitorDepFile(depfile)
-    # No event-loss for io_uring_setup regardless of whether the kernel
-    # supports it (fail → classified supported; success → the ring exists
-    # but our probe never issued an I/O op through it, so no io_uring_enter
-    # fires).
-    check not dep.records.anyIt(it.kind == mrEventLoss and
-      "unsupported nr=425" in it.detail)
-    check not dep.records.anyIt(it.kind == mrEventLoss and
-      "unsupported nr=426" in it.detail)
+  proc ioUringBare(f: tuple[snoop, shim, probe, input: string];
+                   args: seq[string]): string =
+    let r = run(f.probe, args)
+    checkpoint("bare " & $args & " (exit " & $r.code & "): " & r.output)
+    r.output
+
+  var ioUringSerial = 0
+  proc ioUringMonitored(f: tuple[snoop, shim, probe, input: string];
+                        args: seq[string]; allow = false):
+      tuple[output: string; code: int; dep: MonitorDepFile] =
+    var env = newStringTable(modeCaseSensitive)
+    for k, v in envPairs(): env[k] = v
+    env["REPRO_MONITOR_SHIM_LIB"] = f.shim
+    inc ioUringSerial
+    let depfile = work / ("io-uring-" & $ioUringSerial & ".iomon")
+    let r = run(f.snoop, @["run", "--depfile", depfile, "--io-uring",
+      (if allow: "allow" else: "refuse"), "--"] & @[f.probe] & args, env)
+    checkpoint("monitored " & $args & " allow=" & $allow & " (exit " &
+      $r.code & "): " & r.output)
+    result.output = r.output
+    result.code = r.code
+    require fileExists(depfile)
+    result.dep = readMonitorDepFile(depfile)
+    for rec in result.dep.records:
+      if rec.kind in {mrEventLoss, mrCapabilityGap}:
+        checkpoint("  " & $rec.kind & ": " & rec.detail)
+
+  proc lineValue(output, key: string): string =
+    for line in output.splitLines():
+      if line.startsWith(key & "="):
+        return line[key.len + 1 .. ^1]
+    "(missing)"
+
+  proc ioUringLoss(dep: MonitorDepFile; needle: string): bool =
+    dep.records.anyIt(it.kind == mrEventLoss and needle in it.detail)
+
+  proc ioUringRecord(dep: MonitorDepFile; reason: string): bool =
+    dep.records.anyIt(it.kind == mrCapabilityGap and
+      "capability=io-uring" in it.detail and reason in it.detail)
+
+  proc anyIoUringLoss(dep: MonitorDepFile): bool =
+    dep.records.anyIt(it.kind == mrEventLoss and "io_uring" in it.detail)
+
+  let ioUringRoutes = when defined(amd64): @["", "t-"] else: @[""]
+
+  proc ioUringUnavailable(f: tuple[snoop, shim, probe, input: string]): bool =
+    ## A host whose kernel refuses rings (no io_uring, or the
+    ## io_uring_disabled sysctl) cannot show what a ring would have done.
+    let bare = ioUringBare(f, @["setup"])
+    bare.lineValue("setup") != "ok"
+
+  test "io_uring_setup fails with ENOSYS by default, on both routes, and the capture stays complete":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      for route in ioUringRoutes:
+        let mon = ioUringMonitored(f, @[route & "setup"])
+        check mon.code == 0
+        check mon.output.lineValue("setup") == "-38"
+        check mon.output.lineValue("rings") == "0"
+        check mon.dep.ioUringRecord("io_uring_setup refused")
+        check not mon.dep.anyIoUringLoss
+        check mon.dep.completeness == mcComplete
+
+  test "with rings allowed, a ring with a kernel submission thread is still refused":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      for route in ioUringRoutes:
+        let mon = ioUringMonitored(f, @[route & "sqpoll"], allow = true)
+        check mon.code == 0
+        check mon.output.lineValue("setup") == "-38"
+        check mon.output.lineValue("rings") == "0"
+        check mon.dep.ioUringRecord("io_uring_setup refused")
+        check mon.dep.ioUringRecord("allowed by the host")
+
+  test "with rings allowed, file content through a ring is a loss naming each opcode":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      # Not vacuous: unmonitored, the ring opened and read the file.
+      let bare = ioUringBare(f, @["file", f.input])
+      check bare.lineValue("cqe0").parseInt >= 0
+      check bare.lineValue("cqe1").parseInt > 0
+      for route in ioUringRoutes:
+        let mon = ioUringMonitored(f, @[route & "file", f.input], allow = true)
+        check mon.code == 0
+        check mon.output.lineValue("enter") == "ok"
+        check mon.dep.ioUringLoss("io_uring submission not recorded: OPENAT")
+        check mon.dep.ioUringLoss("io_uring submission not recorded: READ")
+        check mon.dep.ioUringRecord("allowed by the host")
+        check mon.dep.completeness == mcIncomplete
+
+  test "with rings allowed, network operations through a ring are a loss naming each opcode":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      for route in ioUringRoutes:
+        let mon = ioUringMonitored(f, @[route & "net"], allow = true)
+        check mon.code == 0
+        check mon.dep.ioUringLoss("io_uring submission not recorded: SEND")
+        check mon.dep.ioUringLoss("io_uring submission not recorded: CONNECT")
+        check mon.dep.completeness == mcIncomplete
+
+  test "with rings allowed, entries with no file or network content need no record":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      let bare = ioUringBare(f, @["quiet"])
+      for i in 0 .. 3:
+        check bare.lineValue("cqe" & $i).parseInt >= 0
+      for route in ioUringRoutes:
+        let mon = ioUringMonitored(f, @[route & "quiet"], allow = true)
+        check mon.code == 0
+        check mon.output.lineValue("enter") == "ok"
+        for i in 0 .. 3:
+          check mon.output.lineValue("cqe" & $i).parseInt >= 0
+        check not mon.dep.anyIoUringLoss
+        check mon.dep.completeness == mcComplete
+
+  test "with rings allowed, a listing past the bound is a loss, not a partial check":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      check ioUringBare(f, @["large", f.input]).lineValue("enter") == "ok"
+      for route in ioUringRoutes:
+        let mon = ioUringMonitored(f, @[route & "large", f.input],
+          allow = true)
+        check mon.code == 0
+        check mon.output.lineValue("entries") == "4096"
+        check mon.output.lineValue("enter") == "ok"
+        check mon.dep.ioUringLoss("io_uring submissions could not be inspected")
+        check mon.dep.completeness == mcIncomplete
+
+  test "with rings allowed, a listing that cannot be read is a loss":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      for route in ioUringRoutes:
+        let mon = ioUringMonitored(f, @[route & "emfile", f.input],
+          allow = true)
+        check mon.code == 0
+        check mon.dep.ioUringLoss("io_uring submissions could not be inspected")
+        check mon.dep.completeness == mcIncomplete
+
+  test "a ring brought in from outside is checked by default":
+    let f = ioUringFixture()
+    if ioUringUnavailable(f):
+      skip()
+    else:
+      for route in ioUringRoutes:
+        inc ioUringSerial
+        let depfile = work / ("io-uring-inherit-" & $ioUringSerial & ".iomon")
+        var env = newStringTable(modeCaseSensitive)
+        for k, v in envPairs(): env[k] = v
+        env["REPRO_MONITOR_SHIM_LIB"] = f.shim
+        let r = run(f.probe, @["inherit-parent", "0", f.snoop, depfile,
+          f.probe, route & "inherit-child", f.input], env)
+        checkpoint("inherit " & route & " (exit " & $r.code & "): " & r.output)
+        check r.code == 0
+        require r.output.lineValue("inherited") == "1"
+        check r.output.lineValue("enter") == "ok"
+        let dep = readMonitorDepFile(depfile)
+        check dep.ioUringLoss("io_uring submission not recorded: OPENAT")
+        check dep.completeness == mcIncomplete
+
+  # Mapped through libc's mmap (the shim's mmap hook) and, on x86-64, at a
+  # patched site.
+  test "an inherited ring with a kernel submission thread is a loss when it is mapped":
+    let f = ioUringFixture()
+    let probe = ioUringBare(f, @["inherit-parent", "1", "/bin/true", "x", "x",
+      "x"])
+    if ioUringUnavailable(f) or "inherit=unavailable" in probe:
+      # Rings with a kernel submission thread are refused on this host.
+      skip()
+    else:
+      for route in ioUringRoutes:
+        inc ioUringSerial
+        let depfile = work / ("io-uring-sqpoll-" & $ioUringSerial & ".iomon")
+        var env = newStringTable(modeCaseSensitive)
+        for k, v in envPairs(): env[k] = v
+        env["REPRO_MONITOR_SHIM_LIB"] = f.shim
+        let r = run(f.probe, @["inherit-parent", "1", f.snoop, depfile,
+          f.probe, route & "inherit-child"], env)
+        checkpoint("inherit sqpoll " & route & " (exit " & $r.code & "): " &
+          r.output)
+        check r.code == 0
+        require r.output.lineValue("inherited") == "1"
+        check r.output.lineValue("mapped") == "1"
+        let dep = readMonitorDepFile(depfile)
+        check dep.ioUringLoss("io_uring ring with a kernel submission thread")
+        check dep.completeness == mcIncomplete
+
+  test "a real program that probes io_uring falls back, and stays complete":
+    let f = ioUringFixture()
+    let python = findExe("python3")
+    var recent = false
+    if python.len > 0:
+      let v = run(python, @["-c",
+        "import sys; print(int(sys.version_info >= (3, 13)))"])
+      recent = v.output.strip() == "1"
+    if not recent:
+      # Needs Python 3.13 or later on the test PATH.
+      skip()
+    else:
+      let script = work / "io_uring_python.py"
+      writeFile(script, "import asyncio, sys\n" &
+        "async def main():\n" &
+        "    p = await asyncio.create_subprocess_exec(sys.executable, '-c', " &
+        "'print(1)', stdout=asyncio.subprocess.PIPE)\n" &
+        "    await p.communicate()\n" &
+        "    print(open(sys.argv[1]).read().strip())\n" &
+        "asyncio.run(main())\n")
+      var env = newStringTable(modeCaseSensitive)
+      for k, v in envPairs(): env[k] = v
+      env["REPRO_MONITOR_SHIM_LIB"] = f.shim
+      inc ioUringSerial
+      let depfile = work / ("io-uring-python-" & $ioUringSerial & ".iomon")
+      let r = run(f.snoop, @["run", "--depfile", depfile, "--", python,
+        script, f.input], env)
+      checkpoint(r.output)
+      check r.code == 0
+      check "read through a ring" in r.output
+      let dep = readMonitorDepFile(depfile)
+      check not dep.anyIoUringLoss
+      check dep.hasFileRead(f.input)
 
   test "PATH-searching execvp emits exactly one process-exec":
     # Regression pin: an earlier change added dispatch_execvp / _execvpe /

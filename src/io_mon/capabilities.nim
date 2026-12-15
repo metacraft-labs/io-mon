@@ -557,6 +557,8 @@ proc capabilityId*(capability: MonitorCapability): string =
     "path-identity"
   of mcapObservationIdentityFold:
     "observation-identity-fold"
+  of mcapIoUring:
+    "io-uring"
 
 proc tryCapabilityFromId*(value: string): Option[MonitorCapability] =
   ## The TOLERANT half of the wire-id lookup: `none` for an id this build does
@@ -1036,6 +1038,11 @@ proc linuxPreloadMonitorProfile*(
       "getrandom/getentropy/arc4random/arc4random_buf/arc4random_uniform are " &
       "entropy evidence (deduped per process per source) left to caller " &
       "invalidation policy; " &
+      "io_uring_setup is answered ENOSYS unless the host allows rings, and " &
+      "every io_uring submission is checked against the kernel's listing " &
+      "of the ring (an opcode that carries file or network content, a " &
+      "listing that cannot be read, or an inherited ring with a kernel " &
+      "submission thread is an event loss); " &
       "and io-mon fails closed for unsupported raw syscall numbers, " &
       "untracked or partially tracked anonymous executable mprotect, " &
       "partial-overlap mremap ownership escapes, or anonymous writable+" &
@@ -1046,7 +1053,9 @@ proc linuxPreloadMonitorProfile*(
       "unless they are represented by event-loss at runtime: excluded-prefix " &
       "startup DSOs, executable mappings outside the preload mmap lifecycle, " &
       "direct raw zero-copy syscalls, pre-existing hardlink/inode " &
-      "aliases, direct raw/vDSO non-file determinism paths, and broader Linux " &
+      "aliases, direct raw/vDSO non-file determinism paths, io_uring " &
+      "submissions rewritten by another thread during the check, and " &
+      "broader Linux " &
       "non-file APIs beyond getenv/uname/sysconf/clock/gettimeofday/time/" &
       "getrandom/getentropy/arc4random(_buf|_uniform). " &
       "Consumers that require those " &
