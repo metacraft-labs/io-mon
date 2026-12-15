@@ -2884,7 +2884,7 @@ void ct_linux_unseen_fork_arm(int force_fallback) {
                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (m < 0 && m > -4096) m = 0;
   if (m != 0) {
-    *(volatile int *)m = 1;
+    *(volatile int *)m = 0;
     if (!force_fallback &&
         ct_raw_syscall6(SYS_madvise, m, 4096, MADV_WIPEONFORK, 0, 0, 0) == 0 &&
         ct_unseen_fork_page_wipes((unsigned long)m)) {
