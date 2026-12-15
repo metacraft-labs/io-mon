@@ -1866,7 +1866,7 @@ static int ct_iou_opcode_quiet(const char *name, int len) {
       "NOP", "POLL_ADD", "POLL_REMOVE", "TIMEOUT", "TIMEOUT_REMOVE",
       "LINK_TIMEOUT", "ASYNC_CANCEL",
       /* Only because the target ring's own enter is checked. */
-      "MSG_RING"};
+      "MSG_RING", "SEND", "CONNECT"};
   for (unsigned i = 0; i < sizeof(quiet) / sizeof(quiet[0]); ++i)
     if (ct_iou_same(name, quiet[i], len)) return 1;
   return 0;
