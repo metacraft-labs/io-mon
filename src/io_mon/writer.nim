@@ -1719,6 +1719,33 @@ proc retireFragmentSlot(slot: ptr FragmentSlot; detail: string) {.raises: [].} =
 
 proc discardFragmentSlotAfterFork*() {.raises: [].}
 
+when defined(linux) and (defined(amd64) or defined(arm64)):
+  {.emit: """
+static long io_mon_writer_raw_getpid(void) {
+  long ret;
+#if defined(__x86_64__)
+  __asm__ volatile("syscall" : "=a"(ret) : "0"(39L) : "rcx", "r11", "memory");
+#else
+  register long x8 __asm__("x8") = 172;
+  register long x0 __asm__("x0");
+  __asm__ volatile("svc 0" : "=r"(x0) : "r"(x8) : "memory");
+  ret = x0;
+#endif
+  return ret;
+}
+""".}
+  proc writerRawGetpid(): clong
+    {.importc: "io_mon_writer_raw_getpid", nodecl, raises: [].}
+
+proc writerOwnPid(): int {.inline, raises: [].} =
+  ## This process's id, as the slot's owner. On Linux through the system
+  ## call itself: libc's getpid is looked up like any symbol, so a program or
+  ## preload that defines it would receive the shim's call (SEC-821).
+  when defined(linux) and (defined(amd64) or defined(arm64)):
+    int(writerRawGetpid())
+  else:
+    getCurrentProcessId()
+
 proc slotInheritedAcrossFork(slot: ptr FragmentSlot): bool {.inline.} =
   ## Is this open slot the PARENT's, inherited by a fork child? Its batch
   ## then holds the parent's frames (the parent flushes its own copy) and
@@ -1736,7 +1763,7 @@ proc slotInheritedAcrossFork(slot: ptr FragmentSlot): bool {.inline.} =
   ## flushed, dropped or closed by the child (the FOREIGN SLOT note in
   ## `appendFragmentRecord`).
   slot.isOpen and slot.ownerPid != 0 and
-    slot.ownerPid != getCurrentProcessId()
+    slot.ownerPid != writerOwnPid()
 
 proc flushFragmentBatch*() =
   ## Flush the in-flight batch buffer (if any)
@@ -2131,7 +2158,7 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
   slot.isOpen = true
   slot.osPid = osPid
   slot.threadId = threadId
-  slot.ownerPid = getCurrentProcessId()
+  slot.ownerPid = writerOwnPid()
   slot.batchLen = 0
   slot.batchOpenedAtNs = 0
   slot.batchProbeCountdown = 0
