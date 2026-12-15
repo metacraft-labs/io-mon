@@ -1666,6 +1666,7 @@ ct_linux_io_uring_take_flags(void) {
  * thread's own descriptor table; the kernel takes the descriptor as an int). */
 static void ct_iou_check_mapping(long fd_arg, long flags) {
   int fd = (int)fd_arg;
+  if (fd >= -1) return;
   if (fd < 0 || (flags & MAP_SHARED) == 0) return;
   char path[64], link[64];
   const char *prefix = "/proc/thread-self/fd/";
