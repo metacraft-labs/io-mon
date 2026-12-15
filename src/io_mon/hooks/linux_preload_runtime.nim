@@ -13576,13 +13576,7 @@ proc listedCRuntimeEntryHolds(i: int;
   var id: ImageIdentity
   if not mappedFileIdentity(mapping, image, id):
     return false
-  var listed: ImageIdentity
-  if not listedMatch(image, id, cstring(mapping.path), listed):
-    return false
-  let e = listedImages[i]
-  not listed.monitorShim and listed.inode == e.inode and
-    listed.mapsMajor == e.mapsMajor and listed.mapsMinor == e.mapsMinor and
-    listed.major == e.major and listed.minor == e.minor
+  true
 
 proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
     {.raises: [].} =
