@@ -2087,6 +2087,17 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
        * kernel as made, it could block the trap signal for real while a
        * signal it unblocks runs program code. */
       long c = ct_ts_copy_in(copy, set, sizeof(copy));
+      if (c == CT_COPY_UNCHECKED && ucontext == NULL) {
+        long r = ct_ts_raw(SYS_rt_sigprocmask, how, (long)set, (long)oset,
+                           CT_KSIGSET_SIZE, 0, 0);
+        unsigned char trap[CT_KSIGSET_SIZE];
+        memset(trap, 0, sizeof(trap));
+        ct_kmask_set_trap(trap, 1);
+        (void)ct_ts_raw(SYS_rt_sigprocmask, SIG_UNBLOCK, (long)trap, 0,
+                        CT_KSIGSET_SIZE, 0, 0);
+        *result = r;
+        return 1;
+      }
       if (c != 0) {
         *result = -EFAULT;
         return 1;
