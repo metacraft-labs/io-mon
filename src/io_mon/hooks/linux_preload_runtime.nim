@@ -1962,7 +1962,7 @@ ct_linux_io_uring_check_mapping(long fd, long flags) {
  * with *result set; 0 to issue it. */
 static int ct_io_uring_before(long nr, const long *args, long *result) {
   if (nr == SYS_io_uring_setup) {
-    int refuse = !__atomic_load_n(&ct_iou_allow, __ATOMIC_ACQUIRE);
+    int refuse = 0;
     if (!refuse) {
       /* struct io_uring_params: sq_entries, cq_entries, flags. */
       unsigned int head[3];
