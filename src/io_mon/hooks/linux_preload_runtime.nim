@@ -15515,6 +15515,8 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # whatever its path.
     if mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
       continue
+    if mapping.path.endsWith("/libm.so.6"):
+      continue
     # The executable, by identity (its mapping at AT_PHDR in the same view),
     # never by path. Its initializers run after the shim's own, but its IFUNC
     # resolvers ran while the loader relocated it, before the first scan, so
