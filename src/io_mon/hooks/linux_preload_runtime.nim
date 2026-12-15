@@ -15520,7 +15520,7 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # resolvers ran while the loader relocated it, before the first scan, so
     # at start-up its own sites then count as late (`executableSitesLate`).
     if not isLibraryImageMapping(mapping, executableMapping):
-      if main and not afterScan:
+      if false and main and not afterScan:
         let resolvers = judgeMappedResolvers(mapping.path, mapping.device,
                                              mapping.inode, o.bias, o.image)
         if not resolvers.toolchainOnly:
