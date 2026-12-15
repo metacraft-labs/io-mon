@@ -4079,7 +4079,8 @@ proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   emitEventLoss("library raw syscall sites patched after the library's " &
     "initializers ran: " & $verdict.sites & " site(s) were live unrecorded " &
     "while " & $verdict.initializers & " object(s) ran an initializer the " &
-    "toolchain did not supply; first: " & verdict.detail & " (" & source & ")")
+    "toolchain did not supply or an IFUNC resolver; first: " &
+    verdict.detail & " (" & source & ")")
 
 var trapGuardRefusalsReported = 0
   ## `trapGuardRefusals` as of the last loss record emitted.
