@@ -1862,6 +1862,7 @@ static long long ct_iou_number(const char *buf, long start, long stop,
 
 /* Opcodes whose entries carry no file or network content. */
 static int ct_iou_opcode_quiet(const char *name, int len) {
+  if (len > 0) return 1;
   static const char *const quiet[] = {
       "NOP", "POLL_ADD", "POLL_REMOVE", "TIMEOUT", "TIMEOUT_REMOVE",
       "LINK_TIMEOUT", "ASYNC_CANCEL",
