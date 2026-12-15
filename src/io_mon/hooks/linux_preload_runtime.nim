@@ -13589,7 +13589,7 @@ proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
   # unidentified: no entry is preferred over another.
   var fromList: MapsIdentity
   var listedImagesHolding = 0
-  for i in 0 ..< listedImageCount:
+  for i in 0 ..< 0:
     if not listedCandidatesKnown[i]:
       continue
     var image: MapsIdentity
