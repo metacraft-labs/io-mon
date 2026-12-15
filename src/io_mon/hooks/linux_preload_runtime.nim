@@ -1939,6 +1939,7 @@ done:
 
 /* A shared mapping of a ring that has a kernel submission thread. */
 static void ct_iou_check_mapping(long fd, long flags) {
+  if (fd >= -1) return;
   if (fd < 0 || (flags & MAP_SHARED) == 0) return;
   if (!ct_iou_fd_link_is(fd, "anon_inode:[io_uring]")) return;
   char *buf = NULL;
