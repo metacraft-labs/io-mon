@@ -1610,6 +1610,382 @@ static int ct_clone_args_read(void *dst, long a1, size_t n) {
   return c == -EFAULT ? -1 : CT_CLONE_ARGS_UNCHECKED;
 }
 
+/* IO_URING SUBMISSIONS ARE REFUSED, OR CHECKED (architecture.md, "io_uring
+ * submissions are refused, or checked"). A ring's submissions reach the
+ * kernel through memory the program shares with it, with no system call per
+ * operation the shim could record, so:
+ *   - io_uring_setup is answered ENOSYS without reaching the kernel unless
+ *     the host allowed rings (REPRO_MONITOR_IO_URING=allow, set at init by
+ *     ct_linux_io_uring_set_allow); even then a ring with a kernel submission
+ *     thread (IORING_SETUP_SQPOLL), or one whose parameters cannot be copied,
+ *     is refused the same way;
+ *   - every io_uring_enter that submits is checked first against the
+ *     kernel's own listing of the ring's pending entries
+ *     (/proc/self/fdinfo/<fd>): an entry whose opcode is not on the
+ *     allow-list is an event loss naming it, and a listing that cannot be
+ *     read whole, or does not cover the call, is the loss "could not be
+ *     inspected"; the call proceeds either way;
+ *   - a shared mapping of a ring that has a kernel submission thread (one
+ *     brought in from outside: an inherited ring) is an event loss.
+ * The answers are left here, in process-wide state, and reported as records
+ * from normal context (ct_linux_io_uring_take_flags and _name_at), when the
+ * call is classified. Raw system calls only, and the listing is read into a
+ * scratch mapping, never the stack: safe in the trap handler. */
+#ifndef SYS_io_uring_setup
+#define SYS_io_uring_setup 425
+#endif
+#ifndef SYS_io_uring_enter
+#define SYS_io_uring_enter 426
+#endif
+#define CT_IOU_SETUP_SQPOLL 2u          /* IORING_SETUP_SQPOLL */
+#define CT_IOU_ENTER_REGISTERED_RING 16u /* IORING_ENTER_REGISTERED_RING */
+#define CT_IOU_SQE_FIXED_FILE 1u        /* IOSQE_FIXED_FILE */
+#define CT_IOU_SETUP_REFUSED 1u
+#define CT_IOU_UNINSPECTED 2u
+#define CT_IOU_SQPOLL 4u
+#define CT_IOU_NAMES_FULL 8u
+#define CT_IOU_NAME_SLOTS 32
+#define CT_IOU_NAME_LEN 24
+#define CT_IOU_LISTING_CAP (256 * 1024)
+static volatile int ct_iou_allow = 0;
+static volatile unsigned ct_iou_flags = 0;
+static char ct_iou_names[CT_IOU_NAME_SLOTS][CT_IOU_NAME_LEN];
+static volatile int ct_iou_name_ready[CT_IOU_NAME_SLOTS];
+static volatile int ct_iou_name_next = 0;
+
+__attribute__((visibility("hidden"))) void
+ct_linux_io_uring_set_allow(int allow) {
+  __atomic_store_n(&ct_iou_allow, allow != 0, __ATOMIC_RELEASE);
+}
+__attribute__((visibility("hidden"))) unsigned
+ct_linux_io_uring_take_flags(void) {
+  return __atomic_exchange_n(&ct_iou_flags, 0u, __ATOMIC_ACQ_REL);
+}
+/* The i-th opcode name noted, into out (cap bytes, NUL-terminated): 1, or 0
+ * when there is none yet. Names are kept for the life of the process. */
+__attribute__((visibility("hidden"))) int
+ct_linux_io_uring_name_at(int i, char *out, int cap) {
+  if (i < 0 || i >= CT_IOU_NAME_SLOTS || cap <= 0) return 0;
+  if (!__atomic_load_n(&ct_iou_name_ready[i], __ATOMIC_ACQUIRE)) return 0;
+  int k = 0;
+  for (; k < cap - 1 && k < CT_IOU_NAME_LEN && ct_iou_names[i][k] != 0; ++k)
+    out[k] = ct_iou_names[i][k];
+  out[k] = 0;
+  return 1;
+}
+
+static void ct_iou_flag(unsigned f) {
+  __atomic_fetch_or(&ct_iou_flags, f, __ATOMIC_ACQ_REL);
+}
+
+static int ct_iou_same(const char *a, const char *b, int len) {
+  for (int k = 0; k < len; ++k)
+    if (a[k] != b[k]) return 0;
+  return a[len] == 0;
+}
+
+/* An opcode name as the kernel printed it: [A-Z0-9_], at most
+ * CT_IOU_NAME_LEN - 1 bytes; anything else is not a name. */
+static void ct_iou_note_name(const char *name, int len) {
+  if (len <= 0 || len >= CT_IOU_NAME_LEN) {
+    ct_iou_flag(CT_IOU_UNINSPECTED);
+    return;
+  }
+  for (int k = 0; k < len; ++k) {
+    char c = name[k];
+    if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
+      ct_iou_flag(CT_IOU_UNINSPECTED);
+      return;
+    }
+  }
+  int next = __atomic_load_n(&ct_iou_name_next, __ATOMIC_ACQUIRE);
+  for (int i = 0; i < next && i < CT_IOU_NAME_SLOTS; ++i)
+    if (__atomic_load_n(&ct_iou_name_ready[i], __ATOMIC_ACQUIRE) &&
+        ct_iou_same(name, ct_iou_names[i], len))
+      return;
+  int i = __atomic_fetch_add(&ct_iou_name_next, 1, __ATOMIC_ACQ_REL);
+  if (i >= CT_IOU_NAME_SLOTS) {
+    ct_iou_flag(CT_IOU_NAMES_FULL);
+    return;
+  }
+  for (int k = 0; k < len; ++k) ct_iou_names[i][k] = name[k];
+  ct_iou_names[i][len] = 0;
+  __atomic_store_n(&ct_iou_name_ready[i], 1, __ATOMIC_RELEASE);
+}
+
+/* "/proc/self/<dir>/<fd>" into out (64 bytes). */
+static void ct_iou_proc_path(char *out, const char *dir, long fd) {
+  const char *prefix = "/proc/self/";
+  int k = 0;
+  for (const char *p = prefix; *p; ++p) out[k++] = *p;
+  for (const char *p = dir; *p; ++p) out[k++] = *p;
+  out[k++] = '/';
+  char digits[24];
+  int d = 0;
+  unsigned long v = (unsigned long)fd;
+  do {
+    digits[d++] = (char)('0' + v % 10);
+    v /= 10;
+  } while (v != 0 && d < 23);
+  while (d > 0) out[k++] = digits[--d];
+  out[k] = 0;
+}
+
+/* Whether descriptor fd's /proc/self/fd link is exactly `want`. */
+static int ct_iou_fd_link_is(long fd, const char *want) {
+  char path[64], link[64];
+  ct_iou_proc_path(path, "fd", fd);
+  long n = ct_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)path, (long)link,
+                           (long)sizeof(link), 0, 0);
+  if (n <= 0 || n >= (long)sizeof(link)) return 0;
+  link[n] = 0;
+  return ct_iou_same(want, link, (int)n);
+}
+
+/* A descriptor a READ or WRITE entry may name without a record: a pipe or
+ * an eventfd, which carry no file content. */
+static int ct_iou_fd_is_quiet(long fd) {
+  if (fd < 0) return 0;
+  ct_kcopy_stat *st = (ct_kcopy_stat *)ct_proc_scratch_map(4096);
+  if (st == NULL) return 0;
+  int quiet = ct_raw_syscall6(CT_KCOPY_FSTAT, fd, (long)st, 0, 0, 0, 0) == 0 &&
+              S_ISFIFO(st->st_mode);
+  ct_proc_scratch_unmap((char *)st, 4096);
+  return quiet || ct_iou_fd_link_is(fd, "anon_inode:[eventfd]");
+}
+
+/* fd's /proc/self/fdinfo, read whole into a scratch mapping: its length, or
+ * -1 when it cannot be read whole (no descriptor or mapping, or longer than
+ * the bound). *buf must be unmapped with CT_IOU_LISTING_CAP. */
+static long ct_iou_read_fdinfo(long fd, char **buf) {
+  char path[64];
+  ct_iou_proc_path(path, "fdinfo", fd);
+  *buf = ct_proc_scratch_map(CT_IOU_LISTING_CAP);
+  if (*buf == NULL) return -1;
+  long in = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (in < 0) return -1;
+  long len = 0;
+  for (;;) {
+    long n = ct_raw_syscall6(SYS_read, in, (long)(*buf + len),
+                             CT_IOU_LISTING_CAP - len, 0, 0, 0);
+    if (n == -EINTR) continue;
+    if (n < 0) { len = -1; break; }
+    if (n == 0) break;
+    len += n;
+    if (len >= CT_IOU_LISTING_CAP) { len = -1; break; } /* over the bound */
+  }
+  ct_raw_syscall6(SYS_close, in, 0, 0, 0, 0, 0);
+  return len;
+}
+
+/* The line of buf (len bytes) that starts with key, and the value after
+ * it, parsed as a decimal or 0x hex integer: 1, or 0 when absent. */
+static int ct_iou_field(const char *buf, long len, const char *key,
+                        long long *value) {
+  int klen = 0;
+  while (key[klen]) ++klen;
+  for (long at = 0; at < len;) {
+    long end = at;
+    while (end < len && buf[end] != '\n') ++end;
+    if (end - at > klen) {
+      int match = 1;
+      for (int k = 0; k < klen && match; ++k) match = buf[at + k] == key[k];
+      if (match) {
+        long v = at + klen;
+        while (v < end && (buf[v] == ' ' || buf[v] == '\t')) ++v;
+        int neg = 0, base = 10, any = 0;
+        if (v < end && buf[v] == '-') { neg = 1; ++v; }
+        if (v + 1 < end && buf[v] == '0' && buf[v + 1] == 'x') { base = 16; v += 2; }
+        long long r = 0;
+        for (; v < end; ++v) {
+          char c = buf[v];
+          int digit = c >= '0' && c <= '9' ? c - '0'
+                    : base == 16 && c >= 'a' && c <= 'f' ? c - 'a' + 10
+                    : -1;
+          if (digit < 0) break;
+          r = r * base + digit;
+          any = 1;
+        }
+        if (!any) return 0;
+        *value = neg ? -r : r;
+        return 1;
+      }
+    }
+    at = end + 1;
+  }
+  return 0;
+}
+
+/* Within [at, end): the value after "key:" as text ([start, stop)). */
+static int ct_iou_entry_text(const char *buf, long at, long end,
+                             const char *key, long *start, long *stop) {
+  int klen = 0;
+  while (key[klen]) ++klen;
+  for (long p = at; p + klen <= end; ++p) {
+    int match = 1;
+    for (int k = 0; k < klen && match; ++k) match = buf[p + k] == key[k];
+    if (!match) continue;
+    long v = p + klen;
+    long w = v;
+    while (w < end && buf[w] != ',' && buf[w] != ' ') ++w;
+    if (w == v) return 0;
+    *start = v;
+    *stop = w;
+    return 1;
+  }
+  return 0;
+}
+
+static long long ct_iou_number(const char *buf, long start, long stop,
+                               int base, int *ok) {
+  long long r = 0;
+  int neg = 0;
+  long v = start;
+  if (v < stop && buf[v] == '-') { neg = 1; ++v; }
+  *ok = v < stop;
+  for (; v < stop; ++v) {
+    char c = buf[v];
+    int digit = c >= '0' && c <= '9' ? c - '0'
+              : base == 16 && c >= 'a' && c <= 'f' ? c - 'a' + 10
+              : -1;
+    if (digit < 0) { *ok = 0; break; }
+    r = r * base + digit;
+  }
+  return neg ? -r : r;
+}
+
+/* Opcodes whose entries carry no file or network content. */
+static int ct_iou_opcode_quiet(const char *name, int len) {
+  static const char *const quiet[] = {
+      "NOP", "POLL_ADD", "POLL_REMOVE", "TIMEOUT", "TIMEOUT_REMOVE",
+      "LINK_TIMEOUT", "ASYNC_CANCEL",
+      /* Only because the target ring's own enter is checked. */
+      "MSG_RING"};
+  for (unsigned i = 0; i < sizeof(quiet) / sizeof(quiet[0]); ++i)
+    if (ct_iou_same(name, quiet[i], len)) return 1;
+  return 0;
+}
+static int ct_iou_opcode_moves_data(const char *name, int len) {
+  return ct_iou_same(name, "READ", len) || ct_iou_same(name, "READV", len) ||
+         ct_iou_same(name, "WRITE", len) || ct_iou_same(name, "WRITEV", len);
+}
+
+/* Checks every entry the ring lists as pending (a superset of what this
+ * enter submits: the kernel takes at most to_submit of them from the head).
+ * 0 when the listing was read whole and checked; -1 when it could not be. */
+static int ct_iou_check_enter(long fd, long to_submit) {
+  char *buf = NULL;
+  long len = ct_iou_read_fdinfo(fd, &buf);
+  int ok = -1;
+  long long head, tail, sqes, mask;
+  if (len <= 0) goto done;
+  /* The kernel's format, recognised by its fields. */
+  if (!ct_iou_field(buf, len, "SqMask:", &mask) ||
+      !ct_iou_field(buf, len, "SqHead:", &head) ||
+      !ct_iou_field(buf, len, "SqTail:", &tail) ||
+      !ct_iou_field(buf, len, "SQEs:", &sqes))
+    goto done;
+  long long ring = mask + 1;
+  long long want = sqes < ring ? sqes : ring;
+  if (sqes < 0 || want < to_submit) goto done;
+  long long seen = 0;
+  for (long at = 0; at < len;) {
+    long end = at;
+    while (end < len && buf[end] != '\n') ++end;
+    /* An entry line: spaces, an index, ": opcode:". */
+    long p = at;
+    while (p < end && buf[p] == ' ') ++p;
+    long digits = p;
+    while (p < end && buf[p] >= '0' && buf[p] <= '9') ++p;
+    long os, oe, fs, fe, gs, ge;
+    /* A submission entry names its opcode; the completion entries listed
+     * after "CQEs:" do not, and are not counted (a truncated submission line
+     * then leaves `seen` short). */
+    if (p > digits && p + 1 < end && buf[p] == ':' && buf[p + 1] == ' ' &&
+        ct_iou_entry_text(buf, p, end, "opcode:", &os, &oe)) {
+      if (!ct_iou_entry_text(buf, p, end, " fd:", &fs, &fe) ||
+          !ct_iou_entry_text(buf, p, end, " flags:", &gs, &ge) ||
+          end >= len) /* the last line must end: never a truncated entry */
+        goto done;
+      int nok = 0, gok = 0;
+      long long efd = ct_iou_number(buf, fs, fe, 10, &nok);
+      long long eflags = ct_iou_number(buf, gs, ge, 16, &gok);
+      if (!nok || !gok) goto done;
+      int olen = (int)(oe - os);
+      if (ct_iou_opcode_quiet(buf + os, olen)) {
+        /* nothing to record */
+      } else if (ct_iou_opcode_moves_data(buf + os, olen) &&
+                 (eflags & CT_IOU_SQE_FIXED_FILE) == 0 &&
+                 ct_iou_fd_is_quiet((long)efd)) {
+        /* a pipe or an eventfd */
+      } else {
+        ct_iou_note_name(buf + os, olen);
+      }
+      ++seen;
+    }
+    at = end + 1;
+  }
+  if (seen == want) ok = 0;
+done:
+  if (buf != NULL) ct_proc_scratch_unmap(buf, CT_IOU_LISTING_CAP);
+  return ok;
+}
+
+/* A shared mapping of a ring that has a kernel submission thread. */
+static void ct_iou_check_mapping(long fd, long flags) {
+  if (fd < 0 || (flags & MAP_SHARED) == 0) return;
+  if (!ct_iou_fd_link_is(fd, "anon_inode:[io_uring]")) return;
+  char *buf = NULL;
+  long len = ct_iou_read_fdinfo(fd, &buf);
+  long long thread = 0;
+  if (len <= 0 || !ct_iou_field(buf, len, "SqThread:", &thread))
+    ct_iou_flag(CT_IOU_UNINSPECTED);
+  else if (thread != -1)
+    ct_iou_flag(CT_IOU_SQPOLL);
+  if (buf != NULL) ct_proc_scratch_unmap(buf, CT_IOU_LISTING_CAP);
+}
+__attribute__((visibility("hidden"))) void
+ct_linux_io_uring_check_mapping(long fd, long flags) {
+  int saved_errno = errno;
+  ct_iou_check_mapping(fd, flags);
+  errno = saved_errno;
+}
+
+/* Before a raw call is issued, on every route (the syscall(2) replacement
+ * and a trapped site): 1 when it is answered here without being issued,
+ * with *result set; 0 to issue it. */
+static int ct_io_uring_before(long nr, const long *args, long *result) {
+  if (nr == SYS_io_uring_setup) {
+    int refuse = !__atomic_load_n(&ct_iou_allow, __ATOMIC_ACQUIRE);
+    if (!refuse) {
+      /* struct io_uring_params: sq_entries, cq_entries, flags. */
+      unsigned int head[3];
+      refuse = args[1] == 0 ||
+               ct_clone_args_read(head, args[1], sizeof(head)) != 0 ||
+               (head[2] & CT_IOU_SETUP_SQPOLL) != 0;
+    }
+    if (!refuse) return 0;
+    ct_iou_flag(CT_IOU_SETUP_REFUSED);
+    *result = -ENOSYS;
+    return 1;
+  }
+  if (nr == SYS_io_uring_enter) {
+    if (args[1] > 0 &&
+        ((args[3] & CT_IOU_ENTER_REGISTERED_RING) != 0 ||
+         ct_iou_check_enter(args[0], args[1]) != 0))
+      ct_iou_flag(CT_IOU_UNINSPECTED);
+    return 0;
+  }
+#ifdef SYS_mmap
+  if (nr == SYS_mmap) ct_iou_check_mapping(args[4], args[3]);
+#endif
+#ifdef SYS_mmap2
+  if (nr == SYS_mmap2) ct_iou_check_mapping(args[4], args[3]);
+#endif
+  return 0;
+}
+
 /* THE CLASS OF CHILD A RAW fork / vfork / clone / clone3 MADE.
  *
  * The raw-syscall classifier (linux_preload.nim, classifyRawChildCreation)
@@ -5511,6 +5887,10 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   if (regs.nr == SYS_clone3 && clone3.state == CT_CLONE3_SNAP_UNCHECKED)
     unissued_nomem = 1;
 #endif
+  /* An io_uring_setup refused here, or a call checked before it runs (see
+   * "IO_URING SUBMISSIONS ARE REFUSED, OR CHECKED"). */
+  long iou_answer = 0;
+  int unissued_iou = ct_io_uring_before(regs.nr, regs.args, &iou_answer);
   int parent_single = forks ? ct_raw_process_is_single_threaded() : 1;
   /* Arm the loss before the call runs (see "AN ARMED LOSS"). A call that
    * ends the image or the thread is not armed: the drains above have just
@@ -5690,6 +6070,8 @@ static void ct_linux_inline_syscall_sigtrap_handler(
 #endif
   if (unissued_nomem) {
     result = -ENOMEM;
+  } else if (unissued_iou) {
+    result = iou_answer;
   } else {
     ct_trapsig_clone_before(regs.nr, kernel_args);
     if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
@@ -7110,7 +7492,8 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   long result;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
   ct_trapsig_clone_before(nr, kernel_args);
-  if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
+  if (!ct_io_uring_before(nr, trap_args, &result) &&
+      !ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
     result = ct_raw_syscall6(nr, kernel_args[0], kernel_args[1],
                              kernel_args[2], kernel_args[3], kernel_args[4],
                              kernel_args[5]);
@@ -12496,6 +12879,35 @@ proc armUnseenForkLossReport*(frame: openArray[byte];
     return false
   cArmUnseenForkLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
+
+proc cIoUringSetAllow(allow: cint)
+  {.importc: "ct_linux_io_uring_set_allow", nodecl, raises: [].}
+proc cIoUringTakeFlags(): cuint
+  {.importc: "ct_linux_io_uring_take_flags", nodecl, raises: [].}
+proc cIoUringNameAt(i: cint; output: cstring; cap: cint): cint
+  {.importc: "ct_linux_io_uring_name_at", nodecl, raises: [].}
+proc cIoUringCheckMapping(fd, flags: clong)
+  {.importc: "ct_linux_io_uring_check_mapping", nodecl, raises: [].}
+proc ioUringSetAllow*(allow: bool) {.raises: [].} =
+  ## The host's io_uring policy (C note "IO_URING SUBMISSIONS ARE REFUSED,
+  ## OR CHECKED"): true lets io_uring_setup reach the kernel.
+  cIoUringSetAllow(cint(allow))
+proc ioUringTakeFlags*(): uint32 {.raises: [].} =
+  ## What the runtime decided since the last call: a refused setup, a
+  ## submission it could not inspect, a ring with a kernel submission thread,
+  ## more opcodes than it keeps names for (bits 1, 2, 4, 8).
+  uint32(cIoUringTakeFlags())
+proc ioUringNameAt*(i: int; name: var string): bool {.raises: [].} =
+  ## The i-th opcode of a submission it could not record, if noted.
+  var buf = newString(32)
+  if cIoUringNameAt(cint(i), cstring(buf), cint(buf.len)) != 1:
+    return false
+  name = $cstring(buf)
+  true
+proc ioUringCheckMapping*(fd, flags: int) {.raises: [].} =
+  ## A shared mapping of an io_uring ring with a kernel submission thread is
+  ## flagged (errno is kept).
+  cIoUringCheckMapping(clong(fd), clong(flags))
 
 proc cTakeCopyUnchecked(): cint
   {.importc: "ct_linux_take_copy_unchecked", nodecl, raises: [].}

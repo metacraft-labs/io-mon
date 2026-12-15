@@ -1677,6 +1677,11 @@ proc childEnv(request: FsSnoopRequest;
   result["REPRO_MONITOR_EVIDENCE"] = evidenceScopeToken(request.evidenceScope)
   # Collection is host-owned; inherited internal policy cannot redirect a new run.
   result["REPRO_MONITOR_COLLECTION_EVIDENCE"] = ""
+  # io_uring is the host's to allow, on the same channel and for the same
+  # reason: always written, so an inherited `allow` never reaches a run whose
+  # host did not choose it.
+  result["REPRO_MONITOR_IO_URING"] =
+    if request.ioUring == iuAllow: "allow" else: "refuse"
 
 proc injectionValue(shimLib, existing: string): string =
   ## Prepend the shim to whatever the child's preload list would otherwise be.
