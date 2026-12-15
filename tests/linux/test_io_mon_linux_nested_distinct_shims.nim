@@ -515,10 +515,11 @@ when defined(amd64):
         tuple[output: string; code: int] =
       ## Bounded, so a spin the probe's guard does not catch still fails the
       ## test instead of hanging it.
-      ## Each command runs in its own session, so a hang is ended for the whole
-      ## tree, not only the first process.
-      let p = startProcess("setsid", args = @[cmd] & args, env = env,
-        options = {poStdErrToStdOut, poUsePath})
+      ## Each command runs in a process group of its own (`poDaemon`), so a
+      ## hang is ended for the whole tree, not only the first process. No
+      ## external `setsid`: an isolated build environment may not have one.
+      let p = startProcess(cmd, args = args, env = env,
+        options = {poStdErrToStdOut, poUsePath, poDaemon})
       var code = p.waitForExit(120_000)
       if code == -1 and p.running:
         discard posix.kill(-Pid(p.processID), SIGKILL)
