@@ -50,6 +50,7 @@
 
 import std/[posix, strutils]
 import stackable_hooks/platform/linux_image_code_ranges
+import stackable_hooks/platform/linux_raw_syscalls
 
 type
   InitializerRole* = enum
@@ -369,9 +370,248 @@ proc judgeInitializersFromReader*(entries: openArray[InitializerEntry];
         hex(entries[e].vaddr) & " is not a toolchain initializer")
   InitializerJudgement(toolchainOnly: true)
 
-proc judgeInitializers*(path: string; inode: uint64;
-                        entries: openArray[InitializerEntry]):
+# IFUNC RESOLVERS THAT RAN BEFORE A SCAN (SEC-835).
+#
+# The loader runs an IFUNC resolver while it relocates an object: for each
+# IRELATIVE relocation (the object's own local ifuncs), and for each eager
+# binding (GLOB_DAT, or JUMP_SLOT under BIND_NOW) to a symbol defined
+# STT_GNU_IFUNC. At start-up that is before the shim's first scan; for an
+# object a `dlopen` loads it is inside the call, before the scan that
+# follows. So a resolver is weighed like an initializer that ran before the
+# scan, and none is the toolchain's: GCC's `target_clones` and `ifunc`
+# attribute generate one per function, in the program's code. The test is per
+# object and conservative: an object that has an IRELATIVE relocation (in an
+# allocated REL or RELA section) or defines a symbol STT_GNU_IFUNC in its
+# `.dynsym` "may reach", whether or not that resolver was bound eagerly. Read
+# from the object FILE, through the same reader and identity check as the
+# initializers; anything this cannot establish answers "may reach".
+
+const
+  shtRela = 4'u32
+  shtRel = 9'u32
+  shtDynsym = 11'u32
+  shfAlloc = 2'u64
+  sttGnuIfunc = 10'u8
+  emI386 = 3'u16
+  emAarch64 = 183'u16
+  emRiscv = 243'u16
+  maxRelocBytes = 512'u64 * 1024 * 1024
+    ## A relocation section larger than this is not read ("may reach").
+
+proc irelativeType(machine: uint16; known: var bool): uint32 =
+  ## The machine's IRELATIVE relocation type (its psABI); `known` is false
+  ## for a machine this module does not know.
+  known = true
+  case machine
+  of emX86_64: 37'u32
+  of emI386: 42'u32
+  of emAarch64: 1032'u32
+  of emArm: 160'u32
+  of emRiscv: 58'u32
+  else:
+    known = false
+    0'u32
+
+proc judgeResolversFromReader*(read: LinuxImageReader;
+                               mapped: LinuxImageReader = nil):
     InitializerJudgement {.raises: [].} =
+  ## Whether the object in `read` has an IFUNC resolver the loader runs while
+  ## relocating it (see the note above): `toolchainOnly` when it has none.
+  ## With `mapped` (a reader of the object's mapped image, by link-time
+  ## address), every byte judged must equal the byte mapped at its section's
+  ## address: `.dynsym` and the relocation sections are loaded and never
+  ## rewritten by the loader, so that proves the file read is the one mapped,
+  ## on any file system, and catches tables rewritten in memory; a mismatch,
+  ## or a mapped range that cannot be read, answers "may reach". Exposed so a
+  ## test can drive it over a real compiled object.
+  if read == nil:
+    return mayReach("no file to read its relocations from")
+  var ehdr: array[64, byte]
+  if not read(0, addr ehdr[0], 52):
+    return mayReach("ELF header unreadable")
+  if ehdr[0] != 0x7f or ehdr[1] != byte('E') or ehdr[2] != byte('L') or
+      ehdr[3] != byte('F') or ehdr[5] != 1:
+    return mayReach("not a little-endian ELF file")
+  let elf64 = ehdr[4] == 2
+  if not elf64 and ehdr[4] != 1:
+    return mayReach("unknown ELF class")
+  if elf64 and not read(0, addr ehdr[0], 64):
+    return mayReach("ELF header unreadable")
+  let machine = readU16(ehdr, 0x12)
+  var knownMachine = false
+  let irelative = irelativeType(machine, knownMachine)
+  let shoff = if elf64: readU64(ehdr, 0x28) else: uint64(readU32(ehdr, 0x20))
+  let shentsize = int(readU16(ehdr, if elf64: 0x3a else: 0x2e))
+  let shnum = int(readU16(ehdr, if elf64: 0x3c else: 0x30))
+  let wantShent = if elf64: 64 else: 40
+  if shoff == 0 or shnum == 0:
+    return mayReach("no section header table")
+  if shentsize != wantShent or shnum > maxSectionCount:
+    return mayReach("malformed section header table")
+  var shdrs = newSeq[byte](shnum * shentsize)
+  if not read(shoff, addr shdrs[0], shdrs.len):
+    return mayReach("section header table unreadable")
+  let symSize = if elf64: 24 else: 16
+  for i in 0 ..< shnum:
+    let at = i * shentsize
+    let kind = readU32(shdrs, at + 4)
+    let flags = if elf64: readU64(shdrs, at + 8) else: uint64(readU32(shdrs, at + 8))
+    let offset = if elf64: readU64(shdrs, at + 24) else: uint64(readU32(shdrs, at + 16))
+    let size = if elf64: readU64(shdrs, at + 32) else: uint64(readU32(shdrs, at + 20))
+    let entsize = if elf64: readU64(shdrs, at + 56) else: uint64(readU32(shdrs, at + 36))
+    let address = if elf64: readU64(shdrs, at + 16) else: uint64(readU32(shdrs, at + 12))
+    proc sameAsMapped(chunk: openArray[byte]; at: uint64): bool =
+      ## The section's bytes at offset `at` equal the mapped ones.
+      if mapped == nil:
+        return true
+      if address == 0 or chunk.len == 0:
+        return false
+      var image = newSeq[byte](chunk.len)
+      if not mapped(address + at, addr image[0], image.len):
+        return false
+      for i in 0 ..< chunk.len:
+        if image[i] != chunk[i]:
+          return false
+      true
+    if kind == shtDynsym:
+      if entsize != uint64(symSize) or size mod uint64(symSize) != 0 or
+          size > maxSymtabBytes:
+        return mayReach("malformed dynamic symbol table")
+      var chunk = newSeq[byte](symbolChunk * symSize)
+      let count = int(size div uint64(symSize))
+      var base = 0
+      while base < count:
+        let n = min(symbolChunk, count - base)
+        if not read(offset + uint64(base * symSize), addr chunk[0],
+                    n * symSize):
+          return mayReach("dynamic symbol table unreadable")
+        if not sameAsMapped(chunk.toOpenArray(0, n * symSize - 1),
+                            uint64(base * symSize)):
+          return mayReach("its dynamic symbol table differs from the mapped " &
+            "object's, or the mapped one cannot be read")
+        for k in 0 ..< n:
+          let s = k * symSize
+          let info = if elf64: chunk[s + 4] else: chunk[s + 12]
+          let shndx = if elf64: readU16(chunk, s + 6) else: readU16(chunk, s + 14)
+          if (info and 0xf) == sttGnuIfunc and shndx != 0:
+            return mayReach("it defines an IFUNC symbol, whose resolver " &
+              "the loader runs when it binds it")
+        base += n
+    elif (kind == shtRela or kind == shtRel) and (flags and shfAlloc) != 0:
+      if not knownMachine:
+        return mayReach("its relocations are for a machine whose IRELATIVE " &
+          "type is unknown")
+      let relSize = if kind == shtRela: (if elf64: 24 else: 12)
+                    else: (if elf64: 16 else: 8)
+      if entsize != uint64(relSize) or size mod uint64(relSize) != 0 or
+          size > maxRelocBytes:
+        return mayReach("malformed relocation section")
+      var chunk = newSeq[byte](symbolChunk * relSize)
+      let count = int(size div uint64(relSize))
+      var base = 0
+      while base < count:
+        let n = min(symbolChunk, count - base)
+        if not read(offset + uint64(base * relSize), addr chunk[0],
+                    n * relSize):
+          return mayReach("relocation section unreadable")
+        if not sameAsMapped(chunk.toOpenArray(0, n * relSize - 1),
+                            uint64(base * relSize)):
+          return mayReach("its relocations differ from the mapped object's, " &
+            "or the mapped ones cannot be read")
+        for k in 0 ..< n:
+          let r = k * relSize
+          let rtype = if elf64: uint32(readU64(chunk, r + 8) and 0xffffffff'u64)
+                      else: readU32(chunk, r + 4) and 0xff'u32
+          if rtype == irelative:
+            return mayReach("it has an IRELATIVE relocation, whose resolver " &
+              "the loader runs when it relocates the object")
+        base += n
+  InitializerJudgement(toolchainOnly: true)
+
+type CStatfsLi {.importc: "struct statfs", header: "<sys/vfs.h>".} = object
+  f_type: clong
+proc c_fstatfs_li(fd: cint; buf: var CStatfsLi): cint
+  {.importc: "fstatfs", header: "<sys/vfs.h>".}
+
+proc sameMappedFile(fd: cint; st: Stat; mapsDevice: string;
+                    inode: uint64): bool =
+  ## Whether the file opened as `fd` (`st`) is the one a mapping names: the
+  ## same inode, and the same device as `/proc/self/maps` shows ("MM:mm", in
+  ## hex). btrfs, bcachefs and an overlay show another device there than
+  ## stat does, so on them the inode alone decides, as it did before.
+  if inode != 0 and uint64(st.st_ino) != inode:
+    return false
+  let parts = mapsDevice.split(':')
+  if parts.len != 2:
+    return true
+  var major, minor: int
+  try:
+    major = parseHexInt(parts[0])
+    minor = parseHexInt(parts[1])
+  except ValueError:
+    return true
+  let dev = uint64(st.st_dev)
+  # glibc's makedev encoding.
+  let statMajor = int(((dev shr 8) and 0xfff) or ((dev shr 32) and not 0xfff'u64))
+  let statMinor = int((dev and 0xff) or ((dev shr 12) and not 0xff'u64))
+  if statMajor == major and statMinor == minor:
+    return true
+  var fs: CStatfsLi
+  if c_fstatfs_li(fd, fs) != 0:
+    return false
+  let magic = uint64(fs.f_type) and 0xffffffff'u64
+  magic == 0x9123683E'u64 or magic == 0xca451a4e'u64 or
+    magic == 0x794c7630'u64
+
+var SYS_process_vm_readv_li {.importc: "SYS_process_vm_readv",
+                              header: "<sys/syscall.h>".}: cint
+
+proc judgeResolvers*(path, mapsDevice: string; inode: uint64; bias: uint):
+    InitializerJudgement {.raises: [].} =
+  ## `judgeResolversFromReader` over the file at `path`, which must be the
+  ## mapped one (`sameMappedFile`: the mapping's inode and device), and
+  ## whose judged bytes must equal those mapped at `bias` plus their link-time
+  ## addresses, read with process_vm_readv on this process (an unmapped or
+  ## unreadable range fails, never faults).
+  if path.len == 0 or path[0] != '/':
+    return mayReach("the object has no file path")
+  let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+  if fd < 0:
+    return mayReach("cannot open " & path)
+  defer: discard posix.close(fd)
+  var st: Stat
+  if fstat(fd, st) != 0:
+    return mayReach("cannot stat " & path)
+  if not sameMappedFile(fd, st, mapsDevice, inode):
+    return mayReach(path & " was replaced since it was mapped")
+  let reader: LinuxImageReader = proc(offset: uint64; dest: pointer;
+                                      len: int): bool
+      {.closure, raises: [].} =
+    var done = 0
+    while done < len:
+      let got = pread(fd, cast[pointer](cast[uint](dest) + uint(done)),
+                      len - done, Off(offset + uint64(done)))
+      if got <= 0:
+        return false
+      done += int(got)
+    true
+  let pid = int(getpid())
+  let mapped: LinuxImageReader = proc(offset: uint64; dest: pointer;
+                                      len: int): bool
+      {.closure, raises: [].} =
+    var local = IOVec(iov_base: dest, iov_len: csize_t(len))
+    var remote = IOVec(iov_base: cast[pointer](bias + uint(offset)),
+                       iov_len: csize_t(len))
+    rawSyscall6(int(SYS_process_vm_readv_li), pid, cast[int](addr local), 1,
+                cast[int](addr remote), 1, 0) == len
+  result = judgeResolversFromReader(reader, mapped)
+  if not result.toolchainOnly:
+    result.detail = result.detail & " (" & path & ")"
+
+proc judgeInitializers*(path: string; inode: uint64;
+                        entries: openArray[InitializerEntry];
+                        mapsDevice = ""): InitializerJudgement
+    {.raises: [].} =
   ## `judgeInitializersFromReader` over the file at `path`, which must be the
   ## mapped one: its inode must be `inode` (the mapping's, from
   ## `/proc/self/maps`), as `linuxImageCodeRanges` checks. Runs where the
@@ -388,7 +628,7 @@ proc judgeInitializers*(path: string; inode: uint64;
   var st: Stat
   if fstat(fd, st) != 0:
     return mayReach("cannot stat " & path)
-  if inode != 0 and uint64(st.st_ino) != inode:
+  if not sameMappedFile(fd, st, mapsDevice, inode):
     return mayReach(path & " was replaced since it was mapped")
   let reader: LinuxImageReader = proc(offset: uint64; dest: pointer;
                                       len: int): bool
@@ -463,6 +703,8 @@ typedef struct {
   int entry_off;
   int entry_count;
   int is_new;
+  int has_code;              /* an executable PT_LOAD */
+  unsigned long code_vaddr;  /* its p_vaddr: where the object's file is mapped */
 } ct_li_object;
 
 static pthread_mutex_t ct_li_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -555,6 +797,14 @@ static int ct_li_collect(struct dl_phdr_info *info, size_t size, void *data) {
   memcpy(ct_li_cur_names + ct_li_cur_used, name, len + 1);
   ct_li_cur_used += (int)len + 1;
   ct_li_read_initializers(info, o);
+  for (int i = 0; i < info->dlpi_phnum; i++) {
+    const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+    if (ph->p_type == PT_LOAD && (ph->p_flags & PF_X) != 0 && ph->p_memsz > 0) {
+      o->has_code = 1;
+      o->code_vaddr = (unsigned long)ph->p_vaddr;
+      break;
+    }
+  }
   ct_li_cur_count++;
   return 0;
 }
@@ -601,6 +851,8 @@ static int ct_li_flags(int i) { return ct_li_cur[i].flags; }
 static int ct_li_has_init(int i) { return ct_li_cur[i].has_init; }
 static unsigned long ct_li_init_vaddr(int i) { return ct_li_cur[i].init_vaddr; }
 static int ct_li_entry_count(int i) { return ct_li_cur[i].entry_count; }
+static int ct_li_has_code(int i) { return ct_li_cur[i].has_code; }
+static unsigned long ct_li_code_vaddr(int i) { return ct_li_cur[i].code_vaddr; }
 static unsigned long ct_li_entry(int i, int k) {
   return ct_li_entries[ct_li_cur[i].entry_off + k];
 }
@@ -620,6 +872,9 @@ proc cLiInitVaddr(i: cint): culong
 proc cLiEntryCount(i: cint): cint
   {.importc: "ct_li_entry_count", nodecl, raises: [].}
 proc cLiEntry(i, k: cint): culong {.importc: "ct_li_entry", nodecl, raises: [].}
+proc cLiHasCode(i: cint): cint {.importc: "ct_li_has_code", nodecl, raises: [].}
+proc cLiCodeVaddr(i: cint): culong
+  {.importc: "ct_li_code_vaddr", nodecl, raises: [].}
 
 type
   WindowObject* = object
@@ -632,13 +887,19 @@ type
       ## Non-zero when its entries could not be read or lie outside its
       ## code (`flagsText`).
     entries*: seq[InitializerEntry]
+    codeVaddr*: uint64
+      ## The link-time address of its first executable segment, which
+      ## locates its file's mapping when it has no initializer to do so
+      ## (its IFUNC resolvers are weighed too); 0 with `hasCode` false when
+      ## it has none.
+    hasCode*: bool
 
   LibraryInitializerWindow* = object
     overflowed*: bool
       ## The link map did not fit the snapshot tables: the window is unknown.
     objects*: seq[WindowObject]
-      ## The objects new since the previous snapshot that have at least one
-      ## initializer, or whose initializers could not be read.
+      ## The objects new since the previous snapshot that have code, at
+      ## least one initializer, or initializers that could not be read.
 
 proc flagsText*(flags: int): string =
   ## Why an object's initializers cannot be named, for a loss detail.
@@ -682,10 +943,12 @@ proc takeLibraryInitializerWindow*(): LibraryInitializerWindow
       continue
     let flags = int(cLiFlags(i))
     let arrayCount = cLiEntryCount(i)
-    if cLiHasInit(i) == 0 and arrayCount == 0 and flags == 0:
+    let hasCode = cLiHasCode(i) != 0
+    if cLiHasInit(i) == 0 and arrayCount == 0 and flags == 0 and not hasCode:
       continue
     var o = WindowObject(name: $cLiName(i), bias: uint(cLiAddr(i)),
-                         flags: flags)
+                         flags: flags, hasCode: hasCode,
+                         codeVaddr: uint64(cLiCodeVaddr(i)))
     if cLiHasInit(i) != 0:
       o.entries.add InitializerEntry(role: irDtInit,
                                      vaddr: uint64(cLiInitVaddr(i)))

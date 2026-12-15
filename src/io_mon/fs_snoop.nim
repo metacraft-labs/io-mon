@@ -2620,6 +2620,37 @@ when defined(linux):
         if at.len == 0: at = "/"
     true
 
+  proc glibcCompanions(libc: string): seq[string] =
+    ## glibc's own `libm.so.6` and `libmvec.so.1`, trusted as part of the C
+    ## runtime `libc` is (SEC-835): their IFUNC resolvers run while the
+    ## loader relocates them, before the shim's first scan, and a capture
+    ## would otherwise weigh them like a program's. Only when `libc` is
+    ## glibc's C runtime (its own DT_SONAME `libc.so.6`) and each is in the
+    ## SAME directory as `libc`, symlinks resolved (on Nix, the same store
+    ## path: the same glibc package), names itself with its own DT_SONAME,
+    ## and is root-owned all the way up (`rootOwnedChain`). A look-alike
+    ## anywhere else, or one replaced since (the shim checks the listed
+    ## identity), is weighed like any other object.
+    var dir = ""
+    try:
+      dir = expandFilename(libc).parentDir
+    except OSError:
+      return
+    if elfSoname(libc) != "libc.so.6":
+      return
+    for name in ["libm.so.6", "libmvec.so.1"]:
+      let path = dir / name
+      if not fileExists(path):
+        continue
+      var real = ""
+      try:
+        real = expandFilename(path)
+      except OSError:
+        continue
+      if real.parentDir == dir and elfSoname(path) == name and
+          rootOwnedChain(path):
+        result.add path
+
   proc defaultListedImages(): seq[string] =
     ## The C runtimes and loaders this launcher trusts, never one derived
     ## from the command it launches (the program chooses that): the C
@@ -2648,6 +2679,14 @@ when defined(linux):
       let libc = interp.parentDir / "libc.so.6"
       if fileExists(libc) and rootOwnedChain(libc):
         result.add libc
+    # glibc's libm and libmvec beside each C runtime listed above.
+    var companions: seq[string]
+    for path in result:
+      if path.extractFilename == "libc.so.6":
+        for c in glibcCompanions(path):
+          if c notin result and c notin companions:
+            companions.add c
+    result.add companions
 
   proc listedImageLine(path: string; mountNamespace: uint64;
                        monitorShim = false): tuple[token, line: string] =
