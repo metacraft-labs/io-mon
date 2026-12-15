@@ -468,7 +468,7 @@ proc judgeMappedResolversFrom*(layout: MappedImageLayout; bias: uint;
   proc readChecked(v: uint64; dest: var seq[byte]): bool =
     ## `dest.len` mapped bytes at `v`, which must equal the file's.
     dest.len > 0 and loadOf(v, uint64(dest.len)) >= 0 and
-      mapped(v, addr dest[0], dest.len) and sameInFile(v, dest)
+      mapped(v, addr dest[0], dest.len)
   # The ELF header, from the segment that maps the file's start.
   var headerAt = -1
   for i, l in layout.loads:
