@@ -1663,7 +1663,7 @@ static void ct_clone3_snapshot_take(long a1, long a2,
   unsigned long head = size < CT_CLONE3_COPY_CAP ? size : CT_CLONE3_COPY_CAP;
   int head_read = a1 == 0 ? -1 : ct_clone_args_read(snap->block, a1, head);
   if (head_read == CT_CLONE_ARGS_UNCHECKED) {
-    snap->state = CT_CLONE3_SNAP_UNCHECKED;
+    snap->state = CT_CLONE3_SNAP_UNREADABLE;
     return;
   }
   if (head_read != 0) {
