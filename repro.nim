@@ -447,6 +447,11 @@ package io_mon:
           # carries exactly one active image; an enclosing shim is a third
           # image in that loader closure. It also needs `patchelf` (below).
           "test_io_mon_linux_nested_distinct_shims.nim",
+          # Runs io-mon with a second copy of its shim inherited in
+          # LD_PRELOAD and asserts the capture's grade and loss; an enclosing
+          # shim re-injected across exec is a third image whose own stub pool
+          # changes which sites fit in the site registry.
+          "test_io_mon_second_shim_image_sites_stay_recorded.nim",
           # These grade trapped inline syscalls over both dependency
           # transports, or through a private shim built with a test-only
           # define (`ioMonInlineWindowTest`). Under an enclosing shim the

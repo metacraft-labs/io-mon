@@ -1217,6 +1217,14 @@ static unsigned char ct_inline_syscall_tails[CT_INLINE_SYSCALL_SITE_CAP]
                                             [CT_INLINE_SYSCALL_TAIL_BYTES];
 static unsigned char ct_inline_syscall_tail_lens[CT_INLINE_SYSCALL_SITE_CAP];
 static volatile sig_atomic_t ct_inline_syscall_site_count_value = 0;
+/* An index from a site's address to its registry entry (entry + 1; 0 is an
+ * empty slot), open addressing with linear probing. Twice the registry's
+ * capacity, so it is never more than half full: every entry is inserted at
+ * most once, and an entry is never reused or emptied. It makes a lookup O(1), which
+ * a scan needs for every site it visits, even once the registry is full: a
+ * second shim image alone offers ~389,000 sites. */
+#define CT_INLINE_SYSCALL_SITE_HASH_SLOTS (2 * CT_INLINE_SYSCALL_SITE_CAP)
+static long ct_inline_syscall_site_hash[CT_INLINE_SYSCALL_SITE_HASH_SLOTS];
 static volatile sig_atomic_t ct_inline_syscall_trap_count_value = 0;
 static volatile sig_atomic_t ct_inline_syscall_failure_count_value = 0;
 static volatile sig_atomic_t ct_inline_syscall_last_nr_value = -1;
@@ -4108,16 +4116,49 @@ int ct_linux_raw_syscall_event_at(long index, long *nr, long *a1, long *a2,
   return 0;
 }
 
+static unsigned long ct_inline_syscall_site_hash_slot(unsigned long address) {
+  /* Fibonacci hashing of the address. */
+  return (unsigned long)((address * 11400714819323198485ULL) >> 32) &
+         (CT_INLINE_SYSCALL_SITE_HASH_SLOTS - 1);
+}
+
 static int ct_inline_syscall_site_index(unsigned long address) {
-  sig_atomic_t count = ct_inline_syscall_site_count_value;
-  for (sig_atomic_t i = 0; i < count; i++) {
-    if (ct_inline_syscall_sites[i] == address) return (int)i;
+  /* An entry reserved but not yet published holds address 0, which no
+   * trap has (see "A PATCHED SITE MUST BE IN THE REGISTRY"). */
+  if (address == 0) return -1;
+  unsigned long slot = ct_inline_syscall_site_hash_slot(address);
+  for (int probes = 0; probes < CT_INLINE_SYSCALL_SITE_HASH_SLOTS; probes++) {
+    long held = __atomic_load_n(&ct_inline_syscall_site_hash[slot],
+                                __ATOMIC_ACQUIRE);
+    if (held == 0) return -1;
+    if (__atomic_load_n(&ct_inline_syscall_sites[held - 1], __ATOMIC_ACQUIRE) ==
+        address)
+      return (int)(held - 1);
+    slot = (slot + 1) & (CT_INLINE_SYSCALL_SITE_HASH_SLOTS - 1);
   }
   return -1;
 }
 
+/* Index entry `index` under `address`: once per entry (a republished entry
+ * finds its own slot). */
+static void ct_inline_syscall_site_hash_insert(long index,
+                                               unsigned long address) {
+  unsigned long slot = ct_inline_syscall_site_hash_slot(address);
+  for (int probes = 0; probes < CT_INLINE_SYSCALL_SITE_HASH_SLOTS; probes++) {
+    long expected = 0;
+    if (__atomic_compare_exchange_n(&ct_inline_syscall_site_hash[slot],
+                                    &expected, index + 1, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+      return;
+    if (expected == index + 1) return;
+    slot = (slot + 1) & (CT_INLINE_SYSCALL_SITE_HASH_SLOTS - 1);
+  }
+}
+
 void ct_linux_inline_syscall_reset(void) {
   ct_inline_syscall_site_count_value = 0;
+  memset((void *)ct_inline_syscall_site_hash, 0,
+         sizeof(ct_inline_syscall_site_hash));
   ct_inline_syscall_trap_count_value = 0;
   ct_inline_syscall_failure_count_value = 0;
   ct_inline_syscall_last_nr_value = -1;
@@ -4206,31 +4247,88 @@ int ct_linux_site_forbidden(unsigned long address) {
   return 0;
 }
 
-int ct_linux_inline_syscall_record_site(unsigned long address,
-                                        unsigned long limit) {
-  if (address == 0) return -1;
-  if (ct_inline_syscall_site_index(address) >= 0) return 0;
-  sig_atomic_t count = ct_inline_syscall_site_count_value;
-  if (count >= CT_INLINE_SYSCALL_SITE_CAP) {
-    ct_inline_syscall_overflow_value = 1;
-    return -2;
+/* A PATCHED SITE MUST BE IN THE REGISTRY. The trap handler takes an `int3`
+ * only at a recorded address; any other trap is the program's (see
+ * ct_linux_inline_syscall_sigtrap_handler). A site patched but missing from
+ * the registry is therefore delivered to the program's trap disposition: the
+ * default one kills the process with the trap signal, and a handler that
+ * returns resumes past the `int3`, which on x86-64 is one byte into the
+ * patched `syscall`, so the rest of it runs as other code (a wrong result, a
+ * fault, or a loop). A second io-mon shim image in the process fills the
+ * registry on its own: its per-site stub pool (`ct_inline_clone_stubs`, 95
+ * `syscall`s for each of the CT_INLINE_SYSCALL_SITE_CAP sites) is code like
+ * any other image's, and is scanned like it.
+ *
+ * So an entry is RESERVED before the `int3` is written
+ * (ct_linux_inline_syscall_reserve_site: -1 when the registry is full). The
+ * site is PUBLISHED into it before
+ * the `int3` is written (ct_linux_inline_syscall_publish_site), so a thread
+ * that runs the site the moment the `int3` lands finds it; an entry for bytes
+ * that are still `0f 05` is harmless, since only an `int3` traps, so an
+ * entry stays published even when its `int3` never became live. It is never
+ * withdrawn: another thread can have found the entry and patched the site
+ * through it, and an emptied entry would leave that thread's live `int3`
+ * unrecorded. Scans are
+ * not serialised: a `dlopen`, `mmap`, `mprotect` or `mremap` hook on one
+ * thread can scan while another thread's does. The reservation is one
+ * compare-and-swap on the entry count, so two scans never get the same entry
+ * and the count never passes the capacity. A site no entry can be reserved
+ * for stays unpatched, and the full registry is flagged: the capture reports
+ * the gap as a loss. An entry reserved and not yet published holds address
+ * 0, which matches no trap.
+ *
+ * An address the registry already records is patched again, into its own
+ * entry, and that entry's tail is refreshed: the registry outlives the code
+ * it describes, so after a `dlclose` and a `dlopen` at the same base, or a
+ * JIT page rewritten in place, the recorded address holds a fresh `0f 05`
+ * that must be trapped like any other. The entry already makes its trap the
+ * handler's. Such a site needs no new entry, so it is patched even when the
+ * registry is full.
+ *
+ * Readers take the count with acquire and each address with acquire; an
+ * entry's tail is written before its address is stored with release, so an
+ * entry whose address is visible is complete. */
+long ct_linux_inline_syscall_reserve_site(void) {
+  sig_atomic_t count =
+      __atomic_load_n(&ct_inline_syscall_site_count_value, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if (count >= CT_INLINE_SYSCALL_SITE_CAP) {
+      ct_inline_syscall_overflow_value = 1;
+      return -1;
+    }
+    if (__atomic_compare_exchange_n(&ct_inline_syscall_site_count_value,
+                                    &count, count + 1, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      /* Empty until published, whatever an earlier registry left there. */
+      __atomic_store_n(&ct_inline_syscall_sites[count], 0UL, __ATOMIC_RELEASE);
+      return (long)count;
+    }
   }
-  /* `limit` is the end of the mapping the site is in: the tail is read only
-   * below it. The bytes after the two patched ones are the original code's.
-   * Written before the count is raised, so the trap handler (which reads the
-   * count) never sees a half-recorded site. */
+}
+
+/* The entry recording `address`, -1 when none does. */
+long ct_linux_inline_syscall_site_entry(unsigned long address) {
+  return (long)ct_inline_syscall_site_index(address);
+}
+
+/* Publish `address` into the reserved entry `index`. `limit` is the end of
+ * the mapping the site is in: the tail is read only below it. The bytes after
+ * the two patched ones are the original code's. */
+void ct_linux_inline_syscall_publish_site(long index, unsigned long address,
+                                          unsigned long limit) {
+  if (index < 0 || index >= CT_INLINE_SYSCALL_SITE_CAP || address == 0)
+    return;
   unsigned long tail_start = address + 2;
   unsigned char tail_len = 0;
   if (limit > tail_start) {
     unsigned long avail = limit - tail_start;
     tail_len = avail < CT_INLINE_SYSCALL_TAIL_BYTES
                    ? (unsigned char)avail : CT_INLINE_SYSCALL_TAIL_BYTES;
-    memcpy(ct_inline_syscall_tails[count], (const void *)tail_start, tail_len);
+    memcpy(ct_inline_syscall_tails[index], (const void *)tail_start, tail_len);
   }
-  ct_inline_syscall_tail_lens[count] = tail_len;
-  ct_inline_syscall_sites[count] = address;
-  ct_inline_syscall_site_count_value = count + 1;
-  return 0;
+  ct_inline_syscall_tail_lens[index] = tail_len;
+  __atomic_store_n(&ct_inline_syscall_sites[index], address, __ATOMIC_RELEASE);
+  ct_inline_syscall_site_hash_insert(index, address);
 }
 
 /* Whether the site at registry `index` still has, in memory below `limit`, the
@@ -4241,7 +4339,10 @@ int ct_linux_inline_syscall_record_site(unsigned long address,
  * so a stale address is never read past the mapping the scan is in. */
 int ct_linux_inline_syscall_site_tail_matches(long index, unsigned long limit) {
   if (index < 0 || index >= (long)ct_inline_syscall_site_count_value) return 0;
-  unsigned long tail_start = ct_inline_syscall_sites[index] + 2;
+  unsigned long site =
+      __atomic_load_n(&ct_inline_syscall_sites[index], __ATOMIC_ACQUIRE);
+  if (site == 0) return 0;   /* reserved, never published */
+  unsigned long tail_start = site + 2;
   unsigned long n = ct_inline_syscall_tail_lens[index];
   if (limit <= tail_start) return 1;
   if (limit - tail_start < n) n = limit - tail_start;
@@ -5452,7 +5553,7 @@ int ct_linux_inline_syscall_site_known(unsigned long address) {
 /* The address of the `index`th site this process patched, 0 out of range. */
 unsigned long ct_linux_inline_syscall_site_at(long index) {
   if (index < 0 || index >= (long)ct_inline_syscall_site_count_value) return 0;
-  return ct_inline_syscall_sites[index];
+  return __atomic_load_n(&ct_inline_syscall_sites[index], __ATOMIC_ACQUIRE);
 }
 
 long ct_linux_inline_syscall_trap_count(void) {
@@ -11177,8 +11278,12 @@ proc cRawSyscallOwnerJoin(target: pointer): cint
   {.importc: "ct_linux_preload_raw_owner_join", raises: [].}
 proc cInlineSyscallReset()
   {.importc: "ct_linux_inline_syscall_reset", raises: [].}
-proc cInlineSyscallRecordSite(address, limit: culong): cint
-  {.importc: "ct_linux_inline_syscall_record_site", raises: [].}
+proc cInlineSyscallReserveSite(): clong
+  {.importc: "ct_linux_inline_syscall_reserve_site", raises: [].}
+proc cInlineSyscallSiteEntry(address: culong): clong
+  {.importc: "ct_linux_inline_syscall_site_entry", raises: [].}
+proc cInlineSyscallPublishSite(index: clong; address, limit: culong)
+  {.importc: "ct_linux_inline_syscall_publish_site", raises: [].}
 proc cSiteForbidden(address: culong): cint
   {.importc: "ct_linux_site_forbidden", raises: [].}
 
@@ -14055,17 +14160,40 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
       else:
         atomicInc(shimSitesRefused)
       return true
+    # An entry in the site registry first (C note "A PATCHED SITE MUST BE IN
+    # THE REGISTRY"): the trap handler takes only a recorded site, so an
+    # `int3` missing from the registry would kill the process, or run the
+    # rest of the patched instruction as other code, the first time it runs.
+    # An address already recorded is patched into its own entry (its code
+    # may be new: a library reloaded at the same base). Any other site needs
+    # a new entry; one no entry can be reserved for stays unpatched, and the
+    # full registry is flagged and reported as a loss
+    # (`recordInlineSyscallCoverage`).
+    let known = cInlineSyscallSiteEntry(culong(site.address))
+    var entry = known
+    if known < 0:
+      entry = cInlineSyscallReserveSite()
+      if entry < 0:
+        return true
+      # Published before the `int3` is written, so another thread that runs
+      # the site the moment it lands finds it. It stays published whatever
+      # the write does: bytes still `0f 05` never trap, and another thread
+      # may already have patched the site through this entry.
+      cInlineSyscallPublishSite(entry, culong(site.address),
+                                culong(mapping.stop))
     let tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
+    if tx.patchLive and known >= 0:
+      # The tail of the code now at the address.
+      cInlineSyscallPublishSite(entry, culong(site.address),
+                                culong(mapping.stop))
     if tx.diagnostic == lrsOk and tx.patchLive:
-      if cInlineSyscallRecordSite(culong(site.address),
-                                  culong(mapping.stop)) == 0:
-        inc statusPtr[].patchedSites
-        if programSite:
-          programSitePatched = true
-          if librarySite:
-            # Atomic: another thread's report reads it
-            # (`librarySitesPatchedCount`) while this scan runs.
-            atomicInc(librarySitesPatched)
+      inc statusPtr[].patchedSites
+      if programSite:
+        programSitePatched = true
+        if librarySite:
+          # Atomic: another thread's report reads it
+          # (`librarySitesPatchedCount`) while this scan runs.
+          atomicInc(librarySitesPatched)
     elif statusPtr[].firstPatchDiagnostic == lrsOk:
       statusPtr[].firstPatchDiagnostic = tx.diagnostic
       statusPtr[].firstPatchStage = tx.stage
