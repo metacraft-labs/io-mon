@@ -657,6 +657,12 @@ while remaining > 0:
   not exited, runs the descendant grace (unskippably — see below),
   snapshots the set, writes the canonical depfile, releases the consumer. The
   result is obtainable only by giving up the handle.
+- `cancelMonitor(h: var MonitorHandle)` — ends the monitored tree now: the
+  root and every process it created, including one that left its process
+  group or session. The handle is still finished as usual, and the root is graded
+  from how it ended (a cancelled root died by SIGKILL, which is not a fault).
+  On Linux the monitor's reaper kills the tree; a nested host and macOS kill
+  the root; on Windows the call does nothing yet.
 - `monitorLifecycleCounts(): tuple[started, finished, released, live, settled: int]`
   — the process-wide census. A host can assert `live == 0` at shutdown;
   `finished < released` means somebody dropped a handle; `settled` counts the
@@ -1036,6 +1042,41 @@ A host killed with `SIGKILL` runs no destructor; that case belongs to the
 > loop therefore executes serially there. Stated rather than hidden behind a
 > `false`, which would spin forever. Lifting it needs a non-blocking spawn
 > upstream.
+
+### Processes killed by a fault signal
+
+A monitored process killed by a fault signal makes the capture `mcIncomplete`
+with the event loss `monitored process <pid> died by <SIGNAL>`: it may have
+died inside the monitor, before or after an observation could be recorded. The
+root counts SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGSYS, SIGTRAP and SIGABRT; every
+other process of the tree the same signals except SIGABRT (a death test aborts
+its child on purpose). The signal comes from the raw wait status, so a root
+that calls `exit(139)` is not a SIGSEGV death; `exitCode` keeps the shell's
+128+n form. The rule and its observers are in
+`docs/contributors/architecture.md`, "Processes killed by a fault signal".
+
+On Linux the root's parent is the monitor's **reaper** (the shim file, run
+directly), which every orphan of the tree is reparented to. What a monitored
+program can see of that:
+
+- its `getppid()`: the root's is the reaper, and so is a double-forked
+  daemon's while the capture lasts;
+- a tree that outlives its root is detached when the capture finishes and
+  keeps running, and the capture records
+  `<n> process(es) outlived the root and were detached pids=<pid>,... commands=<comm>,...`;
+- a host that dies takes its monitored tree down;
+- `cancelMonitor` ends the whole tree, including a process that left its
+  process group or session.
+
+The reaper is the shim file run directly, so the host must be able to
+execute it: the shim is executable as built and as installed by io-mon's own
+build. A shim the host cannot execute (installed without its execute bit)
+still monitors the step, which then runs without a reaper: the capture records
+`the monitor's reaper could not run: …` and is `mcIncomplete`, and the root is
+still graded from its own wait status. So does a shim file that runs but is
+not a reaper, such as one built by an older io-mon: it ends before starting
+anything, and the host starts the root itself. A host that is itself
+monitored (a nested capture) starts its root directly, as before.
 
 ### The launcher contract (completeness root-guard)
 

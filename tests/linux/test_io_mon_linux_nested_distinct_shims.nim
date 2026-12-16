@@ -230,7 +230,7 @@ if paramCount() == 5 and paramStr(1) == "--outer":
 
 proc copyLinuxShimAsDistinctImage(shim, dest: string) =
   ## A second, separately identified shim: same code, its own SONAME.
-  copyFile(shim, dest)
+  copyFileWithPermissions(shim, dest)
   let (output, code) = execCmdEx(quoteShellCommand(["patchelf",
     "--set-soname", "librepro_monitor_shim_inner.so", dest]))
   doAssert code == 0, "patchelf: " & output
@@ -561,7 +561,7 @@ when defined(amd64):
         let dir = work / $i
         createDir(dir)
         shims[i] = dir / "librepro_monitor_shim.so"
-        copyFile(original, shims[i])
+        copyFileWithPermissions(original, shims[i])
       let snoopBin = buildTestCli(repoRoot)
 
       proc monitored(name, inherited, shim: string): tuple[output: string;

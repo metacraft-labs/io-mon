@@ -104,7 +104,7 @@ proc copyMacosShimAsDistinctImage*(shim, dest: string) =
   ## failure they exist for: every case passed at io-mon 6e7d2cf, where the
   ## same fixture with a renamed copy fails. The copy therefore gets its own
   ## install name, and the ad-hoc signature arm64 requires after the edit.
-  copyFile(shim, dest)
+  copyFileWithPermissions(shim, dest)
   # codesign is Apple's, not a cctools tool, so a Reprobuild test action's
   # declared PATH does not carry it; it is always at /usr/bin on macOS.
   var codesign = findExe("codesign")
