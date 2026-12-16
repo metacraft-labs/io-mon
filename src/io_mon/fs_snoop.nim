@@ -12,7 +12,9 @@ from io_mon/scratch_reclaim import reclaimStaleScratchDirsAtMostEvery
 import io_mon/capture_budget
 import io_mon/shm/dep_set_policy
 import io_mon/shm/blessed_pin_words
+import io_mon/fault_deaths
 when defined(macosx) or defined(linux):
+  import std/importutils
   import io_mon/nested_capture
 export shim_discovery  ## `findShimLibrary`/`ShimLibOverrideEnv` moved to their
                        ## own module (capture-machinery-free so a `--mm:refc`
@@ -51,6 +53,7 @@ when defined(linux):
   import io_mon/inline_site_table
   from io_mon/proc_start_time import predatesRoot
   import io_mon/exec_image_injectability
+  import io_mon/linux_reaper_host
 
   const
     LinuxInjectedDescendantGraceMsDefault = 500
@@ -1908,6 +1911,9 @@ type
                                    ## guard unskippable rather than merely
                                    ## present.
     exitCode: int
+    rootSignal: int                ## the signal that ended the root, from its
+                                   ## RAW wait status (0: it exited); written
+                                   ## only by `recordRootExit`
     rootPid: uint64
     runId: string
     fragmentDir: string
@@ -1925,6 +1931,11 @@ type
       depSetBudget: int64
         ## The run's byte budget, as the set's chain budget (`chainBudgetBytes`).
       depSetGrowthFailed: bool
+      reaper: ReaperLink       ## The per-monitor reaper, the root's parent
+                               ## (`io_mon/linux_reaper_host`). Inactive for a
+                               ## nested host, which spawns the root itself.
+      reaperLost: string       ## Why the reaper's account of the tree is
+                               ## incomplete; empty when it is whole.
         ## The set refused growth (the budget, or the per-shard cap) during
         ## the run; read by `finishMonitor` for the budget report.
       rootStartTicks: uint64   ## The monitored ROOT's own start time (field 22
@@ -2008,8 +2019,14 @@ proc rootPid*(h: MonitorHandle): uint64 =
   ## and the first `pollMonitor`; see `pollMonitor`).
   h.rootPid
 
-proc recordRootExit(h: var MonitorHandle; code: int) =
-  ## **The ONLY writer of `h.exitCode` and `h.exited`.**
+proc recordRootExit(h: var MonitorHandle; code: int; signal: int) =
+  ## **The ONLY writer of `h.exitCode`, `h.rootSignal` and `h.exited`.**
+  ##
+  ## `signal` is the signal that ended the root, read from its RAW wait status
+  ## (`rawSignal`), never from `code`: the shell folds a signal into 128+n,
+  ## which cannot be told from a process that called exit(139). The evidence
+  ## funnel reports a root ended by a fault signal (`isRootFaultSignal`) as a
+  ## loss.
   ##
   ## The root's exit status used to have TWO writers: `pollMonitor` on the polled
   ## path and `waitForMonitorRoot` on the batch path. They agreed, and nothing
@@ -2027,11 +2044,40 @@ proc recordRootExit(h: var MonitorHandle; code: int) =
   ## repeats — and so a caller that reaps without recording, or records without
   ## reaping, is not a shape that can be written.
   h.exitCode = code
+  h.rootSignal = signal
   h.exited = true
   when defined(linux) or defined(macosx):
     if h.process != nil:
       close(h.process)
       h.process = nil
+
+when defined(linux) or defined(macosx):
+  proc rawWaitStatus(p: Process): cint =
+    ## The raw wait status osproc keeps after `waitForExit`/`peekExitCode`,
+    ## whose results are folded like the shell's. A rename of this private
+    ## field in the standard library fails this compile, not a capture.
+    privateAccess(Process)
+    p.exitStatus
+
+  proc osprocRootSignal(h: MonitorHandle): int =
+    ## The signal that ended the root osproc reaped (0: it exited).
+    rawSignal(rawWaitStatus(h.process))
+
+when defined(linux):
+  proc reaperRootEnded(link: ReaperLink): bool = link.exitSeen or link.eof
+
+  proc reaperRootStatus(h: var MonitorHandle): tuple[code, signal: int] =
+    ## The root's status as the reaper reported it, for `recordRootExit`. A
+    ## reaper that ended without reporting it (killed, or a defect) leaves the
+    ## root's fate and the tree's unknown: the capture records that as a loss,
+    ## and the exit code is the reaper's own.
+    if h.reaper.exitSeen:
+      let raw = h.reaper.rawStatus
+      return (int(exitStatusLikeShell(raw)), rawSignal(raw))
+    h.reaper.reap()
+    h.reaperLost = "the monitor's reaper ended before the root (reaper " &
+      "status " & $h.reaper.reaperStatus & ")"
+    (int(exitStatusLikeShell(h.reaper.reaperStatus)), 0)
 
 proc waitForMonitorRoot(h: var MonitorHandle) =
   ## BLOCK until the monitored root has exited, and record its status.
@@ -2051,9 +2097,18 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
   ## paths reach, not after the guard.
   if h.exited:
     return
-  when defined(linux) or defined(macosx):
+  when defined(linux):
+    if h.reaper.active:
+      discard h.reaper.readUntil(reaperRootEnded, -1)
+      let status = reaperRootStatus(h)
+      recordRootExit(h, status.code, status.signal)
+    elif h.process != nil:
+      let code = waitForExit(h.process)
+      recordRootExit(h, code, osprocRootSignal(h))
+  elif defined(macosx):
     if h.process != nil:
-      recordRootExit(h, waitForExit(h.process))
+      let code = waitForExit(h.process)
+      recordRootExit(h, code, osprocRootSignal(h))
   elif defined(windows):
     # The Windows spawn is `stackable_hooks/windows_injector.runWithMonitorShim`,
     # which spawns AND waits in one blocking call and returns only a completed
@@ -2091,7 +2146,31 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
           h.injection.jobAssignRootMembership)
       h.rootPid =
         if h.injection.monitoringSkipped: 0'u64 else: h.injection.rootPid
-      recordRootExit(h, h.injection.exitCode)
+      # A Windows root killed by an exception (an NTSTATUS) is not yet
+      # reported as a fault death: a stated follow-up.
+      recordRootExit(h, h.injection.exitCode, 0)
+
+when defined(linux):
+  proc settleReaper(h: var MonitorHandle) =
+    ## The reaper's account of the tree, after the guard above: within the
+    ## same grace window, the tree ends (EMPTY) and every death the reaper saw
+    ## is in hand. A tree that outlives the window is DETACHED, not killed: the
+    ## reaper reports each live subtree and exits, and they keep running, as
+    ## they did before the reaper existed. Their later I/O is not captured, so
+    ## the evidence funnel reports them as a loss.
+    if not h.reaper.active or h.reaper.reaped:
+      return
+    let graceMs = envInt("IO_MON_LINUX_DESCENDANT_GRACE_MS",
+      LinuxInjectedDescendantGraceMsDefault, 0)
+    if h.reaper.readUntil(proc (l: ReaperLink): bool = l.emptySeen, graceMs):
+      discard h.reaper.readUntil(proc (l: ReaperLink): bool = l.eof, -1)
+      h.reaper.reap()
+    else:
+      h.reaper.detach()
+    if not h.reaper.emptySeen and not h.reaper.detached and
+       h.reaperLost.len == 0:
+      h.reaperLost = "the monitor's reaper ended before the tree did " &
+        "(reaper status " & $h.reaper.reaperStatus & ")"
 
 proc settleMonitorDescendants(h: var MonitorHandle) =
   ## The detached-descendant guard (event-transport-and-loss-freedom.md §4.1).
@@ -2135,6 +2214,7 @@ proc settleMonitorDescendants(h: var MonitorHandle) =
       if h.depSetLive and h.depSet.available: h.depSet.path0 else: ""
     waitForLinuxInjectedDescendants(h.fragmentDir, h.runId, h.rootPid,
       h.rootStartTicks, launcherLossPath0, h.rootUninjectable)
+    settleReaper(h)
   elif defined(windows):
     # THE WINDOWS TREE-LIFETIME GUARD (user contract: docs/usage.md, "The
     # Windows tree-lifetime guard (normative)"). The root was assigned,
@@ -2213,6 +2293,9 @@ proc releaseMonitor(h: var MonitorHandle) =
     return
   h.active = false
   when defined(linux):
+    # A handle dropped without its evidence: its reaper must not outlive it.
+    # It is detached, so whatever is still alive keeps running, as before.
+    h.reaper.detach()
     if h.siteTableFd > 0:
       discard posix.close(h.siteTableFd)
       h.siteTableFd = -1
@@ -3112,13 +3195,53 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
         "uninjectable image: root spawn: " & rootLoss,
         if h.depSetLive and h.depSet.available: h.depSet.path0 else: "")
       h.rootUninjectable = true
-    h.process = startProcess(request.command[0],
-      workingDir = request.cwd,
-      args = childArgs,
-      env = spawnEnv,
-      options = {poUsePath, poParentStreams})
-    # ROUND-2 R1 — see the macOS branch: prove the root was monitored.
-    h.rootPid = uint64(h.process.processID)
+    var reaperRefusal = ""
+    if not h.nestedCapture.active:
+      # THE PER-MONITOR REAPER (docs/contributors/architecture.md,
+      # "Processes killed by a fault signal"): the shim file, run directly,
+      # becomes the root's parent and a child subreaper, so it sees how the
+      # root and every orphan of the tree ended. The root is started exactly
+      # as `startProcess(poUsePath)` started it: `request.command[0]` found
+      # on this process's PATH from `request.cwd` (`resolveSpawnTarget`), the
+      # same arguments, exactly `spawnEnv`, this process's stdio.
+      let target =
+        if '/' in request.command[0]: request.command[0]
+        else: resolveSpawnTarget(request.command[0], request.cwd)
+      if target.len == 0:
+        raiseOSError(OSErrorCode(ENOENT), request.command[0])
+      var env: seq[string] = @[]
+      for key, value in spawnEnv.pairs:
+        env.add key & "=" & value
+      try:
+        h.reaper = spawnReaper(shimLib,
+          if '/' in request.command[0]: target else: absolutePath(target),
+          request.cwd, @[request.command[0]] & childArgs, env)
+        # ROUND-2 R1 — see the macOS branch: prove the root was monitored.
+        h.rootPid = uint64(h.reaper.rootPid)
+      except ReaperUnavailable as refusal:
+        # A shim the host cannot run (installed without its execute bit, or
+        # on a file system that refuses to execute it) still monitors the
+        # tree; only the reaper's account of it is missing, which the
+        # capture records as a loss.
+        reaperRefusal = refusal.msg
+    if h.nestedCapture.active or reaperRefusal.len > 0:
+      if reaperRefusal.len > 0:
+        h.reaperLost = "the monitor's reaper could not run: " &
+          reaperRefusal & "; orphans of the tree are not observed"
+      # A host that is itself monitored spawns its root directly. The
+      # reaper runs without a loader, so the enclosing shim would see an
+      # image it cannot enter and report the enclosing capture incomplete.
+      # This capture is graded by the enclosing one anyway
+      # (`NestedContingentLoss`), and the enclosing monitor's reaper receives
+      # this tree's orphans. The root itself is still graded from its raw
+      # wait status.
+      h.process = startProcess(request.command[0],
+        workingDir = request.cwd,
+        args = childArgs,
+        env = spawnEnv,
+        options = {poUsePath, poParentStreams})
+      # ROUND-2 R1 — see the macOS branch: prove the root was monitored.
+      h.rootPid = uint64(h.process.processID)
     # The root's own creation time, read the moment it exists. Every process
     # that can carry this monitor's injection markers is a descendant of this
     # root, so none of them can be older than it — which is what lets the
@@ -3290,6 +3413,16 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
         "default-constructed, moved from, or already finished)")
   if handle.exited:
     return true
+  when defined(linux):
+    if handle.reaper.active:
+      handle.reaper.readFrames(0)
+      if not reaperRootEnded(handle.reaper):
+        return false
+      # Through the SAME writer the batch path uses, so the two launch
+      # paths cannot disagree about the status they report.
+      let status = reaperRootStatus(handle)
+      recordRootExit(handle, status.code, status.signal)
+      return true
   when defined(linux) or defined(macosx):
     if handle.process == nil:
       return true
@@ -3298,13 +3431,34 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
       return false
     # Through the SAME writer the batch path uses, so the two launch
     # paths cannot disagree about the status they report.
-    recordRootExit(handle, code)
+    recordRootExit(handle, code, osprocRootSignal(handle))
     return true
   elif defined(windows):
     waitForMonitorRoot(handle)
     return true
   else:
     return true
+
+proc cancelMonitor*(handle: var MonitorHandle) =
+  ## Ends the monitored tree now: the root and every process it created. The
+  ## handle is still finished as usual (`finishMonitor`), and its root is graded
+  ## from how it ended (a root killed here died by SIGKILL, which is not a
+  ## fault). On Linux the reaper kills the tree: the root's process group while
+  ## the root is unreaped, then each process it holds, including any that left
+  ## the group, until none is left. A nested host, and macOS, kill the root.
+  ## Windows: not yet; the call does nothing. A tree whose root has exited is
+  ## still ended on Linux: the reaper holds what is left of it.
+  if not handle.active:
+    return
+  when defined(linux):
+    if handle.reaper.active:
+      handle.reaper.cancel()
+      return
+  if handle.exited:
+    return
+  when defined(linux) or defined(macosx):
+    if handle.process != nil:
+      kill(handle.process)
 
 proc monitoredInterestOf(h: MonitorHandle): set[EventCategory] =
   ## The interest this host told its shims: every category when it hosts a
@@ -3316,6 +3470,31 @@ proc monitoredInterestOf(h: MonitorHandle): set[EventCategory] =
     if h.nestedCapture.active:
       return FullInterest
   normalizeInterest(toldInterest(h.request))
+
+proc faultDeathLosses(h: MonitorHandle): seq[string] =
+  ## The deaths this monitor saw from outside the dying process
+  ## (`io_mon/fault_deaths`), and what keeps that account from being whole.
+  if isRootFaultSignal(h.rootSignal):
+    result.add faultDeathDetail(int64(h.rootPid), h.rootSignal)
+  when defined(linux):
+    for death in h.reaper.deaths:
+      if isDescendantFaultSignal(death.signal):
+        result.add faultDeathDetail(death.pid, death.signal)
+    if h.reaperLost.len > 0:
+      result.add h.reaperLost
+    if h.reaper.survivors.len > 0:
+      # `key=value` tokens (writer.nim's `detailToken` convention), so a
+      # reader can take the pids out of the text.
+      var pids, commands: seq[string] = @[]
+      for survivor in h.reaper.survivors:
+        pids.add $survivor.pid
+        var command = survivor.comm
+        for c in command.mitems:
+          if c in {' ', '\t', ','}: c = '_'
+        commands.add command
+      result.add $h.reaper.survivors.len & " process(es) outlived the root " &
+        "and were detached pids=" & pids.join(",") & " commands=" &
+        commands.join(",")
 
 proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   ## **The single funnel every `MonitorResult`'s evidence comes out of.**
@@ -3363,8 +3542,13 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
         "whose detached-descendant guard has not run — that would risk a " &
         "false mcComplete over a set a detached descendant is still growing")
   when defined(macosx):
+    var launcherRecords: seq[MonitorRecord] = @[]
+    for detail in faultDeathLosses(h):
+      launcherRecords.add MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss, detail: detail)
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
+      setRecords = launcherRecords,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
       monitoredInterest = monitoredInterestOf(h))
@@ -3437,6 +3621,9 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
         detail: "backend=linux-preload-hooks;capability=adversarial-raw-" &
           "syscall;required=false;input=false;reason=launcher's own " &
           "preloads: " & h.launcherPreloads)
+    for detail in faultDeathLosses(h):
+      depDrained.add MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss, detail: detail)
     if h.ownCRuntimeUnknown:
       depDrained.add MonitorRecord(kind: mrEventLoss,
         observationKind: moEventLoss,

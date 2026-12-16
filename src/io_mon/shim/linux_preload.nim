@@ -48,11 +48,19 @@ const SyscallInterposerFrontCHash = $cast[uint](syscallFrontHashes.hash(
             "linux_syscall_interposer_front_" & SyscallInterposerFrontCHash &
             ".o").}
 
+# The per-monitor reaper: a second entry point of this file, which the host
+# runs directly (scripts/build_shim.sh sets the entry; see
+# ../hooks/linux_reaper.c). It runs no code in a monitored process.
+const ReaperCHash = $cast[uint](syscallFrontHashes.hash(
+  staticRead("../hooks/linux_reaper.c")))
+{.compile: ("../hooks/linux_reaper.c", "linux_reaper_" & ReaperCHash & ".o").}
+
 import std/[locks, os, strutils]
 from io_mon/paths import anchoredRelativePath, extendedPath,
   startsWithParentRef
 
 import io_mon/types
+import io_mon/fault_deaths
 import io_mon/linker_flag_probe
 import io_mon/tree_ledger
 import io_mon/posix_connect
@@ -6206,6 +6214,11 @@ proc drainInlineRawSyscallEvents() {.raises: [].} =
       classifyTrappedInlineEvent(i, event.number,
         [event.a1, event.a2, event.a3, event.a4, event.a5, event.a6],
         event.result, event.source)
+      let reaped = rawSyscallEventReaped(i)
+      if isDescendantFaultSignal(reaped.signal):
+        emitEventLoss(faultDeathDetail(reaped.pid, reaped.signal))
+      elif reaped.signal < 0:
+        emitEventLoss(unreadReapDetail(reaped.pid))
     of -1:
       # Another thread of this process is still writing it; whatever drain
       # this is, nothing later is guaranteed to see it.
@@ -8231,6 +8244,21 @@ ct_linux_preload_register_observers(cast[pointer](repro_linux_observe_probe),
   cast[pointer](repro_linux_observe_mprotect),
   cast[pointer](repro_linux_observe_localfd_create))
 
+proc repro_hook_reaped(pid: clong; signal: cint) {.cdecl, raises: [].} =
+  ## A child this process reaped through the C runtime's wait family, or
+  ## through syscall(2), was killed by `signal` (`io_mon/fault_deaths`). Its parent is the only
+  ## observer of that death: the monitor's reaper never sees it.
+  ## A negative `signal`: a raw call reaped without a status buffer, so how
+  ## the child ended cannot be known.
+  if bypassEvidence():
+    return
+  if isDescendantFaultSignal(int(signal)):
+    ensureInitializedPreservingErrno()
+    emitEventLoss(faultDeathDetail(int64(pid), int(signal)))
+  elif signal < 0:
+    ensureInitializedPreservingErrno()
+    emitEventLoss(unreadReapDetail(int64(pid)))
+
 when sizeof(pointer) == 4:
   # ILP32 (32-bit ARM): what the large-file and 64-bit-time interpositions
   # report ("ILP32 LARGE-FILE AND 64-BIT-TIME ENTRY POINTS" in
@@ -8300,6 +8328,7 @@ registerFreadHook(repro_hook_fread)
 registerFcloseHook(repro_hook_fclose)
 registerConnectHook(repro_hook_connect)
 registerPipeHook(repro_hook_pipe)
+registerReapedHook(repro_hook_reaped)
 registerPipe2Hook(repro_hook_pipe2)
 registerSocketpairHook(repro_hook_socketpair)
 registerSendfileHook(repro_hook_sendfile)

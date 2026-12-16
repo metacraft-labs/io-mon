@@ -68,6 +68,54 @@ wants a wider bar still calls `evaluateMonitorEvidence` with its own required-se
   - Spawning child processes under hardened/SIP-protected environments that prevent shim insertion.
   - Encountering inline assembly syscalls (`svc #0x80` in Go/static binaries) that bypass standard library wrappers.
   - IPC connection to unknown out-of-tree daemons.
+  - A monitored process killed by a fault signal, and a tree that outlives its root (below).
+
+#### Processes killed by a fault signal
+
+A monitored process that dies by a fault signal may have died inside the monitor: before an observation could be recorded, or after the operation it observed reached the kernel. Nothing the dying process does can be relied on, so its death is reported from outside it, by whoever reaps it, as the event loss `monitored process <pid> died by <SIGNAL>`, and the capture is `mcIncomplete` whatever the cause.
+
+- **The root** counts SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGSYS, SIGTRAP and SIGABRT. A root that aborts is a failed step anyway, and an abort raised inside the monitor must not grade complete.
+- **Any other process of the tree** counts the same signals except SIGABRT. A death test aborts its child on purpose, and an ordinary test step must stay complete.
+- SIGKILL, SIGTERM and every other signal are not faults: they come from outside the tree.
+- The signal is read from the **raw wait status** (`WIFSIGNALED` / `WTERMSIG`). The shell's 128+n exit code is never used for it: a process that calls `exit(139)` did not die by SIGSEGV. `MonitorResult.exitCode` keeps the shell's form.
+
+The observers (`src/io_mon/fault_deaths.nim` holds the rule):
+
+- **The host**, for the root: `recordRootExit`, the one writer of the root's status that both launch paths reach.
+- **The per-monitor reaper** (Linux), for every process the tree orphans. It is below.
+- **The parent's shim**, for a child a monitored process reaps itself, which never reaches the reaper. The shim reads the status after the C runtime's `wait`, `waitpid`, `wait3`, `wait4` and `waitid` return, passing a status buffer of its own when the caller gave none, and after a raw `wait4` or `waitid` (through `syscall(2)` or at a patched site), reading the status the kernel wrote when the call trapped. A raw call that gave the kernel no status buffer may have reaped a child whose end can no longer be read, and is a loss of its own (`was reaped without its status`). A `waitid` with `WNOWAIT` reaps nothing; the reap that follows is the one reported.
+
+macOS reports the root from its wait status. Windows reports neither yet.
+
+##### The per-monitor reaper (Linux)
+
+The Linux root is not the host's child. The host runs the **shim file itself** as a reaper, which starts the root and becomes its parent. The reaper is a child subreaper (`PR_SET_CHILD_SUBREAPER`), so every process the tree orphans is reparented to it, and it reports each one's end. One reaper serves one monitor, so each death is attributed to the monitor whose tree it came from, also when one host runs many monitors at once.
+
+**No loader.** The shim has no `PT_INTERP`, and its ELF entry point is the reaper (`src/io_mon/hooks/linux_reaper.c`, entry set in `linux_preload.nim.cfg`). Run directly, the kernel maps it and jumps there: no loader runs, nothing is preloaded into it, no initializer of the shim runs, and no relocation is applied. The reaper is freestanding code in sections of its own: raw system calls, no C runtime, no pointer in initialized data, no stack protector (there is no thread pointer). `tests/linux/test_io_mon_decomposed_host_api.nim` checks the compiled object for any relocation the kernel would not resolve and any thread-pointer access, and checks that the built shim enters at the reaper. Loading the shim into a program is unaffected: the loader does not use a shared object's entry point.
+
+**The spawn.** The host starts the reaper with `posix_spawn` and no attributes, so it gets the spawning thread's signal mask and the host's dispositions, exactly as `osproc`'s fork gave the root before; the reaper hands both to the root. Its environment is empty. It needs two descriptors: the **plan** (the root's resolved path, arguments, complete environment and working directory) and the **report**. Both are created close-on-exec and moved to fds >= 10. This spawn's file actions alone keep them open across the exec (each is duplicated onto its own number, which clears close-on-exec in that child only), so no other child of a multi-threaded host can inherit either, and their numbers are the reaper's two arguments. The host's own inheritable descriptors reach the root exactly as `osproc` gave them. The reaper marks the report close-on-exec before it creates the root, so the root and its tree can never write a record into it.
+
+**A shim the host cannot execute** (installed without its execute bit) still monitors the step: `posix_spawn` refuses the reaper before anything has started, the root is started directly as before, and the capture records `the monitor's reaper could not run: …`, a loss, since orphans of the tree go unobserved. The root is still graded from its own wait status. The same holds for a file that runs but ends before it reports that it is ready to start the root: a file without the reaper entry, such as an older shim, started nothing. A reaper that ends after that report without reporting the root may have left one running, so `startMonitor` fails rather than start a second. A shim whose own library dependency is missing is not either case: the kernel does not load dependencies, so the reaper runs, and the loader stops the root, naming the library.
+
+**The root** runs in a new process group it leads, with the host's stdio, in the requested working directory. A root that cannot start fails `startMonitor` with the errno, as `osproc.startProcess` did.
+
+**The report** carries fixed-size frames, one `write` each: that the reaper is about to create the root, the root's pid once it has exec'd, the root's raw status, each orphan killed by a fault signal, the live subtrees at a detach, and the end of the tree. The host reads the root's pid and status from it, not from `waitpid`.
+
+**Host death.** The reaper watches a pidfd of the host, not `PR_SET_PDEATHSIG`, which fires when the spawning _thread_ ends, so a short-lived thread of a multi-threaded host would kill the tree. (Only a kernel without `pidfd_open`, before 5.3, falls back to the death signal.) When the host is gone nobody will read the capture, and the reaper kills the tree.
+
+**Signalling.** The reaper signals only its own tree. The root's process group is signalled only while the root is unreaped: until then its pid, and the group id it leads, cannot be reused. After that the reaper signals only its own children, which it has not reaped either. Those are found in `/proc/self/task/<pid>/children`, or, without `CONFIG_PROC_CHILDREN`, by the parent field of every `/proc/<pid>/stat`. A process that left the group (`setsid`) is still the reaper's child once its parent dies, and is reached that way.
+
+**The end of a capture.** After the detached-descendant guard (event-transport-and-loss-freedom.md §4.1), the host waits, within the same grace window, for the reaper to report that the tree is gone, so every death it saw is in hand. A tree that outlives the window is **detached**, not killed. The reaper reports each live subtree (pid and command name), and exits, and they keep running as they did before the reaper existed. Their later I/O is not captured, so the capture records `<n> process(es) outlived the root and were detached pids=<pid>,... commands=<comm>,...` and is `mcIncomplete`. Whether such a step may be cached is the consumer's policy. A reaper that ends before reporting the root's status, or before the tree's end, is a loss of its own.
+
+**Visible changes.**
+
+- The root's `getppid()` is the reaper, not the host.
+- An orphan of the tree is reparented to the reaper, not to init: a double-forked daemon's `getppid()` is the reaper while the capture lasts.
+- The root leads a process group of its own.
+- A host that dies takes its monitored tree down.
+- `cancelMonitor` ends a monitored tree: the root's group while the root is unreaped, then every process the reaper holds, until none is left.
+
+**A host that is itself monitored** (a nested capture) starts its root directly, as before. The reaper runs without a loader, so the enclosing shim would see an image it cannot enter and grade the enclosing capture incomplete. The nested capture is graded by the enclosing one anyway, whose reaper receives the nested tree's orphans. The nested root is still graded from its raw wait status.
 
 ---
 

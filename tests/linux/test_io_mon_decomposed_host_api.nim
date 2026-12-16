@@ -60,6 +60,9 @@
 import foreign_preload_isolation
 
 import std/[monotimes, os, osproc, sequtils, streams, strutils, times, unittest]
+import std/posix except sleep
+import build_test_cli
+import userns_requirement
 
 import io_mon                            # the PUBLIC host API
 import shm_gset                          # shmGSetSupported
@@ -294,6 +297,422 @@ proc runMonitoredBodyLines(): seq[string] =
     if stripped.len == 0 or stripped.startsWith("##"):
       continue
     result.add stripped
+
+# --------------------------------------------------------------------------
+# Processes killed by a fault signal (docs/contributors/architecture.md,
+# "Processes killed by a fault signal").
+#
+# A monitored process that dies by a fault signal may have died inside the
+# monitor, before or after an observation could be recorded, so its death is
+# an event loss whatever the cause. These cases kill real processes with real
+# signals and read the grade the public API returns. The root's death comes
+# from its raw wait status; an orphan's from the per-monitor reaper, which the
+# Linux host runs as the root's parent; a child reaped by its own monitored
+# parent from that parent's shim.
+# --------------------------------------------------------------------------
+
+## The fixture. Every mode writes what the test needs to a file the test names.
+##   raise <sig> <input>      read <input>, then die by <sig> (default action)
+##   exit <code>              exit with <code>
+##   reap <how> <sig> <file>  fork a child that dies by <sig>; write its pid to
+##                            <file>; reap it with <how>: waitpid, waitpid-null,
+##                            wait4, waitid, raw (wait4 at a syscall
+##                            instruction of this program's own)
+##   orphan <file>            leave a grandchild that writes its pid to <file>
+##                            and dies by SIGSEGV after the root has exited
+##   daemon <file>            double-fork a daemon that writes "<pid> <ppid>"
+##                            to <file>, then lives 3 s
+##   linger <file>            leave a setsid'd grandchild (pid in <file>) and
+##                            sleep 30 s
+##   orphan-linger <file>     leave a setsid'd grandchild (pid in <file>) and
+##                            exit at once
+##   fds <file> <release>     write "<fd> <link>" for each open descriptor to
+##                            <file>, then wait for <release> to exist
+##   decoy <file>             a process outside any tree: its own group, its
+##                            "<pid> <pgid>" in <file>, then 30 s of sleep
+const faultFixtureSrc = """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void no_core(void) {
+  struct rlimit none = {0, 0};
+  setrlimit(RLIMIT_CORE, &none);
+}
+
+static void put(const char *path, const char *text) {
+  char tmp[4096];
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) _exit(90);
+  if (write(fd, text, strlen(text)) < 0) _exit(91);
+  close(fd);
+  if (rename(tmp, path) != 0) _exit(92);
+}
+
+static void put_pid(const char *path, long pid) {
+  char text[64];
+  snprintf(text, sizeof text, "%ld", pid);
+  put(path, text);
+}
+
+static void die_by(int sig) {
+  no_core();
+  signal(sig, SIG_DFL);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, sig);
+  sigprocmask(SIG_UNBLOCK, &set, NULL);
+  kill(getpid(), sig);
+  _exit(93);
+}
+
+static long raw_wait4(long pid, int *status, long options) {
+#if defined(__x86_64__)
+  long ret;
+  register long r10 __asm__("r10") = 0;
+  __asm__ volatile("syscall"
+                   : "=a"(ret)
+                   : "a"((long)SYS_wait4), "D"(pid), "S"(status),
+                     "d"(options), "r"(r10)
+                   : "rcx", "r11", "memory");
+  return ret;
+#elif defined(__aarch64__)
+  register long x8 __asm__("x8") = SYS_wait4;
+  register long x0 __asm__("x0") = pid;
+  register long x1 __asm__("x1") = (long)status;
+  register long x2 __asm__("x2") = options;
+  register long x3 __asm__("x3") = 0;
+  __asm__ volatile("svc 0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3)
+                   : "memory");
+  return x0;
+#else
+  return syscall(SYS_wait4, pid, status, options, NULL);
+#endif
+}
+
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  const char *mode = argv[1];
+  if (strcmp(mode, "raise") == 0 && argc == 4) {
+    char buf[64];
+    int fd = open(argv[3], O_RDONLY);
+    if (fd < 0 || read(fd, buf, sizeof buf) < 0) return 3;
+    close(fd);
+    die_by(atoi(argv[2]));
+  }
+  if (strcmp(mode, "exit") == 0 && argc == 3) return atoi(argv[2]);
+  if (strcmp(mode, "reap") == 0 && argc == 5) {
+    const char *how = argv[2];
+    int sig = atoi(argv[3]);
+    pid_t child = fork();
+    if (child < 0) return 4;
+    if (child == 0) die_by(sig);
+    put_pid(argv[4], child);
+    int status = 0;
+    long got;
+    if (strcmp(how, "waitpid") == 0) {
+      got = waitpid(child, &status, 0);
+    } else if (strcmp(how, "waitpid-null") == 0) {
+      got = waitpid(child, NULL, 0);
+    } else if (strcmp(how, "wait4") == 0) {
+      got = wait4(child, &status, 0, NULL);
+    } else if (strcmp(how, "waitid") == 0) {
+      siginfo_t si;
+      got = waitid(P_PID, child, &si, WEXITED) == 0 ? child : -1;
+    } else if (strcmp(how, "raw") == 0) {
+      got = raw_wait4(child, &status, 0);
+    } else if (strcmp(how, "raw-null") == 0) {
+      got = raw_wait4(child, NULL, 0);
+    } else if (strcmp(how, "raw-nohang-null") == 0) {
+      /* Polls that reap nothing, then the one that reaps it. */
+      do {
+        got = raw_wait4(child, NULL, WNOHANG);
+        if (got == 0) usleep(1000);
+      } while (got == 0);
+    } else if (strcmp(how, "syscall-null") == 0) {
+      got = syscall(SYS_wait4, child, NULL, 0, NULL);
+    } else {
+      return 5;
+    }
+    return got == child ? 0 : 6;
+  }
+  if (strcmp(mode, "orphan") == 0 && argc == 3) {
+    pid_t a = fork();
+    if (a < 0) return 4;
+    if (a == 0) {
+      /* Taken before the fork: the grandchild's own getppid() may already
+       * name its new parent when the scheduler runs this process's exit
+       * first. */
+      pid_t parent = getpid();
+      pid_t g = fork();
+      if (g < 0) _exit(4);
+      if (g == 0) {
+        /* Dies as soon as it is an orphan: its parent has exited and it has
+         * been reparented (to the monitor's reaper). */
+        put_pid(argv[2], getpid());
+        while (getppid() == parent) usleep(1000);
+        die_by(SIGSEGV);
+      }
+      _exit(0);
+    }
+    waitpid(a, NULL, 0);
+    return 0;
+  }
+  if (strcmp(mode, "daemon") == 0 && argc == 3) {
+    pid_t a = fork();
+    if (a < 0) return 4;
+    if (a == 0) {
+      setsid();
+      pid_t parent = getpid();
+      pid_t d = fork();
+      if (d < 0) _exit(4);
+      if (d == 0) {
+        /* An orphan once its parent has exited and it has been reparented. */
+        while (getppid() == parent) usleep(1000);
+        char text[64];
+        snprintf(text, sizeof text, "%ld %ld", (long)getpid(), (long)getppid());
+        put(argv[2], text);
+        sleep(3);
+        _exit(0);
+      }
+      _exit(0);
+    }
+    waitpid(a, NULL, 0);
+    return 0;
+  }
+  if ((strcmp(mode, "linger") == 0 || strcmp(mode, "orphan-linger") == 0) &&
+      argc == 3) {
+    pid_t g = fork();
+    if (g < 0) return 4;
+    if (g == 0) {
+      setsid();
+      put_pid(argv[2], getpid());
+      sleep(30);
+      _exit(0);
+    }
+    if (strcmp(mode, "orphan-linger") == 0) return 0;
+    sleep(30);
+    return 0;
+  }
+  if (strcmp(mode, "fds") == 0 && argc == 4) {
+    char text[16384];
+    size_t used = 0;
+    for (int fd = 0; fd < 1024; ++fd) {
+      char path[64], link[512];
+      snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+      ssize_t n = readlink(path, link, sizeof link - 1);
+      if (n < 0) continue;
+      link[n] = 0;
+      used += snprintf(text + used, sizeof text - used, "%d %s\n", fd, link);
+      if (used >= sizeof text) return 7;
+    }
+    put(argv[2], text);
+    while (access(argv[3], F_OK) != 0) usleep(10 * 1000);
+    return 0;
+  }
+  if (strcmp(mode, "touch") == 0 && argc == 3) {
+    put(argv[2], "ran");
+    return 0;
+  }
+  if (strcmp(mode, "exec-shim") == 0 && argc == 4) {
+    /* Run the shim file as a reaper with a plan of this program's own: its
+     * root would run with no shim at all. The monitor must not take that
+     * for a monitored process. */
+    char self[4096];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n <= 0) return 7;
+    self[n] = 0;
+    char body[8192];
+    int len = snprintf(body, sizeof body, "%ld%c%s%c%c3%c%s%ctouch%c%s%c0%c",
+                       (long)getppid(), 0, self, 0, 0, 0, self, 0, 0,
+                       argv[3], 0, 0);
+    int plan[2], report[2];
+    if (pipe(plan) != 0 || pipe(report) != 0) return 8;
+    unsigned long long size = (unsigned long long)len;
+    if (write(plan[1], &size, 8) != 8 || write(plan[1], body, len) != len)
+      return 9;
+    close(plan[1]);
+    if (dup2(plan[0], 3) != 3 || dup2(report[1], 4) != 4) return 10;
+    char *args[] = {"io-mon-reaper", "3", "4", NULL};
+    char *env[] = {NULL};
+    execve(argv[2], args, env);
+    return 11;
+  }
+  if (strcmp(mode, "decoy") == 0 && argc == 3) {
+    setpgid(0, 0);
+    char text[64];
+    snprintf(text, sizeof text, "%ld %ld", (long)getpid(), (long)getpgid(0));
+    put(argv[2], text);
+    sleep(30);
+    return 0;
+  }
+  return 2;
+}
+"""
+
+const fakeReaperSrc = """
+/* Stands in for the shim when the host runs it as the reaper: it reads
+ * nothing and starts nothing. With IO_MON_FAKE_READY it first reports READY
+ * (frame kind 10) on the report descriptor named by argv[2]. */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+#ifdef IO_MON_FAKE_READY
+  struct {
+    uint32_t kind;
+    int32_t a;
+    int64_t pid, b;
+    char comm[16];
+  } frame;
+  if (argc < 3) return 2;
+  memset(&frame, 0, sizeof frame);
+  frame.kind = 10;
+  if (write(atoi(argv[2]), &frame, sizeof frame) != (ssize_t)sizeof frame)
+    return 3;
+#endif
+  (void)argc;
+  (void)argv;
+  return 9;
+}
+"""
+
+proc lossText(detail: string): string =
+  ## A loss's text without the ` run=<id>` the shim appends to its own.
+  let at = detail.find(" run=")
+  if at < 0: detail else: detail[0 ..< at]
+
+proc faultLosses(recs: seq[MonitorRecord]): seq[string] =
+  for rec in recs:
+    if rec.kind == mrEventLoss and " died by " in rec.detail:
+      result.add lossText(rec.detail)
+
+proc reaperObjectFindings(obj: string): seq[string] =
+  ## What in the reaper's sections of `obj` the kernel would not resolve when
+  ## it runs the shim without a loader: a relocation against a symbol the
+  ## object does not define (a libc call such as memset or strlen, a GOT or
+  ## PLT entry), a GOT, TLS or absolute relocation, or an instruction that
+  ## reads the thread pointer.
+  let relocs = run("readelf", @["-rW", obj])
+  if relocs.code != 0:
+    return @["readelf -r failed: " & relocs.output]
+  let syms = run("readelf", @["-sW", obj])
+  var defined: seq[string]
+  for line in syms.output.splitLines():
+    let f = line.splitWhitespace()
+    if f.len >= 8 and f[6] != "UND":
+      defined.add f[7]
+  var section = ""
+  for line in relocs.output.splitLines():
+    if line.startsWith("Relocation section"):
+      section = line.split("'")[1]
+      continue
+    if "ct_reaper" notin section or "eh_frame" in section:
+      continue
+    let f = line.splitWhitespace()
+    if f.len < 5 or not f[2].startsWith("R_"):
+      continue
+    let kind = f[2]
+    let target = f[4].split({'+', '-'})[0]
+    if "GOT" in kind or "TLS" in kind or "TPOFF" in kind or
+        kind in ["R_X86_64_64", "R_X86_64_32", "R_X86_64_32S",
+                 "R_AARCH64_ABS64", "R_ARM_ABS32"]:
+      result.add section & ": " & kind & " " & f[4]
+    elif not target.startsWith(".") and target notin defined:
+      result.add section & ": " & kind & " against undefined " & f[4]
+  let code = run("objdump", @["-d", "-j", ".text.ct_reaper", obj])
+  if code.code != 0:
+    return result & @["objdump failed: " & code.output]
+  for line in code.output.splitLines():
+    if "%fs:" in line or "%gs:" in line or "tpidr_el0" in line or
+        "tpidruro" in line or "c13, c0, 3" in line:
+      result.add "thread pointer: " & line.strip()
+
+proc readPid(path: string): int =
+  awaitFile(path)
+  parseInt(readFile(path).strip())
+
+proc killQuietly(pid: int) =
+  if pid > 0:
+    discard posix.kill(Pid(pid), SIGKILL)
+
+proc faultWork(name: string): string =
+  result = getTempDir() / ("io-mon-fault-" & name & "-" & $getCurrentProcessId())
+  removeDir(result)
+  createDir(result)
+
+proc faultRequest(fixture: string; args: seq[string]; work, name: string):
+    FsSnoopRequest =
+  result.command = @[fixture] & args
+  result.depFilePath = work / (name & ".iomon")
+  result.streamMode = fsoNone
+
+proc parentPidOf(pid: int): int =
+  ## Field 4 of /proc/<pid>/stat; -1 when it cannot be read.
+  try:
+    let stat = readFile("/proc" / $pid / "stat")
+    let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+    parseInt(fields[1])
+  except CatchableError:
+    -1
+
+## The recycled-group case runs as its own process inside a new user and pid
+## namespace, where `ns_last_pid` can place a decoy at the reaped root's pid.
+## It reports through its exit status and a line on stdout.
+const DecoyHostFlag = "--io-mon-fault-decoy-host"
+
+proc runDecoyHost(fixture: string): int =
+  ## The root leaves a setsid'd grandchild and exits; the reaper reaps the
+  ## root, so its pid, and the group id it led, are free. A decoy is then put
+  ## at exactly that pid, in a group of its own, and the monitor is cancelled.
+  ## The tree must die and the decoy must not: once the root is reaped, the
+  ## reaper may signal only the processes it holds.
+  let work = faultWork("decoy")
+  let grandchildFile = work / "grandchild.pid"
+  var handle = startMonitor(faultRequest(fixture,
+    @["orphan-linger", grandchildFile], work, "decoy"))
+  let grandchild = readPid(grandchildFile)
+  while not pollMonitor(handle):
+    sleep(5)
+  let root = int(handle.rootPid)
+  # The root is reaped once pollMonitor has its status (the reaper reported
+  # its exit after waitid returned it).
+  writeFile("/proc/sys/kernel/ns_last_pid", $(root - 1))
+  let decoyFile = work / "decoy.txt"
+  let decoy = startProcess(fixture, args = ["decoy", decoyFile])
+  awaitFile(decoyFile)
+  let fields = readFile(decoyFile).splitWhitespace()
+  if parseInt(fields[0]) != root or parseInt(fields[1]) != root:
+    echo "DECOY-NOT-PLACED root=", root, " decoy=", fields.join(" ")
+    killQuietly(grandchild)
+    kill(decoy)
+    discard finishMonitor(move(handle))
+    return 3
+  cancelMonitor(handle)
+  discard finishMonitor(move(handle))
+  let decoyAlive = processIsRunning(uint64(root))
+  let grandchildAlive = processIsRunning(uint64(grandchild))
+  echo "DECOY decoy-alive=", decoyAlive, " grandchild-alive=", grandchildAlive
+  kill(decoy)
+  discard decoy.waitForExit()
+  killQuietly(grandchild)
+  removeDir(work)
+  if decoyAlive and not grandchildAlive: 0 else: 1
+
+if paramCount() == 2 and paramStr(1) == DecoyHostFlag:
+  quit(runDecoyHost(paramStr(2)))
+
 
 suite "io-mon decomposed host API":
 
@@ -651,3 +1070,443 @@ suite "io-mon decomposed host API":
     check body == @["finishMonitor(startMonitor(request))"]
 
     removeDir(work)
+
+suite "io-mon processes killed by a fault signal":
+  let shim = ensureShim()
+  let fixtureWork = faultWork("fixture")
+  let fixture = buildC(fixtureWork, "fault_fixture", faultFixtureSrc)
+  let input = fixtureWork / "input.txt"
+  writeFile(input, "read before the fault\n")
+
+  test "t_root_killed_by_each_fault_signal_is_a_loss":
+    # Every signal of the root's set, on the batch path; SIGSEGV on the
+    # polled path too, which must agree.
+    let work = faultWork("root")
+    for (sig, name) in [(SIGSEGV, "SIGSEGV"), (SIGBUS, "SIGBUS"),
+                        (SIGILL, "SIGILL"), (SIGFPE, "SIGFPE"),
+                        (SIGSYS, "SIGSYS"), (SIGTRAP, "SIGTRAP"),
+                        (SIGABRT, "SIGABRT")]:
+      let res = runMonitored(faultRequest(fixture,
+        @["raise", $sig, input], work, name))
+      let losses = faultLosses(res.records)
+      checkpoint(name & ": exit=" & $res.exitCode & " completeness=" &
+        $res.completeness & " losses=" & $losses)
+      check res.exitCode == 128 + int(sig)
+      check res.completeness == mcIncomplete
+      check hasFileRead(res.records, input)
+      check losses.len == 1
+      check losses.anyIt(it.endsWith(" died by " & name))
+    var handle = startMonitor(faultRequest(fixture,
+      @["raise", $SIGSEGV, input], work, "polled"))
+    while not pollMonitor(handle):
+      sleep(5)
+    let root = handle.rootPid
+    let polled = finishMonitor(move(handle))
+    checkpoint("polled: " & $faultLosses(polled.records))
+    check polled.exitCode == 128 + int(SIGSEGV)
+    check polled.completeness == mcIncomplete
+    check faultLosses(polled.records) ==
+      @["monitored process " & $root & " died by SIGSEGV"]
+    removeDir(work)
+
+  test "t_a_root_that_exits_139_or_is_terminated_is_not_a_fault":
+    # The controls. exit(139) has the exit code of a SIGSEGV death and is not
+    # one: the rule reads the raw wait status, never the shell's 128+n. A
+    # SIGTERM is an external kill, not a fault.
+    let work = faultWork("controls")
+    let exited = runMonitored(faultRequest(fixture, @["exit", "139"], work,
+      "exit139"))
+    checkpoint("exit 139: " & $exited.completeness & " " &
+      $faultLosses(exited.records))
+    check exited.exitCode == 139
+    check faultLosses(exited.records).len == 0
+    check exited.completeness == mcComplete
+    let normal = runMonitored(faultRequest(fixture, @["exit", "0"], work,
+      "exit0"))
+    check normal.exitCode == 0
+    check normal.completeness == mcComplete
+    let terminated = runMonitored(faultRequest(fixture,
+      @["raise", $SIGTERM, input], work, "sigterm"))
+    checkpoint("SIGTERM: " & $terminated.completeness & " " &
+      $faultLosses(terminated.records))
+    check terminated.exitCode == 128 + int(SIGTERM)
+    check faultLosses(terminated.records).len == 0
+    check terminated.completeness == mcComplete
+    removeDir(work)
+
+  test "t_a_child_its_monitored_parent_reaps_is_reported_by_the_parent":
+    # The child never reaches the reaper, so the parent's shim reports it,
+    # whichever way the parent reaps: the C runtime's wait family (with and
+    # without a status buffer) and a wait4 at a syscall instruction of the
+    # program's own. SIGABRT is not a fault for a descendant.
+    let work = faultWork("reap")
+    for how in ["waitpid", "waitpid-null", "wait4", "waitid", "raw",
+                "raw-nohang-null", "syscall-null"]:
+      let pidFile = work / (how & ".pid")
+      let res = runMonitored(faultRequest(fixture,
+        @["reap", how, $SIGSEGV, pidFile], work, how))
+      let child = readPid(pidFile)
+      checkpoint(how & ": exit=" & $res.exitCode & " " & $res.completeness &
+        " " & $faultLosses(res.records))
+      check res.exitCode == 0
+      check res.completeness == mcIncomplete
+      check faultLosses(res.records) ==
+        @["monitored process " & $child & " died by SIGSEGV"]
+    # A wait at a syscall instruction of the program's own that blocks, with
+    # no status buffer, runs in the program's context: it reaped a child
+    # whose end nobody can read now, which is a loss of its own.
+    let nullFile = work / "raw-null.pid"
+    let unread = runMonitored(faultRequest(fixture,
+      @["reap", "raw-null", $SIGSEGV, nullFile], work, "raw-null"))
+    let unreadChild = readPid(nullFile)
+    let unreadLosses = unread.records.filterIt(it.kind == mrEventLoss and
+      "reaped without its status" in it.detail).mapIt(lossText(it.detail))
+    checkpoint("raw-null: " & $unread.completeness & " " & $unreadLosses)
+    check unread.exitCode == 0
+    check unread.completeness == mcIncomplete
+    check unreadLosses == @["monitored process " & $unreadChild &
+      " was reaped without its status: how it ended is not known"]
+    let abrtFile = work / "abrt.pid"
+    let aborted = runMonitored(faultRequest(fixture,
+      @["reap", "waitpid", $SIGABRT, abrtFile], work, "abrt"))
+    checkpoint("SIGABRT child: " & $aborted.completeness & " " &
+      $faultLosses(aborted.records))
+    check aborted.exitCode == 0
+    check faultLosses(aborted.records).len == 0
+    check aborted.completeness == mcComplete
+    removeDir(work)
+
+  test "t_an_orphan_killed_by_a_fault_is_reported_by_the_reaper":
+    let work = faultWork("orphan")
+    let pidFile = work / "grandchild.pid"
+    let res = runMonitored(faultRequest(fixture, @["orphan", pidFile], work,
+      "orphan"))
+    let grandchild = readPid(pidFile)
+    checkpoint("orphan: " & $res.completeness & " " &
+      $faultLosses(res.records))
+    check res.exitCode == 0
+    check res.completeness == mcIncomplete
+    check faultLosses(res.records) ==
+      @["monitored process " & $grandchild & " died by SIGSEGV"]
+    removeDir(work)
+
+  test "t_each_monitor_reports_only_its_own_orphans":
+    # Two monitors in one host at once, each with an orphan killed by
+    # SIGSEGV, and an unmonitored child of the host's own: each loss lands in
+    # its own capture only, and the host's child keeps its status.
+    let work = faultWork("two")
+    let fileA = work / "a.pid"
+    let fileB = work / "b.pid"
+    var a = startMonitor(faultRequest(fixture, @["orphan", fileA], work, "a"))
+    var b = startMonitor(faultRequest(fixture, @["orphan", fileB], work, "b"))
+    let own = startProcess(fixture, args = ["exit", "7"])
+    var aDone, bDone = false
+    while not (aDone and bDone):
+      if not aDone: aDone = pollMonitor(a)
+      if not bDone: bDone = pollMonitor(b)
+      sleep(5)
+    let resA = finishMonitor(move(a))
+    let resB = finishMonitor(move(b))
+    check own.waitForExit() == 7
+    own.close()
+    let pidA = readPid(fileA)
+    let pidB = readPid(fileB)
+    checkpoint("a: " & $faultLosses(resA.records) & " b: " &
+      $faultLosses(resB.records))
+    check faultLosses(resA.records) ==
+      @["monitored process " & $pidA & " died by SIGSEGV"]
+    check faultLosses(resB.records) ==
+      @["monitored process " & $pidB & " died by SIGSEGV"]
+    removeDir(work)
+
+  test "t_a_daemon_still_works_and_outliving_the_root_is_a_loss":
+    # A double-forked daemon keeps running after the capture, as before; its
+    # parent while the capture lasts is the reaper (the shim file itself), not
+    # init. It outlived the root, so its later I/O is not captured: the
+    # capture is incomplete and names it.
+    let work = faultWork("daemon")
+    let infoFile = work / "daemon.txt"
+    let res = runMonitored(faultRequest(fixture, @["daemon", infoFile], work,
+      "daemon"))
+    awaitFile(infoFile)
+    let fields = readFile(infoFile).splitWhitespace()
+    let daemon = parseInt(fields[0])
+    let parent = parseInt(fields[1])
+    let detached = res.records.filterIt(it.kind == mrEventLoss and
+      "outlived the root and were detached" in it.detail)
+    checkpoint("daemon " & $daemon & " parent " & $parent & ": " &
+      $res.completeness & " " & $detached.mapIt(it.detail))
+    check res.exitCode == 0
+    check parent != 1
+    check parent != getCurrentProcessId()
+    check res.completeness == mcIncomplete
+    check detached.len == 1
+    check detached.anyIt(" pids=" & $daemon & " " in it.detail)
+    check processIsRunning(uint64(daemon))
+    killQuietly(daemon)
+    removeDir(work)
+
+  test "t_cancel_kills_the_tree_including_a_process_that_left_its_group":
+    let work = faultWork("cancel")
+    let pidFile = work / "grandchild.pid"
+    var handle = startMonitor(faultRequest(fixture, @["linger", pidFile],
+      work, "cancel"))
+    let grandchild = readPid(pidFile)
+    let root = handle.rootPid
+    cancelMonitor(handle)
+    let res = finishMonitor(move(handle))
+    checkpoint("cancel: exit=" & $res.exitCode & " " &
+      $faultLosses(res.records))
+    check res.exitCode == 128 + int(SIGKILL)
+    check faultLosses(res.records).len == 0
+    check not processIsRunning(root)
+    check not processIsRunning(uint64(grandchild))
+    removeDir(work)
+
+  test "t_cancel_after_the_root_is_reaped_signals_nothing_outside_the_tree":
+    # Runs this program again as the host, inside a new user and pid
+    # namespace (`runDecoyHost`).
+    let unshare = findExe("unshare")
+    if unshare.len == 0:
+      skipOrRequireUserns("no unshare(1) on PATH")
+    else:
+      let probe = run(unshare, @["--user", "--map-root-user", "true"])
+      if probe.code != 0:
+        skipOrRequireUserns("unprivileged user namespaces refused: " &
+          probe.output.strip())
+      else:
+        let host = run(unshare, @["--user", "--map-root-user", "--pid",
+          "--fork", "--mount", "--mount-proc", getAppFilename(),
+          DecoyHostFlag, fixture])
+        checkpoint("decoy host (exit " & $host.code & "): " & host.output)
+        check host.code == 0
+        check "decoy-alive=true grandchild-alive=false" in host.output
+
+  test "t_the_root_inherits_the_hosts_descriptors_and_none_of_the_reapers":
+    # The host holds an inheritable pipe of its own, at whatever low numbers
+    # it gets: the root must have both ends at the same numbers, as osproc
+    # gave them. And no descriptor of the root may be one of the reaper's
+    # pipes (the report, through which only the reaper may write).
+    let work = faultWork("fds")
+    let outFile = work / "fds.txt"
+    let release = work / "release"
+    var own: array[2, cint]
+    check posix.pipe(own) == 0
+    var handle = startMonitor(faultRequest(fixture,
+      @["fds", outFile, release], work, "fds"))
+    awaitFile(outFile)
+    var rootFds: seq[(int, string)]
+    for line in readFile(outFile).splitLines():
+      let at = line.find(' ')
+      if at > 0: rootFds.add((parseInt(line[0 ..< at]), line[at + 1 .. ^1]))
+    let reaper = parentPidOf(int(handle.rootPid))
+    # The pipes only the reaper has: not those it inherited from this host
+    # like the root did (this host's inheritable descriptors).
+    var inheritable: seq[string]
+    for kind, path in walkDir("/proc/self/fd"):
+      let info = try: readFile("/proc/self/fdinfo/" & path.extractFilename)
+                 except IOError: ""
+      for line in info.splitLines():
+        if line.startsWith("flags:") and
+            (parseOctInt(line[6 .. ^1].strip()) and 0o2000000) == 0:
+          let link = try: expandSymlink(path) except OSError: ""
+          if link.len > 0: inheritable.add link
+    var reaperPipes: seq[string]
+    for kind, path in walkDir("/proc" / $reaper / "fd"):
+      let link = try: expandSymlink(path) except OSError: ""
+      if link.startsWith("pipe:") and link notin inheritable:
+        reaperPipes.add link
+    checkpoint("own pipe " & $own & "; root " & $rootFds & "; reaper pipes " &
+      $reaperPipes)
+    for fd in own:
+      let link = expandSymlink("/proc/self/fd/" & $fd)
+      check rootFds.anyIt(it[0] == int(fd) and it[1] == link)
+    check reaperPipes.len > 0
+    check not rootFds.anyIt(it[1] in reaperPipes)
+    writeFile(release, "")
+    let res = finishMonitor(move(handle))
+    check res.exitCode == 0
+    discard posix.close(own[0])
+    discard posix.close(own[1])
+    removeDir(work)
+
+  test "t_a_shim_the_host_cannot_run_still_monitors_the_step":
+    # A shim installed without its execute bit can still be preloaded, but
+    # not run as the reaper: the step runs as before, and the capture says
+    # the reaper's account is missing.
+    let work = faultWork("noexec")
+    let copy = work / "librepro_monitor_shim.so"
+    copyFile(shim, copy)
+    setFilePermissions(copy, {fpUserRead, fpUserWrite, fpGroupRead,
+                              fpOthersRead})
+    # The shim is found through the host's own environment.
+    let saved = getEnv("REPRO_MONITOR_SHIM_LIB")
+    putEnv("REPRO_MONITOR_SHIM_LIB", copy)
+    let res = try:
+        runMonitored(faultRequest(fixture, @["raise", $SIGSEGV, input],
+          work, "noexec"))
+      finally:
+        if saved.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", saved)
+        else: delEnv("REPRO_MONITOR_SHIM_LIB")
+    let refusals = res.records.filterIt(it.kind == mrEventLoss and
+      "reaper could not run" in it.detail).mapIt(it.detail)
+    checkpoint("noexec: exit=" & $res.exitCode & " " & $res.completeness &
+      " " & $refusals & " " & $faultLosses(res.records))
+    check res.exitCode == 128 + int(SIGSEGV)
+    check res.completeness == mcIncomplete
+    check refusals.len == 1
+    check hasFileRead(res.records, input)
+    # The root is still graded from its own wait status.
+    check faultLosses(res.records).len == 1
+    removeDir(work)
+
+  test "t_a_reaper_that_ends_before_it_is_ready_started_nothing":
+    # The reaper reports READY just before it creates the root. A file that
+    # runs but ends before that (one without the reaper entry, such as an
+    # older shim) started nothing: the step runs as with a shim the host
+    # cannot execute. One that ends after READY without reporting the root
+    # may have left a root running, so the monitor must not start a second.
+    let work = faultWork("ready")
+    let early = buildC(work, "librepro_monitor_shim_early.so", fakeReaperSrc)
+    let late = buildC(work, "librepro_monitor_shim_late.so",
+      "#define IO_MON_FAKE_READY 1\n" & fakeReaperSrc)
+    let saved = getEnv("REPRO_MONITOR_SHIM_LIB")
+    let earlyMarker = work / "early.txt"
+    let lateMarker = work / "late.txt"
+    var res: MonitorResult
+    var lateError = ""
+    try:
+      putEnv("REPRO_MONITOR_SHIM_LIB", early)
+      res = runMonitored(faultRequest(fixture, @["touch", earlyMarker], work,
+        "early"))
+      putEnv("REPRO_MONITOR_SHIM_LIB", late)
+      try:
+        discard runMonitored(faultRequest(fixture, @["touch", lateMarker],
+          work, "late"))
+      except OSError as e:
+        lateError = e.msg
+    finally:
+      if saved.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", saved)
+      else: delEnv("REPRO_MONITOR_SHIM_LIB")
+    let refusals = res.records.filterIt(it.kind == mrEventLoss and
+      "reaper could not run" in it.detail).mapIt(it.detail)
+    checkpoint("early: exit=" & $res.exitCode & " " & $res.completeness &
+      " " & $refusals & "; late: " & lateError)
+    check res.exitCode == 0
+    check fileExists(earlyMarker)
+    check res.completeness == mcIncomplete
+    check refusals.len == 1
+    check refusals.anyIt("ended before it could start the root" in it)
+    check "ended while starting the root" in lateError
+    sleep(200)
+    check not fileExists(lateMarker)
+    removeDir(work)
+
+  test "t_a_reaper_killed_before_the_root_ends_is_a_loss":
+    let work = faultWork("reaper-killed")
+    let pidFile = work / "grandchild.pid"
+    var handle = startMonitor(faultRequest(fixture, @["linger", pidFile],
+      work, "killed"))
+    let grandchild = readPid(pidFile)
+    let root = int(handle.rootPid)
+    let reaper = parentPidOf(root)
+    checkpoint("root " & $root & " reaper " & $reaper & " shim " & shim)
+    # What follows kills this pid, so it must be the reaper and never this
+    # test. When it is not, the case fails and kills nothing; `require` is not
+    # used because it would end the whole program and skip later cases.
+    let exe = try: expandSymlink("/proc" / $reaper / "exe")
+              except OSError: ""
+    let isReaper = reaper > 1 and reaper != getCurrentProcessId() and
+      exe == expandFilename(shim)
+    check isReaper
+    if isReaper:
+      killQuietly(reaper)
+      let res = finishMonitor(move(handle))
+      checkpoint("killed reaper: " & $res.completeness & " " &
+        $res.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
+      check res.completeness == mcIncomplete
+      check res.records.anyIt(it.kind == mrEventLoss and
+        "reaper ended before the root" in it.detail)
+    else:
+      cancelMonitor(handle)
+      discard finishMonitor(move(handle))
+    killQuietly(root)
+    killQuietly(grandchild)
+    removeDir(work)
+
+  test "t_a_dead_host_takes_its_tree_down":
+    # The io-mon CLI as the host, killed by SIGKILL: its reaper sees the
+    # host's pidfd close and kills the tree it holds.
+    let cli = buildTestCli(repoRoot)
+    let work = faultWork("host-killed")
+    let pidFile = work / "grandchild.pid"
+    let host = startProcess(cli, args = ["run", "--depfile", work / "h.iomon",
+      "--", fixture, "linger", pidFile], options = {poParentStreams})
+    let grandchild = readPid(pidFile)
+    discard posix.kill(Pid(host.processID), SIGKILL)
+    discard host.waitForExit()
+    host.close()
+    var gone = false
+    for _ in 0 ..< 500:
+      if not processIsRunning(uint64(grandchild)):
+        gone = true
+        break
+      sleep(10)
+    check gone
+    killQuietly(grandchild)
+    removeDir(work)
+
+  test "t_a_program_that_runs_the_shim_itself_is_not_a_monitored_process":
+    # The shim file run directly is the reaper, which starts whatever its plan
+    # names, with no shim in it. A monitored program that does that itself
+    # (a plan of its own on fd 3) must not pass for a monitored process: the
+    # image has no loader, so the exec is an uninjectable image, a loss.
+    let work = faultWork("forged")
+    let marker = work / "forged-root.txt"
+    let res = runMonitored(faultRequest(fixture,
+      @["exec-shim", shim, marker], work, "forged"))
+    let uninjectable = res.records.filterIt(it.kind == mrEventLoss and
+      "uninjectable image" in it.detail).mapIt(it.detail)
+    checkpoint("forged: exit=" & $res.exitCode & " " & $res.completeness &
+      " " & $uninjectable)
+    check fileExists(marker)          # the forged root did run
+    check res.completeness == mcIncomplete
+    check uninjectable.anyIt("static-pie" in it)
+    removeDir(work)
+
+  test "t_the_reaper_needs_no_loader":
+    # The host runs the shim file itself as the reaper: no loader runs, so no
+    # relocation is applied and there is no thread pointer. So the reaper's
+    # object may reference nothing but code and data of its own, PC-relative,
+    # and no instruction may read the thread pointer. Checked on the compiled
+    # object, at the optimisation levels the shim is built at, with the stack
+    # protector asked for (it reads the thread pointer). And the built shim
+    # has no loader of its own and enters at the reaper.
+    let source = repoRoot / "src" / "io_mon" / "hooks" / "linux_reaper.c"
+    let work = faultWork("reaper-object")
+    for level in ["-O0", "-O2", "-O3"]:
+      let obj = work / ("reaper" & level & ".o")
+      let built = run(getEnv("CC", "cc"), @["-fPIC", level,
+        "-fstack-protector-strong", "-c", source, "-o", obj])
+      check built.code == 0
+      checkpoint(level & ": " & reaperObjectFindings(obj).join("; "))
+      check reaperObjectFindings(obj).len == 0
+    let program = run("readelf", @["-lhW", shim])
+    check program.code == 0
+    check "INTERP" notin program.output
+    let symbols = run("readelf", @["-sW", shim])
+    var entrySymbol = ""
+    for line in symbols.output.splitLines():
+      let f = line.splitWhitespace()
+      if f.len >= 8 and f[7] == "ct_reaper_entry":
+        entrySymbol = f[1]
+    var entry = ""
+    for line in program.output.splitLines():
+      if "Entry point address:" in line:
+        entry = line.split(":")[1].strip()
+    checkpoint("entry " & entry & " ct_reaper_entry " & entrySymbol)
+    check entrySymbol.len > 0
+    check entry.len > 2 and parseHexInt(entry) == parseHexInt(entrySymbol)
+    removeDir(work)
+
+  removeDir(fixtureWork)

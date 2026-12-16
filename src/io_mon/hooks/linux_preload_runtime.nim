@@ -691,6 +691,7 @@ when defined(ioMonInlineWindowTest):
 #include <link.h>
 #include <paths.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -829,6 +830,12 @@ typedef size_t (*ct_fread_real_fn)(void *, size_t, size_t, FILE *);
 typedef int (*ct_fclose_real_fn)(FILE *);
 typedef int (*ct_connect_real_fn)(int, const struct sockaddr *, socklen_t);
 typedef int (*ct_pipe_real_fn)(int *);
+typedef pid_t (*ct_waitpid_real_fn)(pid_t, int *, int);
+typedef pid_t (*ct_wait4_real_fn)(pid_t, int *, int, void *);
+typedef int (*ct_waitid_real_fn)(int, long, siginfo_t *, int);
+/* A child this process reaped was killed by `signal` (processes killed by a
+ * fault signal: docs/contributors/architecture.md). */
+typedef void (*ct_reaped_hook_fn)(long pid, int signal);
 typedef int (*ct_pipe2_real_fn)(int *, int);
 typedef int (*ct_socketpair_real_fn)(int, int, int, int *);
 typedef ssize_t (*ct_sendfile_real_fn)(int, int, off_t *, size_t);
@@ -1022,6 +1029,10 @@ struct ct_raw_syscall_event {
   /* A successful fork / vfork / clone / clone3 in its creator: the class of
    * child it made (CT_RAW_CHILD_*), decided when it trapped. */
   int child_class;
+  /* A wait4 / waitid that reaped a child killed by a signal: the child and
+   * the signal, read from the status the kernel wrote, when it trapped. */
+  long reaped_pid;
+  int reaped_signal;
 };
 static struct ct_raw_syscall_event ct_raw_syscall_events[CT_RAW_SYSCALL_EVENT_CAP];
 static long ct_raw_syscall_event_reserved = 0;
@@ -1058,6 +1069,10 @@ static ct_fread_real_fn real_fread_ptr = NULL;
 static ct_fclose_real_fn real_fclose_ptr = NULL;
 static ct_connect_real_fn real_connect_ptr = NULL;
 static ct_pipe_real_fn real_pipe_ptr = NULL;
+static ct_waitpid_real_fn real_waitpid_ptr = NULL;
+static ct_wait4_real_fn real_wait4_ptr = NULL;
+static ct_waitid_real_fn real_waitid_ptr = NULL;
+static ct_reaped_hook_fn ct_reaped_hook = NULL;
 static ct_pipe2_real_fn real_pipe2_ptr = NULL;
 static ct_socketpair_real_fn real_socketpair_ptr = NULL;
 static ct_sendfile_real_fn real_sendfile_ptr = NULL;
@@ -2602,6 +2617,127 @@ static int ct_raw_capture_at(struct ct_raw_syscall_event *event, long dirfd,
 /* Everything the deferred classification of `event` reads indirectly. The
  * set of syscalls here is exactly the set `classifyRawFileSyscall` reads a
  * pointer or a descriptor's path for; anything else needs no capture. */
+/* A raw wait4 / waitid that reaped a child killed by a signal. The status is
+ * read now, from the buffer the kernel just wrote (a fault there made the call
+ * fail with EFAULT), because the program may reuse it before the event is
+ * classified. A waitid with WNOWAIT reaps nothing: the reap that follows is
+ * the one reported. A call that reached the kernel with no buffer for the
+ * status (ct_reap_substitute gives one wherever the shim issues the call)
+ * reaped a child whose end nobody can read any more: that is reported as
+ * CT_REAPED_UNKNOWN, a loss. */
+#define CT_REAPED_UNKNOWN (-1)
+static void ct_raw_capture_reaped(struct ct_raw_syscall_event *event) {
+  const long *a = event->args;
+  long r = event->result;
+  event->reaped_pid = 0;
+  event->reaped_signal = 0;
+#ifdef SYS_wait4
+  if (event->nr == SYS_wait4 && r > 0) {
+    event->reaped_pid = r;
+    if (a[1] == 0) {
+      event->reaped_signal = CT_REAPED_UNKNOWN;
+    } else {
+      int status;
+      memcpy(&status, (const void *)a[1], sizeof status);
+      if (WIFSIGNALED(status)) event->reaped_signal = WTERMSIG(status);
+    }
+  }
+#endif
+#ifdef SYS_waitid
+  if (event->nr == SYS_waitid && r == 0 && (a[3] & WNOWAIT) == 0) {
+    if (a[2] == 0) {
+      event->reaped_signal = CT_REAPED_UNKNOWN;
+    } else {
+      siginfo_t si;
+      memcpy(&si, (const void *)a[2], sizeof si);
+      if (si.si_pid != 0 &&
+          (si.si_code == CLD_KILLED || si.si_code == CLD_DUMPED)) {
+        event->reaped_pid = si.si_pid;
+        event->reaped_signal = si.si_status;
+      }
+    }
+  }
+#endif
+}
+
+/* A raw wait4 / waitid whose caller gave the kernel no status buffer is
+ * given one of the shim's own wherever the shim issues the call itself (the
+ * syscall(2) replacement, a trapped call replayed in the handler), so how the
+ * child ended is known and nothing has to be reported as unknown. The caller
+ * asked for no status, so nothing is copied back to it. Only a call the
+ * program's own context issues (a blocking call at a context stub) keeps its
+ * null buffer; it reaped a child, and that is reported as unknown. */
+struct ct_reap_buffers {
+  int status;
+  siginfo_t info;
+};
+/* The buffers live in a static pool, not on the stack of the hook that
+ * issues the call (the trap handler's frame is on the program's stack, under
+ * the hook stack budget). A buffer is busy from the call to its record, and
+ * the call returns at once or blocks only in the syscall(2) body. With every
+ * buffer busy the call keeps its null pointer, and its reap, if any, is
+ * reported as unknown. */
+#define CT_REAP_SLOTS 64
+struct ct_reap_slot {
+  volatile int busy;
+  struct ct_reap_buffers buffers;
+};
+static struct ct_reap_slot ct_reap_slots[CT_REAP_SLOTS];
+
+static struct ct_reap_buffers *ct_reap_take(void) {
+  for (int i = 0; i < CT_REAP_SLOTS; ++i) {
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&ct_reap_slots[i].busy, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return &ct_reap_slots[i].buffers;
+  }
+  return NULL;
+}
+
+static void ct_reap_give(struct ct_reap_buffers *buffers) {
+  if (buffers == NULL) return;
+  struct ct_reap_slot *slot = (struct ct_reap_slot *)(
+      (char *)buffers - offsetof(struct ct_reap_slot, buffers));
+  __atomic_store_n(&slot->busy, 0, __ATOMIC_RELEASE);
+}
+
+/* Gives the call a buffer of the shim's own where it has none. Returns the
+ * buffers taken (to be given back once the call is recorded), or NULL. */
+static struct ct_reap_buffers *ct_reap_substitute(long nr, long *args) {
+  int slot_arg = -1;
+#ifdef SYS_wait4
+  if (nr == SYS_wait4 && args[1] == 0) slot_arg = 1;
+#endif
+#ifdef SYS_waitid
+  if (nr == SYS_waitid && args[2] == 0) slot_arg = 2;
+#endif
+  if (slot_arg < 0) return NULL;
+  struct ct_reap_buffers *buffers = ct_reap_take();
+  if (buffers == NULL) return NULL;
+  buffers->status = 0;
+  buffers->info.si_pid = 0;
+  args[slot_arg] = slot_arg == 1 ? (long)&buffers->status
+                                 : (long)&buffers->info;
+  return buffers;
+}
+
+/* After a call ct_reap_substitute gave a buffer to: the arguments the call
+ * is recorded with name that buffer again, where the program's null pointer
+ * was put back. */
+static void ct_reap_repoint(long nr, long *args,
+                            struct ct_reap_buffers *buffers) {
+  if (buffers == NULL) return;
+#ifdef SYS_wait4
+  if (nr == SYS_wait4 && args[1] == 0) args[1] = (long)&buffers->status;
+#endif
+#ifdef SYS_waitid
+  if (nr == SYS_waitid && args[2] == 0) args[2] = (long)&buffers->info;
+#endif
+  (void)nr;
+  (void)args;
+  (void)buffers;
+}
+
 static void ct_raw_capture_event(struct ct_raw_syscall_event *event) {
   const long *a = event->args;
   long r = event->result;
@@ -2610,6 +2746,7 @@ static void ct_raw_capture_event(struct ct_raw_syscall_event *event) {
   event->capture = CT_RAW_CAPTURE_NONE;
   event->cap_mask = 0;
   event->how_set = 0;
+  ct_raw_capture_reaped(event);
   if (r == -EFAULT) return; /* the classifier treats a fault as loss */
   switch (event->nr) {
 #ifdef SYS_open
@@ -4415,6 +4552,15 @@ int ct_linux_raw_syscall_event_child_class(long index) {
   return ct_raw_syscall_events[index].child_class;
 }
 
+/* The child event `index` reaped, killed by the signal returned; 0 when it
+ * reaped none, or none that a signal killed; CT_REAPED_UNKNOWN when it may
+ * have reaped one whose status it did not read (see ct_raw_capture_reaped). */
+int ct_linux_raw_syscall_event_reaped(long index, long *pid) {
+  if (index < 0 || index >= ct_linux_raw_syscall_event_count()) return 0;
+  *pid = ct_raw_syscall_events[index].reaped_pid;
+  return ct_raw_syscall_events[index].reaped_signal;
+}
+
 int ct_linux_raw_syscall_event_open_how(long index, unsigned long long *flags,
                                         unsigned long long *mode) {
   if (index < 0 || index >= ct_linux_raw_syscall_event_count()) return 0;
@@ -5294,6 +5440,12 @@ static int ct_inline_ctx_can_block(long nr, const long *a) {
            op == 9 /* WAIT_BITSET */ || op == 11 /* WAIT_REQUEUE_PI */ ||
            op == 13 /* LOCK_PI2 */;
   }
+  /* A wait with WNOHANG returns at once. Replayed in the handler, it is given
+   * the shim's own status buffer when the program passed none
+   * (ct_reap_substitute), so a poll that reaped nothing is not reported as a
+   * reap whose end is unknown. */
+  if (nr == SYS_wait4) return (a[2] & WNOHANG) == 0;
+  if (nr == SYS_waitid) return (a[3] & WNOHANG) == 0;
   return 1;
 }
 
@@ -5820,6 +5972,8 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   long program_args[2] = {regs.args[0], regs.args[1]};
   long kernel_args[6];
   memcpy(kernel_args, regs.args, sizeof(kernel_args));
+  /* Given back once the call is recorded below, which reads the status. */
+  struct ct_reap_buffers *reap = NULL;
 #ifdef SYS_clone3
   if (regs.nr == SYS_clone3) {
     ct_clone3_snapshot_kernel_args(&clone3, clone3.block, &kernel_args[0],
@@ -5834,12 +5988,15 @@ static void ct_linux_inline_syscall_sigtrap_handler(
     result = iou_answer;
   } else {
     ct_trapsig_clone_before(regs.nr, kernel_args);
+    reap = ct_reap_substitute(regs.nr, regs.args);
     if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
       result = stackable_linux_replay_syscall_regs(&regs);
     ct_trapsig_clone_after(regs.nr, kernel_args, result);
   }
   regs.args[0] = program_args[0];
   regs.args[1] = program_args[1];
+  /* The record reads the status from the buffer the kernel was given. */
+  ct_reap_repoint(regs.nr, regs.args, reap);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
     __atomic_add_fetch(in_flight, 1, __ATOMIC_SEQ_CST);
@@ -5865,6 +6022,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
                                     CT_RAW_SYSCALL_SOURCE_INLINE,
                                     regs.syscall_address, clone3_class,
                                     kernel_args);
+  ct_reap_give(reap);
   if (!exits) __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
   rc = stackable_linux_write_syscall_result_to_ucontext(
       ucontext, result, regs.resume_rip);
@@ -6451,6 +6609,9 @@ void ct_linux_preload_register_fread_hook(ct_fread_hook_fn hook) { ct_fread_hook
 void ct_linux_preload_register_fclose_hook(ct_fclose_hook_fn hook) { ct_fclose_hook = hook; }
 void ct_linux_preload_register_connect_hook(ct_connect_hook_fn hook) { ct_connect_hook = hook; }
 void ct_linux_preload_register_pipe_hook(ct_pipe_hook_fn hook) { ct_pipe_hook = hook; }
+void ct_linux_preload_register_reaped_hook(ct_reaped_hook_fn hook) {
+  ct_reaped_hook = hook;
+}
 void ct_linux_preload_register_pipe2_hook(ct_pipe2_hook_fn hook) { ct_pipe2_hook = hook; }
 void ct_linux_preload_register_socketpair_hook(ct_socketpair_hook_fn hook) { ct_socketpair_hook = hook; }
 void ct_linux_preload_register_sendfile_hook(ct_sendfile_hook_fn hook) { ct_sendfile_hook = hook; }
@@ -7182,6 +7343,12 @@ ct_linux_preload_syscall_front_finish(long result, const long *frame) {
   return result;
 }
 
+/* A syscall(2) wait4 / waitid that reaped a child killed by a signal, told to
+ * the shim like a reap through the C runtime's wait family ("THE WAIT
+ * FAMILY"). A call left without a status buffer (every pooled buffer busy)
+ * that reaped is told as a reap whose end is unknown. */
+static void ct_raw_note_reaped(long nr, const long *kernel_args, long result);
+
 /* The C replacement: every call but one whose child shares the caller's
  * stack, which the front (ct_linux_preload_syscall_replacement,
  * linux_syscall_replacement_front.c) finishes itself. */
@@ -7252,6 +7419,7 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   long result;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
   ct_trapsig_clone_before(nr, kernel_args);
+  struct ct_reap_buffers *reap = ct_reap_substitute(nr, kernel_args);
   if (!ct_io_uring_before(nr, trap_args, &result) &&
       !ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
     result = ct_raw_syscall6(nr, kernel_args[0], kernel_args[1],
@@ -7262,6 +7430,8 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   ct_raw_owner_after_raw_fork(child_forks, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   ct_raw_notify_libc_hooks(nr, trap_args, kernel_args, result);
+  ct_raw_note_reaped(nr, kernel_args, result);
+  ct_reap_give(reap);
   if (clone3_handle != 0)
     ct_linux_syscall_clone3_done(clone3_handle, result, child_forks);
   if (result < 0 && result >= -4095) {
@@ -7586,6 +7756,23 @@ int ct_linux_preload_real_connect(int fd, void *addr, unsigned int addrlen) {
    `socketpair` are thin libc wrappers, but they are resolved through the same
    `ct_resolve` next-object walk as every other real forwarder so the shim never
    re-enters its own interposed symbol. */
+pid_t ct_linux_preload_real_waitpid(pid_t pid, int *status, int options) {
+  CT_REAL("waitpid", real_waitpid_ptr, ct_waitpid_real_fn);
+  return real_waitpid_ptr(pid, status, options);
+}
+
+pid_t ct_linux_preload_real_wait4(pid_t pid, int *status, int options,
+                                  void *usage) {
+  CT_REAL("wait4", real_wait4_ptr, ct_wait4_real_fn);
+  return real_wait4_ptr(pid, status, options, usage);
+}
+
+int ct_linux_preload_real_waitid(int idtype, long id, siginfo_t *info,
+                                 int options) {
+  CT_REAL("waitid", real_waitid_ptr, ct_waitid_real_fn);
+  return real_waitid_ptr(idtype, id, info, options);
+}
+
 int ct_linux_preload_real_pipe(void *fds) {
   CT_REAL("pipe", real_pipe_ptr, ct_pipe_real_fn);
   return real_pipe_ptr((int *)fds);
@@ -8893,6 +9080,9 @@ void ct_linux_preload_prime_real_functions(void) {
   CT_PRIME(real_fclose_ptr, ct_fclose_real_fn, "fclose");
   CT_PRIME(real_connect_ptr, ct_connect_real_fn, "connect");
   CT_PRIME(real_pipe_ptr, ct_pipe_real_fn, "pipe");
+  CT_PRIME(real_waitpid_ptr, ct_waitpid_real_fn, "waitpid");
+  CT_PRIME(real_wait4_ptr, ct_wait4_real_fn, "wait4");
+  CT_PRIME(real_waitid_ptr, ct_waitid_real_fn, "waitid");
   CT_PRIME(real_pipe2_ptr, ct_pipe2_real_fn, "pipe2");
   CT_PRIME(real_socketpair_ptr, ct_socketpair_real_fn, "socketpair");
   CT_PRIME(real_sendfile_ptr, ct_sendfile_real_fn, "sendfile");
@@ -9232,6 +9422,112 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
   if (CT_BYPASS() || ct_connect_hook == NULL)
     return ct_linux_preload_real_connect(fd, (void *)addr, (unsigned int)addrlen);
   return CT_CALL_HOOK(ct_connect_hook(fd, (void *)addr, (unsigned int)addrlen));
+}
+
+/* THE WAIT FAMILY. A child this process reaps never reaches the monitor's
+ * reaper, so its parent's shim reports how it ended: a child killed by a
+ * fault signal is an event loss (docs/contributors/architecture.md,
+ * "Processes killed by a fault signal"). The call itself is unchanged; a
+ * caller that asked for no status gets none, but the shim reads one. */
+static int ct_note_reaped_call(long pid, int signal) {
+  ct_reaped_hook(pid, signal);
+  return 0;
+}
+
+static void ct_note_reaped_signal(long pid, int signal) {
+  if (CT_BYPASS() || ct_reaped_hook == NULL) return;
+  int saved = errno;
+  (void)CT_CALL_HOOK(ct_note_reaped_call(pid, signal));
+  errno = saved;
+}
+
+static void ct_note_reaped(long pid, int status) {
+  if (pid <= 0 || !WIFSIGNALED(status)) return;
+  ct_note_reaped_signal(pid, WTERMSIG(status));
+}
+
+static void ct_raw_note_reaped(long nr, const long *kernel_args, long result) {
+#ifdef SYS_wait4
+  if (nr == SYS_wait4 && result > 0) {
+    if (kernel_args[1] == 0)
+      ct_note_reaped_signal(result, CT_REAPED_UNKNOWN);
+    else
+      ct_note_reaped(result, *(const int *)kernel_args[1]);
+  }
+#endif
+#ifdef SYS_waitid
+  if (nr == SYS_waitid && result == 0 && (kernel_args[3] & WNOWAIT) == 0) {
+    const siginfo_t *si = (const siginfo_t *)kernel_args[2];
+    if (si == NULL)
+      ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
+    else if (si->si_pid != 0 &&
+             (si->si_code == CLD_KILLED || si->si_code == CLD_DUMPED))
+      ct_note_reaped_signal(si->si_pid, si->si_status);
+  }
+#endif
+  (void)nr;
+  (void)kernel_args;
+  (void)result;
+}
+
+pid_t waitpid(pid_t pid, int *status, int options)
+    __attribute__((visibility("default")));
+pid_t waitpid(pid_t pid, int *status, int options) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_waitpid(pid, st, options);
+  if (r > 0) ct_note_reaped(r, *st);
+  return r;
+}
+
+pid_t wait(int *status) __attribute__((visibility("default")));
+pid_t wait(int *status) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_waitpid(-1, st, 0);
+  if (r > 0) ct_note_reaped(r, *st);
+  return r;
+}
+
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage)
+    __attribute__((visibility("default")));
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_wait4(pid, st, options, usage);
+  if (r > 0) ct_note_reaped(r, *st);
+  return r;
+}
+
+pid_t wait3(int *status, int options, struct rusage *usage)
+    __attribute__((visibility("default")));
+pid_t wait3(int *status, int options, struct rusage *usage) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_wait4(-1, st, options, usage);
+  if (r > 0) ct_note_reaped(r, *st);
+  return r;
+}
+
+int waitid(idtype_t idtype, id_t id, siginfo_t *info, int options)
+    __attribute__((visibility("default")));
+int waitid(idtype_t idtype, id_t id, siginfo_t *info, int options) {
+  /* A caller with no siginfo gets a pooled one (not 128 bytes of this
+   * hook's stack); with every one busy, the call goes as it came, and a
+   * reap it may have made is reported as unknown. */
+  struct ct_reap_buffers *pooled = info == NULL ? ct_reap_take() : NULL;
+  siginfo_t *si = info != NULL ? info : pooled != NULL ? &pooled->info : NULL;
+  if (si != NULL) si->si_pid = 0;
+  int r = ct_linux_preload_real_waitid((int)idtype, (long)id, si, options);
+  if (r == 0 && (options & WNOWAIT) == 0) {
+    if (si == NULL)
+      ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
+    else if (si->si_pid != 0 &&
+             (si->si_code == CLD_KILLED || si->si_code == CLD_DUMPED))
+      ct_note_reaped_signal(si->si_pid, si->si_status);
+  }
+  ct_reap_give(pooled);
+  return r;
 }
 
 int pipe(int fds[2]) __attribute__((visibility("default")));
@@ -12715,6 +13011,23 @@ proc reportInlineEventsIfPending*() {.raises: [].} =
   ## Report unclassified trapped events of this process as event-loss, for
   ## an image end that runs no drain (see `armInlineLossReport`).
   cReportInlineEventsIfPending()
+
+proc cRawSyscallEventReaped(index: clong; pid: ptr clong): cint
+  {.importc: "ct_linux_raw_syscall_event_reaped", raises: [].}
+
+proc rawSyscallEventReaped*(index: int): tuple[pid: int64, signal: int]
+    {.raises: [].} =
+  ## The child a trapped wait4 / waitid reaped, and the signal that killed
+  ## it; signal 0 when it reaped none (or none a signal killed), -1 when it
+  ## may have reaped one without reading how it ended (pid 0 when even the
+  ## child is unknown).
+  var pid: clong
+  let sig = cRawSyscallEventReaped(clong(index), addr pid)
+  (int64(pid), int(sig))
+
+type ReapedHook* = proc (pid: clong; signal: cint) {.cdecl, raises: [].}
+proc registerReapedHook*(hook: ReapedHook)
+  {.importc: "ct_linux_preload_register_reaped_hook", raises: [].}
 
 proc rawSyscallEventAt*(index: int):
     tuple[ok: bool, number, a1, a2, a3, a4, a5, a6, result: clong,
