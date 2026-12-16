@@ -353,6 +353,8 @@ int main(int argc, char **argv) {
     return wordexp_with_sh(mode + 17, target, WRDE_NOCMD);
   } else if (strcmp(mode, "wordexp") == 0) {
     return wordexp_with_sh(NULL, target, 0);
+  } else if (strcmp(mode, "wordexp-nocmd") == 0) {
+    return wordexp_with_sh(NULL, target, WRDE_NOCMD);
   } else if (strncmp(mode, "unrecorded-wordexp-sh=", 22) == 0) {
     if (!disable_shim_recording()) return 5;
     return wordexp_with_sh(mode + 22, target, 0);
@@ -944,8 +946,45 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
         check lossDetails(captured.dep).len == 0
 
   test "control: a command substitution run by the ordinary /bin/sh":
-    checkComplete(capture(@[host, "wordexp",
-      "$(" & helper & " " & input & ")"]))
+    # wordexp(3) starts the substitution's /bin/sh and reaps it inside the C
+    # runtime, returning no status for it, so how that shell ended is not
+    # known: exactly that one loss, recorded by the host that called
+    # wordexp, and nothing about the image (the shell and the helper are
+    # ordinary 64-bit images).
+    let dep = capture(@[host, "wordexp", "$(" & helper & " " & input & ")"])
+    describe(dep)
+    check helperRanMonitored(dep)
+    check dep.completeness == mcIncomplete
+    let losses = dep.records.filterIt(it.kind == mrEventLoss)
+    let hostStarts = dep.records.filterIt(it.kind == mrProcessStart and
+      it.path.extractFilename == host.extractFilename)
+    check losses.len == 1
+    check hostStarts.len == 1
+    if losses.len == 1 and hostStarts.len == 1:
+      check losses[0].detail.startsWith("a monitored process was reaped " &
+        "without its status: how it ended is not known")
+      check losses[0].osPid == hostStarts[0].osPid
+
+  test "control: WRDE_NOCMD under the ordinary /bin/sh reaps no shell":
+    # With WRDE_NOCMD wordexp(3) starts no shell, so nothing is reaped out of
+    # sight: plain words stay complete, and words that ask for a substitution
+    # are refused (the host exits 30) without a loss.
+    let plain = runCapture(@[host, "wordexp-nocmd", "plain"], "")
+    check plain.code == 0
+    require plain.ok
+    check lossDetails(plain.dep).len == 0
+    check plain.dep.completeness == mcComplete
+    let refused = runCapture(@[host, "wordexp-nocmd",
+      "$(" & helper & " " & input & ")"], "")
+    check refused.code == 30
+    require refused.ok
+    check lossDetails(refused.dep).len == 0
+
+  test "control: a command substitution /bin/sh runs itself":
+    # The shell reaps its substitution's child through the wait family,
+    # which the shim observes: the capture stays complete.
+    checkComplete(capture(@["/bin/sh", "-c",
+      "x=$(" & helper & " " & input & ") && test -n \"$x\" || true"]))
 
   # --- negative controls: no false loss ----------------------------------
 

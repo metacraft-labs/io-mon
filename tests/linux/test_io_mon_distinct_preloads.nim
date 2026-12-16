@@ -70,7 +70,7 @@ suite "Linux distinct preload image ownership":
       let dir = work / $i
       createDir(dir)
       shims[i] = dir / "librepro_monitor_shim.so"
-      copyFile(original, shims[i])
+      copyFileWithPermissions(original, shims[i])
     let source = work / "probe.c"
     let probe = work / "probe"
     let input = work / "input"
@@ -111,7 +111,7 @@ suite "Linux distinct preload image ownership":
       let dir = work / $i
       createDir(dir)
       shims[i] = dir / "librepro_monitor_shim.so"
-      copyFile(original, shims[i])
+      copyFileWithPermissions(original, shims[i])
     let source = work / "probe.c"
     let probe = work / "probe"
     let input = work / "input"
