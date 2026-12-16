@@ -371,6 +371,40 @@ int main(int argc, char **argv) {
     # when it holds, else it patches nothing and the capture is a loss.
     let emptyFile = work / "empty"
     writeFile(emptyFile, "")
+    # `bindover SOURCE TARGET` bind-mounts SOURCE on TARGET itself, even when
+    # TARGET is a symbolic link, through the file-descriptor mount API
+    # (open_tree(2) and move_mount(2), Linux 5.2:
+    # https://man7.org/linux/man-pages/man2/move_mount.2.html).
+    # /proc/PID/ns/mnt is such a link, into nsfs. The legacy mount(2), which
+    # `mount --bind` calls where util-linux is built without that API (as on
+    # Ubuntu 24.04), follows it to the namespace file, and the kernel refuses
+    # to mount there (ENOENT); move_mount(2), which newer builds call, mounts
+    # on the link in procfs, and that is what a program reading
+    # /proc/self/ns/mnt then sees.
+    writeFile(work / "bindover.c", """
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/mount.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc != 3) {
+    fprintf(stderr, "usage: bindover SOURCE TARGET\n");
+    return 2;
+  }
+  int tree = open_tree(AT_FDCWD, argv[1], OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC);
+  if (tree < 0) {
+    perror("open_tree");
+    return 1;
+  }
+  if (move_mount(tree, "", AT_FDCWD, argv[2], MOVE_MOUNT_F_EMPTY_PATH) != 0) {
+    perror("move_mount");
+    return 1;
+  }
+  return 0;
+}
+""")
+    let bindover = work / "bindover"
+    compile("-O1", work / "bindover.c", "-o", bindover)
     const ViewLoss = "/proc view cannot be trusted"
     proc inOwnNamespace(setup: string; extra: seq[string] = @[]): Run =
       ## `loader listed input` exec'd by a shell that first runs `setup`
@@ -393,7 +427,8 @@ int main(int argc, char **argv) {
          "mount --bind " & quoteShell(emptyFile) & " /proc/$$/maps",
          "/proc/self/maps is not on procfs"),
         ("a file mounted over /proc/self/ns/mnt",
-         "mount --bind " & quoteShell(emptyFile) & " /proc/$$/ns/mnt",
+         quoteShell(bindover) & " " & quoteShell(emptyFile) &
+           " /proc/$$/ns/mnt",
          "/proc/self/ns/mnt is not a namespace file"),
         # Another process's view: which of the checks on the content fails
         # first depends on what that process is at the moment (a fork of the

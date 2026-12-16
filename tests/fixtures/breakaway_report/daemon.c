@@ -31,12 +31,12 @@ static int read_line(int fd, char *buf, size_t cap) {
 }
 
 static void write_report(const char *dir, const char *run, pid_t client,
-                         const char *path) {
+    const char *path) {
   char tmp[4096], final[4096];
   snprintf(tmp, sizeof tmp, "%s/.daemon-%d-%d.tmp", dir, (int)client,
-           (int)getpid());
+      (int)getpid());
   snprintf(final, sizeof final, "%s/daemon-%d-%d.io-mon-report", dir,
-           (int)client, (int)getpid());
+      (int)client, (int)getpid());
   FILE *f = fopen(tmp, "w");
   if (!f) { perror("report"); return; }
   fprintf(f, "io-mon-breakaway-report v1\n");

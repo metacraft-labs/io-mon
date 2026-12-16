@@ -58,8 +58,8 @@ int main(int argc, char **argv) {
     daemon = cred.pid;
   char request[8192];
   int n = snprintf(request, sizeof request, "%s %s %s\n",
-                   strcmp(mode, "honest") == 0 ? "report" : "quiet", run,
-                   argv[3]);
+      strcmp(mode, "honest") == 0 ? "report" : "quiet", run,
+      argv[3]);
   if (write(s, request, (size_t)n) != n) { perror("request"); return 1; }
   char buf[8192];
   ssize_t got;
@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
     if (!dir || !dir[0]) { fprintf(stderr, "no report dir\n"); return 1; }
     char path[8192];
     snprintf(path, sizeof path, "%s/forged-%d.io-mon-report", dir,
-             (int)getpid());
+        (int)getpid());
     FILE *f = fopen(path, "w");
     if (!f) { perror("forge"); return 1; }
     print_forgery(f, run, daemon, argv[3]);
@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
     char tmp[8192], path[8192];
     snprintf(tmp, sizeof tmp, "%s.forged-%d.tmp", dir, (int)getpid());
     snprintf(path, sizeof path, "%s/forged-%d.io-mon-report", dir,
-             (int)getpid());
+        (int)getpid());
     FILE *f = fopen(tmp, "w");
     if (!f) { perror("forge"); return 1; }
     print_forgery(f, run, daemon, argv[3]);

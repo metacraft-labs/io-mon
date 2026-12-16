@@ -856,20 +856,30 @@ suite "a library initializer's reads are recorded or graded incomplete":
       # The program puts the library under /usr/lib (an overlay over /usr,
       # in a user and mount namespace of its own) and loads it from there:
       # a directory no longer exempts anything.
+      #
+      # The library's directory is made in the upper layer before the
+      # overlay is mounted. A host with a /usr/lib of its own (any but
+      # NixOS) has it owned by the real root, whom the namespace does not
+      # map, so the namespace's root may not create an entry in it through
+      # the overlay (`Permission denied`). A merged directory takes its owner
+      # from its upper layer
+      # (https://docs.kernel.org/filesystems/overlayfs.html), so with lib/
+      # in the upper layer /usr/lib is the namespace root's, and it still
+      # shows every file of the host's /usr/lib.
       let refusal = usernsRefusal(["--mount"])
       if refusal.len > 0:
         skipOrRequireUserns(refusal)
       else:
         let upper = work / "usr-upper"
         let scratch = work / "usr-work"
-        createDir(upper)
+        createDir(upper / "lib" / "io-mon-sec747-test")
         createDir(scratch)
         let planted = "/usr/lib/io-mon-sec747-test/" & rawLib.extractFilename
         let run = monitored(@["unshare", "--user", "--map-root-user", "--mount",
           "sh", "-c", "mount -t overlay overlay -o lowerdir=/usr,upperdir=" &
           quoteShell(upper) & ",workdir=" & quoteShell(scratch) &
-          " /usr || exit 90; mkdir -p " & quoteShell(planted.parentDir) &
-          " && cp " & quoteShell(rawLib) & " " & quoteShell(planted) &
+          " /usr || exit 90; cp " & quoteShell(rawLib) & " " &
+          quoteShell(planted) &
           " && exec " & quoteShell(loader) & " dlopen " & quoteShell(planted)],
           @[(InputEnv, input)])
         if run.exitCode == 90:
