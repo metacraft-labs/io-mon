@@ -439,9 +439,18 @@ package io_mon:
           # probe children and asserts their exact LD_PRELOAD and mappings;
           # an outer shim re-injected across exec would be one more entry.
           "test_io_mon_foreign_preload_isolation.nim",
+          # Runs io-mon with a shim ld.so cannot load and asserts the
+          # capture is incomplete; an outer shim re-injected across exec
+          # would load in the child and record its process start.
+          "test_io_mon_unloadable_shim_grades_incomplete.nim",
           # Builds two distinct shims and asserts that a nested capture
           # carries exactly one active image; an enclosing shim is a third
           # image in that loader closure. It also needs `patchelf` (below).
+          # Its second-shim-image block runs io-mon with a second copy of its
+          # shim inherited in LD_PRELOAD and asserts the capture's grade and
+          # loss; there an enclosing shim re-injected across exec is a third
+          # image whose own stub pool changes which sites fit in the site
+          # registry.
           "test_io_mon_linux_nested_distinct_shims.nim",
           # These grade trapped inline syscalls over both dependency
           # transports, or through a private shim built with a test-only

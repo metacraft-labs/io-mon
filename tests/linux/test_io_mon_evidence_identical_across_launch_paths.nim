@@ -56,6 +56,11 @@
 ## deliberately stronger than placeholdering the paths, because a placeholder is
 ## exactly the sort of normalisation that passes vacuously.
 ##
+## THE SHIM'S IDENTITY IS NOT NORMALISED EITHER. The `exempt-image=` token of
+## the injected shim carries its device, inode, ctime and content hash, and it
+## too is made equal by construction: both runs inject ONE shim file, built
+## for this process alone and never replaced while it runs (`ensureShim`).
+##
 ## Everything else is compared VERBATIM: `kind`, `observationKind`, `seq`,
 ## `flags`, `probeResult`, `path`, every part of `detail` outside those two
 ## tokens, and every non-record field of `MonitorDepFile` — `version`,
@@ -128,6 +133,7 @@ import std/[os, osproc, sequtils, streams, strutils, tables, unittest]
 
 import io_mon                            # the PUBLIC host API
 import shm_gset                          # shmGSetSupported
+import build_test_shim                   # buildPrivateLinuxShim
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -179,14 +185,34 @@ proc buildC(work, name, source: string): string =
         built.output)
 
 proc ensureShim(): string =
-  ## Build the shim the way the rest of the Linux suite does and resolve it with
-  ## the same discovery `startMonitor` uses.
-  let buildShim = run("bash", @[repoRoot / "scripts" / "build_shim.sh"])
-  if buildShim.code != 0:
-    raise newException(IOError, "build_shim.sh failed: " & buildShim.output)
+  ## Build the production shim ONCE for this process, in storage the process
+  ## owns (`buildPrivateLinuxShim`), select it through `ShimLibOverrideEnv` and
+  ## resolve it with the same discovery `startMonitor` uses. RAISES when the
+  ## discovery resolves anything else.
+  ##
+  ## Not the shared `build/lib` shim, because the evidence names the shim a run
+  ## ran under BY IDENTITY. The launcher lists the shim it injects (a
+  ## `monitor-shim` line: device, inode, ctime, size, sha256 and displayed
+  ## path), and the shim reports its own mapping as an `exempt-image=`
+  ## capability gap only when the file mapped is the file listed.
+  ## `scripts/build_shim.sh` publishes every build by an atomic rename, so each
+  ## run of it in the same checkout, by another test program running at the
+  ## same time or by this file's own next case, puts a NEW inode at
+  ## `build/lib`. A replacement that lands between one run's list and its
+  ## root's scan drops that gap from that run alone; one that lands between
+  ## the two runs changes the token. Both are real differences in the
+  ## evidence, so the two launch paths must run the same file. MEASURED: with
+  ## four programs of `tests/linux/` running at once in one checkout, the batch
+  ## run carried three `exempt-image=` gaps and the polled run two, and
+  ## re-publishing the shared shim under a new inode during a run reproduces
+  ## it. The shim is the product's own build (same script, same flags); only
+  ## where it lives changes.
+  let shim = buildPrivateLinuxShim(repoRoot)
+  putEnv(ShimLibOverrideEnv, shim)
   result = findShimLibrary()
-  if result.len == 0:
-    raise newException(IOError, "findShimLibrary() resolved nothing after build")
+  if result != shim:
+    raise newException(IOError, "findShimLibrary() resolved \"" & result &
+      "\", not this process's own shim \"" & shim & "\"")
 
 proc awaitFile(path: string; timeoutMs: int) =
   ## Block until `path` appears. RAISES on timeout rather than carrying on, so a

@@ -38,6 +38,18 @@
 ##      The host reports its actual loaded-image count so this cannot
 ##      silently become a one-image test. Same-path, unset and nonexistent
 ##      overrides are controls.
+##   4. `t_getpid_preloads_after_the_shim` (SEC-818) — a library loaded after
+##      the shim that defines the names the shim locates its C runtime by.
+##      Defining all three and listed beside libc, it leaves the C runtime
+##      unidentified and no site patched, so the stress host's inline clones
+##      are not trapped: their children, made while other threads held shim
+##      locks, must still finish (they reset themselves at their first
+##      hook). With definitions that forward to the next one, and with ones
+##      made of libc's `syscall(2)`, which re-enters the shim's `syscall`
+##      interposer: the clone-free selftest must exit 0 under both,
+##      preloaded and monitored, graded the same. And as deployed under
+##      agent-harbor, a participant that defines `getpid` only: the C
+##      runtime is identified, and the stress host's clones are seen.
 ##
 ## Mocks: none. The hosts are real programs and the shim is the built
 ## library; the selftest forges lock states because the races it stands in
@@ -118,6 +130,49 @@ int main(void) {
   printf("selftest result=%d\n", failed);
   return failed == 0 ? 0 : 1;
 }
+"""
+
+const getpidNextSource = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <sched.h>
+#include <stddef.h>
+#include <sys/types.h>
+#include <unistd.h>
+/* Pass-through definitions: the next definition's answer. With ALL_ANCHORS,
+ * every name the shim locates the C runtime by; without, getpid only, as an
+ * agent-harbor stackable-hooks participant exports. Linked without -ldl
+ * (dlsym is in libc since glibc 2.34): it is preloaded into the `timeout`
+ * wrapper too, which may run on another glibc build than the one this was
+ * linked against. */
+pid_t getpid(void) {
+  static pid_t (*next)(void);
+  if (next == NULL) next = (pid_t (*)(void))dlsym(RTLD_NEXT, "getpid");
+  return next();
+}
+#ifdef ALL_ANCHORS
+pid_t getppid(void) {
+  static pid_t (*next)(void);
+  if (next == NULL) next = (pid_t (*)(void))dlsym(RTLD_NEXT, "getppid");
+  return next();
+}
+int sched_yield(void) {
+  static int (*next)(void);
+  if (next == NULL) next = (int (*)(void))dlsym(RTLD_NEXT, "sched_yield");
+  return next();
+}
+#endif
+"""
+
+const getpidSyscallSource = """
+#define _GNU_SOURCE
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+/* Every anchor name made of libc's syscall(2), which the shim interposes. */
+pid_t getpid(void) { return (pid_t)syscall(SYS_getpid); }
+pid_t getppid(void) { return (pid_t)syscall(SYS_getppid); }
+int sched_yield(void) { return (int)syscall(SYS_sched_yield); }
 """
 
 const stressHostSource = """
@@ -462,5 +517,95 @@ suite "io-mon shim's private heap stays live":
       when defined(amd64):
         check countAfter(cap.output, "inline_clones=") > 0
       check fileExists(depfile)
+
+  test "t_getpid_preloads_after_the_shim":
+    let snoopBin = ensureSnoop(work)
+    # Each defines every anchor name and is listed beside libc for the
+    # monitored runs: two listed holders, so no site is patched.
+    let preloads = [
+      ("next", buildC(work, "libanchors_next.so", getpidNextSource,
+        @["-shared", "-fPIC", "-DALL_ANCHORS"])),
+      ("syscall", buildC(work, "libanchors_syscall.so", getpidSyscallSource,
+        @["-shared", "-fPIC"]))]
+    for (mode, shimLib) in shims:
+      var grades: seq[MonitorCompleteness]
+      for (kind, preload) in preloads:
+        let tag = mode & ", getpid " & kind
+        var env = baseEnv()
+        env["LD_PRELOAD"] = shimLib & ":" & preload
+        let self = runHost(@[selftestHost], env)
+        checkpoint(tag & ", selftest (exit " & $self.code & "):\n" &
+          self.output)
+        check self.code == 0
+        check "selftest result=0" in self.output
+        let pre = runHost(@[stressHost, marker, "3"], env)
+        checkpoint(tag & ", stress (exit " & $pre.code & "):\n" & pre.output)
+        check pre.code == 0
+        check "stress done" in pre.output
+        check "HANG" notin pre.output
+        when defined(amd64):
+          check countAfter(pre.output, "inline_clones=") > 0
+        var monitored = baseEnv()
+        monitored["LD_PRELOAD"] = preload
+        monitored["REPRO_MONITOR_SHIM_LIB"] = shimLib
+        let selfDep = work / ("getpid-" & kind & "-" & mode & "-self.iomon")
+        let capSelf = runHost(@[snoopBin, "run", "--depfile", selfDep,
+          "--exempt-image", preload, "--", selftestHost], monitored)
+        checkpoint(tag & ", monitored selftest (exit " & $capSelf.code &
+          "):\n" & capSelf.output)
+        check capSelf.code == 0
+        check "selftest result=0" in capSelf.output
+        if fileExists(selfDep):
+          let dep = readMonitorDepFile(selfDep)
+          grades.add dep.completeness
+          # The precondition: nothing was patched, so the clones below are
+          # ones the shim does not see.
+          check dep.records.anyIt(it.kind == mrEventLoss and
+            "C runtime could not be identified" in it.detail)
+        else:
+          check false
+        let depfile = work / ("getpid-" & kind & "-" & mode & ".iomon")
+        let cap = runHost(@[snoopBin, "run", "--depfile", depfile,
+          "--exempt-image", preload, "--", stressHost, marker, "3"], monitored)
+        checkpoint(tag & ", monitored stress (exit " & $cap.code & "):\n" &
+          cap.output)
+        check cap.code == 0
+        check "stress done" in cap.output
+        check "HANG" notin cap.output
+        if fileExists(depfile):
+          let dep = readMonitorDepFile(depfile)
+          check dep.completeness == mcIncomplete
+          when defined(amd64):
+            check dep.records.anyIt(it.kind == mrEventLoss and
+              "created by a call the monitor did not see" in it.detail)
+        else:
+          check false
+      # Definitions made of syscall(2) are graded as the forwarding ones are.
+      check grades.len == 2 and grades[0] == grades[1]
+      # As deployed under agent-harbor: a participant that defines getpid
+      # only, unlisted. The C runtime is identified from the list, so the
+      # stress host's inline clones are trapped and seen.
+      let participant = buildC(work, "libgetpid_next.so", getpidNextSource,
+        @["-shared", "-fPIC"])
+      var deployed = baseEnv()
+      deployed["LD_PRELOAD"] = participant
+      deployed["REPRO_MONITOR_SHIM_LIB"] = shimLib
+      let deployedDep = work / ("getpid-participant-" & mode & ".iomon")
+      let capDeployed = runHost(@[snoopBin, "run", "--depfile", deployedDep,
+        "--", stressHost, marker, "3"], deployed)
+      checkpoint(mode & ", participant, monitored stress (exit " &
+        $capDeployed.code & "):\n" & capDeployed.output)
+      check capDeployed.code == 0
+      check "stress done" in capDeployed.output
+      check "HANG" notin capDeployed.output
+      if fileExists(deployedDep):
+        let dep = readMonitorDepFile(deployedDep)
+        check not dep.records.anyIt(it.kind == mrEventLoss and
+          "C runtime could not be identified" in it.detail)
+        when defined(amd64):
+          check not dep.records.anyIt(it.kind == mrEventLoss and
+            "created by a call the monitor did not see" in it.detail)
+      else:
+        check false
 
   removeDir(work)

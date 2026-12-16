@@ -845,8 +845,91 @@ long repro_linux_raw_syscall6(long nr, long a1, long a2, long a3, long a4,
   return repro_raw_syscall6(nr, a1, a2, a3, a4, a5, a6);
 }
 
+/* AUDIT LIBRARIES (SEC-818). An rtld-audit library (LD_AUDIT, or DT_AUDIT /
+ * DT_DEPAUDIT in the main executable's dynamic section, where glibc reads
+ * them) sees and can rebind every symbol the loader resolves, the shim's
+ * own included. Every loaded object is checked: an entry glibc ignores
+ * costs at most a loss. The images
+ * carrying a DT_AUDIT or DT_DEPAUDIT entry, as "<path> (DT_AUDIT)" joined
+ * by "; ", into `out`; the count. Called from the constructor. */
+#include <link.h>
+#ifndef DT_AUDIT
+#define DT_AUDIT 0x6ffffefc
+#endif
+#ifndef DT_DEPAUDIT
+#define DT_DEPAUDIT 0x6ffffefb
+#endif
+struct repro_audit_scan { char *out; int cap; int len; int count; };
+static void repro_audit_append(struct repro_audit_scan *s, const char *text) {
+  int n = (int)strlen(text);
+  if (s->len + n + 1 >= s->cap) return;
+  memcpy(s->out + s->len, text, (size_t)n);
+  s->len += n;
+  s->out[s->len] = '\0';
+}
+static int repro_audit_visit(struct dl_phdr_info *info, size_t size,
+                             void *data) {
+  (void)size;
+  struct repro_audit_scan *s = (struct repro_audit_scan *)data;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
+    const ElfW(Dyn) *first =
+        (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+    /* The string table, for the audit library's name: a d_ptr the loader
+     * may or may not have relocated in place, and its size, which bounds
+     * every offset read from it (a malformed object names none). */
+    unsigned long strtab = 0, strsz = 0;
+    for (const ElfW(Dyn) *d = first; d->d_tag != DT_NULL; ++d) {
+      if (d->d_tag == DT_STRTAB) {
+        strtab = (unsigned long)d->d_un.d_ptr;
+        if (strtab < (unsigned long)info->dlpi_addr) strtab += info->dlpi_addr;
+      } else if (d->d_tag == DT_STRSZ) {
+        strsz = (unsigned long)d->d_un.d_val;
+      }
+    }
+    const ElfW(Dyn) *dyn = first;
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+      const char *kind = dyn->d_tag == DT_AUDIT      ? "DT_AUDIT"
+                         : dyn->d_tag == DT_DEPAUDIT ? "DT_DEPAUDIT"
+                                                     : NULL;
+      if (kind == NULL) continue;
+      if (s->count > 0) repro_audit_append(s, "; ");
+      repro_audit_append(s, info->dlpi_name != NULL && info->dlpi_name[0]
+                                ? info->dlpi_name : "the executable");
+      repro_audit_append(s, " (");
+      repro_audit_append(s, kind);
+      unsigned long off = (unsigned long)dyn->d_un.d_val;
+      if (strtab != 0 && off < strsz &&
+          memchr((const char *)(strtab + off), '\0', strsz - off) != NULL) {
+        repro_audit_append(s, ": ");
+        repro_audit_append(s, (const char *)(strtab + off));
+      }
+      repro_audit_append(s, ")");
+      s->count++;
+    }
+  }
+  return 0;
+}
+int repro_linux_audit_images(char *out, int cap) {
+  struct repro_audit_scan s = {out, cap, 0, 0};
+  if (cap > 0) out[0] = '\0';
+  dl_iterate_phdr(repro_audit_visit, &s);
+  return s.count;
+}
+
 long repro_linux_gettid(void) {
   return repro_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+}
+
+/* The shim's own process ids, through the system call itself: libc's getpid
+ * and getppid are looked up like any symbol, so a program or a preload that
+ * defines either would otherwise receive the shim's own calls (SEC-818). */
+long repro_linux_getpid(void) {
+  return repro_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+}
+
+long repro_linux_getppid(void) {
+  return repro_raw_syscall6(SYS_getppid, 0, 0, 0, 0, 0, 0);
 }
 
 int repro_linux_get_errno(void) {
@@ -1261,6 +1344,7 @@ void repro_linux_sig_safe_flush_at_signal_death(void) {
 }
 
 extern void repro_linux_sig_safe_note_signal(long signum);
+extern int ct_linux_unseen_fork_signal_hands_off(void);
 
 static void repro_linux_terminating_signal_handler(int signum) {
   /* Only bother flushing if the slot is open AND this is one of the
@@ -1273,7 +1357,11 @@ static void repro_linux_terminating_signal_handler(int signum) {
    * sound capture incomplete. A previous user handler may or may not end the
    * process, so it gets the report: a spurious loss is safe, a capture that
    * reads complete without the events is not. */
-  if (signum > 0 && signum < 32 && repro_prev_sigaction_valid[signum] &&
+  /* A fork-like child the shim did not see created (SEC-818) writes
+   * nothing: its buffered batch is a copy of its creator's. */
+  if (ct_linux_unseen_fork_signal_hands_off())
+    ;
+  else if (signum > 0 && signum < 32 && repro_prev_sigaction_valid[signum] &&
       (repro_prev_sigaction[signum].sa_flags & SA_SIGINFO) == 0 &&
       repro_prev_sigaction[signum].sa_handler == SIG_IGN)
     repro_linux_sig_safe_flush();
@@ -2518,6 +2606,7 @@ static void repro_linux_monitor_constructor(void) {
 }
 
 extern void ct_linux_note_final_inline_drain(void);
+extern int ct_linux_unseen_fork_hands_off(int skip_reset_child);
 
 __attribute__((destructor))
 static void repro_linux_monitor_destructor(void) {
@@ -2528,6 +2617,11 @@ static void repro_linux_monitor_destructor(void) {
      un-injected and downgrade completeness to mcIncomplete. A standing-down
      image opened nothing and trapped nothing. */
   if (!ct_linux_preload_image_active()) return;
+  /* A fork-like child the shim did not see created (SEC-818) does no
+   * shutdown work at all: it records nothing of its own, and the slots it
+   * would flush hold its creator's records. The check is also what resets
+   * it, when exit is the first thing it does. */
+  if (ct_linux_unseen_fork_hands_off(1)) return;
   repro_monitor_shim_shutdown();
   /* Report trapped events the shutdown drain could not classify, and from
    * now on any event trapped after it (other threads still running, later
@@ -2636,8 +2730,14 @@ void repro_linux_atfork_child_c(void) {
 }
 """.}
 
-proc c_getpid(): cint {.importc: "getpid", header: "<unistd.h>".}
-proc c_getppid(): cint {.importc: "getppid", header: "<unistd.h>".}
+proc c_getpid(): cint {.raises: [].} =
+  ## Raw (`repro_linux_getpid`): never a program's or preload's `getpid`.
+  proc raw(): clong {.importc: "repro_linux_getpid", raises: [].}
+  cint(raw())
+proc c_getppid(): cint {.raises: [].} =
+  ## Raw (`repro_linux_getppid`): never a program's or preload's `getppid`.
+  proc raw(): clong {.importc: "repro_linux_getppid", raises: [].}
+  cint(raw())
 proc c_gettid(): clong {.importc: "repro_linux_gettid", raises: [].}
 proc c_fileno(stream: pointer): cint
   {.importc: "fileno", header: "<stdio.h>", raises: [].}
@@ -2789,7 +2889,11 @@ template withShimMuted(body: untyped) =
     dec disabled
 
 proc shouldBypass(): bool {.inline, raises: [].} =
-  disabled > 0 or inForkChild
+  # SEC-818: before anything else, whether this is a fork-like child the
+  # shim did not see created (`unseenForkCheck`).
+  if unseenForkCheck():
+    return true
+  disabled > 0 or inForkChild or ctUnseenForkChild != 0
 
 proc bypassEvidence(): bool {.inline, raises: [].} =
   ## `shouldBypass` for a hook that produces evidence. A fork child skipping
@@ -2798,9 +2902,11 @@ proc bypassEvidence(): bool {.inline, raises: [].} =
   ## here takes a shim lock. Hooks that only maintain bookkeeping (close,
   ## munmap) and the process hooks (fork, exec, spawn, exit) keep the plain
   ## `shouldBypass`: the exec'd image records itself.
+  if unseenForkCheck():
+    return true
   if disabled > 0:
     return true
-  if inForkChild:
+  if inForkChild or ctUnseenForkChild != 0:
     reportForkChildSkippedEvidence()
     return true
   false
@@ -2818,6 +2924,10 @@ proc repro_linux_thread_exit_flush() {.exportc, cdecl, raises: [].} =
   ## `emitRecord` re-arms the key and libc's destructor loop (up to
   ## PTHREAD_DESTRUCTOR_ITERATIONS passes) calls us again to flush and free
   ## it, instead of leaking it.
+  # SEC-818: first, and nothing at all in a fork-like child the shim did not
+  # see created: the slot it would flush is a copy of its creator's.
+  if unseenForkCheck() or ctUnseenForkChild != 0:
+    return
   withShimMuted:
     try: threadExitFlushSlot()
     except CatchableError: discard
@@ -2930,6 +3040,8 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   # prepare acquired this lock on the forking thread. Release the child's
   # copy before detaching/re-attaching its private producer view.
   release(recordLock)
+  # This child was seen: a hook must not take it for an unseen one.
+  noteForkChildReset()
   # Sampled before anything below can take a lock: the memory is the
   # parent's at the fork instant, so a lock found held here was held by a
   # parent thread that does not exist in the child.
@@ -3246,10 +3358,16 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # Event-interest gate (docs/contributors/event-interest-filter.md §4). Skip
   # the whole record — construction already happened at the call site, but the
   # expensive publish (gset insert + dedup, or fragment write) is avoided — for a
-  # category the consumer did not ask for. `recordWanted` returns true for
+  # category the consumer did not ask for. `shimRecordWanted` returns true for
   # META/loss kinds, so a suppressed interest can never drop an `mrEventLoss`
-  # (LF-1: that would risk a false `mcComplete`).
-  if not recordWanted(gInterest, record.kind):
+  # (LF-1: that would risk a false `mcComplete`), and for the LIFECYCLE kinds
+  # (`mrProcessStart`/`Exec`/`Spawn`) under every interest: the merge grades
+  # the tree from them, and the host filter removes them from the depfile
+  # afterwards when `proc` was not asked for
+  # (docs/contributors/event-interest-filter.md §1.2, §5). So are the write
+  # records (`AuthorshipObservations`, whether an `mrFileOpen` for writing or an
+  # `mrFileWrite`): the merge checks who wrote a breakaway report against them.
+  if not shimRecordWanted(gInterest, record.kind, record.observationKind):
     return false
   # A stackable-hooks participant's OWN work (the busy depth is non-zero) is
   # not the program's input: it is written as a counted `mrParticipantElision`
@@ -3267,17 +3385,17 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   # measures nothing. So the expensive part — the gset insert + dedup, or the
   # fragment write — is what this skips.
   #
-  # A DIFFERENT PREDICATE FROM THE ONE ABOVE, deliberately. `recordWanted` gates
-  # on the record's KIND; this gates on its RESULT, and no refinement of
+  # A DIFFERENT PREDICATE FROM THE ONE ABOVE, deliberately. `shimRecordWanted`
+  # gates on the record's KIND; this gates on its RESULT, and no refinement of
   # `EventCategory` can do it because success is not a kind (measured: gating a
   # probes category yields 41,736 records where `reads-only` means 23,049,
   # discarding 2,066 successful probes and keeping 20,753 failed opens).
   #
   # `recordIsFailedExistenceLookup` answers false for every META kind BY
   # CONSTRUCTION — it asks `categoryOf`, the one definition of what META is — so
-  # exactly as with `recordWanted` above, a narrowed capture can never drop an
-  # `mrEventLoss` and manufacture a false `mcComplete` (LF-1). That is asserted
-  # exhaustively over `MonitorRecordKind` in
+  # exactly as with `shimRecordWanted` above, a narrowed capture can never drop
+  # an `mrEventLoss` and manufacture a false `mcComplete` (LF-1). That is
+  # asserted exhaustively over `MonitorRecordKind` in
   # `tests/portable/test_io_mon_evidence_scope.nim`, not left to this comment.
   if not recordInEvidenceScope(gEvidenceScope, record):
     return false
@@ -3729,6 +3847,163 @@ proc retractPrearmLoss() {.raises: [].} =
   ## recorded and the counted calls reported, both in-band, before this runs.
   if initialized:
     reproLinuxPrearmRetract()
+
+proc hexBytes(bytes: openArray[uint8]): string {.raises: [].} =
+  const digits = "0123456789abcdef"
+  for b in bytes:
+    result.add digits[int(b shr 4)]
+    result.add digits[int(b and 15)]
+
+proc loadListedImages() {.raises: [].} =
+  ## Read the launcher's list (`ListedImagesFileName`), once, before the
+  ## first scan: lines of `<major> <minor> <inode> <size> <mtime> <ctime>
+  ## <maps major>:<maps minor> <sha256> <path>` (io_mon/fs_snoop,
+  ## `writeListedImages`). A process
+  ## that records (it has a fragment directory) always has one: a missing,
+  ## unreadable or malformed list is a loss and exempts nothing (the program
+  ## can remove the file, and must not switch the coverage check off by it).
+  if fragmentDir.len == 0:
+    return
+  let path = fragmentDir / ListedImagesFileName
+  if not fileExists(path):
+    emitEventLoss("launcher image list unavailable: " & path & " is missing")
+    setListedImages([])
+    return
+  var entries: seq[ImageIdentity]
+  var paths: seq[string]
+  var mountNamespace = 0'u64
+  try:
+    for line in lines(path):
+      if line.startsWith("mnt-namespace "):
+        mountNamespace = uint64(parseBiggestUInt(line[14 .. ^1]))
+        continue
+      # The launcher marks the io-mon shims it lists (never patched).
+      let monitorShim = line.startsWith(MonitorShimListPrefix)
+      let entry = if monitorShim: line[MonitorShimListPrefix.len .. ^1] else: line
+      let fields = entry.split(' ', 8)
+      if fields.len < 9 or fields[7].len != 64:
+        raise newException(ValueError, "malformed line")
+      var id: ImageIdentity
+      id.major = uint32(parseUInt(fields[0]))
+      id.minor = uint32(parseUInt(fields[1]))
+      id.inode = uint64(parseBiggestUInt(fields[2]))
+      id.size = uint64(parseBiggestUInt(fields[3]))
+      let ctime = fields[5].split('.')
+      if ctime.len != 2:
+        raise newException(ValueError, "malformed change time")
+      id.ctimeSec = int64(parseBiggestInt(ctime[0]))
+      id.ctimeNsec = uint32(parseUInt(ctime[1]))
+      let mapsDev = fields[6].split(':')
+      if mapsDev.len != 2:
+        raise newException(ValueError, "malformed maps device")
+      id.mapsMajor = uint32(parseUInt(mapsDev[0]))
+      id.mapsMinor = uint32(parseUInt(mapsDev[1]))
+      for k in 0 ..< 64:
+        id.sha256[k] = fields[7][k]
+      id.monitorShim = monitorShim
+      entries.add id
+      paths.add fields[8]
+  except CatchableError:
+    emitEventLoss("launcher image list unavailable: " & path &
+      " could not be read")
+    setListedImages([])
+    return
+  setListedImages(entries, paths, mountNamespace)
+
+proc sha256Text(id: ImageIdentity): string {.raises: [].} =
+  for c in id.sha256:
+    if c == '\0': break
+    result.add c
+
+proc reportAuditLibraries() {.raises: [].} =
+  ## SEC-818: an audit library, from the environment or from a dynamic
+  ## section, is a loss naming where it came from (C note "AUDIT
+  ## LIBRARIES"). Checked in the process itself, so the launcher's own
+  ## environment handling cannot hide it.
+  proc c_getenv(name: cstring): cstring {.importc: "getenv",
+    header: "<stdlib.h>", raises: [].}
+  proc auditImages(output: cstring; cap: cint): cint
+    {.importc: "repro_linux_audit_images", raises: [].}
+  let env = c_getenv("LD_AUDIT")
+  if env != nil and env[0] != '\0':
+    emitEventLoss("this process was started with LD_AUDIT=" & $env &
+      ": an audit library can rebind the monitor's own symbols")
+  var text = newString(1024)
+  let n = auditImages(cstring(text), cint(text.len))
+  if n > 0:
+    emitEventLoss("an audit library is named in a loaded object's dynamic " &
+      "section (" & $cstring(text) & "): it can rebind the monitor's own " &
+      "symbols")
+
+proc reportShimSiteLosses() {.raises: [].} =
+  ## The raw-syscall sites the patch visitor refused since the last report
+  ## (SEC-818): at each scan's report, at shutdown and before an exec, so a
+  ## refusal is never left unreported when the image ends.
+  let undecided = takeShimSitesUndecided()
+  if undecided > 0:
+    emitEventLoss($undecided & " raw syscall site(s) left unpatched: " &
+      "reached before the C runtime was found, or in the loader, the C " &
+      "runtime or a monitor shim")
+  var refused, unverifiable: int
+  if takeShimSiteRefusals(refused, unverifiable):
+    if refused > 0:
+      emitEventLoss($refused & " raw syscall site(s) left unpatched: they " &
+        "lie in the shim's own image or on the page of the restorer its " &
+        "own signal handlers return through")
+    if unverifiable > 0:
+      emitEventLoss($unverifiable & " raw syscall site(s) left unpatched: " &
+        "the shim could not read back its own signal restorers")
+
+proc reportImageExemptions() {.raises: [].} =
+  ## In-band, after each scan: each listed object exempted from raw-syscall
+  ## coverage (the launcher checks these against its own copy of the list);
+  ## the located C runtime when the launcher did not list it (unpatched, but
+  ## not covered); and a C runtime that could not be located at all (then no
+  ## site of this process is patched).
+  var id: ImageIdentity
+  # First the runtime images (loader, C runtime): a listed one is reported as
+  # an exemption too (below), so the merge checks it against the launcher's
+  # own copy of the list; an unlisted one is a loss naming it.
+  var unlisted: seq[string]
+  var image: RuntimeImage
+  while takeUnlistedRuntimeImage(image):
+    var path = ""
+    for c in image.path:
+      if c == '\0': break
+      path.add c
+    unlisted.add path & " " & exemptImageToken(image.file.major,
+      image.file.minor, image.file.inode, "")
+  while nextExemptionToReport(id):
+    var record = baseRecord(mrCapabilityGap, moCapabilityGap)
+    record.detail = "backend=linux-preload-hooks;capability=" &
+      "adversarial-raw-syscall;required=false;input=false;" & ExemptImageKey &
+      "=" & exemptImageToken(id.major, id.minor, id.inode,
+        exemptImageIdentity(id.sha256Text, id.size, id.ctimeSec, id.ctimeNsec,
+          id.mapsMajor, id.mapsMinor, listedNamespace(), listedPathOf(id),
+          id.monitorShim)) &
+      (case id.runtimeRole
+       of rrLoader: ";runtime=loader"
+       of rrCRuntime: ";runtime=c-runtime"
+       of rrNone: "") &
+      ";reason=raw syscalls of an object the launcher listed are not trapped"
+    emitRecord(record)
+  for entry in unlisted:
+    emitEventLoss("C runtime object not on the launcher's image list: " &
+      entry & " (left untrapped: the monitor's own calls reach the kernel " &
+      "through it)")
+  var viewProblem = ""
+  if takeProcViewReport(viewProblem):
+    emitEventLoss("this process's /proc view cannot be trusted (" &
+      viewProblem & "): no raw-syscall site of this process is trapped " &
+      "from here on")
+  reportShimSiteLosses()
+  if takeCRuntimeUnidentifiableReport():
+    let found = unlistedCRuntimeCandidateText()
+    emitEventLoss("C runtime could not be identified (neither the " &
+      "launcher's list nor the libc functions the shim was bound to at " &
+      "load lead to one C runtime image the launcher listed" &
+      (if found.len > 0: "; they lead to " & found else: "") &
+      "): no raw-syscall site of this process is trapped")
 
 proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## Raw-syscall sites in a shared object that a scan patched only after the
@@ -4229,6 +4504,10 @@ const
     "inline raw syscall events unclassified at image end"
   ForkChildSkippedEvidenceDetail =
     "linux fork child skipped evidence before exec"
+  UnseenForkChildDetail =
+    "linux process created by a call the monitor did not see (an inline " &
+    "fork or clone in code left unpatched): its creation is not recorded, " &
+    "and it skips bookkeeping until exec"
   UninjectableExecUnrecordedDetail =
     "uninjectable image: an exec or spawn entered an image the loader will " &
     "not inject the shim into, where the shim could not record it by name " &
@@ -4267,6 +4546,7 @@ var
   forkSkipLossReportArmed = true
   uninjectableExecReportArmed = true
   vmProcessReportArmed = true
+  unseenForkReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -4316,6 +4596,19 @@ proc armUninjectableExecReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(UninjectableExecUnrecordedDetail)
     result = armUninjectableExecLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armUnseenForkReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame a fork-like child the shim did not see
+  ## created writes at its first hook (SEC-818, `unseenForkCheck`). False
+  ## when it could not be armed; the caller reports that.
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(UnseenForkChildDetail)
+    result = armUnseenForkLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -4412,6 +4705,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   defer: release(initLockVar)
   if initialized:
     return 0
+  # Before any state a child could inherit (SEC-818, C note "A FORK-LIKE
+  # CHILD THE SHIM DID NOT SEE CREATED RESETS ITSELF").
+  armUnseenForkMarker(forceFallback = defined(ioMonUnseenForkFallbackTest))
   withShimMuted:
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
@@ -4540,6 +4836,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     uninjectableExecReportArmed =
       inlineLossReportArmed and armUninjectableExecReport()
     vmProcessReportArmed = inlineLossReportArmed and armVmProcessReport()
+    unseenForkReportArmed = inlineLossReportArmed and armUnseenForkReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -4609,6 +4906,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # Likewise, an exec into an image the shim cannot enter, made where the
     # shim cannot record, could not be reported.
     emitEventLoss("uninjectable-image loss report unavailable")
+  if not unseenForkReportArmed:
+    # Likewise, a fork-like child the shim did not see created could not
+    # report that.
+    emitEventLoss("unseen fork child loss report unavailable")
   if not vmProcessReportArmed:
     # Likewise, the creation of a CLONE_VM process could not be reported.
     emitEventLoss("CLONE_VM process loss report unavailable")
@@ -4624,6 +4925,14 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   # STATE, and state includes everything that happened before it looked.
   scanLoadedLibraries("startup-closure")
   registerCooperativeLibraryScan(observerLibraryScan)
+  # The list first: the start-up window's initializers are weighed by the
+  # images' identity, the listed ones included (`mappingExemption`).
+  loadListedImages()
+  # Before the first scan, under the initialization lock only: these are
+  # loader calls (the order is this lock, then the loader's).
+  locateListedCRuntime()
+  when defined(ioMonListedAnswerTest):
+    overwriteListedAnswersForTest()
   enterLoaderCall()
   inspectLibraryInitializerWindow()
   let rawStatus = installRawSyscallWrapperPatch()
@@ -4631,6 +4940,8 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   let inlineStatus = installInlineSyscallPatches()
   recordInlineSyscallCoverage(inlineStatus)
   inspectLibraryInitializerWindow(afterScan = true)
+  reportImageExemptions()
+  reportAuditLibraries()
   reportLibrarySitesPatchedLate("startup")
   leaveLoaderCall()
   reportCallsBeforeArming("startup")
@@ -4684,10 +4995,17 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, raises: [].} =
   ## threaded process — the common cmake/configure/cargo probe shape — does
   ## not strand any live worker thread's buffered tail on exit. Muted so the
   ## teardown emits no new records (`withShimMuted`).
+  # SEC-818: before anything allocates or locks, and not at all in a
+  # fork-like child the shim did not see created (C note "A FORK-LIKE CHILD
+  # THE SHIM DID NOT SEE CREATED RESETS ITSELF"): its slots hold its
+  # creator's records.
+  if unseenForkCheck() or ctUnseenForkChild != 0:
+    return 0
   sampleKillDiag("shutdown-enter")
   recordInlineSyscallTrapCoverage()
   # A thread that counted a call while the hooks were being armed.
   reportCallsBeforeArming("shutdown")
+  reportShimSiteLosses()
   # LIBRARY-LOAD OBSERVATION — the closing scan. Its job is less to find new
   # libraries (the load-time scans do that) than to CLOSE THE ACCOUNT: it is the
   # last chance to compare the loader's cumulative load counter against what was
@@ -6473,6 +6791,7 @@ proc repro_hook_dlopen*(ctx: var DlopenContext) {.raises: [].} =
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlopen")
     inspectLibraryInitializerWindow(afterScan = true)
+    reportImageExemptions()
     reportLibrarySitesPatchedLate("dlopen")
     if ctx.path != nil and ($ctx.path == "linux-vdso.so.1" or
         ($ctx.path).endsWith("/linux-vdso.so.1")):
@@ -6496,6 +6815,7 @@ proc repro_hook_dlmopen*(ctx: var DlmopenContext) {.raises: [].} =
     let status = scanInlineSyscallPatchesForNewMappings()
     recordLateInlineSyscallScanCoverage(status, "dlmopen")
     inspectLibraryInitializerWindow(afterScan = true)
+    reportImageExemptions()
     reportLibrarySitesPatchedLate("dlmopen")
     if ctx.namespaceId != 0:
       emitEventLoss("linux dlmopen non-base namespace unmonitored " &
@@ -6997,6 +7317,11 @@ when defined(ioMonShimForkLockTest):
     1
 
 proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
+  # SEC-818: first, before the diagnostic below allocates
+  # (`unseenForkCheck`).
+  if unseenForkCheck():
+    callNext(ctx)
+    return
   sampleKillDiag("fork-enter")
   if shouldBypass():
     sampleKillDiag("fork-bypassed")
@@ -7063,6 +7388,9 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
 proc repro_linux_raw_fork_sample(): cint {.cdecl, raises: [].} =
   ## Before a raw fork-like system call (syscall(SYS_clone), ...): whether
   ## this process is single-threaded, exactly as `repro_hook_fork` samples it.
+  # SEC-818: the sampling allocates; first, whether this is an unseen child.
+  if unseenForkCheck():
+    return 0
   if processIsSingleThreaded(): 1 else: 0
 
 proc repro_linux_raw_fork_child(parentSingleThreaded: cint)
@@ -7078,6 +7406,9 @@ proc repro_linux_raw_fork_child(parentSingleThreaded: cint)
   ## would otherwise wait on such a lock forever. A single-threaded parent's
   ## child keeps recording, under its own identity and into its own fragment,
   ## and records its process-start, as the child of a hooked fork does.
+  # This child was seen (glibc's clone(3) and _Fork(3) reach here without
+  # `ct_raw_fork_child_reset`): a hook must not take it for an unseen one.
+  noteForkChildReset()
   if parentSingleThreaded == 0:
     inForkChild = true
     # Keep this transition allocation-free and out of libc: another loaded
@@ -7198,6 +7529,11 @@ proc emitExecAttempt(path: cstring; envp: cstringArray) {.raises: [].} =
     emitEventLoss("linux child capture route invalid code=" & $routeStatus)
 
 proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
+  # SEC-818: first, before the diagnostic below allocates
+  # (`unseenForkCheck`).
+  if unseenForkCheck():
+    callNext(ctx)
+    return
   sampleKillDiag("execve-enter")
   if shouldBypass():
     sampleKillDiag("execve-bypassed")
@@ -7234,8 +7570,9 @@ proc repro_hook_execve*(ctx: var ExecveContext) {.raises: [].} =
   ctx.envp = preparedEnv
   sampleKillDiag("execve-pre-flush")
   # A successful exec discards this image with every trapped inline syscall
-  # not classified yet.
+  # not classified yet, and with any refused site not reported yet.
   drainInlineRawSyscallEvents()
+  reportShimSiteLosses()
   discard repro_monitor_shim_flush()
   sampleKillDiag("execve-post-flush")
   callNext(ctx)
@@ -7443,6 +7780,11 @@ proc repro_hook_wordexp*(ctx: var WordexpContext) {.raises: [].} =
   callNext(ctx)
 
 proc repro_hook_exit*(ctx: var ExitContext) {.raises: [].} =
+  # SEC-818: first, before the diagnostic below allocates
+  # (`unseenForkCheck`).
+  if unseenForkCheck():
+    callNext(ctx)
+    return
   sampleKillDiag("exit-enter")
   if not shouldBypass():
     discard repro_monitor_shim_shutdown()

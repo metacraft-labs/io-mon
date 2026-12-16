@@ -53,6 +53,7 @@ import std/[os, osproc, sequtils, streams, strutils, tempfiles, unittest]
 when defined(linux) and defined(amd64):
   import io_mon
   from build_test_shim import buildPrivateLinuxShim
+  from monitor_image_list import toolchainRuntimeOf
   import unmonitored_env
 
 const
@@ -111,7 +112,11 @@ suite "a syscall(2) clone3 with CLONE_CLEAR_SIGHAND keeps the trap handler":
         result.res = runMonitored(FsSnoopRequest(
           command: @[host, mode, report],
           depFilePath: work / (mode & ".iomon"),
-          env: @[("REPRO_MONITOR_DEP_SHM_DISABLE", "1")]))
+          env: @[("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
+          # The C runtime the host was built against, which need not be the
+          # one this test program runs on (a build system's own toolchain):
+          # listed, as a build's launcher lists its toolchain's.
+          exemptImages: toolchainRuntimeOf(host)))
       finally:
         if previousShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", previousShim)
         else: delEnv("REPRO_MONITOR_SHIM_LIB")

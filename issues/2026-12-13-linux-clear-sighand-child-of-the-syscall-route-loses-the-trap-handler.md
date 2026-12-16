@@ -20,11 +20,14 @@ unmonitored").
 
 ## Observed
 
-Two other routes still give the kernel the flag as it is.
+Two routes were affected beyond the x86-64 inline path. The `syscall(2)` route
+is now fixed on x86-64 (io-mon `a2eaddf`, recorded `d79eb2c`; see "the x86-64
+half is fixed" section below); only **32-bit ARM** remains open and blocked.
 
 - **`syscall(2)`:** `syscall(SYS_clone3, &args, size)`, which the shim
-  interposes (`ct_linux_preload_syscall_replacement`), passes the
-  program's block unchanged.
+  interposes (`ct_linux_preload_syscall_replacement`), passed the
+  program's block unchanged. **Fixed on x86-64** (`a2eaddf`/`d79eb2c`); the
+  32-bit ARM front of this route is still open (below).
 - **32-bit ARM:** the trap path (SIGILL) has no copy of the fix. The
   defect that copy depends on, an inline clone that names a child stack,
   is still open there

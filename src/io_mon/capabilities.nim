@@ -822,6 +822,18 @@ proc gapDetail*(gap: MonitorCapabilityGap): string =
     ";input=" & (if gap.inputChannel: "true" else: "false") &
     ";reason=" & gap.reason
 
+proc reasonWithoutRunStamp(reason: string): string =
+  ## A gap a shim emits carries the producer's record-level run stamp
+  ## (` run=<id>`, `stampRunId`) after its detail, and so after `reason=`,
+  ## which is last. The stamp says which run wrote the record; it is not part
+  ## of the reason, which stays the same for the same gap in every run and
+  ## under either launch path (test_io_mon_evidence_identical_across_launch_paths).
+  let cut = reason.rfind(' ')
+  if cut >= 0 and reason.continuesWith("run=", cut + 1):
+    reason[0 ..< cut]
+  else:
+    reason
+
 proc parseGapDetail*(detail: string): MonitorCapabilityGap =
   result.backendFamily = mbfUnknown
   result.capability = mcapProcess
@@ -841,7 +853,7 @@ proc parseGapDetail*(detail: string): MonitorCapabilityGap =
       result.inputChannel = pair[1] == "true"
       sawInput = true
     of "reason":
-      result.reason = pair[1]
+      result.reason = reasonWithoutRunStamp(pair[1])
     else:
       discard
   if not sawInput:

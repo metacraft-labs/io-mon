@@ -695,6 +695,7 @@ when defined(ioMonInlineWindowTest):
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/mman.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
@@ -1216,6 +1217,14 @@ static unsigned char ct_inline_syscall_tails[CT_INLINE_SYSCALL_SITE_CAP]
                                             [CT_INLINE_SYSCALL_TAIL_BYTES];
 static unsigned char ct_inline_syscall_tail_lens[CT_INLINE_SYSCALL_SITE_CAP];
 static volatile sig_atomic_t ct_inline_syscall_site_count_value = 0;
+/* An index from a site's address to its registry entry (entry + 1; 0 is an
+ * empty slot), open addressing with linear probing. Twice the registry's
+ * capacity, so it is never more than half full: every entry is inserted at
+ * most once, and an entry is never reused or emptied. It makes a lookup O(1), which
+ * a scan needs for every site it visits, even once the registry is full: a
+ * second shim image alone offers ~389,000 sites. */
+#define CT_INLINE_SYSCALL_SITE_HASH_SLOTS (2 * CT_INLINE_SYSCALL_SITE_CAP)
+static long ct_inline_syscall_site_hash[CT_INLINE_SYSCALL_SITE_HASH_SLOTS];
 static volatile sig_atomic_t ct_inline_syscall_trap_count_value = 0;
 static volatile sig_atomic_t ct_inline_syscall_failure_count_value = 0;
 static volatile sig_atomic_t ct_inline_syscall_last_nr_value = -1;
@@ -2095,7 +2104,9 @@ static void ct_raw_owner_after_fork_child(void) {
 extern void repro_linux_private_heap_after_raw_fork_child(void)
     __attribute__((weak));
 
+static void ct_unseen_fork_note_reset(void);
 static void ct_raw_fork_child_reset(void) {
+  ct_unseen_fork_note_reset();
   ct_raw_owner_after_fork_child();
   if (repro_linux_private_heap_after_raw_fork_child != NULL)
     repro_linux_private_heap_after_raw_fork_child();
@@ -2743,6 +2754,287 @@ void ct_linux_report_fork_child_skipped_evidence(void) {
                        __ATOMIC_RELEASE);
   }
   errno = saved_errno;
+}
+
+/* A FORK-LIKE CHILD THE SHIM DID NOT SEE CREATED RESETS ITSELF (SEC-818).
+ *
+ * Every path that resets a fork child's copy of shim state (the libc atfork
+ * child handler, ct_raw_fork_child_reset for the syscall(2) route, the trap
+ * handler and glibc's clone(3)/_Fork(3)) needs the shim to see the call.
+ * An inline clone or fork in code the shim left unpatched is not seen: its
+ * child (no CLONE_VM) runs the hooks on a copy of shim state in which a
+ * lock another thread held at the call stays held for ever.
+ *
+ * So init maps one page of its own with MADV_WIPEONFORK and stores 1 in its
+ * first word (`ct_unseen_fork_marker`). The kernel zeroes that page in every
+ * child that does not share its creator's memory, however the child was
+ * made; a CLONE_VM child (a vfork child, a CLONE_VM process, a thread) sees
+ * the creator's 1 and is left as it is, since resetting state shared with
+ * live threads would corrupt it, and its lock holders are live. Each reset
+ * path stores 1 (ct_unseen_fork_note_reset). Every hook's first act loads
+ * the word (`unseenForkCheck`): 0 is a fork-like child no reset reached, which
+ * claims the word (0 to 2), resets as for a raw fork from a multi-threaded
+ * parent, reports the loss below, and stores 1.
+ *
+ * Without the advice (madvise fails: before Linux 4.14, or a seccomp
+ * filter), the whole process uses the fallback: every hook compares a raw
+ * getpid with the pid its state belongs to (`ct_unseen_fork_state_pid`). A
+ * mismatch cannot tell a fork-like child from a CLONE_VM one, so the hook
+ * passes the call through untouched and reports the loss. The two modes are
+ * never mixed.
+ *
+ * The program can write the word: 0 makes it take the conservative path
+ * with the loss; 1 in a fork-like child makes only that child take the
+ * normal path, as if it were reset. */
+extern int *ct_unseen_fork_marker;
+extern int ct_unseen_fork_fallback;
+extern int ct_unseen_fork_child;
+static int ct_unseen_fork_state_pid = 0;
+/* While a thread resets this child the word holds 2 | (its thread id << 2),
+ * published by the one compare-and-swap that claims it, so no instant has
+ * the claim without its owner: the hooks the reset itself reaches (its
+ * tree-ledger write, or a signal handler's call on that thread) pass
+ * through on it rather than wait for a 1 only it can store. Thread ids fit:
+ * pid_max is at most 2^22. */
+#define CT_UNSEEN_CLAIMED(v) (((v) & 3) == 2)
+static ct_fork_loss_frame ct_unseen_fork_loss;
+static int ct_unseen_fork_loss_reported_pid = 0;
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+
+/* Whether /proc/self/smaps shows the `wf` (wipe-on-fork) flag on the VMA
+ * that starts at `page`: madvise's 0 is not taken as proof (a seccomp filter
+ * can answer 0 without running it, an emulator can ignore the advice).
+ * Raw system calls; static buffers, since init runs under the init lock and
+ * may run on a thread with a small stack. 0 when it cannot be read. */
+static char ct_unseen_smaps_chunk[2048];
+static char ct_unseen_smaps_line[256];
+#include <sys/vfs.h>
+static struct statfs ct_unseen_smaps_fs;
+static int ct_unseen_fork_page_wipes(unsigned long page) {
+  char prefix[24];
+  int n = 0;
+  char digits[20];
+  int d = 0;
+  unsigned long v = page;
+  do {
+    digits[d++] = "0123456789abcdef"[v & 15];
+    v >>= 4;
+  } while (v != 0);
+  while (d < 8) digits[d++] = '0';
+  while (d > 0) prefix[n++] = digits[--d];
+  prefix[n++] = '-';
+  prefix[n] = '\0';
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/smaps",
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  /* Only procfs's own answer counts, as for the other /proc readers. */
+  if (ct_raw_syscall6(SYS_fstatfs, fd, (long)&ct_unseen_smaps_fs, 0, 0, 0,
+                      0) != 0 ||
+      ct_unseen_smaps_fs.f_type != 0x9fa0 /* PROC_SUPER_MAGIC */) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return 0;
+  }
+  int len = 0, in_vma = 0, found = 0, done = 0;
+  while (!done) {
+    long got = ct_raw_syscall6(SYS_read, fd, (long)ct_unseen_smaps_chunk,
+                               (long)sizeof(ct_unseen_smaps_chunk), 0, 0, 0);
+    if (got <= 0) break;
+    for (long i = 0; i < got && !done; ++i) {
+      char c = ct_unseen_smaps_chunk[i];
+      if (c != '\n') {
+        if (len < (int)sizeof(ct_unseen_smaps_line) - 1)
+          ct_unseen_smaps_line[len++] = c;
+        continue;
+      }
+      ct_unseen_smaps_line[len] = '\0';
+      char first = ct_unseen_smaps_line[0];
+      int header = (first >= '0' && first <= '9') ||
+                   (first >= 'a' && first <= 'f');
+      if (header) {
+        if (in_vma) done = 1;
+        else in_vma = strncmp(ct_unseen_smaps_line, prefix, (size_t)n) == 0;
+      } else if (in_vma &&
+                 strncmp(ct_unseen_smaps_line, "VmFlags:", 8) == 0) {
+        for (int k = 8; k + 2 < len + 1; ++k)
+          if (ct_unseen_smaps_line[k] == ' ' &&
+              ct_unseen_smaps_line[k + 1] == 'w' &&
+              ct_unseen_smaps_line[k + 2] == 'f' &&
+              (ct_unseen_smaps_line[k + 3] == ' ' ||
+               ct_unseen_smaps_line[k + 3] == '\0'))
+            found = 1;
+        done = 1;
+      }
+      len = 0;
+    }
+  }
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  return found;
+}
+
+void ct_linux_unseen_fork_arm(int force_fallback)
+    __attribute__((visibility("hidden")));
+void ct_linux_unseen_fork_arm(int force_fallback) {
+  if (__atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE) != NULL ||
+      __atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE) != 0)
+    return;
+  int saved_errno = errno;
+  long m = ct_raw_syscall6(SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m < 0 && m > -4096) m = 0;
+  if (m != 0) {
+    *(volatile int *)m = 1;
+    if (!force_fallback &&
+        ct_raw_syscall6(SYS_madvise, m, 4096, MADV_WIPEONFORK, 0, 0, 0) == 0 &&
+        ct_unseen_fork_page_wipes((unsigned long)m)) {
+      __atomic_store_n(&ct_unseen_fork_marker, (int *)m, __ATOMIC_RELEASE);
+      errno = saved_errno;
+      return;
+    }
+    ct_raw_syscall6(SYS_munmap, m, 4096, 0, 0, 0, 0);
+  }
+  __atomic_store_n(&ct_unseen_fork_state_pid,
+                   (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                   __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_unseen_fork_fallback, 1, __ATOMIC_RELEASE);
+  errno = saved_errno;
+}
+
+static void ct_unseen_fork_note_reset(void) {
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  if (m != NULL) {
+    int zero = 0;
+    __atomic_compare_exchange_n(m, &zero, 1, 0, __ATOMIC_RELEASE,
+                                __ATOMIC_RELAXED);
+  } else if (__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) {
+    __atomic_store_n(&ct_unseen_fork_state_pid,
+                     (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                     __ATOMIC_RELAXED);
+  }
+}
+void ct_linux_unseen_fork_note_reset(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_unseen_fork_note_reset(void) { ct_unseen_fork_note_reset(); }
+
+int ct_linux_preload_arm_unseen_fork_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_unseen_fork_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_unseen_fork_loss, frame, frame_len, pid_offset,
+                           tid_offset);
+}
+
+static void ct_unseen_fork_report_loss(long pid) {
+  long frame_len = __atomic_load_n(&ct_unseen_fork_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  if (__atomic_load_n(&ct_unseen_fork_loss_reported_pid, __ATOMIC_ACQUIRE) ==
+      (int)pid)
+    return;
+  long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  if (ct_write_loss_frame(ct_unseen_fork_loss.bytes, frame_len,
+                          ct_unseen_fork_loss.pid_offset,
+                          ct_unseen_fork_loss.tid_offset,
+                          "-unseen-fork-loss.iomon-frag", pid, tid))
+    __atomic_store_n(&ct_unseen_fork_loss_reported_pid, (int)pid,
+                     __ATOMIC_RELEASE);
+}
+
+/* A hook found the marker not 1, or (fallback) may be in a process its
+ * state does not belong to. 1: pass the call through and touch nothing
+ * (the fallback's mismatch); 0: go on, the child has been made conservative
+ * (`ct_unseen_fork_child`), or nothing was wrong. Raw system calls, no lock,
+ * no allocation; errno as found. */
+int ct_linux_unseen_fork_slow(void) __attribute__((visibility("hidden")));
+int ct_linux_unseen_fork_slow(void) {
+  int saved_errno = errno;
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  if (m != NULL) {
+    int expected = 0;
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    int claim = (int)(2 | ((unsigned long)tid << 2));
+    if (__atomic_load_n(m, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_compare_exchange_n(m, &expected, claim, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+      ct_raw_owner_after_fork_child();
+      if (repro_linux_private_heap_after_raw_fork_child != NULL)
+        repro_linux_private_heap_after_raw_fork_child();
+      ct_raw_fork_reset_pid = (int)pid;
+      __atomic_store_n(&ct_unseen_fork_child, 1, __ATOMIC_RELEASE);
+      if (ct_raw_fork_child != NULL) ct_raw_fork_child(0);
+      ct_unseen_fork_report_loss(pid);
+      __atomic_store_n(m, 1, __ATOMIC_RELEASE);
+    } else if (CT_UNSEEN_CLAIMED(__atomic_load_n(m, __ATOMIC_ACQUIRE))) {
+      /* A hook the reset itself reaches: pass it through, touching
+       * nothing. Another thread of this child waits for the 1. */
+      if (__atomic_load_n(m, __ATOMIC_ACQUIRE) == claim) {
+        errno = saved_errno;
+        return 1;
+      }
+      while (CT_UNSEEN_CLAIMED(__atomic_load_n(m, __ATOMIC_ACQUIRE)))
+        ct_raw_syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+    }
+    errno = saved_errno;
+    return 0;
+  }
+  if (__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) {
+    long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    if ((int)pid != __atomic_load_n(&ct_unseen_fork_state_pid,
+                                    __ATOMIC_RELAXED)) {
+      ct_unseen_fork_report_loss(pid);
+      errno = saved_errno;
+      return 1;
+    }
+  }
+  errno = saved_errno;
+  return 0;
+}
+
+/* For the terminating-signal handler, which must not reset anything: 1
+ * when this is a fork-like child the shim did not see created (its word is
+ * not 1, or in the fallback its pid is not the state's) or one the reset
+ * made conservative. Its buffered batch is then its creator's, and the
+ * handler must not write it. Raw system calls only; async-signal-safe. */
+int ct_linux_unseen_fork_signal_hands_off(void)
+    __attribute__((visibility("hidden")));
+int ct_linux_unseen_fork_signal_hands_off(void) {
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  int unseen = 0;
+  if (m != NULL) {
+    unseen = __atomic_load_n(m, __ATOMIC_ACQUIRE) != 1;
+  } else if (__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) {
+    unseen = (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) !=
+             __atomic_load_n(&ct_unseen_fork_state_pid, __ATOMIC_RELAXED);
+  }
+  if (unseen) {
+    /* It dies before any hook reset it: the loss is still written (raw,
+     * once per pid). */
+    int saved_errno = errno;
+    ct_unseen_fork_report_loss(ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
+    errno = saved_errno;
+    return 1;
+  }
+  return __atomic_load_n(&ct_unseen_fork_child, __ATOMIC_ACQUIRE) != 0;
+}
+
+/* For C code that runs outside any hook (the exit destructor, the exec
+ * guard): the same check as a hook's first act. 1: this process must touch
+ * no shim state at all: the fallback's unseen child, or (`skip_reset_child`)
+ * a child the reset made conservative, which records nothing of its own and
+ * must not flush its creator's buffered records. */
+int ct_linux_unseen_fork_hands_off(int skip_reset_child)
+    __attribute__((visibility("hidden")));
+int ct_linux_unseen_fork_hands_off(int skip_reset_child) {
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  int pass = 0;
+  if ((m != NULL && __atomic_load_n(m, __ATOMIC_ACQUIRE) != 1) ||
+      __atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE))
+    pass = ct_linux_unseen_fork_slow();
+  if (pass) return 1;
+  return skip_reset_child &&
+         __atomic_load_n(&ct_unseen_fork_child, __ATOMIC_ACQUIRE) != 0;
 }
 
 /* AN EXEC INTO AN IMAGE THE SHIM CANNOT ENTER IS EVENT-LOSS.
@@ -3824,16 +4116,49 @@ int ct_linux_raw_syscall_event_at(long index, long *nr, long *a1, long *a2,
   return 0;
 }
 
+static unsigned long ct_inline_syscall_site_hash_slot(unsigned long address) {
+  /* Fibonacci hashing of the address. */
+  return (unsigned long)((address * 11400714819323198485ULL) >> 32) &
+         (CT_INLINE_SYSCALL_SITE_HASH_SLOTS - 1);
+}
+
 static int ct_inline_syscall_site_index(unsigned long address) {
-  sig_atomic_t count = ct_inline_syscall_site_count_value;
-  for (sig_atomic_t i = 0; i < count; i++) {
-    if (ct_inline_syscall_sites[i] == address) return (int)i;
+  /* An entry reserved but not yet published holds address 0, which no
+   * trap has (see "A PATCHED SITE MUST BE IN THE REGISTRY"). */
+  if (address == 0) return -1;
+  unsigned long slot = ct_inline_syscall_site_hash_slot(address);
+  for (int probes = 0; probes < CT_INLINE_SYSCALL_SITE_HASH_SLOTS; probes++) {
+    long held = __atomic_load_n(&ct_inline_syscall_site_hash[slot],
+                                __ATOMIC_ACQUIRE);
+    if (held == 0) return -1;
+    if (__atomic_load_n(&ct_inline_syscall_sites[held - 1], __ATOMIC_ACQUIRE) ==
+        address)
+      return (int)(held - 1);
+    slot = (slot + 1) & (CT_INLINE_SYSCALL_SITE_HASH_SLOTS - 1);
   }
   return -1;
 }
 
+/* Index entry `index` under `address`: once per entry (a republished entry
+ * finds its own slot). */
+static void ct_inline_syscall_site_hash_insert(long index,
+                                               unsigned long address) {
+  unsigned long slot = ct_inline_syscall_site_hash_slot(address);
+  for (int probes = 0; probes < CT_INLINE_SYSCALL_SITE_HASH_SLOTS; probes++) {
+    long expected = 0;
+    if (__atomic_compare_exchange_n(&ct_inline_syscall_site_hash[slot],
+                                    &expected, index + 1, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE))
+      return;
+    if (expected == index + 1) return;
+    slot = (slot + 1) & (CT_INLINE_SYSCALL_SITE_HASH_SLOTS - 1);
+  }
+}
+
 void ct_linux_inline_syscall_reset(void) {
   ct_inline_syscall_site_count_value = 0;
+  memset((void *)ct_inline_syscall_site_hash, 0,
+         sizeof(ct_inline_syscall_site_hash));
   ct_inline_syscall_trap_count_value = 0;
   ct_inline_syscall_failure_count_value = 0;
   ct_inline_syscall_last_nr_value = -1;
@@ -3847,31 +4172,163 @@ void ct_linux_inline_syscall_reset(void) {
   ct_raw_syscall_event_overflow_value = 0;
 }
 
-int ct_linux_inline_syscall_record_site(unsigned long address,
-                                        unsigned long limit) {
-  if (address == 0) return -1;
-  if (ct_inline_syscall_site_index(address) >= 0) return 0;
-  sig_atomic_t count = ct_inline_syscall_site_count_value;
-  if (count >= CT_INLINE_SYSCALL_SITE_CAP) {
-    ct_inline_syscall_overflow_value = 1;
-    return -2;
+/* SITES THE SHIM ITSELF RUNS THROUGH (SEC-818). A site is never patched when
+ * it lies in the shim's own image, or on the page of the restorer that the
+ * shim's own signal handlers return through (every standard signal whose
+ * handler is in the shim's image, read back from the kernel with a raw
+ * rt_sigaction): with that restorer
+ * patched, every return from the trap handler traps again, without end.
+ * The image's bounds are the linker's own (`__ehdr_start`, `_end`, hidden,
+ * so they bind to this image); no loader call is made. 1: refused; 0:
+ * allowed; -1: the restorers could not be read, so no site is allowed. */
+extern char __ehdr_start[] __attribute__((visibility("hidden")));
+extern char _end[] __attribute__((visibility("hidden")));
+struct ct_kernel_sigaction {
+  void *handler;
+  unsigned long flags;
+  void *restorer;
+  unsigned long mask;
+};
+#ifndef CT_SA_RESTORER
+#define CT_SA_RESTORER 0x04000000UL
+#endif
+/* The restorers' pages, read once per scan (and once the trap handler is
+ * installed; ct_linux_site_forbidden_refresh) rather than per site: those of
+ * every standard signal whose handler is in the shim's own image (the trap
+ * signal's, and the terminating-signal handlers'). Each page is stored as
+ * soon as it is read, never cleared first, and the state last, so a reader
+ * sees the old page or the new one, never 0. */
+#define CT_FORBIDDEN_SIGNALS 32
+static unsigned long ct_forbidden_restorer_page[CT_FORBIDDEN_SIGNALS];
+static int ct_forbidden_restorers_read = 0;  /* 1 read, -1 unreadable */
+
+void ct_linux_site_forbidden_refresh(void) {
+  unsigned long lo = (unsigned long)__ehdr_start;
+  unsigned long hi = (unsigned long)_end;
+  int state = 1;
+  /* Each page is stored as soon as it is read, never cleared first, so a
+   * concurrent reader sees the old page or the new one, never 0; no array
+   * on this (scan-path) stack. */
+  for (int sig = 1; sig < CT_FORBIDDEN_SIGNALS; ++sig) {
+    if (sig == SIGKILL || sig == SIGSTOP) continue;
+    struct ct_kernel_sigaction ks;
+    memset(&ks, 0, sizeof ks);
+    if (ct_raw_syscall6(SYS_rt_sigaction, sig, 0, (long)&ks, 8, 0, 0) != 0) {
+      state = -1;
+      continue;
+    }
+    unsigned long handler = (unsigned long)ks.handler;
+    unsigned long page =
+        handler >= lo && handler < hi && (ks.flags & CT_SA_RESTORER) &&
+                ks.restorer != NULL
+            ? (unsigned long)ks.restorer & ~4095UL
+            : 0;
+    __atomic_store_n(&ct_forbidden_restorer_page[sig], page, __ATOMIC_RELAXED);
   }
-  /* `limit` is the end of the mapping the site is in: the tail is read only
-   * below it. The bytes after the two patched ones are the original code's.
-   * Written before the count is raised, so the trap handler (which reads the
-   * count) never sees a half-recorded site. */
+  __atomic_store_n(&ct_forbidden_restorers_read, state, __ATOMIC_RELEASE);
+}
+
+int ct_linux_site_forbidden(unsigned long address) {
+  unsigned long lo = (unsigned long)__ehdr_start;
+  unsigned long hi = (unsigned long)_end;
+  if (address >= lo && address < hi) return 1;
+  int state = __atomic_load_n(&ct_forbidden_restorers_read, __ATOMIC_ACQUIRE);
+  if (state == 0) {
+    ct_linux_site_forbidden_refresh();
+    state = __atomic_load_n(&ct_forbidden_restorers_read, __ATOMIC_ACQUIRE);
+  }
+  if (state < 0) return -1;
+  for (int i = 1; i < CT_FORBIDDEN_SIGNALS; ++i) {
+    unsigned long page =
+        __atomic_load_n(&ct_forbidden_restorer_page[i], __ATOMIC_RELAXED);
+    /* The restorer's page, and the next in case it straddles. */
+    if (page != 0 && address >= page && address < page + 8192) return 1;
+  }
+  return 0;
+}
+
+/* A PATCHED SITE MUST BE IN THE REGISTRY. The trap handler takes an `int3`
+ * only at a recorded address; any other trap is the program's (see
+ * ct_linux_inline_syscall_sigtrap_handler). A site patched but missing from
+ * the registry is therefore delivered to the program's trap disposition: the
+ * default one kills the process with the trap signal, and a handler that
+ * returns resumes past the `int3`, which on x86-64 is one byte into the
+ * patched `syscall`, so the rest of it runs as other code (a wrong result, a
+ * fault, or a loop). A second io-mon shim image in the process fills the
+ * registry on its own: its per-site stub pool (`ct_inline_clone_stubs`, 95
+ * `syscall`s for each of the CT_INLINE_SYSCALL_SITE_CAP sites) is code like
+ * any other image's, and is scanned like it.
+ *
+ * So an entry is RESERVED before the `int3` is written
+ * (ct_linux_inline_syscall_reserve_site: -1 when the registry is full). The
+ * site is PUBLISHED into it before
+ * the `int3` is written (ct_linux_inline_syscall_publish_site), so a thread
+ * that runs the site the moment the `int3` lands finds it; an entry for bytes
+ * that are still `0f 05` is harmless, since only an `int3` traps, so an
+ * entry stays published even when its `int3` never became live. It is never
+ * withdrawn: another thread can have found the entry and patched the site
+ * through it, and an emptied entry would leave that thread's live `int3`
+ * unrecorded. Scans are
+ * not serialised: a `dlopen`, `mmap`, `mprotect` or `mremap` hook on one
+ * thread can scan while another thread's does. The reservation is one
+ * compare-and-swap on the entry count, so two scans never get the same entry
+ * and the count never passes the capacity. A site no entry can be reserved
+ * for stays unpatched, and the full registry is flagged: the capture reports
+ * the gap as a loss. An entry reserved and not yet published holds address
+ * 0, which matches no trap.
+ *
+ * An address the registry already records is patched again, into its own
+ * entry, and that entry's tail is refreshed: the registry outlives the code
+ * it describes, so after a `dlclose` and a `dlopen` at the same base, or a
+ * JIT page rewritten in place, the recorded address holds a fresh `0f 05`
+ * that must be trapped like any other. The entry already makes its trap the
+ * handler's. Such a site needs no new entry, so it is patched even when the
+ * registry is full.
+ *
+ * Readers take the count with acquire and each address with acquire; an
+ * entry's tail is written before its address is stored with release, so an
+ * entry whose address is visible is complete. */
+long ct_linux_inline_syscall_reserve_site(void) {
+  sig_atomic_t count =
+      __atomic_load_n(&ct_inline_syscall_site_count_value, __ATOMIC_ACQUIRE);
+  for (;;) {
+    if (count >= CT_INLINE_SYSCALL_SITE_CAP) {
+      ct_inline_syscall_overflow_value = 1;
+      return -1;
+    }
+    if (__atomic_compare_exchange_n(&ct_inline_syscall_site_count_value,
+                                    &count, count + 1, 0, __ATOMIC_ACQ_REL,
+                                    __ATOMIC_ACQUIRE)) {
+      /* Empty until published, whatever an earlier registry left there. */
+      __atomic_store_n(&ct_inline_syscall_sites[count], 0UL, __ATOMIC_RELEASE);
+      return (long)count;
+    }
+  }
+}
+
+/* The entry recording `address`, -1 when none does. */
+long ct_linux_inline_syscall_site_entry(unsigned long address) {
+  return (long)ct_inline_syscall_site_index(address);
+}
+
+/* Publish `address` into the reserved entry `index`. `limit` is the end of
+ * the mapping the site is in: the tail is read only below it. The bytes after
+ * the two patched ones are the original code's. */
+void ct_linux_inline_syscall_publish_site(long index, unsigned long address,
+                                          unsigned long limit) {
+  if (index < 0 || index >= CT_INLINE_SYSCALL_SITE_CAP || address == 0)
+    return;
   unsigned long tail_start = address + 2;
   unsigned char tail_len = 0;
   if (limit > tail_start) {
     unsigned long avail = limit - tail_start;
     tail_len = avail < CT_INLINE_SYSCALL_TAIL_BYTES
                    ? (unsigned char)avail : CT_INLINE_SYSCALL_TAIL_BYTES;
-    memcpy(ct_inline_syscall_tails[count], (const void *)tail_start, tail_len);
+    memcpy(ct_inline_syscall_tails[index], (const void *)tail_start, tail_len);
   }
-  ct_inline_syscall_tail_lens[count] = tail_len;
-  ct_inline_syscall_sites[count] = address;
-  ct_inline_syscall_site_count_value = count + 1;
-  return 0;
+  ct_inline_syscall_tail_lens[index] = tail_len;
+  __atomic_store_n(&ct_inline_syscall_sites[index], address, __ATOMIC_RELEASE);
+  ct_inline_syscall_site_hash_insert(index, address);
 }
 
 /* Whether the site at registry `index` still has, in memory below `limit`, the
@@ -3882,7 +4339,10 @@ int ct_linux_inline_syscall_record_site(unsigned long address,
  * so a stale address is never read past the mapping the scan is in. */
 int ct_linux_inline_syscall_site_tail_matches(long index, unsigned long limit) {
   if (index < 0 || index >= (long)ct_inline_syscall_site_count_value) return 0;
-  unsigned long tail_start = ct_inline_syscall_sites[index] + 2;
+  unsigned long site =
+      __atomic_load_n(&ct_inline_syscall_sites[index], __ATOMIC_ACQUIRE);
+  if (site == 0) return 0;   /* reserved, never published */
+  unsigned long tail_start = site + 2;
   unsigned long n = ct_inline_syscall_tail_lens[index];
   if (limit <= tail_start) return 1;
   if (limit - tail_start < n) n = limit - tail_start;
@@ -5093,7 +5553,7 @@ int ct_linux_inline_syscall_site_known(unsigned long address) {
 /* The address of the `index`th site this process patched, 0 out of range. */
 unsigned long ct_linux_inline_syscall_site_at(long index) {
   if (index < 0 || index >= (long)ct_inline_syscall_site_count_value) return 0;
-  return ct_inline_syscall_sites[index];
+  return __atomic_load_n(&ct_inline_syscall_sites[index], __ATOMIC_ACQUIRE);
 }
 
 long ct_linux_inline_syscall_trap_count(void) {
@@ -5137,8 +5597,17 @@ static __thread char **ct_exec_env_pending = NULL;
 static __thread pid_t ct_exec_env_pending_pid = 0;
 void ct_linux_preload_free_owned_env(char **entries, char *const original[]);
 
+/* The pid, read with a raw system call. These guards run inside the
+ * syscall(2) interposer (ct_raw_notify_libc_hooks), so libc's getpid, which
+ * another preload can define (through syscall(2), say), would re-enter the
+ * interposer, and that would call this guard again without end (SEC-821). */
+static pid_t ct_exec_guard_raw_pid(void) {
+  return (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+}
+
 static void ct_release_orphaned_exec_env(void) {
-  if (ct_exec_env_pending != NULL && ct_exec_env_pending_pid != getpid()) {
+  if (ct_exec_env_pending != NULL &&
+      ct_exec_env_pending_pid != ct_exec_guard_raw_pid()) {
     char **orphan = ct_exec_env_pending;
     ct_exec_env_pending = NULL;
     ct_exec_env_pending_pid = 0;
@@ -5146,9 +5615,13 @@ static void ct_release_orphaned_exec_env(void) {
   }
 }
 
+int ct_linux_unseen_fork_hands_off(int skip_reset_child);
 static void ct_restore_vfork_exec_guard(void) {
+  /* An unseen fork-like child is reset (or, in the fallback, left alone)
+   * before anything here frees or unwinds (SEC-818). */
+  if (ct_linux_unseen_fork_hands_off(0)) return;
   if (ct_exec_env_pending != NULL) ct_release_orphaned_exec_env();
-  if (ct_exec_guard_pid != 0 && ct_exec_guard_pid != getpid()) {
+  if (ct_exec_guard_pid != 0 && ct_exec_guard_pid != ct_exec_guard_raw_pid()) {
     while (stackable_linux_preload_current_depth() > ct_exec_guard_resume_depth)
       stackable_linux_preload_exit_hook();
     ct_exec_guard_pid = 0;
@@ -5246,7 +5719,7 @@ static int ct_preload_hooks_allowed(void) {
   pid_t _ct_previous_exec_pid = ct_exec_guard_pid; \
   int _ct_previous_exec_depth = ct_exec_guard_resume_depth; \
   if (ct_exec_guard_pid == 0) { \
-    ct_exec_guard_pid = getpid(); \
+    ct_exec_guard_pid = ct_exec_guard_raw_pid(); \
     ct_exec_guard_resume_depth = stackable_linux_preload_current_depth(); \
   } \
   __typeof__(expr) _ct_exec_result = CT_CALL_HOOK(expr); \
@@ -5605,7 +6078,7 @@ char **ct_linux_preload_exec_env_prepare(char *const envp[], long nextGen) {
   char **prepared = ct_linux_preload_env_with_exec_gen(envp, nextGen);
   if (prepared != NULL && prepared != (char **)envp) {
     ct_exec_env_pending = prepared;
-    ct_exec_env_pending_pid = getpid();
+    ct_exec_env_pending_pid = ct_exec_guard_raw_pid();
   }
   return prepared;
 }
@@ -7659,7 +8132,8 @@ int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
   }
   if (ct_exec_redirect_state.active &&
       ct_exec_redirect_state.announced == path &&
-      ct_exec_redirect_state.pid == getpid()) {
+      ct_exec_redirect_state.pid ==
+          (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0)) {
     struct ct_exec_redirect redirect = ct_exec_redirect_state;
     if (redirect.fexecve)
       return ct_linux_preload_real_fexecve(redirect.fd, argv, envp);
@@ -7754,7 +8228,8 @@ int ct_linux_exec_hook_image_uninjectable(const char *path, char *detail,
   int verdict;
   if (ct_exec_redirect_state.active &&
       ct_exec_redirect_state.announced == path &&
-      ct_exec_redirect_state.pid == getpid()) {
+      ct_exec_redirect_state.pid ==
+          (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0)) {
     struct ct_exec_redirect redirect = ct_exec_redirect_state;
     verdict = iomon_exec_image_classify(&ct_exec_raw_io, redirect.fd,
                                         redirect.path, redirect.flags, path,
@@ -10240,7 +10715,7 @@ static int ct_linux_preload_dispatch_execveat(int dirfd, const char *path,
   ct_exec_image_label(image, sizeof(image), dirfd, path);
   struct ct_exec_redirect redirect;
   redirect.active = 1;
-  redirect.pid = getpid();
+  redirect.pid = (pid_t)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   redirect.announced = image;
   redirect.fd = dirfd;
   redirect.path = path;
@@ -10805,8 +11280,30 @@ proc cRawSyscallOwnerJoin(target: pointer): cint
   {.importc: "ct_linux_preload_raw_owner_join", raises: [].}
 proc cInlineSyscallReset()
   {.importc: "ct_linux_inline_syscall_reset", raises: [].}
-proc cInlineSyscallRecordSite(address, limit: culong): cint
-  {.importc: "ct_linux_inline_syscall_record_site", raises: [].}
+proc cInlineSyscallReserveSite(): clong
+  {.importc: "ct_linux_inline_syscall_reserve_site", raises: [].}
+proc cInlineSyscallSiteEntry(address: culong): clong
+  {.importc: "ct_linux_inline_syscall_site_entry", raises: [].}
+proc cInlineSyscallPublishSite(index: clong; address, limit: culong)
+  {.importc: "ct_linux_inline_syscall_publish_site", raises: [].}
+proc cSiteForbidden(address: culong): cint
+  {.importc: "ct_linux_site_forbidden", raises: [].}
+
+when defined(ioMonShimSelfCheck):
+  # TEST BUILDS ONLY (`-d:ioMonShimSelfCheck`, passed only by the test's
+  # private shim build): the site guard asked directly, so a test can show it
+  # refuses the shim's own text and its handlers' restorer and allows code
+  # elsewhere. A production shim never exports this
+  # (the C-runtime anchor-preload block of
+  # test_io_mon_foreign_preload_isolation checks).
+  {.emit: """
+int repro_shim_selfcheck_site_forbidden(unsigned long address) {
+  ct_linux_site_forbidden_refresh();
+  return ct_linux_site_forbidden(address);
+}
+""".}
+proc cSiteForbiddenRefresh()
+  {.importc: "ct_linux_site_forbidden_refresh", raises: [].}
 proc cInlineSyscallHandlerAddress(): pointer
   {.importc: "ct_linux_inline_syscall_handler_address", raises: [].}
 proc cTrapSignalActivate(handler: pointer)
@@ -11744,6 +12241,61 @@ proc pidfdChildPid*(pidfd: cint): int {.raises: [].} =
   ## be read. Raw system calls only; errno is preserved.
   int(cPidfdChildPid(pidfd))
 
+var
+  ctUnseenForkMarker* {.exportc: "ct_unseen_fork_marker".}: ptr cint = nil
+    ## The MADV_WIPEONFORK page's word (C note "A FORK-LIKE CHILD THE SHIM
+    ## DID NOT SEE CREATED RESETS ITSELF"); nil before init and in the
+    ## fallback mode.
+  ctUnseenForkFallback* {.exportc: "ct_unseen_fork_fallback".}: cint = 0
+    ## 1: this process uses the raw-getpid fallback.
+  ctUnseenForkChild* {.exportc: "ct_unseen_fork_child".}: cint = 0
+    ## 1: this is a fork-like child the shim did not see created; it skips
+    ## bookkeeping until exec, on every thread.
+
+proc cUnseenForkArm(forceFallback: cint)
+  {.importc: "ct_linux_unseen_fork_arm", nodecl, raises: [].}
+proc cUnseenForkSlow(): cint
+  {.importc: "ct_linux_unseen_fork_slow", cdecl, raises: [].}
+  # Declared by Nim (no `nodecl`): `unseenForkCheck` is inlined into the
+  # shim's own C file, which does not see the runtime's C.
+proc cUnseenForkNoteReset()
+  {.importc: "ct_linux_unseen_fork_note_reset", nodecl, raises: [].}
+proc cArmUnseenForkLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_unseen_fork_loss_report", nodecl,
+    raises: [].}
+
+proc armUnseenForkMarker*(forceFallback = false) {.raises: [].} =
+  ## Map the marker page, or choose the fallback for the whole process. Once,
+  ## at init, before the shim's state exists for a child to inherit.
+  cUnseenForkArm(cint(forceFallback))
+
+proc noteForkChildReset*() {.raises: [].} =
+  ## A reset path reached this fork child: its marker is 1 again (or, in the
+  ## fallback, its state belongs to this pid).
+  cUnseenForkNoteReset()
+
+proc armUnseenForkLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool {.raises: [].} =
+  ## The pre-encoded loss frame an unseen fork-like child writes.
+  if frame.len == 0:
+    return false
+  cArmUnseenForkLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc unseenForkCheck*(): bool {.inline, raises: [].} =
+  ## The first act of every hook (`shouldBypass`, `bypassEvidence`), before
+  ## any thread-local access, lock or allocation. True: pass the call through
+  ## and touch nothing. One load on the fast path.
+  let m = atomicLoadN(addr ctUnseenForkMarker, ATOMIC_ACQUIRE)
+  if m != nil:
+    if likely(atomicLoadN(m, ATOMIC_RELAXED) == 1):
+      return false
+    return cUnseenForkSlow() != 0
+  if atomicLoadN(addr ctUnseenForkFallback, ATOMIC_RELAXED) != 0:
+    return cUnseenForkSlow() != 0
+  false
+
 proc reportForkChildSkippedEvidence*() {.raises: [].} =
   ## Report, once per process, that this fork child skipped a hook that
   ## would have produced evidence (see `armForkSkipLossReport`).
@@ -12074,6 +12626,1428 @@ proc installRawSyscallWrapperPatch*(): RawSyscallPatchStatus {.raises: [].} =
 proc rawSyscallWrapperPatchStatus*(): RawSyscallPatchStatus {.raises: [].} =
   rawSyscallPatchStatus
 
+{.emit: """
+/* IMAGE IDENTITY (SEC-747). Which images the raw-syscall scan leaves alone is
+ * decided by what the image IS, never by its name or directory, which the
+ * program chooses: the C runtime the loader resolved for this process, and
+ * the objects the launcher listed (`linux_mapping_policy.nim`,
+ * `MappingExemption`). These helpers answer it with raw system calls and the
+ * loader's own tables, never through an interposer. */
+
+/* THE MAPPED FILE. Which file a mapping maps is what /proc/self/maps says
+ * for it, its device and inode, taken from the mapping itself; the path it
+ * displays is only where to look. The launcher records, for each file it
+ * lists, the device and inode its own /proc/self/maps shows for a mapping of
+ * that file (btrfs and an overlay without xino show other device numbers
+ * there than stat does), and the file's stat identity; a mapping matches a
+ * listed file only when its maps device and inode are the recorded ones and
+ * the descriptor opened at its displayed path has the listed stat identity
+ * (`linux_mapping_policy.nim`). A deleted or unopenable path, or any
+ * mismatch, matches nothing. Raw system calls only (statx read by offset),
+ * no allocation. */
+
+struct ct_file_stat {
+  unsigned int major, minor, mode;
+  unsigned long long ino, size;
+  long long ctime_sec;
+  unsigned int ctime_nsec;
+  int shared_device;   /* btrfs/bcachefs: subvolumes share one device in maps */
+  int no_symlinks;     /* opened with no symlink resolved on the way */
+};
+
+/* A file system whose subvolumes all show one device in /proc/self/maps, so
+ * that a device and inode there do not name one file. */
+static int ct_fd_on_shared_device_fs(long fd) {
+  long buf[32];
+  memset(buf, 0, sizeof(buf));
+  if (ct_raw_syscall6(SYS_fstatfs, fd, (long)buf, 0, 0, 0, 0) != 0) return 1;
+  unsigned long magic = (unsigned long)buf[0] & 0xffffffffUL;
+  return magic == 0x9123683EUL /* btrfs */ ||
+         magic == 0xca451a4eUL /* bcachefs */;
+}
+
+static int ct_fd_statx(long fd, struct ct_file_stat *st) {
+#ifdef SYS_statx
+  unsigned char buf[256];
+  memset(buf, 0, sizeof(buf));
+  if (ct_raw_syscall6(SYS_statx, fd, (long)"", 0x1000 /* AT_EMPTY_PATH */,
+                      0x1 | 0x100 | 0x200 | 0x80 /* TYPE INO SIZE CTIME */,
+                      (long)buf, 0) != 0)
+    return 0;
+  unsigned short mode;
+  memcpy(&mode, buf + 28, sizeof(mode));
+  st->mode = mode;
+  memcpy(&st->ino, buf + 32, sizeof(st->ino));
+  memcpy(&st->size, buf + 40, sizeof(st->size));
+  memcpy(&st->ctime_sec, buf + 96, sizeof(st->ctime_sec));
+  memcpy(&st->ctime_nsec, buf + 104, sizeof(st->ctime_nsec));
+  memcpy(&st->major, buf + 136, sizeof(st->major));
+  memcpy(&st->minor, buf + 140, sizeof(st->minor));
+  return 1;
+#else
+  (void)fd; (void)st;
+  return 0;
+#endif
+}
+
+/* Open the file a mapping displays and keep it only when its inode is the
+ * mapping's (the caller then compares its stat identity, above). The
+ * descriptor, with `st` filled, or -1. */
+static long ct_open_mapped_file(const char *path, unsigned int maps_major,
+                                unsigned int maps_minor,
+                                unsigned long long maps_ino,
+                                unsigned long start, unsigned long stop,
+                                unsigned long offset,
+                                struct ct_file_stat *st) {
+  if (path == NULL || path[0] != '/' || maps_ino == 0) return -1;
+  size_t n = strlen(path);
+  if (n >= 10 && strcmp(path + n - 10, " (deleted)") == 0) return -1;
+  /* No symlink is followed on the way: the path a mapping displays never
+   * holds one, so one there was put in its place after the mapping was
+   * made. A kernel without openat2 falls back to O_NOFOLLOW on the last
+   * component, and the file then never matches an entry that needs the
+   * stricter open (`listedMatch`). */
+  struct { unsigned long long flags, mode, resolve; } how = {
+      O_RDONLY | O_CLOEXEC, 0, 0x04 /* NO_SYMLINKS */ | 0x02 /* NO_MAGICLINKS */};
+  long fd = ct_raw_syscall6(SYS_openat2, AT_FDCWD, (long)path, (long)&how,
+                            (long)sizeof(how), 0, 0);
+  st->no_symlinks = fd >= 0;
+  if (fd == -ENOSYS || fd == -E2BIG || fd == -EPERM)
+    fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                         O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0, 0, 0);
+  if (fd < 0) return -1;
+  (void)maps_major; (void)maps_minor; (void)start; (void)stop; (void)offset;
+  int ok = ct_fd_statx(fd, st) && (st->mode & 0170000) == 0100000 &&
+           st->ino == maps_ino;
+  if (ok) st->shared_device = ct_fd_on_shared_device_fs(fd);
+  if (!ok) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return -1;
+  }
+  return fd;
+}
+
+/* The stat identity of the file opened at a mapping's displayed path, when
+ * its inode is the mapping's (above); 1 on success. */
+int ct_linux_mapped_file_identity(char *path, unsigned int maps_major,
+                                  unsigned int maps_minor,
+                                  unsigned long long maps_ino,
+                                  unsigned long start, unsigned long stop,
+                                  unsigned long offset, unsigned int *major,
+                                  unsigned int *minor, unsigned long long *size,
+                                  long long *ctime_sec,
+                                  unsigned int *ctime_nsec,
+                                  int *shared_device, int *no_symlinks) {
+  struct ct_file_stat st;
+  long fd = ct_open_mapped_file(path, maps_major, maps_minor, maps_ino, start,
+                                stop, offset, &st);
+  if (fd < 0) return 0;
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  *major = st.major;
+  *minor = st.minor;
+  *size = st.size;
+  *ctime_sec = st.ctime_sec;
+  *ctime_nsec = st.ctime_nsec;
+  *shared_device = st.shared_device;
+  *no_symlinks = st.no_symlinks;
+  return 1;
+}
+
+/* THE C RUNTIME, FROM THE LIST. Before the first scan, for each plain entry
+ * of the launcher's list, the shim asks the loader for the object already
+ * loaded from that file (dlopen with RTLD_NOLOAD: nothing is loaded, and the
+ * loader matches the request by name and then by the file's identity, so a
+ * listed path spelled differently from the loader's, through a symlink or
+ * the ld.so.cache path, still finds the object) and, on that handle, for
+ * `getpid`, `getppid` and `sched_yield`, through the next dlopen, dlsym and
+ * dlclose after the shim (`ct_resolve`), not its interposers: no scan. Once,
+ * in the constructor, before the first scan, while the process is still
+ * single-threaded, under the shim's initialization lock only: the order is
+ * that lock, then the loader's, and no path takes the loader's lock and then
+ * the initialization lock (moving this out of the constructor must recheck
+ * that). Their answers are only candidates: since glibc 2.34 dlopen and
+ * dlsym live in libc and a preload can interpose them, and the program can
+ * overwrite the stored answers. Each is re-validated at the scan against the
+ * listed file itself (`noteCRuntimeImages`), so a forged answer can only be
+ * refused, never accepted. Unlike the relocation fallback, this path weighs
+ * only LISTED images against each other: an accepted answer lies in one
+ * mapping that is the listed file by identity and equals that file's own
+ * .dynsym definition, so an unlisted image (a preload, even one that
+ * interposes dlsym and answers with its own definition) cannot pass for it.
+ * A second listed file that holds, or another listed image whose own
+ * .dynsym defines every anchor name although its entry did not hold (its
+ * answers forged or overwritten), leaves the C runtime unidentified. Nothing
+ * here reads the loader's link map. */
+typedef int (*ct_dlclose_real_fn)(void *);
+typedef char *(*ct_dlerror_real_fn)(void);
+
+int ct_linux_listed_c_runtime_candidates(char *path, unsigned long *out) {
+  static const char *const names[3] = {"getpid", "getppid", "sched_yield"};
+  ct_dlopen_real_fn open_fn = (ct_dlopen_real_fn)ct_resolve("dlopen");
+  ct_dlsym_real_fn sym_fn = (ct_dlsym_real_fn)ct_resolve("dlsym");
+  ct_dlclose_real_fn close_fn = (ct_dlclose_real_fn)ct_resolve("dlclose");
+  if (open_fn == NULL || sym_fn == NULL || close_fn == NULL || path == NULL ||
+      path[0] != '/')
+    return 0;
+  /* A failed lookup leaves its message for the next dlerror(); clear it, so
+   * the program never reads one the shim caused. */
+  ct_dlerror_real_fn error_fn = (ct_dlerror_real_fn)ct_resolve("dlerror");
+  void *handle = open_fn(path, RTLD_LAZY | RTLD_NOLOAD);
+  int found = 0;
+  if (handle != NULL) {
+    for (int i = 0; i < 3; ++i) {
+      out[i] = (unsigned long)sym_fn(handle, names[i]);
+      if (out[i] != 0) ++found;
+    }
+    close_fn(handle);
+  }
+  if (error_fn != NULL) (void)error_fn();
+  return found;
+}
+
+/* THE C RUNTIME, FROM RELOCATION (the fallback, when the list locates no C
+ * runtime). The loader is the object at the kernel's
+ * AT_BASE. libc is located by the addresses the loader bound, while
+ * relocating this image, into its own GOT for `getpid`, `getppid` and
+ * `sched_yield`, libc functions this image does not define: the shim is
+ * linked -z now -z relro, so those bindings were made before any constructor
+ * ran and are read-only since. The program can still make them point
+ * elsewhere (its executable, or a library of its own, that defines one, a
+ * non-PIE executable's canonical PLT entry, or a libc.so.6 of its own), so
+ * the addresses only LOCATE the candidate: an anchor in the main executable
+ * is passed over, every other must lie in one image whose file defines the
+ * symbol at exactly that address, that image is the C runtime only when the
+ * launcher listed its file and no other listed image defines all three
+ * names (else none is: SEC-818, `noteCRuntimeImages`), and the loader counts
+ * as covered only when the launcher listed its file
+ * (`linux_mapping_policy.nim`). Nothing here reads the loader's link map,
+ * which is program-writable memory. */
+void *ct_linux_c_runtime_anchor(int which) {
+  switch (which) {
+  case 0: return (void *)&getpid;
+  case 1: return (void *)&getppid;
+  case 2: return (void *)&sched_yield;
+  default: return NULL;
+  }
+}
+
+/* The file system type of an open descriptor (fstatfs), or 0. */
+static unsigned long ct_fd_fs_magic(long fd) {
+  long buf[32];
+  memset(buf, 0, sizeof(buf));
+  if (ct_raw_syscall6(SYS_fstatfs, fd, (long)buf, 0, 0, 0, 0) != 0) return 0;
+  return (unsigned long)buf[0] & 0xffffffffUL;
+}
+
+#define CT_PROC_SUPER_MAGIC 0x9fa0UL
+#define CT_NSFS_MAGIC 0x6e736673UL
+#define CT_OVERLAYFS_MAGIC 0x794c7630UL
+
+/* An unsigned number in base 16 or 10 at `s`, digits only (no sign, no
+ * prefix, no whitespace), saturating at ULLONG_MAX as strtoull does; `*end`
+ * is the first character after the digits.
+ * Hand-written rather than strtoul: a C23 compiler with glibc's headers
+ * binds strto* to __isoc23_* names that glibc exports only from 2.38, and
+ * the shim must load on older glibc (test_io_mon_shim_glibc_floor). */
+static unsigned long long ct_parse_unsigned(const char *s, char **end,
+                                            int base) {
+  unsigned long long v = 0;
+  for (;; ++s) {
+    unsigned d;
+    if (*s >= '0' && *s <= '9') d = (unsigned)(*s - '0');
+    else if (base == 16 && *s >= 'a' && *s <= 'f') d = (unsigned)(*s - 'a' + 10);
+    else if (base == 16 && *s >= 'A' && *s <= 'F') d = (unsigned)(*s - 'A' + 10);
+    else break;
+    if (v > (ULLONG_MAX - d) / (unsigned)base) v = ULLONG_MAX;
+    else v = v * (unsigned)base + d;
+  }
+  *end = (char *)s;
+  return v;
+}
+
+/* A raw anonymous private mapping of `size` bytes, or NULL: the scratch
+ * the /proc readers below use instead of the stack, which a hook shares
+ * with the calling thread and which may be as small as PTHREAD_STACK_MIN
+ * (test_io_mon_shim_static_tls_small_stack_threads). */
+static char *ct_proc_scratch_map(unsigned long size) {
+#ifdef SYS_mmap2
+  long m = ct_raw_syscall6(SYS_mmap2, 0, (long)size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#else
+  long m = ct_raw_syscall6(SYS_mmap, 0, (long)size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+#endif
+  return (m < 0 && m > -4096) ? NULL : (char *)m;
+}
+
+static void ct_proc_scratch_unmap(char *p, unsigned long size) {
+  if (p != NULL) ct_raw_syscall6(SYS_munmap, (long)p, (long)size, 0, 0, 0, 0);
+}
+
+/* The device, inode and displayed path (`path`, when not NULL, `pathcap`
+ * bytes) /proc/self/maps names for the mapping that contains `address`,
+ * whatever its permissions (the first segment of an image, where AT_PHDR and
+ * AT_BASE point, is read-only). Read only from a descriptor on procfs.
+ * Raw reads into a raw scratch mapping, never the stack; 1 when the mapping
+ * is file-backed. */
+int ct_linux_maps_identity_path_at(unsigned long address, unsigned int *major,
+                                   unsigned int *minor,
+                                   unsigned long long *ino, char *path,
+                                   size_t pathcap) {
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/maps",
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  if (ct_fd_fs_magic(fd) != CT_PROC_SUPER_MAGIC) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return 0;
+  }
+  if (path != NULL && pathcap > 0) path[0] = '\0';
+  enum { bufcap = 8192 };
+  char *buf = ct_proc_scratch_map(bufcap);
+  if (buf == NULL) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return 0;
+  }
+  size_t have = 0;
+  int found = 0, done = 0, skipping = 0;
+  while (!done) {
+    long got = ct_raw_syscall6(SYS_read, fd, (long)(buf + have),
+                               (long)(bufcap - 1 - have), 0, 0, 0);
+    if (got > 0) have += (size_t)got;
+    buf[have] = '\0';
+    char *line = buf;
+    char *nl;
+    if (skipping) {
+      /* The rest of an over-long line: up to and past its newline. */
+      nl = memchr(buf, '\n', have);
+      if (nl == NULL) {
+        have = 0;
+        if (got <= 0) break;
+        continue;
+      }
+      line = nl + 1;
+      skipping = 0;
+    }
+    while (!done && (nl = memchr(line, '\n', (size_t)(buf + have - line)))) {
+      *nl = '\0';
+      char *e = NULL;
+      unsigned long lo = (unsigned long)ct_parse_unsigned(line, &e, 16);
+      if (e != line && *e == '-') {
+        char *from = e + 1;
+        unsigned long hi = (unsigned long)ct_parse_unsigned(from, &e, 16);
+        if (e == from) hi = 0;
+        if (address >= lo && address < hi) {
+          /* perms offset dev inode */
+          char *f = e;
+          for (int k = 0; k < 2 && f != NULL; ++k) {
+            while (*f == ' ') ++f;
+            while (*f && *f != ' ') ++f;
+          }
+          while (*f == ' ') ++f;
+          unsigned long mj = (unsigned long)ct_parse_unsigned(f, &e, 16);
+          if (e != f && *e == ':') {
+            unsigned long mn = (unsigned long)ct_parse_unsigned(e + 1, &e, 16);
+            while (*e == ' ') ++e;
+            unsigned long long in = ct_parse_unsigned(e, &e, 10);
+            *major = (unsigned int)mj;
+            *minor = (unsigned int)mn;
+            *ino = in;
+            found = in != 0;
+            if (path != NULL && pathcap > 0) {
+              while (*e == ' ') ++e;
+              size_t n = strlen(e);
+              if (n < pathcap) memcpy(path, e, n + 1);
+            }
+          }
+          done = 1;
+          break;
+        }
+      }
+      line = nl + 1;
+    }
+    size_t rest = (size_t)(buf + have - line);
+    memmove(buf, line, rest);
+    have = rest;
+    if (have >= bufcap - 1) {
+      /* An over-long line: dropped, and the rest of it skipped. */
+      have = 0;
+      skipping = 1;
+    }
+    if (got <= 0) break;
+  }
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  ct_proc_scratch_unmap(buf, bufcap);
+  return found;
+}
+
+/* The inode of this process's namespace `kind` (/proc/self/ns/<kind>), read
+ * from a descriptor on the namespace file system, or 0. */
+unsigned long long ct_linux_namespace_inode(char *kind) {
+  char link[64];
+  int n = snprintf(link, sizeof link, "/proc/self/ns/%s", kind);
+  if (n <= 0 || n >= (int)sizeof link) return 0;
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)link,
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return 0;
+  struct ct_file_stat st;
+  unsigned long long ino = 0;
+  if (ct_fd_fs_magic(fd) == CT_NSFS_MAGIC && ct_fd_statx(fd, &st)) ino = st.ino;
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  return ino;
+}
+
+/* THE PROCESS'S OWN /proc VIEW. Which file a mapping maps, and the mount
+ * namespace, are read through /proc/self, which a program in a user and
+ * mount namespace of its own can mount over. Before a scan trusts it:
+ * /proc/self/maps and /proc/self/ns/mnt are on procfs and nsfs (not a file
+ * or another file system mounted over them); /proc/self names this process
+ * (not a procfs of another pid namespace); and the view holds this image's
+ * own code at its run-time address and the main executable's at AT_PHDR,
+ * each with the device and inode of the file opened at the path it
+ * displays. NULL when it holds, else why not. Not covered: a twin process
+ * with an identical address layout whose maps is mounted over this one's
+ * (SEC-748). */
+/* The file opened (no symlink followed) at a mapping's displayed `path` has
+ * the inode `ino` maps shows, and its device, except on a file system that
+ * shows another device in maps than stat (btrfs, bcachefs, an overlay). */
+int ct_linux_file_matches_mapping(char *path, unsigned int major,
+                                  unsigned int minor, unsigned long long ino) {
+  if (path == NULL || ino == 0) return 0;
+  size_t n = strlen(path);
+  if (path[0] != '/' || (n >= 10 && strcmp(path + n - 10, " (deleted)") == 0))
+    return 0;
+  /* O_PATH: identity needs no read permission (an execute-only program). */
+  struct { unsigned long long flags, mode, resolve; } how = {
+      O_PATH | O_CLOEXEC, 0, 0x04 /* NO_SYMLINKS */ | 0x02 /* NO_MAGICLINKS */};
+  long fd = ct_raw_syscall6(SYS_openat2, AT_FDCWD, (long)path, (long)&how,
+                            (long)sizeof(how), 0, 0);
+  if (fd == -ENOSYS || fd == -E2BIG || fd == -EPERM)
+    fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                         O_PATH | O_CLOEXEC | O_NOFOLLOW, 0, 0, 0);
+  if (fd < 0) return 0;
+  struct ct_file_stat st;
+  int ok = ct_fd_statx(fd, &st) && st.ino == ino;
+  unsigned long magic = ct_fd_fs_magic(fd);
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  if (!ok) return 0;
+  /* btrfs, bcachefs and an overlay show another device in maps than stat. */
+  if (magic == 0x9123683EUL || magic == 0xca451a4eUL ||
+      magic == CT_OVERLAYFS_MAGIC)
+    return 1;
+  return st.major == major && st.minor == minor;
+}
+
+static int ct_view_holds(unsigned long address) {
+  unsigned int major = 0, minor = 0;
+  unsigned long long ino = 0;
+  enum { pathcap = 4096 };
+  char *path = ct_proc_scratch_map(pathcap);
+  if (path == NULL) return 0;
+  int holds = ct_linux_maps_identity_path_at(address, &major, &minor, &ino,
+                                             path, pathcap) &&
+              ct_linux_file_matches_mapping(path, major, minor, ino);
+  ct_proc_scratch_unmap(path, pathcap);
+  return holds;
+}
+
+/* /proc/self/maps opened for the scan's own enumeration: the descriptor
+ * only when it is on procfs, else -1 (so that what the scan reads is the
+ * view the checks below were made on, not one mounted over it meanwhile). */
+long ct_linux_open_proc_maps(void) {
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/maps",
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return -1;
+  if (ct_fd_fs_magic(fd) != CT_PROC_SUPER_MAGIC) {
+    ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+    return -1;
+  }
+  return fd;
+}
+
+long ct_linux_raw_read(long fd, void *buf, long n) {
+  return ct_raw_syscall6(SYS_read, fd, (long)buf, n, 0, 0, 0);
+}
+
+void ct_linux_raw_close(long fd) {
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+}
+
+unsigned long ct_linux_self_code_address(void);
+
+char *ct_linux_proc_view_problem(void) {
+  char target[32];
+  long got = ct_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)"/proc/self",
+                             (long)target, (long)sizeof target - 1, 0, 0);
+  if (got <= 0) return "/proc/self cannot be read";
+  target[got] = '\0';
+  char *end = NULL;
+  long named = (long)ct_parse_unsigned(target, &end, 10);
+  if (end == target || *end != '\0' ||
+      named != ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0))
+    return "/proc/self does not name this process";
+  long ns = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/ns/mnt",
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (ns < 0) return "/proc/self/ns/mnt cannot be opened";
+  unsigned long magic = ct_fd_fs_magic(ns);
+  ct_raw_syscall6(SYS_close, ns, 0, 0, 0, 0, 0);
+  if (magic != CT_NSFS_MAGIC) return "/proc/self/ns/mnt is not a namespace file";
+  long maps = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/maps",
+                              O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (maps < 0) return "/proc/self/maps cannot be opened";
+  magic = ct_fd_fs_magic(maps);
+  ct_raw_syscall6(SYS_close, maps, 0, 0, 0, 0, 0);
+  if (magic != CT_PROC_SUPER_MAGIC) return "/proc/self/maps is not on procfs";
+  if (!ct_view_holds(ct_linux_self_code_address()))
+    return "/proc/self/maps does not show the monitor's own code where it runs";
+  if (!ct_view_holds(getauxval(AT_PHDR)))
+    return "/proc/self/maps does not show the executable where it runs";
+  return NULL;
+}
+
+/* A check mapping: one page of a fresh memfd, mapped PROT_NONE, its
+ * descriptor closed before the view is read, so that no other process (a
+ * fork of this one made before the check included) can have it in its view
+ * and nothing can open it again through /proc. The address, with its inode
+ * in `ino`, or 0. */
+#ifndef SYS_memfd_create
+#define SYS_memfd_create 319
+#endif
+unsigned long ct_linux_view_nonce_create(unsigned long long *ino) {
+  long fd = ct_raw_syscall6(SYS_memfd_create, (long)"io-mon-view-check",
+                            0x0001 /* MFD_CLOEXEC */, 0, 0, 0, 0);
+  if (fd < 0) return 0;
+  struct ct_file_stat st;
+  long addr = -1;
+  if (ct_raw_syscall6(SYS_ftruncate, fd, 4096, 0, 0, 0, 0) == 0 &&
+      ct_fd_statx(fd, &st))
+    addr = ct_raw_syscall6(SYS_mmap, 0, 4096, PROT_NONE, MAP_SHARED, fd, 0);
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  if (addr < 0 && addr >= -4095) return 0;
+  *ino = st.ino;
+  return (unsigned long)addr;
+}
+
+void ct_linux_view_nonce_drop(unsigned long addr) {
+  if (addr != 0) ct_raw_syscall6(SYS_munmap, (long)addr, 4096, 0, 0, 0, 0);
+}
+
+/* An address in this image's own code. */
+unsigned long ct_linux_self_code_address(void) {
+  return (unsigned long)&ct_linux_proc_view_problem;
+}
+
+unsigned long ct_linux_auxv_value(unsigned long type) {
+  return getauxval(type);
+}
+
+/* 1 when the file mapped at [start, stop) from `offset` (proven THE mapped
+ * file, as above) is an ELF object whose dynamic symbol table defines `name`
+ * as a function at exactly `address` in this process. */
+int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
+                                unsigned int maps_minor,
+                                unsigned long long maps_ino,
+                                unsigned long start, unsigned long stop,
+                                unsigned long offset, char *name,
+                                unsigned long address) {
+  struct ct_file_stat st;
+  long fd = ct_open_mapped_file(path, maps_major, maps_minor, maps_ino, start,
+                                stop, offset, &st);
+  if (fd < 0) return 0;
+  int found = 0;
+  enum { symscap = 128 * sizeof(ElfW(Sym)) };
+  ElfW(Sym) *syms = NULL;
+  ElfW(Ehdr) eh;
+  unsigned long page = getauxval(AT_PAGESZ);
+  if (page == 0) page = 4096;
+  if (ct_raw_syscall6(SYS_pread64, fd, (long)&eh, sizeof eh, 0, 0, 0) !=
+          (long)sizeof eh ||
+      memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+      eh.e_phentsize != sizeof(ElfW(Phdr)) ||
+      eh.e_shentsize != sizeof(ElfW(Shdr)))
+    goto done;
+  /* The load bias, from the PT_LOAD this mapping maps. */
+  unsigned long bias = 0;
+  int have_bias = 0;
+  for (unsigned i = 0; i < eh.e_phnum && !have_bias; ++i) {
+    ElfW(Phdr) ph;
+    if (ct_raw_syscall6(SYS_pread64, fd, (long)&ph, sizeof ph,
+                        (long)(eh.e_phoff + i * sizeof ph), 0, 0) !=
+        (long)sizeof ph)
+      goto done;
+    if (ph.p_type == PT_LOAD && (ph.p_offset & ~(page - 1)) == offset) {
+      bias = start - (ph.p_vaddr & ~(page - 1));
+      have_bias = 1;
+    }
+  }
+  if (!have_bias) goto done;
+  for (unsigned i = 0; i < eh.e_shnum && !found; ++i) {
+    ElfW(Shdr) sh, strsh;
+    if (ct_raw_syscall6(SYS_pread64, fd, (long)&sh, sizeof sh,
+                        (long)(eh.e_shoff + i * sizeof sh), 0, 0) !=
+        (long)sizeof sh)
+      goto done;
+    if (sh.sh_type != SHT_DYNSYM || sh.sh_entsize != sizeof(ElfW(Sym)))
+      continue;
+    if (ct_raw_syscall6(SYS_pread64, fd, (long)&strsh, sizeof strsh,
+                        (long)(eh.e_shoff + sh.sh_link * sizeof strsh), 0,
+                        0) != (long)sizeof strsh)
+      goto done;
+    size_t want = strlen(name);
+    unsigned long count = sh.sh_size / sizeof(ElfW(Sym));
+    /* 3 KiB of symbols: in a raw scratch mapping, never on the hook's
+     * stack (test_io_mon_shim_static_tls_small_stack_threads). */
+    if (syms == NULL) syms = (ElfW(Sym) *)ct_proc_scratch_map(symscap);
+    if (syms == NULL) goto done;
+    for (unsigned long k = 0; k < count && !found;) {
+      unsigned long batch = count - k < 128 ? count - k : 128;
+      long got = ct_raw_syscall6(SYS_pread64, fd, (long)syms,
+                                 (long)(batch * sizeof(ElfW(Sym))),
+                                 (long)(sh.sh_offset + k * sizeof(ElfW(Sym))),
+                                 0, 0);
+      if (got != (long)(batch * sizeof(ElfW(Sym)))) goto done;
+      for (unsigned long b = 0; b < batch; ++b) {
+        ElfW(Sym) *sym = &syms[b];
+        /* A defined, global or weak function of that name, of any version,
+         * at exactly `address`. Not an IFUNC: its st_value is the resolver,
+         * while dlsym and a relocation answer with the resolved target, so
+         * an IFUNC anchor is refused (the C runtime is then not located
+         * through it: fail closed). */
+        int type = sym->st_info & 0xf;  /* ELF_ST_TYPE, either class */
+        int bind = (sym->st_info >> 4) & 0xf;  /* ELF_ST_BIND */
+        /* `address` 0: a definition of that name anywhere in the file (a
+         * plain function, not an IFUNC: SEC-818's ambiguity check of the
+         * relocation fallback); otherwise exactly at `address`. */
+        if (sym->st_shndx == SHN_UNDEF || type != STT_FUNC ||
+            (bind != STB_GLOBAL && bind != STB_WEAK) ||
+            (address != 0 && bias + sym->st_value != address) ||
+            sym->st_name >= strsh.sh_size)
+          continue;
+        char text[64];
+        size_t len = want + 1 < sizeof text ? want + 1 : sizeof text;
+        if (ct_raw_syscall6(SYS_pread64, fd, (long)text, (long)len,
+                            (long)(strsh.sh_offset + sym->st_name), 0, 0) ==
+                (long)len &&
+            memcmp(text, name, want) == 0 && text[want] == '\0')
+          found = 1;
+      }
+      k += batch;
+    }
+  }
+done:
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  ct_proc_scratch_unmap((char *)syms, symscap);
+  return found;
+}
+""".}
+
+proc linuxMappedFileIdentity(path: cstring; mapsMajor, mapsMinor: cuint;
+                             mapsIno: culonglong; start, stop, offset: culong;
+                             major, minor: ptr cuint; size: ptr culonglong;
+                             ctimeSec: ptr clonglong; ctimeNsec: ptr cuint;
+                             sharedDevice, noSymlinks: ptr cint): cint
+  {.importc: "ct_linux_mapped_file_identity", cdecl, raises: [].}
+proc linuxCRuntimeAnchor(which: cint): pointer
+  {.importc: "ct_linux_c_runtime_anchor", cdecl, raises: [].}
+proc linuxAuxvValue(kind: culong): culong
+  {.importc: "ct_linux_auxv_value", cdecl, raises: [].}
+proc linuxNamespaceInode(kind: cstring): culonglong
+  {.importc: "ct_linux_namespace_inode", cdecl, raises: [].}
+proc linuxProcViewProblem(): cstring
+  {.importc: "ct_linux_proc_view_problem", cdecl, raises: [].}
+proc linuxOpenProcMaps(): clong
+  {.importc: "ct_linux_open_proc_maps", cdecl, raises: [].}
+proc linuxRawRead(fd: clong; buf: pointer; n: clong): clong
+  {.importc: "ct_linux_raw_read", cdecl, raises: [].}
+proc linuxRawClose(fd: clong)
+  {.importc: "ct_linux_raw_close", cdecl, raises: [].}
+proc linuxFileMatchesMapping(path: cstring; major, minor: cuint;
+                             ino: culonglong): cint
+  {.importc: "ct_linux_file_matches_mapping", cdecl, raises: [].}
+proc linuxSelfCodeAddress(): culong
+  {.importc: "ct_linux_self_code_address", cdecl, raises: [].}
+proc linuxViewNonceCreate(ino: ptr culonglong): culong
+  {.importc: "ct_linux_view_nonce_create", cdecl, raises: [].}
+proc linuxViewNonceDrop(address: culong)
+  {.importc: "ct_linux_view_nonce_drop", cdecl, raises: [].}
+proc linuxListedCRuntimeCandidates(path: cstring; output: ptr culong): cint
+  {.importc: "ct_linux_listed_c_runtime_candidates", cdecl, raises: [].}
+proc linuxMappedElfDefines(path: cstring; mapsMajor, mapsMinor: cuint;
+                           mapsIno: culonglong; start, stop, offset: culong;
+                           name: cstring; address: culong): cint
+  {.importc: "ct_linux_mapped_elf_defines", cdecl, raises: [].}
+
+const
+  MaxExemptImages = 128
+  AtPhdr = 3.culong
+  AtBase = 7.culong
+  CRuntimeAnchorSymbols = ["getpid", "getppid", "sched_yield"]
+    ## libc functions this image does not define, whose relocation-time
+    ## bindings in this image locate the C runtime (C note "THE C RUNTIME,
+    ## FROM RELOCATION"), in the order of `ct_linux_c_runtime_anchor`.
+  MaxPathBytes = 512
+
+type
+  RuntimeRole* = enum
+    ## Which runtime image an exemption is (`ImageIdentity.runtimeRole`).
+    rrNone, rrLoader, rrCRuntime
+
+  ImageIdentity* = object
+    ## A file by its stat identity (device, inode, size, change time) and,
+    ## for a listed one, the device /proc/self/maps names for a mapping of it
+    ## (the launcher's own mapping of the file: btrfs and an overlay without
+    ## xino name another device there than stat does) and the launcher's
+    ## sha256 of its bytes (C note "THE MAPPED FILE"). Plain old data
+    ## (`tests/linux/test_io_mon_shim_globals_are_static`).
+    major*, minor*: uint32
+    inode*: uint64
+    size*: uint64
+    ctimeSec*: int64
+    ctimeNsec*: uint32
+    mapsMajor*, mapsMinor*: uint32
+    sha256*: array[64, char]
+    sharedDevice*: bool
+      ## Of a file opened at a mapping's path: on a file system whose
+      ## subvolumes share one device in /proc/self/maps (btrfs, bcachefs).
+    noSymlinks*: bool
+      ## Of a file opened at a mapping's path: opened with no symlink
+      ## followed (`openat2` `RESOLVE_NO_SYMLINKS`).
+    listedIndex*: int32
+      ## Of a matched listed entry: its index in the list (`listedPathOf`).
+    runtimeRole*: RuntimeRole
+      ## Of a reported exemption: whether the image is this process's loader
+      ## or its C runtime (`takeUnlistedRuntimeImage`), else `rrNone`.
+    monitorShim*: bool
+      ## Of a listed entry: the launcher listed it as an io-mon shim (a
+      ## `monitor-shim` line): never patched (`meMonitorShim`).
+  MapsIdentity = object
+    ## A mapping's file as /proc/self/maps names it: the device and inode of
+    ## the mapping itself, never of the path it displays.
+    major, minor: uint32
+    inode: uint64
+
+  CRuntimeState = enum
+    crsUnknown          ## not looked for yet
+    crsFound            ## located and checked: left unpatched
+    crsUnidentifiable   ## the anchors did not lead to a C runtime: no scan
+
+  RuntimeImage* = object
+    ## The loader or the C runtime of this process: left unpatched (the
+    ## shim's own calls reach the kernel through them), covered only when
+    ## the launcher listed the file. Plain old data.
+    role: RuntimeRole
+    maps: MapsIdentity
+    file*: ImageIdentity
+    fileKnown: bool
+    path*: array[MaxPathBytes, char]
+    settled: bool
+
+var
+  runtimeImages: array[2, RuntimeImage]
+  runtimeImageCount = 0
+  cRuntimeState = crsUnknown
+  cRuntimeUnidentifiableReported = false
+  listedImages: array[MaxExemptImages, ImageIdentity]
+  listedPaths: array[MaxExemptImages, array[MaxPathBytes, char]]
+    ## The path the launcher's own /proc/self/maps displayed for each entry
+    ## ("" when too long to hold).
+  listedImageCount = 0
+  listedCandidates: array[MaxExemptImages, array[3, culong]]
+  listedCandidatesKnown: array[MaxExemptImages, bool]
+    ## Per listed entry, what the loader answered for `CRuntimeAnchorSymbols`
+    ## on the object loaded from that file (`locateListedCRuntime`): only
+    ## candidates, each re-validated at the scan (`noteCRuntimeImages`).
+  listPresent = false
+    ## The launcher's list (`setListedImages`); `listPresent` once a list was
+    ## supplied at all, even an empty one.
+  listedMountNamespace: uint64 = 0
+    ## The mount namespace the launcher recorded the list in: an entry whose
+    ## maps device is not its stat device (btrfs, an overlay without xino),
+    ## where a device number does not name one file system, is honoured only
+    ## in that namespace (`listedMatch`).
+  procViewDistrusted = false
+  procViewReported = false
+  procViewReason: array[160, char]
+    ## Set (for good) by the first scan that finds this process's /proc view
+    ## does not hold (`procViewHolds`), with why, for the loss.
+  exemptionsSeen: array[MaxExemptImages, ImageIdentity]
+  exemptionsSeenCount = 0
+  exemptionsReported = 0
+    ## Each image exempted so far, once, for the in-band report
+    ## (`nextExemptionToReport`).
+
+proc hexDigitValue(c: char): int {.raises: [].} =
+  case c
+  of '0'..'9': ord(c) - ord('0')
+  of 'a'..'f': ord(c) - ord('a') + 10
+  of 'A'..'F': ord(c) - ord('A') + 10
+  else: -1
+
+proc mapsIdentity(mapping: LinuxExecutableMapping; id: var MapsIdentity): bool
+    {.raises: [].} =
+  ## The mapping's own device (`major:minor` in hex, as maps prints it) and
+  ## inode.
+  if mapping.inode == 0:
+    return false
+  let colon = mapping.device.find(':')
+  if colon <= 0 or colon == mapping.device.len - 1:
+    return false
+  var major, minor = 0'u32
+  for k in 0 ..< colon:
+    let d = hexDigitValue(mapping.device[k])
+    if d < 0: return false
+    major = major * 16 + uint32(d)
+  for k in colon + 1 ..< mapping.device.len:
+    let d = hexDigitValue(mapping.device[k])
+    if d < 0: return false
+    minor = minor * 16 + uint32(d)
+  id = MapsIdentity(major: major, minor: minor, inode: mapping.inode)
+  true
+
+proc mapsIdentityAt(view: openArray[LinuxExecutableMapping]; address: uint;
+                    id: var MapsIdentity): bool {.raises: [].} =
+  ## The maps identity of whatever mapping contains `address`, executable or
+  ## not, in `view`: every mapping of a verified view
+  ## (`verifiedExecutableMappings`), the only maps content the C runtime and
+  ## loader lookups read. Passed by its reader, never kept in a global: two
+  ## threads' loader calls each verify and read their own.
+  if address == 0:
+    return false
+  for mapping in view:
+    if address >= mapping.start and address < mapping.stop:
+      return mapsIdentity(mapping, id) and id.inode != 0
+  false
+
+proc sameMaps(a, b: MapsIdentity): bool {.raises: [].} =
+  a.major == b.major and a.minor == b.minor and a.inode == b.inode
+
+proc mappedFileIdentity(mapping: LinuxExecutableMapping; m: MapsIdentity;
+                        id: var ImageIdentity): bool {.raises: [].} =
+  ## The stat identity of the file opened at `mapping`'s displayed path, when
+  ## its inode is the mapping's.
+  var major, minor, nsec: cuint
+  var size: culonglong
+  var sec: clonglong
+  var shared, noSymlinks: cint
+  if linuxMappedFileIdentity(cstring(mapping.path), cuint(m.major),
+      cuint(m.minor), culonglong(m.inode), culong(mapping.start),
+      culong(mapping.stop), culong(mapping.offset), addr major, addr minor,
+      addr size, addr sec, addr nsec, addr shared, addr noSymlinks) == 0:
+    return false
+  id = ImageIdentity(major: uint32(major), minor: uint32(minor),
+    inode: m.inode, size: uint64(size), ctimeSec: int64(sec),
+    ctimeNsec: uint32(nsec), mapsMajor: m.major, mapsMinor: m.minor,
+    sharedDevice: shared != 0, noSymlinks: noSymlinks != 0)
+  true
+
+proc sameListedPath(i: int; displayed: cstring): bool {.raises: [].} =
+  ## The path `displayed` is, byte for byte, the one the launcher's
+  ## /proc/self/maps displayed for entry `i`.
+  if displayed == nil or listedPaths[i][0] == '\0':
+    return false
+  var k = 0
+  while k < MaxPathBytes:
+    if listedPaths[i][k] != displayed[k]:
+      return false
+    if displayed[k] == '\0':
+      return true
+    inc k
+  false
+
+proc listedMatch(m: MapsIdentity; id: ImageIdentity; displayed: cstring;
+                 listed: var ImageIdentity): bool {.raises: [].} =
+  ## A listed entry that is this file: the maps view the launcher recorded,
+  ## and the stat identity of the file opened at the displayed path.
+  ##
+  ## Where a device and inode in /proc/self/maps do not name one file (an
+  ## entry whose maps device is not its stat device, as on btrfs and an
+  ## overlay without xino, or a file on btrfs or bcachefs, whose subvolumes
+  ## share the device maps shows, so another subvolume's file can carry the
+  ## listed maps device and inode), the match also needs all of: this
+  ## process in the mount namespace the launcher recorded the list in (a
+  ## private mount can put the listed file over the mapping's path); the
+  ## displayed path exactly the one the launcher's own maps displayed; and
+  ## the file opened with no symlink followed (one swapped in at that path
+  ## after the mapping was read).
+  var sameNamespace = false
+  var namespaceRead = false
+  for i in 0 ..< listedImageCount:
+    let e = listedImages[i]
+    if not (e.mapsMajor == m.major and e.mapsMinor == m.minor and
+        e.inode == m.inode and e.major == id.major and e.minor == id.minor and
+        e.size == id.size and e.ctimeSec == id.ctimeSec and
+        e.ctimeNsec == id.ctimeNsec):
+      continue
+    if e.mapsMajor != e.major or e.mapsMinor != e.minor or id.sharedDevice:
+      if not namespaceRead:
+        let own = uint64(linuxNamespaceInode("mnt"))
+        sameNamespace = own != 0 and own == listedMountNamespace
+        namespaceRead = true
+      if not sameNamespace or not id.noSymlinks or
+          not sameListedPath(i, displayed):
+        continue
+    listed = e
+    listed.listedIndex = int32(i)
+    return true
+  false
+
+proc noteExemption(id: ImageIdentity) {.raises: [].} =
+  ## Once per image; but a runtime role (`runtimeRole`) is never lost to an
+  ## earlier plain note of the same image (the library-initializer window
+  ## or the scan can note the C runtime before its role is settled): an
+  ## unreported note takes the role in place, and a reported one is noted
+  ## again with it, so the in-band report carries the role.
+  for i in 0 ..< exemptionsSeenCount:
+    if exemptionsSeen[i].inode == id.inode and
+        exemptionsSeen[i].mapsMajor == id.mapsMajor and
+        exemptionsSeen[i].mapsMinor == id.mapsMinor:
+      if id.runtimeRole == rrNone or
+          exemptionsSeen[i].runtimeRole != rrNone:
+        return
+      if i >= exemptionsReported:
+        exemptionsSeen[i].runtimeRole = id.runtimeRole
+        return
+      break
+  if exemptionsSeenCount < MaxExemptImages:
+    exemptionsSeen[exemptionsSeenCount] = id
+    inc exemptionsSeenCount
+
+proc mappingContaining(mappings: openArray[LinuxExecutableMapping];
+                       address: uint): int {.raises: [].} =
+  for i, mapping in mappings:
+    if address >= mapping.start and address < mapping.stop:
+      return i
+  -1
+
+proc addRuntimeImage(m: MapsIdentity;
+                     mappings: openArray[LinuxExecutableMapping];
+                     role: RuntimeRole) {.raises: [].} =
+  for i in 0 ..< runtimeImageCount:
+    if sameMaps(runtimeImages[i].maps, m):
+      return
+  if runtimeImageCount >= runtimeImages.len:
+    return
+  var r = RuntimeImage(maps: m, role: role)
+  for mapping in mappings:
+    var mm: MapsIdentity
+    if mapsIdentity(mapping, mm) and sameMaps(mm, m):
+      r.fileKnown = mappedFileIdentity(mapping, m, r.file)
+      if mapping.path.len < MaxPathBytes - 1:
+        for k in 0 ..< mapping.path.len:
+          r.path[k] = mapping.path[k]
+      else:
+        r.fileKnown = false
+      break
+  runtimeImages[runtimeImageCount] = r
+  inc runtimeImageCount
+
+var unlistedCRuntimeCandidate: array[MaxPathBytes + 64, char]
+  ## The image the anchors led to when it was refused, with why ("<path>
+  ## <dev:ino>[ and <path> <dev:ino>], <why>"), for the loss that the C
+  ## runtime could not be identified.
+
+proc runtimeImageListed(m: MapsIdentity;
+                        mappings: openArray[LinuxExecutableMapping]): bool
+    {.raises: [].} =
+  ## `m` is a file the launcher listed (not a monitor shim), by the same
+  ## identity rule as any listed image (`listedMatch`).
+  if not listPresent:
+    return false
+  for mapping in mappings:
+    var mm: MapsIdentity
+    if mapsIdentity(mapping, mm) and sameMaps(mm, m):
+      var id: ImageIdentity
+      if not mappedFileIdentity(mapping, m, id):
+        return false
+      var listed: ImageIdentity
+      return listedMatch(m, id, cstring(mapping.path), listed) and
+        not listed.monitorShim
+  false
+
+proc mapsText(m: MapsIdentity;
+              mappings: openArray[LinuxExecutableMapping]): string
+    {.raises: [].} =
+  for mapping in mappings:
+    var mm: MapsIdentity
+    if mapsIdentity(mapping, mm) and sameMaps(mm, m):
+      return mapping.path & " " & $m.major & ":" & $m.minor & ":" & $m.inode
+  $m.major & ":" & $m.minor & ":" & $m.inode
+
+proc otherAnchorDefiner(chosen: MapsIdentity;
+                        mappings: openArray[LinuxExecutableMapping];
+                        listedOnly = false): string {.raises: [].} =
+  ## Another loaded image (with `listedOnly`, another the launcher listed;
+  ## otherwise listed or not) whose own `.dynsym` defines every anchor name
+  ## as a plain function: "<path> <dev:ino>", else "".
+  for mapping in mappings:
+    var m: MapsIdentity
+    if not mapsIdentity(mapping, m) or m.inode == 0 or sameMaps(m, chosen):
+      continue
+    if listedOnly and not runtimeImageListed(m, mappings):
+      continue
+    var all = true
+    for name in CRuntimeAnchorSymbols:
+      if linuxMappedElfDefines(cstring(mapping.path), cuint(m.major),
+          cuint(m.minor), culonglong(m.inode), culong(mapping.start),
+          culong(mapping.stop), culong(mapping.offset), cstring(name),
+          0) == 0:
+        all = false
+        break
+    if all:
+      return mapsText(m, mappings)
+  ""
+
+proc noteUnlistedCRuntimeCandidate(m: MapsIdentity;
+                                   mappings: openArray[LinuxExecutableMapping];
+                                   other, why: string) {.raises: [].} =
+  var text = mapsText(m, mappings) & (if other.len > 0: " and " & other
+                                       else: "") & ", " & why
+  let n = min(text.len, unlistedCRuntimeCandidate.len - 1)
+  for k in 0 ..< n:
+    unlistedCRuntimeCandidate[k] = text[k]
+  unlistedCRuntimeCandidate[n] = '\0'
+
+proc unlistedCRuntimeCandidateText*(): string {.raises: [].} =
+  ## The image the anchors led to, when it was refused for not being listed
+  ## (`noteCRuntimeImages`), else "".
+  for c in unlistedCRuntimeCandidate:
+    if c == '\0': break
+    result.add c
+
+proc locateListedCRuntime*() {.raises: [].} =
+  ## Once, in the constructor, after the list is read and before the first
+  ## scan, under the initialization lock only: for each plain listed entry, the loader's
+  ## answers for `CRuntimeAnchorSymbols` on the object already loaded from
+  ## that file (C note "THE C RUNTIME, FROM THE LIST").
+  for i in 0 ..< listedImageCount:
+    listedCandidatesKnown[i] = false
+    if listedImages[i].monitorShim or listedPaths[i][0] == '\0':
+      continue
+    if linuxListedCRuntimeCandidates(cast[cstring](addr listedPaths[i][0]),
+        addr listedCandidates[i][0]) == cint(CRuntimeAnchorSymbols.len):
+      listedCandidatesKnown[i] = true
+
+when defined(ioMonListedAnswerTest):
+  proc c_getenv_answer_test(name: cstring): cstring
+    {.importc: "getenv", header: "<stdlib.h>", raises: [].}
+  proc overwriteListedAnswersForTest*() {.raises: [].} =
+    ## Test-only (`-d:ioMonListedAnswerTest`): the stored answers of every
+    ## other listed entry are overwritten with those of the listed entry
+    ## whose file name is `$IO_MON_TEST_OVERWRITE_LISTED_ANSWERS`, as a
+    ## program that overwrote them would leave them.
+    let want = c_getenv_answer_test("IO_MON_TEST_OVERWRITE_LISTED_ANSWERS")
+    if want == nil:
+      return
+    var source = -1
+    for i in 0 ..< listedImageCount:
+      if listedCandidatesKnown[i] and
+          ($cast[cstring](addr listedPaths[i][0])).endsWith("/" & $want):
+        source = i
+    if source < 0:
+      return
+    for i in 0 ..< listedImageCount:
+      if i != source and listedCandidatesKnown[i]:
+        listedCandidates[i] = listedCandidates[source]
+
+proc listedCRuntimeEntryHolds(i: int;
+                              mappings, view: openArray[LinuxExecutableMapping];
+                              image: var MapsIdentity): bool {.raises: [].} =
+  ## Listed entry `i`'s candidates locate the C runtime: all of them lie in
+  ## ONE mapping of the verified view, that mapping is THIS listed entry by
+  ## identity (`listedMatch`, as for any listed image), and the file's own
+  ## `.dynsym`, read through its identity-checked descriptor, defines each
+  ## name at exactly that address. An answer the program or an interposed
+  ## `dlsym` forged fails one of these, so it is refused, never accepted.
+  var at = -1
+  for which, name in CRuntimeAnchorSymbols:
+    let address = listedCandidates[i][which]
+    var m: MapsIdentity
+    if not mapsIdentityAt(view, uint(address), m):
+      return false
+    let here = mappingContaining(mappings, uint(address))
+    if here < 0:
+      return false
+    if which == 0:
+      image = m
+      at = here
+    elif not sameMaps(m, image):
+      return false
+    let mapping = mappings[here]
+    if linuxMappedElfDefines(cstring(mapping.path), cuint(m.major),
+        cuint(m.minor), culonglong(m.inode), culong(mapping.start),
+        culong(mapping.stop), culong(mapping.offset), cstring(name),
+        address) == 0:
+      return false
+  let mapping = mappings[at]
+  var id: ImageIdentity
+  if not mappedFileIdentity(mapping, image, id):
+    return false
+  var listed: ImageIdentity
+  if not listedMatch(image, id, cstring(mapping.path), listed):
+    return false
+  let e = listedImages[i]
+  not listed.monitorShim and listed.inode == e.inode and
+    listed.mapsMajor == e.mapsMajor and listed.mapsMinor == e.mapsMinor and
+    listed.major == e.major and listed.minor == e.minor
+
+proc noteCRuntimeImages*(mappings, view: openArray[LinuxExecutableMapping])
+    {.raises: [].} =
+  ## Locate, once (the first scan, in the constructor), the loader (the
+  ## object at AT_BASE) and the C runtime: from the list first (C note "THE
+  ## C RUNTIME, FROM THE LIST": the one image that the candidates of a listed
+  ## file hold for, `listedCRuntimeEntryHolds`; more than one such image
+  ## leaves it unidentified), else from this image's relocation-time
+  ## bindings of `CRuntimeAnchorSymbols` (C note "THE C RUNTIME, FROM
+  ## RELOCATION"): an anchor that resolves into the main executable (its own
+  ## definition, or a non-PIE executable's canonical PLT entry) is passed
+  ## over; every other must lie in one image whose file defines the symbol
+  ## at exactly that address, and that image counts only when the launcher
+  ## listed its file and no other loaded image also defines every anchor
+  ## name (SEC-818). No such image: the C runtime is unidentified, and no
+  ## site of this process is patched (`cRuntimeUnidentifiable`).
+  if cRuntimeState != crsUnknown:
+    return
+  var loader: MapsIdentity
+  if mapsIdentityAt(view, uint(linuxAuxvValue(AtBase)), loader):
+    addRuntimeImage(loader, mappings, rrLoader)
+  cRuntimeState = crsUnidentifiable
+  # The main executable is never the C runtime, by either path below: a
+  # candidate that is its image leaves the C runtime unidentified (its own
+  # raw syscalls would otherwise go unpatched).
+  var exe: MapsIdentity
+  if not mapsIdentityAt(view, uint(linuxAuxvValue(AtPhdr)), exe):
+    return
+  # From the list first (C note "THE C RUNTIME, FROM THE LIST"). Two listed
+  # entries that each hold but name different images leave the C runtime
+  # unidentified: no entry is preferred over another.
+  var fromList: MapsIdentity
+  var listedImagesHolding = 0
+  for i in 0 ..< listedImageCount:
+    if not listedCandidatesKnown[i]:
+      continue
+    var image: MapsIdentity
+    if not listedCRuntimeEntryHolds(i, mappings, view, image):
+      continue
+    if sameMaps(image, exe):
+      noteUnlistedCRuntimeCandidate(exe, mappings, "",
+        "the main executable holds the anchor names")
+      return
+    if listedImagesHolding == 0:
+      inc listedImagesHolding
+      fromList = image
+    elif not sameMaps(image, fromList):
+      inc listedImagesHolding
+      if listedImagesHolding == 2:
+        # Two listed files each hold for a different image: neither is
+        # preferred, and the loss names both.
+        noteUnlistedCRuntimeCandidate(fromList, mappings,
+          mapsText(image, mappings),
+          "two listed files each hold the anchor names")
+  if listedImagesHolding > 1:
+    return
+  if listedImagesHolding == 1:
+    # Ambiguity among the listed images fails closed: another listed image
+    # whose own `.dynsym` defines every anchor name, whether or not its
+    # entry's answers held (an interposed `dlsym` or an overwritten answer
+    # can refuse the real libc's entry), leaves the C runtime unidentified.
+    # An unlisted image is not weighed here: it cannot hold (C note "THE C
+    # RUNTIME, FROM THE LIST").
+    let otherListed = otherAnchorDefiner(fromList, mappings, listedOnly = true)
+    if otherListed.len > 0:
+      noteUnlistedCRuntimeCandidate(fromList, mappings, otherListed,
+        "and another listed image also defines every anchor name")
+      return
+    addRuntimeImage(fromList, mappings, rrCRuntime)
+    cRuntimeState = crsFound
+    return
+  # The fallback, when no listed file holds: from the relocation-time
+  # bindings (C note "THE C RUNTIME, FROM RELOCATION"), under SEC-818's rules
+  # below (the image must be listed, and no other image may define every
+  # anchor name). It can be the listed C runtime whose list answers were
+  # refused (an interposed dlsym); an unlisted or ambiguous image is never
+  # taken.
+  var chosen: MapsIdentity
+  var have = false
+  for which, name in CRuntimeAnchorSymbols:
+    let anchor = cast[uint](linuxCRuntimeAnchor(cint(which)))
+    var image: MapsIdentity
+    if not mapsIdentityAt(view, anchor, image):
+      return
+    if sameMaps(image, exe):
+      continue
+    let at = mappingContaining(mappings, anchor)
+    if at < 0:
+      return
+    let mapping = mappings[at]
+    if linuxMappedElfDefines(cstring(mapping.path), cuint(image.major),
+        cuint(image.minor), culonglong(image.inode), culong(mapping.start),
+        culong(mapping.stop), culong(mapping.offset), cstring(name),
+        culong(anchor)) == 0:
+      return
+    if have and not sameMaps(image, chosen):
+      return
+    chosen = image
+    have = true
+  if not have or sameMaps(chosen, exe):
+    return
+  # Only a C runtime the launcher listed is one (SEC-818). An image the
+  # anchors lead to that is not listed (a preload that defines the anchor
+  # names, a copy of libc the program brings along) is not trusted with the
+  # shim's own calls: the C runtime is then unidentified, nothing of the
+  # process is patched, and the loss names the image found. Otherwise the
+  # listed libc would be patched as an ordinary image, and the shim's own
+  # first scan, which reaches the kernel through it, would trap on it.
+  if not runtimeImageListed(chosen, mappings):
+    noteUnlistedCRuntimeCandidate(chosen, mappings, "", "not on the launcher's image list")
+    return
+  # Ambiguity fails closed (SEC-818): when another image in this process,
+  # listed or not, also defines every anchor name, the anchors cannot tell
+  # which is the C runtime, and taking either would patch the other, a real
+  # libc included, under the shim's own calls.
+  let other = otherAnchorDefiner(chosen, mappings)
+  if other.len > 0:
+    noteUnlistedCRuntimeCandidate(chosen, mappings, other,
+      "and another image also defines every anchor name")
+    return
+  addRuntimeImage(chosen, mappings, rrCRuntime)
+  cRuntimeState = crsFound
+
+proc distrustProcView(problem: cstring) {.raises: [].} =
+  procViewDistrusted = true
+  var k = 0
+  while k < procViewReason.len - 1 and problem[k] != '\0':
+    procViewReason[k] = problem[k]
+    inc k
+  procViewReason[k] = '\0'
+
+proc procViewHolds*(): bool {.raises: [].} =
+  ## This process's /proc view, through which the scan learns which file each
+  ## mapping maps, holds (C note "THE PROCESS'S OWN /proc VIEW"); checked at
+  ## every scan, and once it does not, no scan of this process patches
+  ## anything any more (an exemption the view cannot back is never made,
+  ## and the C runtime cannot be told from the program's images, so leaving
+  ## the program's code unpatched is all that is safe) and the shim reports
+  ## the loss (`takeProcViewReport`).
+  if procViewDistrusted:
+    return false
+  let problem = linuxProcViewProblem()
+  if problem == nil:
+    return true
+  distrustProcView(problem)
+  false
+
+proc mappingShowsItsFile(mapping: LinuxExecutableMapping): bool
+    {.raises: [].} =
+  var m: MapsIdentity
+  mapsIdentity(mapping, m) and linuxFileMatchesMapping(cstring(mapping.path),
+    cuint(m.major), cuint(m.minor), culonglong(m.inode)) != 0
+
+proc verifiedExecutableMappings(): tuple[diagnostic: LinuxRawSyscallDiagnostic,
+                                         mappings: seq[LinuxExecutableMapping],
+                                         view: seq[LinuxExecutableMapping]]
+    {.raises: [].} =
+  ## The readable executable mappings a scan decides on, read from ONE
+  ## descriptor of /proc/self/maps that is on procfs, and only when that
+  ## same content shows this image's code and the main executable where they
+  ## run (C note "THE PROCESS'S OWN /proc VIEW"): `procViewHolds` checked an
+  ## earlier read, and a mount over the file between the two must not decide
+  ## the scan; and that content shows the mapping of a fresh memfd this
+  ## check made just before reading it and closed the descriptor of, which
+  ## no other process's view can show (a fork of this one made earlier, with
+  ## the same layout, included). When it does not hold, the view is
+  ## distrusted for good and no mapping is returned. Every other reader of
+  ## maps content in a scan reads what this one returned (`view`, every
+  ## mapping of the verified content), never a global.
+  result.diagnostic = lrsOk
+  if procViewDistrusted:
+    return
+  var nonceIno: culonglong
+  let nonce = uint(linuxViewNonceCreate(addr nonceIno))
+  if nonce == 0:
+    distrustProcView("no check mapping could be made")
+    return
+  let fd = linuxOpenProcMaps()
+  if fd < 0:
+    linuxViewNonceDrop(culong(nonce))
+    distrustProcView("/proc/self/maps is not on procfs")
+    return
+  var text = ""
+  # On the heap, not the stack: a hook runs on the calling thread's stack,
+  # which may be PTHREAD_STACK_MIN
+  # (test_io_mon_shim_static_tls_small_stack_threads).
+  var chunk = newString(8192)
+  while true:
+    let got = linuxRawRead(fd, addr chunk[0], clong(chunk.len))
+    if got <= 0:
+      break
+    for k in 0 ..< int(got):
+      text.add chunk[k]
+  linuxRawClose(fd)
+  linuxViewNonceDrop(culong(nonce))
+  let own = uint(linuxSelfCodeAddress())
+  let phdr = uint(linuxAuxvValue(AtPhdr))
+  var ownShown, exeShown, nonceShown = false
+  try:
+    for line in text.splitLines():
+      if line.len == 0:
+        continue
+      let parsed = parseLinuxMapsLine(line)
+      if not parsed.ok:
+        continue
+      let mapping = parsed.mapping
+      if own >= mapping.start and own < mapping.stop:
+        ownShown = mappingShowsItsFile(mapping)
+      if phdr >= mapping.start and phdr < mapping.stop:
+        exeShown = mappingShowsItsFile(mapping)
+      if mapping.start == nonce and mapping.inode == uint64(nonceIno):
+        nonceShown = true
+      result.view.add mapping
+      if mapping.readable and mapping.executable:
+        result.mappings.add mapping
+  except CatchableError:
+    distrustProcView("/proc/self/maps could not be parsed")
+    result.mappings.setLen(0)
+    return
+  if not nonceShown:
+    distrustProcView("/proc/self/maps does not show the mapping this check just made")
+  elif not ownShown:
+    distrustProcView("/proc/self/maps does not show the monitor's own code where it runs")
+  elif not exeShown:
+    distrustProcView("/proc/self/maps does not show the executable where it runs")
+  if procViewDistrusted:
+    result.mappings.setLen(0)
+    result.view.setLen(0)
+
+proc procViewDistrustedNow*(): bool {.raises: [].} = procViewDistrusted
+
+proc executableMappingOf(view: openArray[LinuxExecutableMapping]):
+    LinuxExecutableMapping {.raises: [].} =
+  ## The mapping of a verified view that holds AT_PHDR: the main executable's
+  ## file (an empty mapping when the view holds none).
+  let phdr = uint(linuxAuxvValue(AtPhdr))
+  for mapping in view:
+    if phdr >= mapping.start and phdr < mapping.stop:
+      return mapping
+
+proc takeProcViewReport*(reason: var string): bool {.raises: [].} =
+  ## True once, when this process's /proc view did not hold: for the loss.
+  if not procViewDistrusted or procViewReported:
+    return false
+  procViewReported = true
+  reason = ""
+  for c in procViewReason:
+    if c == '\0': break
+    reason.add c
+  true
+
+proc cRuntimeUnidentifiable*(): bool {.raises: [].} =
+  ## The C runtime could not be told (`noteCRuntimeImages`): no raw-syscall
+  ## site of this process may be patched, since patching the real C runtime,
+  ## through which the shim's own calls reach the kernel, would break them.
+  cRuntimeState == crsUnidentifiable
+
+proc takeCRuntimeUnidentifiableReport*(): bool {.raises: [].} =
+  ## True once, when the C runtime could not be told: for the loss.
+  if cRuntimeState == crsUnidentifiable and not cRuntimeUnidentifiableReported:
+    cRuntimeUnidentifiableReported = true
+    return true
+  false
+
+proc mappingExemption*(mapping: LinuxExecutableMapping): MappingExemption
+    {.raises: [].} =
+  ## The exemption class of `mapping` by identity (`MappingExemption`): the
+  ## loader and the located C runtime by the mapping's own device and inode
+  ## (unpatched; covered only when listed, `takeUnlistedRuntimeImage`), a
+  ## listed image only when the mapping's maps view is the one the launcher
+  ## recorded and the file opened at its path has the listed stat identity.
+  ## Decided per mapping, at each scan.
+  var m: MapsIdentity
+  if not mapsIdentity(mapping, m):
+    return meNone
+  for i in 0 ..< runtimeImageCount:
+    if sameMaps(m, runtimeImages[i].maps):
+      return meCRuntime
+  var candidate = false
+  for i in 0 ..< listedImageCount:
+    let e = listedImages[i]
+    candidate = candidate or (e.inode == m.inode and e.mapsMajor == m.major and
+                              e.mapsMinor == m.minor)
+  if not candidate:
+    return meNone
+  var id: ImageIdentity
+  if not mappedFileIdentity(mapping, m, id):
+    return meNone
+  var listed: ImageIdentity
+  if not listedMatch(m, id, cstring(mapping.path), listed):
+    return meNone
+  noteExemption(listed)
+  if listed.monitorShim: meMonitorShim else: meListed
+
+proc setListedImages*(entries: openArray[ImageIdentity];
+                      paths: openArray[string] = [];
+                      mountNamespace: uint64 = 0) {.raises: [].} =
+  ## The launcher's list, read once at initialisation: each entry, the path
+  ## the launcher's maps displayed for it, and the mount namespace it was
+  ## recorded in.
+  listPresent = true
+  listedMountNamespace = mountNamespace
+  listedImageCount = 0
+  for n, entry in entries:
+    if listedImageCount < MaxExemptImages:
+      listedImages[listedImageCount] = entry
+      listedPaths[listedImageCount][0] = '\0'
+      if n < paths.len and paths[n].len < MaxPathBytes - 1:
+        for k, c in paths[n]:
+          listedPaths[listedImageCount][k] = c
+        listedPaths[listedImageCount][paths[n].len] = '\0'
+      inc listedImageCount
+
+proc listedImagesPresent*(): bool {.raises: [].} = listPresent
+
+proc listedNamespace*(): uint64 {.raises: [].} =
+  ## The mount namespace the list names (`setListedImages`).
+  listedMountNamespace
+
+proc listedPathOf*(id: ImageIdentity): string {.raises: [].} =
+  ## The path the list names for the matched entry `id` (`listedMatch`).
+  let i = int(id.listedIndex)
+  if i < 0 or i >= listedImageCount:
+    return ""
+  for c in listedPaths[i]:
+    if c == '\0': break
+    result.add c
+
+proc takeUnlistedRuntimeImage*(image: var RuntimeImage): bool {.raises: [].} =
+  ## Settle each runtime image (loader, C runtime) once: a listed one is
+  ## noted as an exemption (reported in-band, checked by the merge against
+  ## the launcher's copy); the next unlisted one is returned, for the loss
+  ## naming it. Nothing when no list was supplied (its absence is its own
+  ## loss).
+  if not listPresent:
+    return false
+  for i in 0 ..< runtimeImageCount:
+    if runtimeImages[i].settled:
+      continue
+    runtimeImages[i].settled = true
+    var listed: ImageIdentity
+    if runtimeImages[i].fileKnown and listedMatch(runtimeImages[i].maps,
+        runtimeImages[i].file, cast[cstring](addr runtimeImages[i].path[0]),
+        listed):
+      listed.runtimeRole = runtimeImages[i].role
+      noteExemption(listed)
+      continue
+    image = runtimeImages[i]
+    return true
+  false
+
+proc nextExemptionToReport*(id: var ImageIdentity): bool {.raises: [].} =
+  ## The next listed image exempted since the last call, for the in-band
+  ## report the consumer checks against its own copy of the list.
+  if exemptionsReported >= exemptionsSeenCount:
+    return false
+  id = exemptionsSeen[exemptionsReported]
+  inc exemptionsReported
+  true
+
 proc currentExecutablePath(): string {.raises: [].} =
   try:
     result = expandSymlink("/proc/self/exe")
@@ -12342,6 +14316,39 @@ const trapSignalNumber = when defined(arm): 4 else: 5
 proc ensureTrapSignalGuard(status: var InlineSyscallPatchStatus): bool
     {.raises: [].}
 
+var
+  shimSitesRefused = 0
+    ## Raw-syscall sites left unpatched because the shim itself runs through
+    ## them (`ct_linux_site_forbidden`), for the loss (atomic).
+  shimSitesUnverifiable = 0
+    ## Sites left unpatched because the restorers could not be read (atomic).
+  shimSitesReported = 0
+  shimSitesUnverifiableReported = 0
+  forbiddenRefreshEpoch = -1
+    ## The `inlineScanEpoch` the restorers were last read for.
+  shimSitesUndecided = 0
+    ## Sites a visitor reached before the C runtime was found, or in the
+    ## loader, the C runtime or a monitor shim: left unpatched (atomic).
+  shimSitesUndecidedReported = 0
+
+proc takeShimSitesUndecided*(): int {.raises: [].} =
+  ## The sites `shimSitesUndecided` counted since the last call.
+  let n = atomicLoadN(addr shimSitesUndecided, ATOMIC_SEQ_CST)
+  result = n - shimSitesUndecidedReported
+  shimSitesUndecidedReported = n
+
+proc takeShimSiteRefusals*(refused, unverifiable: var int): bool
+    {.raises: [].} =
+  ## The sites refused since the last call (`shimSitesRefused`,
+  ## `shimSitesUnverifiable`), for the loss; false when none.
+  let r = atomicLoadN(addr shimSitesRefused, ATOMIC_SEQ_CST)
+  let u = atomicLoadN(addr shimSitesUnverifiable, ATOMIC_SEQ_CST)
+  refused = r - shimSitesReported
+  unverifiable = u - shimSitesUnverifiableReported
+  shimSitesReported = r
+  shimSitesUnverifiableReported = u
+  refused > 0 or unverifiable > 0
+
 proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
                             statusPtr: ptr InlineSyscallPatchStatus;
                             programSite: bool; librarySite = false):
@@ -12349,20 +14356,65 @@ proc inlinePatchSiteVisitor(mapping: LinuxExecutableMapping;
   ## The visitor that patches each site a scan of `mapping` finds. A site of
   ## the program's own code (`programSite`) is patched only once the trap
   ## signal's guard allows it (`ensureTrapSignalGuard`).
+  # The restorers are read once per scan (and when the trap handler is
+  # installed), not per mapping: 31 raw rt_sigaction calls each.
+  if forbiddenRefreshEpoch != inlineScanEpoch:
+    cSiteForbiddenRefresh()
+    forbiddenRefreshEpoch = inlineScanEpoch
+  # Every int3 write waits for the C-runtime decision (SEC-818): nothing is
+  # patched before the C runtime is found, and never in the loader, the C
+  # runtime or a monitor shim, whatever visitor got here.
+  let decided = cRuntimeState == crsFound
+  let runtimeImage = mapping.path.len > 0 and mapping.path[0] == '/' and
+    mappingExemption(mapping) in {meCRuntime, meMonitorShim}
   result = proc(site: LinuxSyscallSite): bool {.closure, raises: [].} =
+    if not decided or runtimeImage:
+      atomicInc(shimSitesUndecided)
+      return true
     if programSite and not ensureTrapSignalGuard(statusPtr[]):
       return true
+    # Never a site the shim itself runs through (C note "SITES THE SHIM
+    # ITSELF RUNS THROUGH"): left unpatched and reported as a loss.
+    let forbidden = cSiteForbidden(culong(site.address))
+    if forbidden != 0:
+      if forbidden < 0:
+        atomicInc(shimSitesUnverifiable)
+      else:
+        atomicInc(shimSitesRefused)
+      return true
+    # An entry in the site registry first (C note "A PATCHED SITE MUST BE IN
+    # THE REGISTRY"): the trap handler takes only a recorded site, so an
+    # `int3` missing from the registry would kill the process, or run the
+    # rest of the patched instruction as other code, the first time it runs.
+    # An address already recorded is patched into its own entry (its code
+    # may be new: a library reloaded at the same base). Any other site needs
+    # a new entry; one no entry can be reserved for stays unpatched, and the
+    # full registry is flagged and reported as a loss
+    # (`recordInlineSyscallCoverage`).
+    let known = cInlineSyscallSiteEntry(culong(site.address))
+    var entry = known
+    if known < 0:
+      entry = cInlineSyscallReserveSite()
+      if entry < 0:
+        return true
+    # Published before the `int3` is written, so another thread that runs the
+    # site the moment it lands finds it, with the tail of the code now at the
+    # address (a recorded address is re-published: its code may be new, and
+    # its saved tail must be the new code's before the new `int3` can trap).
+    # It stays published whatever the write does: bytes still `0f 05` never
+    # trap, and another thread may already have patched the site through
+    # this entry.
+    cInlineSyscallPublishSite(entry, culong(site.address),
+                              culong(mapping.stop))
     let tx = installInt3SyscallPatchTransaction(cast[pointer](site.address))
     if tx.diagnostic == lrsOk and tx.patchLive:
-      if cInlineSyscallRecordSite(culong(site.address),
-                                  culong(mapping.stop)) == 0:
-        inc statusPtr[].patchedSites
-        if programSite:
-          programSitePatched = true
-          if librarySite:
-            # Atomic: another thread's report reads it
-            # (`librarySitesPatchedCount`) while this scan runs.
-            atomicInc(librarySitesPatched)
+      inc statusPtr[].patchedSites
+      if programSite:
+        programSitePatched = true
+        if librarySite:
+          # Atomic: another thread's report reads it
+          # (`librarySitesPatchedCount`) while this scan runs.
+          atomicInc(librarySitesPatched)
     elif statusPtr[].firstPatchDiagnostic == lrsOk:
       statusPtr[].firstPatchDiagnostic = tx.diagnostic
       statusPtr[].firstPatchStage = tx.stage
@@ -12477,18 +14529,20 @@ proc scanExcludedImage(mapping: LinuxExecutableMapping;
 proc scanExcludedImages(status: var InlineSyscallPatchStatus) {.raises: [].} =
   ## Patch the raw syscalls of every excluded image mapped now and not
   ## scanned before.
+  if not procViewHolds():
+    return
   let executablePath = currentExecutablePath()
-  let mappings =
-    try:
-      enumerateLinuxExecutableMappings()
-    except CatchableError:
-      (diagnostic: lrsInvalidArgument, mappings: newSeq[LinuxExecutableMapping]())
+  let mappings = verifiedExecutableMappings()
+  if procViewDistrustedNow():
+    return
   if mappings.diagnostic != lrsOk:
     status.scanDiagnostic = mappings.diagnostic
     return
   let own = runtimeOwnImageOf(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings, mappings.view)
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if shouldTrapExcludedImageMapping(mapping, executablePath, own):
+    if shouldTrapExcludedImageMapping(mapping, executablePath, own,
+                                      mappingExemption(mapping)):
       scanExcludedImage(mapping, status)
 
 proc otherThreadBlockingTrapSignal(): cint {.raises: [].} =
@@ -12758,28 +14812,44 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
   status.handlerInstalled = status.installDiagnostic == lrsOk
   if status.handlerInstalled:
     cTrapSignalInstalled()
+    # Its restorer is one the site guard must know before the next site:
+    # read once the handler is in place.
+    cSiteForbiddenRefresh()
   if not status.handlerInstalled:
     inlineSyscallPatchStatus = status
     return status
 
+  if not procViewHolds():
+    # The view cannot back an exemption: patch nothing; the shim reports
+    # the loss (`takeProcViewReport`).
+    inlineSyscallPatchStatus = status
+    return status
   let executablePath = currentExecutablePath()
-  let mappings =
-    try:
-      enumerateLinuxExecutableMappings()
-    except CatchableError:
-      (diagnostic: lrsInvalidArgument, mappings: newSeq[LinuxExecutableMapping]())
+  let mappings = verifiedExecutableMappings()
+  if procViewDistrustedNow():
+    inlineSyscallPatchStatus = status
+    return status
   status.scanDiagnostic = mappings.diagnostic
   if mappings.diagnostic != lrsOk:
     inlineSyscallPatchStatus = status
     return status
 
   let own = runtimeOwnImage(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings, mappings.view)
+  let executableMapping = executableMappingOf(mappings.view)
+  if cRuntimeUnidentifiable():
+    # Patching the real C runtime would break the shim's own calls, and it
+    # cannot be told from the program's images: patch nothing; the shim
+    # reports the loss (`takeCRuntimeUnidentifiableReport`).
+    inlineSyscallPatchStatus = status
+    return status
   inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
+    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
+                                           mappingExemption(mapping)):
       continue
     patchInlineSyscallMapping(mapping, status, librarySite =
-      isLibraryImageMapping(mapping, executablePath))
+      isLibraryImageMapping(mapping, executableMapping))
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -12825,23 +14895,36 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
   var status = inlineSyscallPatchStatus
   if not status.handlerInstalled or status.scanDiagnostic != lrsOk:
     return status
+  if not procViewHolds():
+    # The view cannot back an exemption: patch nothing; the shim reports
+    # the loss (`takeProcViewReport`).
+    inlineSyscallPatchStatus = status
+    return status
   let executablePath = currentExecutablePath()
-  let mappings =
-    try:
-      enumerateLinuxExecutableMappings()
-    except CatchableError:
-      (diagnostic: lrsInvalidArgument, mappings: newSeq[LinuxExecutableMapping]())
+  let mappings = verifiedExecutableMappings()
+  if procViewDistrustedNow():
+    inlineSyscallPatchStatus = status
+    return status
   status.scanDiagnostic = mappings.diagnostic
   if mappings.diagnostic != lrsOk:
     inlineSyscallPatchStatus = status
     return status
   let own = runtimeOwnImage(mappings.mappings)
+  noteCRuntimeImages(mappings.mappings, mappings.view)
+  let executableMapping = executableMappingOf(mappings.view)
+  if cRuntimeUnidentifiable():
+    # Patching the real C runtime would break the shim's own calls, and it
+    # cannot be told from the program's images: patch nothing; the shim
+    # reports the loss (`takeCRuntimeUnidentifiableReport`).
+    inlineSyscallPatchStatus = status
+    return status
   inc inlineScanEpoch
   for mapping in coalesceSplitImageMappings(mappings.mappings):
-    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own):
+    if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
+                                           mappingExemption(mapping)):
       continue
     patchInlineSyscallMapping(mapping, status, librarySite =
-      isLibraryImageMapping(mapping, executablePath))
+      isLibraryImageMapping(mapping, executableMapping))
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -12873,8 +14956,10 @@ proc librarySitesPatchedCount*(): int {.raises: [].} =
 # toolchain's `_init` or `frame_dummy`
 # (`linux_library_initializers.judgeInitializers`). Any object in the window
 # counts, whether or not it has sites itself: one library's constructor can
-# call another library's raw syscall. Images under the system prefixes keep
-# their exemption from patching, and their initializers are not weighed.
+# call another library's raw syscall. The launcher-vouched runtime (the loader
+# and C runtime, the monitor shims, the listed objects, decided by identity:
+# `mappingExemption`) is left out; every other object is weighed, whatever
+# its path.
 #
 # PAIRING. Each loader call the shim interposes runs: inspect (just before
 # forwarding the call), the call, inspect, scan, inspect, verdict
@@ -12948,12 +15033,16 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     return
   if window.objects.len == 0:
     return
-  let executablePath = currentExecutablePath()
-  let mappings =
-    try:
-      enumerateLinuxExecutableMappings()
-    except CatchableError:
-      (diagnostic: lrsInvalidArgument, mappings: newSeq[LinuxExecutableMapping]())
+  # Which objects are the launcher-vouched runtime is decided by identity,
+  # from the verified view (`mappingExemption`), as the scan decides it; a
+  # view that does not hold patches nothing, so there are no late sites.
+  if not procViewHolds():
+    return
+  let mappings = verifiedExecutableMappings()
+  if procViewDistrustedNow():
+    return
+  noteCRuntimeImages(mappings.mappings, mappings.view)
+  let executableMapping = executableMappingOf(mappings.view)
   let own = runtimeOwnImageOf(mappings.mappings)
   for o in window.objects:
     # The main program: its initializers run after the shim's own.
@@ -12961,10 +15050,8 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
       continue
     if o.flags != 0:
       # Its entries could not be read, or one lies outside its own code, so
-      # no mapping of it can be trusted to say which file it is: only its
-      # loader name can exempt it.
-      if o.name[0] == '/' and isPatchExemptImagePath(o.name):
-        continue
+      # no mapping of it can be trusted to say which file it is; no name
+      # exempts it (SEC-747).
       noteInitializerMayReach(afterScan, o.name & ": " & flagsText(o.flags))
       continue
     # Every entry lies in the object's own executable segments, so the
@@ -12978,14 +15065,21 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
         found = true
         break
     if not found:
-      if o.name[0] == '/' and isPatchExemptImagePath(o.name):
-        continue
       noteInitializerMayReach(afterScan, o.name &
         ": its initializers are not in an executable mapping")
       continue
-    if isOwnImageMapping(mapping, own) or isPatchExemptImagePath(mapping.path):
+    if isOwnImageMapping(mapping, own):
       continue
-    if executablePath.len > 0 and mapping.path == executablePath:
+    # The launcher-vouched runtime, by identity: the loader and C runtime,
+    # the monitor shims and the listed objects. Their raw syscalls are not
+    # what the capture monitors (a listed object's are patched only to keep
+    # the trap signal safe, and are not counted as late sites), so their
+    # initializers are not weighed. Every other object is, whatever its path.
+    if mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
+      continue
+    # The executable, by identity (its mapping at AT_PHDR in the same view),
+    # never by path.
+    if not isLibraryImageMapping(mapping, executableMapping):
       continue
     let judged = judgeInitializers(mapping.path, mapping.inode, o.entries)
     if not judged.toolchainOnly:

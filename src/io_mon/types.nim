@@ -249,8 +249,11 @@ type
     ## The classes of observation a consumer can opt in / out of. See
     ## docs/contributors/event-interest-filter.md. Gating a category makes io-mon
     ## skip record construction and the gset publish for the
-    ## `MonitorRecordKind`s in it — at the shims' one `emitRecord` funnel, and at
-    ## the host filter. It does NOT skip installing the hook: `gInterest` has
+    ## `MonitorRecordKind`s in it — at the shims' one emit funnel, and at the
+    ## host filter — except the LIFECYCLE kinds of `ecProcessTree`
+    ## (`LifecycleKinds`): the merge grades the process tree from them, so the
+    ## shims publish them under every interest and only the host filter removes
+    ## them. It does NOT skip installing the hook: `gInterest` has
     ## exactly one reader per shim and it is that funnel (swept, not assumed),
     ## so every interposition is still put in place whatever the interest is.
     ##
@@ -340,6 +343,12 @@ type
                      ## CONSUMER: process-tree attribution — pid→image
                      ## resolution, subtree/breakaway analysis, and the executed
                      ## binary as a content dependency.
+                     ##
+                     ## Narrows the DEPFILE only. The shim publishes these
+                     ## kinds under every interest (LIFECYCLE, see
+                     ## `LifecycleKinds`) because `mergeFragments` grades the
+                     ## tree from them; the host filter removes them after the
+                     ## merge when `proc` was not asked for.
     ecLibraryLoads   ## mrLibraryLoad.
                      ## CONSUMER: the loaded-object closure of the tool.
     ecEnvReads       ## mrEnvRead.
@@ -463,6 +472,21 @@ type
     prExistingDirectory = 3
     prExistingOther = 4
 
+const
+  NestedContingentLoss* =
+    "nested capture: completeness is decided by the enclosing capture's merge"
+    ## The exact detail of the event loss (`mrEventLoss`) a Linux capture made
+    ## inside an enclosing capture records about itself. Its launcher read
+    ## part of its image list from the enclosing run's list file, which a
+    ## program under the enclosing capture can rewrite (SEC-747), and only
+    ## the enclosing merge checks this run's exemptions against a copy no
+    ## program can change. So this capture's own grade is never final: the
+    ## loss makes it incomplete (and `evidenceComplete` false) for any
+    ## consumer that reads it alone, and the nested handoff does not forward
+    ## it (`nested_capture.finishNestedCapture`), so the enclosing capture is
+    ## graded on its own merge.
+
+type
   MonitorCompleteness* = enum
     mcComplete
     mcIncomplete
@@ -851,6 +875,17 @@ type
       ## reaches the child, and whatever the child reads from it is an input
       ## nobody recorded. Executable resolution is unaffected (see `env`
       ## above), so pass an absolute `command[0]`.
+    exemptImages*: seq[string]
+      ## Linux: files of the build's declared, hash-pinned toolchain closure
+      ## whose raw syscalls the shim may leave untrapped (SEC-747), its C
+      ## runtime and loader included. The host lists each, with the C
+      ## runtimes and loaders it trusts itself, by stat identity, sha256 and
+      ## the maps identity of its own mapping of it, in a 0400 file in the
+      ## run's fragment directory before the tree starts, and keeps its own
+      ## copy: the shim exempts a mapping only when it matches an entry,
+      ## reports each exemption in-band, and the merge grades any exemption
+      ## not on the host's copy as a loss. Nothing is exempt by name, directory
+      ## or displayed path; a loader or C runtime not listed is a loss.
     inlineSiteTables*: string
       ## Linux x86-64: a path this host can open (normally
       ## `/proc/<pid>/fd/<n>`) naming a SEALED inline site table file produced
@@ -880,9 +915,17 @@ type
     # by the HOST, not the child, so they are unaffected by this field —
     # pass them absolute if the host's cwd may differ.
     cwd*: string
-    # The observation categories this consumer wants. io-mon skips the work
-    # (record build + gset publish, and where cheap the hook install) for the
-    # categories NOT in this set. See docs/contributors/event-interest-filter.md.
+    # The observation categories this consumer wants. The shims do not
+    # publish records of the categories NOT in this set (the record is built
+    # first, then gated at the one emit funnel; no hook install is gated),
+    # except the process lifecycle records (`LifecycleKinds`) and the file
+    # write records the breakaway report authorship check reads
+    # (`AuthorshipObservations`): those are always published, and the host
+    # filter leaves them out of the depfile afterwards when their category is
+    # not in the set. While a breakaway report directory is set, the host also
+    # tells its shims `ecFileReads` and `ecFileWrites` (fs_snoop's
+    # `toldInterest`), so breakaway reports are judged the same at every
+    # interest. See docs/contributors/event-interest-filter.md.
     # The empty set is normalised to `FullInterest` on ingest, so an unset field
     # captures everything (the safe, back-compatible default) rather than
     # silently disabling all observation. META/loss records are never gated.
@@ -1086,9 +1129,11 @@ const FullInterest* = {EventCategory.low .. EventCategory.high}
 
 func categoryOf*(kind: MonitorRecordKind): Option[EventCategory] =
   ## The gate-able category a record kind belongs to, or `none` for a kind NO
-  ## interest set may suppress. THE ONE DEFINITION OF BOTH FACTS — every gate in
-  ## this project asks it, so "which consumer wants this record" and "may this
-  ## record be dropped at all" cannot drift apart into two tables.
+  ## interest set may suppress. Every gate in this project asks it, so "which
+  ## consumer wants this record" has one definition. "May the SHIM drop it" has
+  ## one more input, `LifecycleKinds`: those kinds have a category, so the host
+  ## filter narrows the depfile by it, but the shim's gate (`shimRecordWanted`)
+  ## never drops them, because the merge grades the process tree from them.
   ##
   ## `none` covers two classes, and the arms below keep them SEPARATE so the
   ## reason is legible at the point of decision rather than only in a comment:
@@ -1107,6 +1152,9 @@ func categoryOf*(kind: MonitorRecordKind): Option[EventCategory] =
   of mrFileWrite, mrPathMutation:
     some(ecFileWrites)
   of mrProcessStart, mrProcessExec, mrProcessSpawn:
+    # LIFECYCLE: categorised, so `proc` still narrows the depfile, but never
+    # gated at the producer — the merge grades the tree from these kinds. See
+    # `LifecycleKinds`.
     some(ecProcessTree)
   of mrLibraryLoad:
     some(ecLibraryLoads)
@@ -1150,12 +1198,151 @@ func normalizeInterest*(interest: set[EventCategory]): set[EventCategory] =
   if interest == {}: FullInterest else: interest
 
 func recordWanted*(interest: set[EventCategory]; kind: MonitorRecordKind): bool =
-  ## Should a record of `kind` be captured under `interest`? META kinds (no
-  ## category) are always wanted; a categorised kind is wanted iff its category
-  ## is in the (normalised) set.
+  ## Should a record of `kind` reach a consumer that asked for `interest`? META
+  ## kinds (no category) are always wanted; a categorised kind is wanted iff its
+  ## category is in the (normalised) set.
+  ##
+  ## The HOST filter's predicate (`collectMonitorEvidence`, after the merge). A
+  ## shim's emit gate asks `shimRecordWanted`, which also passes the LIFECYCLE
+  ## kinds.
   let c = categoryOf(kind)
   if c.isNone: true
   else: c.get in normalizeInterest(interest)
+
+const LifecycleKinds* = {mrProcessStart, mrProcessExec, mrProcessSpawn}
+  ## The LIFECYCLE class (docs/contributors/event-interest-filter.md §1.2): kinds
+  ## that HAVE a category (`ecProcessTree`) and that no producer gates.
+  ##
+  ## `mergeFragments` grades the tree from them. The launcher's root guard
+  ## downgrades a root that has no `mrProcessStart`, the exec check counts execs
+  ## into an un-injectable image against the starts, and the in-tree test of an
+  ## IPC peer matches the peer against the starts. The shim's gate runs BEFORE
+  ## that merge, so a shim that declined them under an interest without `proc`
+  ## did not hide records the consumer had declined to see: it deleted the
+  ## inputs of the grade. Measured through the real CLI and shim: the same
+  ## command graded `mcComplete` at full interest and at `file-reads,proc`, and
+  ## `mcIncomplete` at `file-reads` ("spawn child missing process-start": the
+  ## root guard took the monitored root for an unmonitored one).
+  ##
+  ## So `proc` is applied to the consumer's PROJECTION only: the host filter
+  ## (`recordWanted`) removes these kinds after the merge, and a capture that
+  ## leaves `proc` out grades as the full capture does while its depfile carries
+  ## no process record. Pinned live at the Linux shim's gate by the
+  ## lifecycle-shim-gate block of
+  ## `tests/linux/test_io_mon_evidence_scope_shim_gate.nim`, which hands the
+  ## shim a value without `proc` with no host, and through the CLI by the
+  ## grade-invariance block of `tests/posix/test_io_mon_dep_identity_scope.nim`,
+  ## which sees the gate and `interestToShimTokens` only together.
+
+const AuthorshipObservations* = {moFileWrite}
+  ## The AUTHORSHIP class (docs/contributors/event-interest-filter.md §1.2): the
+  ## observations the merge reads to tell who WROTE a file — a record whose
+  ## `observationKind` is in this set, whatever its kind. No producer gates
+  ## them, and only the host filter removes them, by their kind's category.
+  ##
+  ## `mergeFragments` rejects a breakaway report that a monitored process wrote
+  ## (`breakawayAuthContext`, `reportAuthoredInTree`): a cooperating daemon is
+  ## out of the tree, so its report write is never recorded, and a report the
+  ## tree wrote is a forgery. That check reads these observations, and they are
+  ## spread over TWO categories. On Linux an `open(2)` for writing is an
+  ## `mrFileOpen` (`file-reads`) and a stdio `fopen(..., "w")` or a `write(2)`
+  ## is an `mrFileWrite` (`file-writes`); a shell redirect leaves only the
+  ## shell's `mrFileOpen`, because the command then writes to descriptor 1,
+  ## which the shim never records. A shim that gated these kinds by their
+  ## category therefore deleted the check's input under a narrowing, and a
+  ## forged report graded `mcComplete` while the full capture graded
+  ## `mcIncomplete`: a redirect-written report under `--interest file-writes`,
+  ## a stdio-written one under `--interest file-reads`. Pinned through the CLI
+  ## by the breakaway-report block of
+  ## `tests/linux/test_io_mon_evidence_scope_older_shim.nim`.
+
+const AuthorshipKinds* = {mrFileOpen, mrFileWrite}
+  ## The kinds whose records can carry an `AuthorshipObservations` member: an
+  ## `mrFileOpen` for writing and an `mrFileWrite`. `shimRecordWanted` answers
+  ## per kind for the padding of `interestToShimTokens`, and a kind here counts
+  ## as published under every interest, so a shim built before the consumer
+  ## split is asked for it too.
+
+func shimRecordWanted*(interest: set[EventCategory];
+                       kind: MonitorRecordKind;
+                       observation: MonitorObservationKind): bool =
+  ## The SHIM's emit gate: should a producer told `interest` publish this
+  ## record? `true` means publish. It answers as `recordWanted` does, except
+  ## for a LIFECYCLE kind and an AUTHORSHIP observation, which it publishes
+  ## under every interest (event-interest-filter.md §1.2, §4). The Linux and
+  ## macOS shims call this at their one emit funnel, so the lifecycle records
+  ## the merge grades the tree from, and the write records it checks a
+  ## breakaway report's author against, are the same whatever the consumer
+  ## asked for (event-interest-filter.md §6).
+  kind in LifecycleKinds or observation in AuthorshipObservations or
+    recordWanted(interest, kind)
+
+func shimRecordWanted*(interest: set[EventCategory];
+                       kind: MonitorRecordKind): bool =
+  ## Per kind: does a producer told `interest` publish records of `kind` at
+  ## all? True for every kind `recordWanted` keeps, every LIFECYCLE kind, and
+  ## every kind that can carry an AUTHORSHIP observation (`AuthorshipKinds`),
+  ## whose write records are published under every interest. What
+  ## `interestToShimTokens` asks a shim for.
+  kind in LifecycleKinds or kind in AuthorshipKinds or
+    recordWanted(interest, kind)
+
+func authorshipCategories*(): set[EventCategory] =
+  ## The categories of the kinds that carry an AUTHORSHIP observation —
+  ## `{ecFileReads, ecFileWrites}` today. Derived from `categoryOf`, so it
+  ## follows those kinds wherever they are filed.
+  for kind in AuthorshipKinds:
+    let c = categoryOf(kind)
+    if c.isSome: result.incl(c.get)
+
+func authorshipEvidenceMonitored*(interest: set[EventCategory]): bool =
+  ## Were producers told `interest` asked for every record the breakaway report
+  ## authorship check reads? True when `interest` holds every category of the
+  ## AUTHORSHIP kinds (`authorshipCategories`): a shim told those categories
+  ## publishes the write records whatever its build, including one built
+  ## before its gate exempted them (`shimRecordWanted`). The merge folds a
+  ## report only when this holds (`mergeFragments`). A host with a report
+  ## directory adds these categories to what it tells its shims (fs_snoop's
+  ## `toldInterest`), so a capture through the CLI folds at every `--interest`
+  ## (event-interest-filter.md §6); a caller that told its shims less folds
+  ## nothing, and the peer it talked to stays a loss.
+  authorshipCategories() <= normalizeInterest(interest)
+
+func lifecycleCategories(): set[EventCategory] =
+  ## The categories of the LIFECYCLE kinds — `{ecProcessTree}` today. Derived
+  ## from `categoryOf` rather than written down, so the env value names whatever
+  ## category the lifecycle kinds actually sit in.
+  for kind in LifecycleKinds:
+    let c = categoryOf(kind)
+    if c.isSome: result.incl(c.get)
+
+func shimInterest*(interest: set[EventCategory]): set[EventCategory] =
+  ## The categories the canonical part of `REPRO_MONITOR_INTEREST` names for a
+  ## consumer that asked for `interest`: the request, normalised, plus the
+  ## categories of the LIFECYCLE kinds (`proc`), whatever the request. A shim
+  ## that gates the lifecycle kinds by their category — one built before its
+  ## gate exempted them — is therefore asked for them. What a current shim
+  ## decodes the value to (`parseInterestTokens`), exactly.
+  normalizeInterest(interest) + lifecycleCategories()
+
+static:
+  # A LIFECYCLE kind HAS a category — that is the difference between this class
+  # and the ungate-able ones — and the host filter narrows by it. A kind moved
+  # into `categoryOf`'s `none` arm belongs with the ungate-able classes instead,
+  # and `proc` would then stop narrowing anything.
+  for kind in LifecycleKinds:
+    doAssert categoryOf(kind).isSome,
+      $kind & " is a LIFECYCLE kind with no category: the host filter could " &
+      "no longer remove it from a capture that did not ask for it. Move it " &
+      "out of LifecycleKinds or give it its category back. See LifecycleKinds."
+  # The same for the kinds that carry an AUTHORSHIP observation: published under
+  # every interest, so the host filter is the only place their category can
+  # narrow the depfile.
+  for kind in AuthorshipKinds:
+    doAssert categoryOf(kind).isSome,
+      $kind & " carries AUTHORSHIP observations but has no category: the " &
+      "host filter could no longer remove it from a capture that did not ask " &
+      "for it. See AuthorshipObservations."
 
 # ---------------------------------------------------------------------------
 # Evidence scope. A predicate on the RESULT of a lookup, composed with
@@ -1683,22 +1870,33 @@ func interestToShimTokens*(interest: set[EventCategory]): string =
   ##
   ##     emit legacyInterestToken(L)  iff  legacyMemberKinds(L) ∩ wanted ≠ {}
   ##
-  ## where `wanted` is `recordWanted` over every kind — so the ungate-able kinds
-  ## (`mrIpcConnect`, `mrExternalContent`) count as wanted always, which is why
-  ## `ipc` and `nondet` are emitted for EVERY interest set. That is deliberate:
-  ## those two kinds are what `mergeFragments` derives its synthetic event-loss
-  ## markers from, so an old shim that gates them away is the exact false
-  ## `mcComplete` the interest axis exists to refuse.
+  ## where `wanted` is every kind the shim must emit under this interest,
+  ## `shimRecordWanted` over every kind: the kinds `recordWanted` keeps plus the
+  ## LIFECYCLE kinds. So the ungate-able kinds (`mrIpcConnect`,
+  ## `mrExternalContent`) and the LIFECYCLE kinds count as wanted always, which
+  ## is why `ipc`, `nondet` and `proc` are emitted for EVERY interest set. That
+  ## is deliberate: those kinds are what `mergeFragments` derives its synthetic
+  ## event-loss markers and its grade from, so an old shim that gates them away
+  ## produces a grade the full capture would not — for the first two, the exact
+  ## false `mcComplete` the interest axis exists to refuse.
+  ##
+  ## THE CANONICAL PART NAMES `proc` FOR EVERY INTEREST SET TOO (`shimInterest`),
+  ## so a CURRENT-vocabulary shim that still gates the LIFECYCLE kinds by their
+  ## category is asked for them; this build's own gate passes them regardless
+  ## (`shimRecordWanted`). The consumer is not told it got them: the host filter
+  ## removes them after the merge when `proc` was not asked for, and the depfile
+  ## stamp is written by `interestToTokens` from the HOST's request.
   ##
   ## WHY THIS DIRECTION IS THE SAFE ONE, and the proof is two lines. Let `K` be
-  ## the kinds the host wants and `E` the kinds an old shim emits under this
+  ## the kinds the host needs (`wanted` above: what it asked for plus the
+  ## LIFECYCLE kinds) and `E` the kinds an old shim emits under this
   ## value. Take any `k ∈ K`. Either the old vocabulary classed `k` as META, in
   ## which case the old shim never gated it and `k ∈ E`; or `k` lay in some
   ## legacy category `L`, and then `legacyMemberKinds(L) ∩ K ∋ k` is non-empty,
   ## so `L`'s token is emitted and `k ∈ E`. Hence **`E ⊇ K` for every interest
   ## set** — the old shim over-captures, never under-captures, and the host
-  ## filter narrows `E` back to exactly `K`. Over-capture costs work; the filter
-  ## is already there and already tested.
+  ## filter narrows `E` back to what was asked for. Over-capture costs work; the
+  ## filter is already there and already tested.
   ##
   ## The weaker rule "emit the token when ALL of a legacy category's members are
   ## requested" is a STRICT SUBSET of this one and is not sufficient. It repairs
@@ -1717,15 +1915,17 @@ func interestToShimTokens*(interest: set[EventCategory]): string =
   ## work. `LegacyPaddingToken` is the fence: it is emitted immediately before
   ## the padding, `parseInterestTokens` drops the alias arm when it sees it, and
   ## a shim that predates the fence ignores it exactly as it ignores every other
-  ## token it does not know. So the same bytes mean the precise set to a reader
-  ## that understands them and the safe superset to one that does not.
+  ## token it does not know. So the same bytes mean the precise set (the request
+  ## plus `proc`, `shimInterest`) to a reader that understands them and the safe
+  ## superset to one that does not.
   let normalized = normalizeInterest(interest)
+  let named = shimInterest(normalized)
   var parts: seq[string] = @[]
   for cat in EventCategory:
-    if cat in normalized: parts.add(interestToken(cat))
+    if cat in named: parts.add(interestToken(cat))
   var wanted: set[MonitorRecordKind] = {}
   for kind in MonitorRecordKind:
-    if recordWanted(normalized, kind): wanted.incl(kind)
+    if shimRecordWanted(normalized, kind): wanted.incl(kind)
   var padding: seq[string] = @[]
   for legacy in LegacyEventCategory:
     let tok = legacyInterestToken(legacy)
@@ -1917,24 +2117,29 @@ static:
       "See legacyInterestToken."
 
   # THE ENV CHANNEL'S ENCODER, whose safe direction is the
-  # OPPOSITE of the stamp's. `interestToShimTokens` must round-trip exactly
-  # through this build's own decoder (so the padding never widens a CURRENT
-  # shim's gate) while still naming every legacy category an OLD shim needs in
-  # order not to gate away a kind the host asked for.
+  # OPPOSITE of the stamp's. `interestToShimTokens` must decode through this
+  # build's own decoder to exactly the request plus the LIFECYCLE categories
+  # (so the padding never widens a CURRENT shim's gate, and a current shim that
+  # gates by category is still asked for the kinds the grade is derived from)
+  # while still naming every legacy category an OLD shim needs in order not to
+  # gate away a kind the host asked for.
   for bits in 0 ..< (1 shl (ord(EventCategory.high) + 1)):
     var s: set[EventCategory] = {}
     for cat in EventCategory:
       if (bits and (1 shl ord(cat))) != 0: s.incl(cat)
     let wire = interestToShimTokens(s)
-    doAssert parseInterestTokens(wire) == normalizeInterest(s),
+    doAssert parseInterestTokens(wire) == shimInterest(s),
       "interestToShimTokens(" & $s & ") = `" & wire & "` decodes to " &
-      $parseInterestTokens(wire) & ", not to " & $normalizeInterest(s) &
+      $parseInterestTokens(wire) & ", not to " & $shimInterest(s) &
       ". The back-compat padding is for shims that predate the split; a " &
       "current shim must read the value as exactly the set the host asked " &
-      "for, or `--interest` silently stops narrowing. See LegacyPaddingToken."
+      "for plus `proc`, or `--interest` silently stops narrowing (a wider " &
+      "read) or a shim that gates by category drops the records the grade " &
+      "is derived from (a narrower one). See LegacyPaddingToken and " &
+      "LifecycleKinds."
     var wanted: set[MonitorRecordKind] = {}
     for kind in MonitorRecordKind:
-      if recordWanted(normalizeInterest(s), kind): wanted.incl(kind)
+      if shimRecordWanted(normalizeInterest(s), kind): wanted.incl(kind)
     var emitted: set[MonitorRecordKind] = {}
     for raw in wire.split(','):
       for legacy in LegacyEventCategory:
@@ -1947,8 +2152,9 @@ static:
       "interestToShimTokens(" & $s & ") = `" & wire & "` leaves " &
       $(wanted - emitted) & " outside every legacy category it names, so a " &
       "shim built before the event-interest categories were split by " &
-      "consumer gates those kinds away while the host stamps " &
-      "the depfile as having asked for them. The host filter cannot repair " &
+      "consumer gates those kinds away while the host needs them: it stamps " &
+      "the depfile as having asked for them, or its merge grades the tree " &
+      "from them. The host filter cannot repair " &
       "this — it only ever removes records. See interestToShimTokens."
 
 func statesUnevaluableInterest*(dep: MonitorDepFile): bool =

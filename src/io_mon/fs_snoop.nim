@@ -46,6 +46,7 @@ when defined(linux) or defined(windows) or defined(macosx):
 
 when defined(linux):
   import std/[algorithm, monotimes, posix, sequtils]
+  import io_mon/sha256
   import io_mon/tree_ledger
   import io_mon/inline_site_table
   from io_mon/proc_start_time import predatesRoot
@@ -1583,6 +1584,23 @@ proc unsetEnvHas(names: openArray[string]; key: string;
       return true
   false
 
+proc toldInterest(request: FsSnoopRequest): set[EventCategory] =
+  ## The interest this host tells its shims for `request` (a nested capture
+  ## aside, see `monitoredInterestOf`): the request, plus the categories of the
+  ## AUTHORSHIP kinds (`authorshipCategories`) while a breakaway report
+  ## directory is set. The merge folds a report only when the producers were
+  ## told those categories (`authorshipEvidenceMonitored`): a current shim
+  ## publishes the write records under every interest anyway, but one built
+  ## before its gate exempted them only publishes what it is told, and the
+  ## authorship check needs them. The host filter still narrows the depfile to
+  ## the request. `mergeFragments` reads the directory from
+  ## `IoMonBreakawayReportDirEnv`, the variable read here at launch and again
+  ## by `monitoredInterestOf` at the merge.
+  if getEnv(IoMonBreakawayReportDirEnv).len > 0:
+    normalizeInterest(request.interest) + authorshipCategories()
+  else:
+    request.interest
+
 proc childEnv(request: FsSnoopRequest;
               injected: openArray[(string, string)];
               mode: StringTableMode = ChildEnvMode): StringTableRef =
@@ -1646,7 +1664,7 @@ proc childEnv(request: FsSnoopRequest;
   # and the filter below narrows it, instead of recognising two of eight tokens
   # and gating away every file read under a stamp claiming full scope. The two
   # channels want opposite answers; one encoder cannot give both.
-  result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(request.interest)
+  result["REPRO_MONITOR_INTEREST"] = interestToShimTokens(toldInterest(request))
   # The evidence scope, on the same io-mon injection channel and for the
   # same reason: it is the SHIM's to read at init, not the caller's to set in
   # this process's environment, so the injection deliberately wins over any
@@ -1917,8 +1935,17 @@ type
       siteTableFd: cint        ## This host's descriptor of the sealed inline
                                ## site table it names to the tree, -1 (or 0
                                ## in a default handle, never opened) when none.
+      listedImageTokens: seq[string] ## The image list this host wrote
+                               ## (`writeListedImages`), as `exemptImageToken`s:
+                               ## the merge accepts no other exemption.
       siteTableIdentity: string ## `<dev>:<ino>` of that table: the only table
                                ## whose served-records the merge accepts.
+      launcherPreloads: string   ## This launcher's own LD_PRELOAD, when it
+                                 ## differs from `inheritedPreloads`.
+      inheritedPreloads: string  ## The child's LD_PRELOAD before io-mon's
+                                 ## own shim is put in front (SEC-818).
+      ownCRuntimeUnknown: bool   ## This launcher could not establish its own
+                                 ## C runtime (`ownCRuntimeFile`).
       rootUninjectable: bool   ## The root image is one the loader will not
                                ## preload the shim into, and that loss is
                                ## already published: its shim init cannot have
@@ -2241,6 +2268,545 @@ proc `=destroy`*(h: MonitorHandle) =
   for name, value in fieldPairs(self[]):
     `=destroy`(value)
 
+when defined(linux):
+  proc gnuDevMajor(dev: Dev): cuint
+    {.importc: "gnu_dev_major", header: "<sys/sysmacros.h>".}
+  proc gnuDevMinor(dev: Dev): cuint
+    {.importc: "gnu_dev_minor", header: "<sys/sysmacros.h>".}
+  var ONoFollowFlag {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+  proc dladdrInfo(address: pointer): tuple[file: string; base: uint] =
+    type DlInfo {.importc: "Dl_info", header: "<dlfcn.h>".} = object
+      dli_fname: cstring
+      dli_fbase: pointer
+      dli_sname: cstring
+      dli_saddr: pointer
+    proc dladdr(address: pointer; info: ptr DlInfo): cint
+      {.importc, header: "<dlfcn.h>".}
+    var info: DlInfo
+    if dladdr(address, addr info) != 0 and info.dli_fname != nil:
+      result = ($info.dli_fname, cast[uint](info.dli_fbase))
+
+  proc dladdrFile(address: pointer): string =
+    dladdrInfo(address).file
+
+  proc elfDefinesFunctionAt(path, name: string; value: uint64): bool =
+    ## The ELF64 little-endian file at `path` defines `name` in its own
+    ## `.dynsym` as a global or weak function (not an IFUNC) whose `st_value`
+    ## is exactly `value`.
+    var f: File
+    if not open(f, path, fmRead):
+      return false
+    defer: f.close()
+    try:
+      let size = getFileSize(f)
+      if size < 64 or size > 1 shl 30:
+        return false
+      var b = newString(int(size))
+      if f.readBuffer(addr b[0], b.len) != b.len:
+        return false
+      if b[0 .. 3] != "\x7fELF" or b[4] != '\x02' or b[5] != '\x01':
+        return false
+      proc u16(at: int): int = int(b[at].uint8) or (int(b[at+1].uint8) shl 8)
+      proc u32(at: int): uint64 =
+        uint64(b[at].uint8) or (uint64(b[at+1].uint8) shl 8) or
+          (uint64(b[at+2].uint8) shl 16) or (uint64(b[at+3].uint8) shl 24)
+      proc u64(at: int): uint64 = u32(at) or (u32(at + 4) shl 32)
+      let shoff = int(u64(0x28))
+      let shentsize = u16(0x3a)
+      let shnum = u16(0x3c)
+      if shentsize != 64 or shoff <= 0 or shoff + shnum * 64 > b.len:
+        return false
+      for i in 0 ..< shnum:
+        let sh = shoff + i * 64
+        if u32(sh + 4) != 11: continue                 # SHT_DYNSYM
+        let symoff = int(u64(sh + 0x18))
+        let symsize = int(u64(sh + 0x20))
+        let strsh = shoff + int(u32(sh + 0x28)) * 64
+        if strsh + 64 > b.len: return false
+        let stroff = int(u64(strsh + 0x18))
+        let strsize = int(u64(strsh + 0x20))
+        if symoff + symsize > b.len or stroff + strsize > b.len:
+          return false
+        var k = 0
+        while k + 24 <= symsize:
+          let sym = symoff + k
+          k += 24
+          let info = int(b[sym + 4].uint8)
+          let shndx = u16(sym + 6)
+          if shndx == 0 or (info and 0xf) != 2 or
+              ((info shr 4) != 1 and (info shr 4) != 2) or
+              u64(sym + 8) != value:
+            continue
+          let at = stroff + int(u32(sym))
+          if at + name.len >= stroff + strsize: continue
+          if b[at ..< at + name.len] == name and b[at + name.len] == '\0':
+            return true
+      false
+    except IOError, OSError:
+      false
+
+  proc elfSoname(path: string): string =
+    ## The DT_SONAME of the ELF64 little-endian file at `path`, read from the
+    ## file's own `.dynamic` section and the string table it links, no loader
+    ## call; "" when it has none or cannot be read.
+    var f: File
+    if not open(f, path, fmRead):
+      return
+    defer: f.close()
+    try:
+      let size = getFileSize(f)
+      if size < 64 or size > 1 shl 30:
+        return
+      var b = newString(int(size))
+      if f.readBuffer(addr b[0], b.len) != b.len:
+        return
+      if b[0 .. 3] != "\x7fELF" or b[4] != '\x02' or b[5] != '\x01':
+        return
+      proc u16(at: int): int = int(b[at].uint8) or (int(b[at+1].uint8) shl 8)
+      proc u32(at: int): uint64 =
+        uint64(b[at].uint8) or (uint64(b[at+1].uint8) shl 8) or
+          (uint64(b[at+2].uint8) shl 16) or (uint64(b[at+3].uint8) shl 24)
+      proc u64(at: int): uint64 = u32(at) or (u32(at + 4) shl 32)
+      let shoff = int(u64(0x28))
+      let shentsize = u16(0x3a)
+      let shnum = u16(0x3c)
+      if shentsize != 64 or shoff <= 0 or shoff + shnum * 64 > b.len:
+        return
+      for i in 0 ..< shnum:
+        let sh = shoff + i * 64
+        if u32(sh + 4) != 6: continue                  # SHT_DYNAMIC
+        let dynoff = int(u64(sh + 0x18))
+        let dynsize = int(u64(sh + 0x20))
+        let strsh = shoff + int(u32(sh + 0x28)) * 64
+        if strsh + 64 > b.len or dynoff + dynsize > b.len: return
+        let stroff = int(u64(strsh + 0x18))
+        let strsize = int(u64(strsh + 0x20))
+        if stroff + strsize > b.len: return
+        var k = 0
+        while k + 16 <= dynsize:
+          let tag = u64(dynoff + k)
+          if tag == 0: break                             # DT_NULL
+          if tag == 14:                                  # DT_SONAME
+            let at = int(u64(dynoff + k + 8))
+            if at >= strsize: return
+            var e = stroff + at
+            while e < stroff + strsize and b[e] != '\0': inc e
+            if e >= stroff + strsize: return
+            return b[stroff + at ..< e]
+          k += 16
+        return
+    except IOError, OSError:
+      discard
+
+  proc c_dlsym(handle: pointer; name: cstring): pointer
+    {.importc: "dlsym", header: "<dlfcn.h>".}
+  proc c_dlopen(path: cstring; flags: cint): pointer
+    {.importc: "dlopen", header: "<dlfcn.h>".}
+  proc c_dlclose(handle: pointer): cint
+    {.importc: "dlclose", header: "<dlfcn.h>".}
+
+  proc ownCRuntimeFile(): string =
+    ## The C runtime this launcher runs on, from libc's OWN object (the one
+    ## loaded as `libc.so.6`, asked for its own `getpid`), never from this
+    ## process's global binding of `getpid`: a library this launcher was
+    ## started with in `LD_PRELOAD` that defines `getpid` (an interposer, or
+    ## any agent-harbor stackable-hooks participant, whose stubs export it)
+    ## captures that binding, and listing it in place of libc would leave the
+    ## real C runtime unlisted in the monitored process (SEC-818).
+    ## The answer counts only when the file `dladdr` names defines `getpid`
+    ## in its own `.dynsym` at exactly that address, which refuses an answer
+    ## that is no definition of `getpid` at all, and that file's own
+    ## DT_SONAME (read from the file) is `libc.so.6`, glibc's C runtime
+    ## soname on every supported target (glibc only: a musl launcher lists
+    ## none), which refuses a preload answering with its own `getpid`.
+    ## Otherwise "": no C runtime of the launcher's own is listed (the
+    ## child's is then not identified, unless the host's is listed), and the
+    ## capture records the loss (`ownCRuntimeUnknown`). The answer is the
+    ## launcher's own loader's: a library preloaded into the launcher that
+    ## answers these lookups falsely is trusted like the launcher itself (the
+    ## soname is the file's to choose), and the capture names every preload
+    ## the launcher was started with, so the evidence shows it.
+    const RtldLazy = 1.cint
+    const RtldNoload = 4.cint
+    let handle = c_dlopen("libc.so.6", RtldLazy or RtldNoload)
+    if handle == nil:
+      return
+    let own = c_dlsym(handle, "getpid")
+    if own != nil:
+      let (file, base) = dladdrInfo(own)
+      let at = cast[uint](own)
+      if file.len > 0 and base != 0 and at > base and
+          elfDefinesFunctionAt(file, "getpid", uint64(at - base)) and
+          elfSoname(file) == "libc.so.6":
+        result = file
+    discard c_dlclose(handle)
+
+  proc enclosingListTokens(): seq[string] =
+    ## The tokens of the list of the run this process is itself captured by
+    ## (its REPRO_MONITOR_FRAGMENT_DIR), or none.
+    let dir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
+    if dir.len == 0:
+      return
+    var mountNamespace = 0'u64
+    try:
+      for line in lines(dir / ListedImagesFileName):
+        if line.startsWith("mnt-namespace "):
+          mountNamespace = uint64(parseBiggestUInt(line[14 .. ^1]))
+          continue
+        let monitorShim = line.startsWith(MonitorShimListPrefix)
+        let entry =
+          if monitorShim: line[MonitorShimListPrefix.len .. ^1] else: line
+        let f = entry.split(' ', 8)
+        if f.len < 9: continue
+        let ctime = f[5].split('.')
+        let mapsDev = f[6].split(':')
+        if ctime.len != 2 or mapsDev.len != 2: continue
+        result.add exemptImageToken(uint32(parseUInt(f[0])),
+          uint32(parseUInt(f[1])), uint64(parseBiggestUInt(f[2])),
+          exemptImageIdentity(f[7], uint64(parseBiggestUInt(f[3])),
+            int64(parseBiggestInt(ctime[0])), uint32(parseUInt(ctime[1])),
+            uint32(parseUInt(mapsDev[0])), uint32(parseUInt(mapsDev[1])),
+            mountNamespace, f[8], monitorShim))
+    except CatchableError:
+      result.setLen(0)
+
+  type CStatfs {.importc: "struct statfs", header: "<sys/vfs.h>".} = object
+    f_type: clong
+  proc c_fstatfs(fd: cint; buf: ptr CStatfs): cint
+    {.importc: "fstatfs", header: "<sys/vfs.h>".}
+
+  proc ownMapsText(): string =
+    ## This process's /proc/self/maps, read from a descriptor that is on
+    ## procfs (else "": a file or another file system mounted over it is
+    ## not this process's view), as the shim reads its own.
+    let fd = posix.open("/proc/self/maps", O_RDONLY or O_CLOEXEC)
+    if fd < 0:
+      return
+    defer: discard posix.close(fd)
+    var st: CStatfs
+    if c_fstatfs(fd, addr st) != 0 or (int64(st.f_type) and 0xffffffff) != 0x9fa0:
+      return
+    var buf = newString(65536)
+    while true:
+      let got = posix.read(fd, addr buf[0], buf.len)
+      if got <= 0:
+        break
+      result.add buf[0 ..< got]
+
+  proc ownProcessShims(): seq[string] =
+    ## The io-mon shim this launcher's own process runs under (a launcher
+    ## monitored by an outer capture carries the outer monitor's shim, which
+    ## its runs then meet beside their own): the object holding the
+    ## definition of the shim's image marker that the loader's own lookup
+    ## resolves, identified by the /proc/self/maps mapping that holds that
+    ## address (never by a path spelling). One lookup, no probing of other
+    ## mappings. A candidate only: it is listed only when the enclosing run's
+    ## list names it. A process under two shims yields the first; the other
+    ## then stays unlisted, and is patched (a loss, never a silent gap).
+    let marker = cast[uint](c_dlsym(nil, "repro_linux_monitor_shim_image_marker"))
+    if marker == 0:
+      return
+    try:
+      for line in ownMapsText().splitLines():
+        let at = line.find('/')
+        if at < 0: continue
+        let range = line.split(' ', 1)[0].split('-')
+        if range.len != 2: continue
+        if marker >= uint(parseHexInt(range[0])) and
+            marker < uint(parseHexInt(range[1])):
+          let path = line[at .. ^1]
+          if not path.endsWith(" (deleted)"):
+            result.add path
+          return
+    except CatchableError:
+      discard
+
+  proc c_getpid(): Pid {.importc: "getpid", header: "<unistd.h>".}
+  proc c_getauxval(kind: culong): culong
+    {.importc: "getauxval", header: "<sys/auxv.h>".}
+
+  const HostCRuntimePaths = [
+    "/lib/x86_64-linux-gnu/libc.so.6", "/usr/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib64/libc.so.6", "/usr/lib64/libc.so.6",
+    "/lib/aarch64-linux-gnu/libc.so.6", "/usr/lib/aarch64-linux-gnu/libc.so.6",
+    "/lib/arm-linux-gnueabihf/libc.so.6",
+    "/usr/lib/arm-linux-gnueabihf/libc.so.6",
+    "/usr/lib/libc.so.6", "/lib/libc.so.6",
+    "/lib64/ld-linux-x86-64.so.2", "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    "/usr/lib64/ld-linux-x86-64.so.2",
+    "/lib/ld-linux-aarch64.so.1", "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+    "/usr/lib/ld-linux-aarch64.so.1",
+    "/lib/ld-linux-armhf.so.3", "/lib/arm-linux-gnueabihf/ld-linux-armhf.so.3",
+    "/usr/lib/ld-linux-x86-64.so.2"]
+    ## The host system's C runtime and loader at the places the major
+    ## distributions install them, listed by default (each only if present)
+    ## so that host programs (a /usr/bin tool on a distribution host) run on
+    ## a listed C runtime.
+
+  proc elfInterpreter(path: string): string =
+    ## The program interpreter (PT_INTERP) an ELF executable names, or "".
+    var f: File
+    if not open(f, path, fmRead):
+      return
+    defer: f.close()
+    try:
+      var ident: array[64, byte]
+      if f.readBytes(ident, 0, 64) != 64 or ident[0] != 0x7f'u8 or
+          ident[1] != byte('E') or ident[2] != byte('L') or ident[3] != byte('F'):
+        return
+      let is64 = ident[4] == 2
+      if ident[5] != 1: return                       # little-endian only
+      proc u16(b: openArray[byte]; at: int): int = int(b[at]) or (int(b[at+1]) shl 8)
+      proc u32(b: openArray[byte]; at: int): int64 =
+        int64(b[at]) or (int64(b[at+1]) shl 8) or (int64(b[at+2]) shl 16) or
+          (int64(b[at+3]) shl 24)
+      proc u64(b: openArray[byte]; at: int): int64 =
+        u32(b, at) or (u32(b, at + 4) shl 32)
+      let phoff = if is64: u64(ident, 32) else: u32(ident, 28)
+      let phentsize = if is64: u16(ident, 54) else: u16(ident, 42)
+      let phnum = if is64: u16(ident, 56) else: u16(ident, 44)
+      if phentsize < (if is64: 56 else: 32) or phnum > 512: return
+      var ph = newSeq[byte](phentsize)
+      for i in 0 ..< phnum:
+        f.setFilePos(phoff + int64(i * phentsize))
+        if f.readBytes(ph, 0, phentsize) != phentsize: return
+        if u32(ph, 0) != 3: continue               # PT_INTERP
+        let off = if is64: u64(ph, 8) else: u32(ph, 4)
+        let size = if is64: u64(ph, 32) else: u32(ph, 16)
+        if size <= 1 or size > 4096: return
+        var text = newString(int(size))
+        f.setFilePos(off)
+        if f.readChars(toOpenArray(text, 0, text.len - 1)) != text.len: return
+        return $cstring(text)
+    except IOError, OSError:
+      return
+
+  proc rootOwnedChain(path: string): bool =
+    ## `path` and every directory above it, along the path as given and
+    ## along its symlinks resolved, are owned by root and writable by no one
+    ## else (the one group-writable directory allowed is /nix/store, sticky,
+    ## whose entries the Nix daemon creates root-owned): a file only the
+    ## system can have put there.
+    var real = ""
+    try:
+      real = expandFilename(path)
+    except OSError:
+      return false
+    for chain in [path, real]:
+      var at = chain
+      var first = true
+      while at.len > 0:
+        var st: Stat
+        if lstat(cstring(at), st) != 0 or st.st_uid != 0:
+          return false
+        let mode = int(st.st_mode)
+        if not S_ISLNK(st.st_mode):
+          if (mode and 0o002) != 0:
+            return false
+          if (mode and 0o020) != 0 and
+              (first or (mode and 0o1000) == 0 or at != "/nix/store"):
+            return false
+        first = false
+        if at == "/":
+          break
+        at = at.parentDir
+        if at.len == 0: at = "/"
+    true
+
+  proc defaultListedImages(): seq[string] =
+    ## The C runtimes and loaders this launcher trusts, never one derived
+    ## from the command it launches (the program chooses that): the C
+    ## runtime and loader it runs on itself; the host system's at the places
+    ## distributions install them; and those the system's own /bin/sh and
+    ## /usr/bin/env name (PT_INTERP, and the libc.so.6 beside it), only when
+    ## the program, the interpreter and the libc are root-owned all the way
+    ## up (`rootOwnedChain`), as on a NixOS host whose system C runtime lives
+    ## in the Nix store. Any other runtime, a build's toolchain C runtime
+    ## included, is listed by its launcher (`FsSnoopRequest.exemptImages`).
+    let own = ownCRuntimeFile()
+    if own.len > 0: result.add own
+    let base = c_getauxval(7) # AT_BASE
+    if base != 0:
+      let loader = dladdrFile(cast[pointer](base))
+      if loader.len > 0: result.add loader
+    for path in HostCRuntimePaths:
+      if fileExists(path): result.add path
+    for program in ["/bin/sh", "/usr/bin/env"]:
+      if not rootOwnedChain(program):
+        continue
+      let interp = elfInterpreter(program)
+      if interp.len == 0 or not rootOwnedChain(interp):
+        continue
+      result.add interp
+      let libc = interp.parentDir / "libc.so.6"
+      if fileExists(libc) and rootOwnedChain(libc):
+        result.add libc
+
+  proc listedImageLine(path: string; mountNamespace: uint64;
+                       monitorShim = false): tuple[token, line: string] =
+    ## One listed file, from ONE descriptor: fstat, sha256 of the bytes read
+    ## through it, fstat again; a file that changed meanwhile, or that cannot
+    ## be read, is not listed (its object is then scanned like any other).
+    let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+    if fd < 0:
+      return
+    defer: discard posix.close(fd)
+    var before, after: Stat
+    if fstat(fd, before) != 0 or not S_ISREG(before.st_mode):
+      return
+    var state = initSha256()
+    var buf = newSeq[byte](1 shl 20)
+    while true:
+      let n = posix.read(fd, addr buf[0], buf.len)
+      if n < 0:
+        return
+      if n == 0:
+        break
+      state.update(buf.toOpenArray(0, n - 1))
+    if fstat(fd, after) != 0:
+      return
+    for (a, b) in [(int64(before.st_dev), int64(after.st_dev)),
+                   (int64(before.st_ino), int64(after.st_ino)),
+                   (int64(before.st_size), int64(after.st_size)),
+                   (int64(before.st_mtim.tv_sec), int64(after.st_mtim.tv_sec)),
+                   (int64(before.st_mtim.tv_nsec), int64(after.st_mtim.tv_nsec)),
+                   (int64(before.st_ctim.tv_sec), int64(after.st_ctim.tv_sec)),
+                   (int64(before.st_ctim.tv_nsec), int64(after.st_ctim.tv_nsec))]:
+      if a != b:
+        return
+    let sha = sha256Hex(state.finish())
+    # The device and inode /proc/self/maps names for a mapping of this very
+    # descriptor: what the shim compares a mapping's own identity with
+    # (btrfs and an overlay without xino name another device there).
+    if after.st_size <= 0:
+      return
+    let mapped = mmap(nil, 1, PROT_READ, MAP_PRIVATE, fd, 0)
+    if mapped == MAP_FAILED:
+      return
+    var mapsMajor, mapsMinor = -1
+    var displayed = ""
+    try:
+      let at = cast[uint](mapped)
+      for line in ownMapsText().splitLines():
+        let fields = line.splitWhitespace()
+        if fields.len < 5: continue
+        let range = fields[0].split('-')
+        if range.len != 2: continue
+        if at >= uint(parseHexInt(range[0])) and at < uint(parseHexInt(range[1])):
+          let dev = fields[3].split(':')
+          if dev.len == 2 and parseBiggestUInt(fields[4]) == uint64(after.st_ino):
+            mapsMajor = parseHexInt(dev[0])
+            mapsMinor = parseHexInt(dev[1])
+            # The path this line displays: the rest after the inode column.
+            var at = 0
+            for _ in 0 ..< 5:
+              while at < line.len and line[at] in Whitespace: inc at
+              while at < line.len and line[at] notin Whitespace: inc at
+            while at < line.len and line[at] in Whitespace: inc at
+            displayed = line[at .. ^1]
+          break
+    except CatchableError:
+      discard
+    discard munmap(mapped, 1)
+    # The path is the one maps displays (symlinks resolved): a shared-device
+    # entry matches only a mapping displaying exactly it.
+    if mapsMajor < 0 or not displayed.startsWith("/") or
+        displayed.endsWith(" (deleted)") or '\n' in displayed:
+      return
+    let major = uint32(gnuDevMajor(after.st_dev))
+    let minor = uint32(gnuDevMinor(after.st_dev))
+    let ctimeSec = int64(after.st_ctim.tv_sec)
+    let ctimeNsec = uint32(after.st_ctim.tv_nsec)
+    result.token = exemptImageToken(major, minor, uint64(after.st_ino),
+      exemptImageIdentity(sha, uint64(after.st_size), ctimeSec, ctimeNsec,
+        uint32(mapsMajor), uint32(mapsMinor), mountNamespace, displayed,
+        monitorShim))
+    result.line = $major & " " & $minor & " " & $after.st_ino & " " &
+      $after.st_size & " " & $after.st_mtim.tv_sec.int64 & "." &
+      $after.st_mtim.tv_nsec.int64 & " " & $ctimeSec & "." & $ctimeNsec &
+      " " & $mapsMajor & ":" & $mapsMinor & " " & sha & " " & displayed
+
+  proc writeListedImages(fragmentDir: string; paths: seq[string];
+                         injectedShims: seq[string] = @[]): seq[string] =
+    ## Write the image list (`ListedImagesFileName`) into the run's fragment
+    ## directory, mode 0400: the files the request names and the default C
+    ## runtimes (`defaultListedImages`), each by stat identity and content
+    ## (`listedImageLine`); return the host's own copy as
+    ## `exemptImageToken`s, against which the merge checks every exemption
+    ## reported in-band.
+    # The mount namespace the identities were recorded in: an entry whose
+    # maps device differs from its stat device is honoured only there.
+    var lines = ""
+    var mountNamespace = 0'u64
+    try:
+      let ns = expandSymlink("/proc/self/ns/mnt")
+      let open = ns.find('[')
+      if open >= 0 and ns.endsWith("]"):
+        mountNamespace = uint64(parseBiggestUInt(ns[open + 1 .. ^2]))
+        lines.add "mnt-namespace " & $mountNamespace & "\n"
+    except CatchableError:
+      discard
+    var seen: seq[string]
+    # A shim this launcher's own process runs under (a launcher inside an
+    # outer capture carries the outer monitor's shim, which its runs meet
+    # beside their own) is listed only when the ENCLOSING run's list already
+    # names that identity: what this process runs under is otherwise chosen
+    # by whoever started it. The enclosing merge checks every exemption a
+    # nested run reports against the enclosing launcher's own copy, so a list
+    # file altered to admit another image is still a loss there.
+    let enclosing = enclosingListTokens()
+    let nested = getEnv("REPRO_MONITOR_FRAGMENT_DIR").len > 0
+    # The shim this launcher injects is listed outright only at top level,
+    # where it comes from the operator's configuration; a launcher inside an
+    # outer capture had REPRO_MONITOR_SHIM_LIB set by whoever started it,
+    # so its shim follows the same rule as the one it runs under.
+    for path in injectedShims:
+      let entry = listedImageLine(path, mountNamespace, monitorShim = true)
+      if entry.token.len > 0 and (not nested or entry.token in enclosing) and
+          entry.token notin seen:
+        seen.add entry.token
+        result.add entry.token
+        lines.add MonitorShimListPrefix & entry.line & "\n"
+    for path in ownProcessShims():
+      let entry = listedImageLine(path, mountNamespace, monitorShim = true)
+      if entry.token.len > 0 and entry.token in enclosing and
+          entry.token notin seen:
+        seen.add entry.token
+        result.add entry.token
+        lines.add MonitorShimListPrefix & entry.line & "\n"
+    for path in paths & defaultListedImages():
+      let entry = listedImageLine(path, mountNamespace)
+      if entry.token.len == 0 or entry.token in seen:
+        continue
+      seen.add entry.token
+      result.add entry.token
+      lines.add entry.line & "\n"
+    let file = fragmentDir / ListedImagesFileName
+    let fd = posix.open(cstring(file), O_WRONLY or O_CREAT or O_EXCL or
+                        O_CLOEXEC or ONoFollowFlag, 0o400)
+    if fd < 0:
+      raise newException(OSError, "cannot create " & file)
+    var at = 0
+    while at < lines.len:
+      let n = posix.write(fd, unsafeAddr lines[at], lines.len - at)
+      if n <= 0:
+        discard posix.close(fd)
+        raise newException(OSError, "cannot write " & file)
+      at += n
+    discard posix.close(fd)
+
+  proc writeMonitorImageList*(fragmentDir: string;
+                              paths: seq[string] = @[]): seq[string] =
+    ## For a host that sets up a monitored run itself (the launcher does this
+    ## in `startMonitor`): write the run's image list (`writeListedImages`). A run without
+    ## one is graded incomplete (SEC-747); pass the returned tokens to
+    ## `mergeFragments` (`listedImages`).
+    ## A host inside an enclosing capture must treat its own grade as
+    ## contingent (`NestedContingentLoss`): `startMonitor` records that loss.
+    writeListedImages(fragmentDir, paths)
+
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
   when defined(macosx):
@@ -2448,6 +3014,23 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
               "/proc/" & $getCurrentProcessId() & "/fd/" & $fd)
           else:
             discard posix.close(fd)
+    # Always: the list carries the default C runtimes, which the shim leaves
+    # untrapped and counts as covered only when listed.
+    # The shim this launcher injects is the monitor's own machinery too
+    # (top level, or vouched for by the enclosing run's list).
+    h.listedImageTokens = writeListedImages(h.fragmentDir,
+      request.exemptImages, @[shimLib])
+    # What the child inherits besides io-mon's own shim (SEC-818): recorded
+    # in the evidence, never listed; preloads are ordinary images there. An
+    # audit library is a loss, reported by each process itself, which sees
+    # its real environment and every object's dynamic section.
+    h.inheritedPreloads = requestEnvValue(request, "LD_PRELOAD")
+    # The launcher's own, when the request gives the child others: whatever
+    # the launcher was started with is named in the evidence too.
+    let own = getEnv("LD_PRELOAD")
+    if own.len > 0 and own != h.inheritedPreloads:
+      h.launcherPreloads = own
+    h.ownCRuntimeUnknown = ownCRuntimeFile().len == 0
     let spawnEnv = childEnv(request, injected)
     if not h.depSetLive:
       # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
@@ -2679,6 +3262,17 @@ proc pollMonitor*(handle: var MonitorHandle): bool =
   else:
     return true
 
+proc monitoredInterestOf(h: MonitorHandle): set[EventCategory] =
+  ## The interest this host told its shims: every category when it hosts a
+  ## nested capture (both spawn sites hand the child `FullInterest` then), else
+  ## `toldInterest` of its request. The merge folds breakaway reports only when
+  ## this includes the AUTHORSHIP categories (`mergeFragments`'s
+  ## `monitoredInterest`, `authorshipEvidenceMonitored`).
+  when defined(linux) or defined(macosx):
+    if h.nestedCapture.active:
+      return FullInterest
+  normalizeInterest(toldInterest(h.request))
+
 proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
   ## **The single funnel every `MonitorResult`'s evidence comes out of.**
   ## Runs the detached-descendant guard, then merges the edge's evidence into
@@ -2728,7 +3322,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
       observedInterest = normalizeInterest(h.request.interest),
-      observedEvidenceScope = h.request.evidenceScope)
+      observedEvidenceScope = h.request.evidenceScope,
+      monitoredInterest = monitoredInterestOf(h))
   elif defined(linux):
     # SINGLE-THREADED final merge over
     # the SET's DISTINCT elements. The DEP-FLUSH shutdown guarantees every producer
@@ -2782,12 +3377,35 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
         depDrained.add MonitorRecord(kind: mrEventLoss,
           observationKind: moEventLoss,
           detail: "dep-set growth failed " & $growthFailed & " time(s)")
+    if h.nestedCapture.active:
+      # This capture's grade is not its own (`NestedContingentLoss`).
+      depDrained.add MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss, detail: NestedContingentLoss)
+    if h.inheritedPreloads.len > 0:
+      depDrained.add MonitorRecord(kind: mrCapabilityGap,
+        observationKind: moCapabilityGap,
+        detail: "backend=linux-preload-hooks;capability=adversarial-raw-" &
+          "syscall;required=false;input=false;reason=launcher inherited " &
+          "preloads: " & h.inheritedPreloads)
+    if h.launcherPreloads.len > 0:
+      depDrained.add MonitorRecord(kind: mrCapabilityGap,
+        observationKind: moCapabilityGap,
+        detail: "backend=linux-preload-hooks;capability=adversarial-raw-" &
+          "syscall;required=false;input=false;reason=launcher's own " &
+          "preloads: " & h.launcherPreloads)
+    if h.ownCRuntimeUnknown:
+      depDrained.add MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss,
+        detail: "the launcher could not establish its own C runtime from " &
+          "libc's own object: none of its own is listed")
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
       setRecords = depDrained,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
+      monitoredInterest = monitoredInterestOf(h),
       acceptedSiteTable = h.siteTableIdentity,
+      listedImages = h.listedImageTokens,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
       expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
@@ -2832,15 +3450,25 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
 
   # Host-side event-interest filter (belt-and-suspenders — see
   # docs/contributors/event-interest-filter.md §5). The shim is meant to skip
-  # emitting the categories the consumer did not ask for, so with a current shim
-  # nothing is dropped here. But the HOST is the source of truth for "the depfile
-  # contains only requested categories": an OLDER shim that ignores
-  # REPRO_MONITOR_INTEREST, or honours it and OVER-captures, still yields a
-  # correctly-filtered result. META/loss records (`recordWanted` returns true)
-  # are never dropped, so completeness is unaffected — disabling a category is a
-  # consumer choice, not data loss. Only when the interest is reduced AND
-  # something was actually dropped do we re-summarize and re-write the on-disk
-  # depfile to match the in-memory result.
+  # emitting the categories the consumer did not ask for, so when the shims
+  # were told the request, a current shim leaves this only the LIFECYCLE kinds
+  # and the AUTHORSHIP records to drop: it publishes `mrProcessStart` /
+  # `mrProcessExec` / `mrProcessSpawn` under every interest
+  # (`shimRecordWanted`), because `mergeFragments` above grades the tree from
+  # them, and every write record (`AuthorshipObservations`: an `mrFileOpen` for
+  # writing, an `mrFileWrite`) because the merge checks who wrote a breakaway
+  # report against them. This filter is the one place `proc`, and `file-reads`
+  # or `file-writes` for those records, takes effect. A host with a nested
+  # capture tells its shims every category
+  # (`monitoredInterestOf`), so there this drops every kind outside the request,
+  # after the parent has received the full evidence. In both cases the HOST is
+  # also the source of truth for "the depfile contains only requested
+  # categories": an OLDER shim that ignores REPRO_MONITOR_INTEREST, or honours
+  # it and OVER-captures, still yields a correctly-filtered result. META/loss
+  # records (`recordWanted` returns true) are never dropped, so completeness is
+  # unaffected — disabling a category is a consumer choice, not data loss. Only
+  # when the interest is reduced AND something was actually dropped do we
+  # re-summarize and re-write the on-disk depfile to match the in-memory result.
   #
   # THE GUARANTEE IS ONE-DIRECTIONAL, AND THIS LOOP IS WHY: its only operation
   # is to REMOVE a record. Over-capture is repaired here; UNDER-capture cannot
