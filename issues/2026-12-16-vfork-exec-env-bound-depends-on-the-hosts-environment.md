@@ -1,10 +1,10 @@
 # vfork_exec_env's growth bound depends on the host's environment, not only on the shim
 
-|             |                                                                                                |
-| ----------- | ---------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                           |
-| Recorded    | 2026-12-16                                                                                     |
-| Observed in | io-mon `5b50e02` (`agents`), Linux 6.18.55, glibc 2.44, x86-64, on two machines                |
+|             |                                                                                               |
+| ----------- | --------------------------------------------------------------------------------------------- |
+| Status      | open                                                                                          |
+| Recorded    | 2026-12-16                                                                                    |
+| Observed in | io-mon `5b50e02` (`agents`), Linux 6.18.55, glibc 2.44, x86-64, on two machines               |
 | Area        | `tests/linux/test_io_mon_shim_vfork_exec_env.nim` (`t_vfork_exec_does_not_leak_prepared_env`) |
 
 ## What happens
