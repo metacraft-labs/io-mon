@@ -23,6 +23,9 @@ export linux_mapping_policy
 import std/hashes as trapSignalHashes
 const TrapSignalCHash =
   $cast[uint](trapSignalHashes.hash(staticRead("linux_trap_signal.c")))
+when defined(ioMonCopyUncheckedTest):
+  # Test-only: see repro_test_copy_unchecked_after.
+  {.passC: "-DCT_KCOPY_TEST".}
 {.compile: ("linux_trap_signal.c",
             "linux_trap_signal_" & TrapSignalCHash & ".o").}
 # Function starts from an image's unwind table, for the pass over excluded
@@ -688,6 +691,7 @@ when defined(ioMonInlineWindowTest):
 #include <link.h>
 #include <paths.h>
 #include <signal.h>
+#include <sys/wait.h>
 #include <spawn.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -826,6 +830,12 @@ typedef size_t (*ct_fread_real_fn)(void *, size_t, size_t, FILE *);
 typedef int (*ct_fclose_real_fn)(FILE *);
 typedef int (*ct_connect_real_fn)(int, const struct sockaddr *, socklen_t);
 typedef int (*ct_pipe_real_fn)(int *);
+typedef pid_t (*ct_waitpid_real_fn)(pid_t, int *, int);
+typedef pid_t (*ct_wait4_real_fn)(pid_t, int *, int, void *);
+typedef int (*ct_waitid_real_fn)(int, long, siginfo_t *, int);
+/* A child this process reaped was killed by `signal` (processes killed by a
+ * fault signal: docs/contributors/architecture.md). */
+typedef void (*ct_reaped_hook_fn)(long pid, int signal);
 typedef int (*ct_pipe2_real_fn)(int *, int);
 typedef int (*ct_socketpair_real_fn)(int, int, int, int *);
 typedef ssize_t (*ct_sendfile_real_fn)(int, int, off_t *, size_t);
@@ -1019,6 +1029,10 @@ struct ct_raw_syscall_event {
   /* A successful fork / vfork / clone / clone3 in its creator: the class of
    * child it made (CT_RAW_CHILD_*), decided when it trapped. */
   int child_class;
+  /* A wait4 / waitid that reaped a child killed by a signal: the child and
+   * the signal, read from the status the kernel wrote, when it trapped. */
+  long reaped_pid;
+  int reaped_signal;
 };
 static struct ct_raw_syscall_event ct_raw_syscall_events[CT_RAW_SYSCALL_EVENT_CAP];
 static long ct_raw_syscall_event_reserved = 0;
@@ -1047,14 +1061,20 @@ static ct_readdir_real_fn real_readdir_ptr = NULL;
 static ct_closedir_real_fn real_closedir_ptr = NULL;
 typedef int (*ct_system_real_fn)(const char *);
 typedef FILE *(*ct_popen_real_fn)(const char *, const char *);
+typedef int (*ct_pclose_real_fn)(FILE *);
 static ct_system_real_fn real_system_ptr = NULL;
 static ct_popen_real_fn real_popen_ptr = NULL;
+static ct_pclose_real_fn real_pclose_ptr = NULL;
 static ct_fopen_real_fn real_fopen_ptr = NULL;
 static ct_fopen_real_fn real_fopen64_ptr = NULL;
 static ct_fread_real_fn real_fread_ptr = NULL;
 static ct_fclose_real_fn real_fclose_ptr = NULL;
 static ct_connect_real_fn real_connect_ptr = NULL;
 static ct_pipe_real_fn real_pipe_ptr = NULL;
+static ct_waitpid_real_fn real_waitpid_ptr = NULL;
+static ct_wait4_real_fn real_wait4_ptr = NULL;
+static ct_waitid_real_fn real_waitid_ptr = NULL;
+static ct_reaped_hook_fn ct_reaped_hook = NULL;
 static ct_pipe2_real_fn real_pipe2_ptr = NULL;
 static ct_socketpair_real_fn real_socketpair_ptr = NULL;
 static ct_sendfile_real_fn real_sendfile_ptr = NULL;
@@ -1338,7 +1358,7 @@ extern int ct_trapsig_stub_mask_begin(const long *args, int *old_v,
     __attribute__((visibility("hidden")));
 extern long ct_trapsig_stub_slot_release(long value)
     __attribute__((visibility("hidden")));
-extern void ct_trapsig_stub_mask_end(const long *args, long result,
+extern long ct_trapsig_stub_mask_end(const long *args, long result,
                                      int old_v, int new_v)
     __attribute__((visibility("hidden")));
 extern int ct_trapsig_stub_wait_begin(long nr, const long *args, int *saved,
@@ -1464,8 +1484,136 @@ static void ct_note_vm_process_parent(long child_pid) {
  * instead of faulting inside the shim. process_vm_readv on the calling
  * process always passes the kernel's access check (same thread group;
  * ptrace(2) "Ptrace access mode checking"); where a seccomp filter refuses
- * it, the copy is made directly, as linux_trap_signal.c's ct_ts_copy_in
- * does. errno is not touched (raw system calls). */
+ * it, the copy goes through a pipe made for it (ct_kernel_copy below).
+ * When no copy can be made it returns CT_CLONE_ARGS_UNCHECKED: the block
+ * is never read by the shim itself, and the call fails with ENOMEM, never
+ * issued, since its flags decide where it may be issued. errno is not
+ * touched (raw system calls). */
+#define CT_CLONE_ARGS_UNCHECKED (-2)
+/* A PROGRAM POINTER IS COPIED THROUGH THE KERNEL (architecture.md, "A
+ * program pointer is copied through the kernel"). The shim never
+ * dereferences a program pointer the kernel would refuse; it returns the
+ * kernel's error. Its copies go through process_vm_readv / process_vm_writev
+ * on the calling process, which always pass the kernel's access check (same
+ * thread group; ptrace(2) "Ptrace access mode checking"). Where a seccomp
+ * filter refuses those, ct_kernel_copy copies through a pipe made for the
+ * copy (pipe2, O_CLOEXEC | O_NONBLOCK): write(from) reads the source and
+ * read(to) writes the target, each refused with EFAULT by the kernel when
+ * its pointer is bad. At most CT_KCOPY_MAX bytes, far below PIPE_BUF, so a
+ * transfer is never split or blocked; a short one counts as a refused
+ * pointer. Before each transfer, and before each close, the descriptor must
+ * still be that pipe (fstat: a FIFO with the device and inode the pipe had),
+ * so a copy never moves program bytes into a file a program thread reopened
+ * under the same number, and never closes the program's descriptor. The
+ * stat buffer is a raw scratch mapping, not the stack, which a hook shares
+ * with the calling thread (test_io_mon_shim_static_tls_small_stack_threads).
+ * Returns 0, -EFAULT, or CT_KCOPY_UNCHECKED when no copy could be made (no
+ * descriptor, no mapping, fstat refused): that is reported as an event loss
+ * (ct_linux_report_copy_unchecked), and each caller decides what the call
+ * does without the copy. Raw system calls only: errno is untouched, and it
+ * is safe in the trap handler. Defined here for every architecture; the
+ * trap backend (linux_trap_signal.c) uses it too. */
+#define CT_KCOPY_UNCHECKED 1 /* == linux_trap_signal.c's CT_COPY_UNCHECKED */
+#define CT_KCOPY_MAX 128
+#if defined(SYS_fstat64)
+typedef struct stat64 ct_kcopy_stat;
+#define CT_KCOPY_FSTAT SYS_fstat64
+#else
+typedef struct stat ct_kcopy_stat;
+#define CT_KCOPY_FSTAT SYS_fstat
+#endif
+static char *ct_proc_scratch_map(unsigned long size);
+static void ct_proc_scratch_unmap(char *p, unsigned long size);
+void ct_linux_report_copy_unchecked(void) __attribute__((visibility("hidden")));
+
+static int ct_kcopy_is_pipe(long fd, ct_kcopy_stat *st,
+                            unsigned long long dev, unsigned long long ino) {
+  if (ct_raw_syscall6(CT_KCOPY_FSTAT, fd, (long)st, 0, 0, 0, 0) != 0)
+    return 0;
+  return S_ISFIFO(st->st_mode) && (unsigned long long)st->st_dev == dev &&
+         (unsigned long long)st->st_ino == ino;
+}
+
+#if defined(CT_KCOPY_TEST)
+/* Test-only (-d:ioMonCopyUncheckedTest): after `k` more copies through the
+ * pipe, every copy answers that none could be made, so a test reaches each
+ * read of a clone3 block (head, tail, byte scan) without a descriptor race.
+ * k < 0 turns it off. */
+static volatile long ct_kcopy_test_real_left = -1;
+__attribute__((visibility("default"))) void
+repro_test_copy_unchecked_after(long k) {
+  __atomic_store_n(&ct_kcopy_test_real_left, k, __ATOMIC_SEQ_CST);
+}
+#endif
+
+/* The copy, without the loss report: for a caller that has an answer of its
+ * own when no copy can be made (ct_trapsig_before_sigreturn). */
+long ct_kernel_copy_unreported(void *to, const void *from, unsigned long n)
+    __attribute__((visibility("hidden"), noinline));
+long ct_kernel_copy_unreported(void *to, const void *from, unsigned long n) {
+  if (n == 0) return 0;
+#if defined(CT_KCOPY_TEST)
+  {
+    long left = __atomic_load_n(&ct_kcopy_test_real_left, __ATOMIC_SEQ_CST);
+    if (left == 0) return CT_KCOPY_UNCHECKED;
+    if (left > 0) __atomic_sub_fetch(&ct_kcopy_test_real_left, 1, __ATOMIC_SEQ_CST);
+  }
+#endif
+  long result = CT_KCOPY_UNCHECKED;
+  int fds[2] = {-1, -1};
+  int known = 0;
+  unsigned long long dev = 0, ino = 0;
+  ct_kcopy_stat *st = NULL;
+  if (n > CT_KCOPY_MAX) goto out;
+  st = (ct_kcopy_stat *)ct_proc_scratch_map(4096);
+  if (st == NULL) goto out;
+  if (ct_raw_syscall6(SYS_pipe2, (long)fds, O_CLOEXEC | O_NONBLOCK, 0, 0, 0,
+                      0) != 0) {
+    fds[0] = fds[1] = -1;
+    goto out;
+  }
+  if (ct_raw_syscall6(CT_KCOPY_FSTAT, fds[0], (long)st, 0, 0, 0, 0) != 0 ||
+      !S_ISFIFO(st->st_mode))
+    goto out;
+  dev = (unsigned long long)st->st_dev;
+  ino = (unsigned long long)st->st_ino;
+  known = 1;
+  if (!ct_kcopy_is_pipe(fds[1], st, dev, ino)) goto out;
+  long w = ct_raw_syscall6(SYS_write, fds[1], (long)from, (long)n, 0, 0, 0);
+  if (w == -EFAULT || (w >= 0 && w != (long)n)) {
+    result = -EFAULT;
+    goto out;
+  }
+  if (w < 0) goto out;
+  if (!ct_kcopy_is_pipe(fds[0], st, dev, ino)) goto out;
+  long r = ct_raw_syscall6(SYS_read, fds[0], (long)to, (long)n, 0, 0, 0);
+  if (r == -EFAULT || (r >= 0 && r != (long)n)) {
+    result = -EFAULT;
+    goto out;
+  }
+  if (r < 0) goto out;
+  result = 0;
+out:
+  /* Only the shim's own pipe is closed. Before its identity is known (the
+   * first fstat refused, or the descriptor already gone) the two numbers
+   * pipe2 just returned are closed: nothing of the program's has run since,
+   * unless a program thread closed and reopened that very number in the
+   * few instructions between, which the shim cannot tell apart. */
+  for (int i = 0; i < 2; ++i)
+    if (fds[i] >= 0 && (!known || ct_kcopy_is_pipe(fds[i], st, dev, ino)))
+      (void)ct_raw_syscall6(SYS_close, fds[i], 0, 0, 0, 0, 0);
+  ct_proc_scratch_unmap((char *)st, 4096);
+  return result;
+}
+
+long ct_kernel_copy(void *to, const void *from, unsigned long n)
+    __attribute__((visibility("hidden"), noinline));
+long ct_kernel_copy(void *to, const void *from, unsigned long n) {
+  long result = ct_kernel_copy_unreported(to, from, n);
+  if (result == CT_KCOPY_UNCHECKED) ct_linux_report_copy_unchecked();
+  return result;
+}
+
 static int ct_clone_args_read(void *dst, long a1, size_t n) {
   struct iovec local = {dst, n};
   struct iovec remote = {(void *)a1, n};
@@ -1474,7 +1622,126 @@ static int ct_clone_args_read(void *dst, long a1, size_t n) {
                            (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -1; /* a partial copy too */
-  memcpy(dst, (const void *)a1, n);
+  long c = ct_kernel_copy(dst, (const void *)a1, (unsigned long)n);
+  if (c == 0) return 0;
+  return c == -EFAULT ? -1 : CT_CLONE_ARGS_UNCHECKED;
+}
+
+/* IO_URING RINGS ARE REFUSED, OR A LOSS (architecture.md, "io_uring rings
+ * are refused, or a loss"). A ring's submissions reach the kernel through
+ * memory the program shares with it, with no system call per operation the
+ * shim could record, and the kernel's view of a ring cannot be inspected
+ * without a parser of program-writable state. So no submission is inspected:
+ *   - io_uring_setup is answered ENOSYS without reaching the kernel unless
+ *     the host allowed rings (REPRO_MONITOR_IO_URING=allow, set at init by
+ *     ct_linux_io_uring_set_allow); even then a ring with a kernel submission
+ *     thread (IORING_SETUP_SQPOLL), or a setup whose parameters cannot be
+ *     copied, is refused the same way;
+ *   - an io_uring_enter that submits, on any ring, is the loss "io_uring
+ *     submissions are not recorded": its to_submit, taken as the u32 the
+ *     kernel takes, is not 0, or it wakes a kernel submission thread
+ *     (IORING_ENTER_SQ_WAKEUP), which then takes what is pending;
+ *   - so is a shared mapping of an io_uring descriptor: a program maps a ring
+ *     to use it, and a ring with a kernel submission thread submits with no
+ *     call at all. Such a ring can only come from a live process outside the
+ *     tree (pidfd_getfd): one created here is refused, a ring's kernel thread
+ *     ends with its creator's exec, and the kernel refuses to send an
+ *     io_uring descriptor over a socket. A ring created with
+ *     IORING_SETUP_NO_MMAP has no mapping, and is caught at its first enter.
+ * The loss is written where it happens, from a frame pre-encoded at init
+ * (ct_linux_preload_arm_io_uring_loss_report), so no exit path can drop it,
+ * and reported again from normal context (ct_linux_io_uring_take_flags).
+ * Raw system calls only: safe in the trap handler. */
+#ifndef SYS_io_uring_setup
+#define SYS_io_uring_setup 425
+#endif
+#ifndef SYS_io_uring_enter
+#define SYS_io_uring_enter 426
+#endif
+#define CT_IOU_SETUP_SQPOLL 2u /* IORING_SETUP_SQPOLL */
+#define CT_IOU_ENTER_SQ_WAKEUP 2u /* IORING_ENTER_SQ_WAKEUP */
+#define CT_IOU_SETUP_REFUSED 1u
+#define CT_IOU_SUBMISSIONS 2u
+static volatile int ct_iou_allow = 0;
+static volatile unsigned ct_iou_flags = 0;
+/* Flags the loss and writes its pre-encoded frame (defined beside the
+ * other armed loss frames, below). */
+static void ct_iou_submissions_lost(void);
+
+__attribute__((visibility("hidden"))) void
+ct_linux_io_uring_set_allow(int allow) {
+  __atomic_store_n(&ct_iou_allow, allow != 0, __ATOMIC_RELEASE);
+}
+/* What was decided since the last call: a refused setup (1), submissions
+ * that are not recorded (2). */
+__attribute__((visibility("hidden"))) unsigned
+ct_linux_io_uring_take_flags(void) {
+  return __atomic_exchange_n(&ct_iou_flags, 0u, __ATOMIC_ACQ_REL);
+}
+
+/* A shared mapping of an io_uring descriptor (its link in the calling
+ * thread's own descriptor table; the kernel takes the descriptor as an int). */
+static void ct_iou_check_mapping(long fd_arg, long flags) {
+  int fd = (int)fd_arg;
+  if (fd < 0 || (flags & MAP_SHARED) == 0) return;
+  char path[64], link[64];
+  const char *prefix = "/proc/thread-self/fd/";
+  int k = 0;
+  for (const char *q = prefix; *q; ++q) path[k++] = *q;
+  char digits[16];
+  int d = 0;
+  unsigned v = (unsigned)fd;
+  do {
+    digits[d++] = (char)('0' + v % 10);
+    v /= 10;
+  } while (v != 0 && d < 15);
+  while (d > 0) path[k++] = digits[--d];
+  path[k] = 0;
+  long n = ct_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)path, (long)link,
+                           (long)sizeof(link), 0, 0);
+  static const char want[] = "anon_inode:[io_uring]";
+  if (n != (long)sizeof(want) - 1) return;
+  for (long i = 0; i < n; ++i)
+    if (link[i] != want[i]) return;
+  ct_iou_submissions_lost();
+}
+__attribute__((visibility("hidden"))) void
+ct_linux_io_uring_check_mapping(long fd, long flags) {
+  int saved_errno = errno;
+  ct_iou_check_mapping(fd, flags);
+  errno = saved_errno;
+}
+
+/* Before a raw call is issued, on every route (the syscall(2) replacement
+ * and a trapped site): 1 when it is answered here without being issued,
+ * with *result set; 0 to issue it. */
+static int ct_io_uring_before(long nr, const long *args, long *result) {
+  if (nr == SYS_io_uring_setup) {
+    int refuse = !__atomic_load_n(&ct_iou_allow, __ATOMIC_ACQUIRE);
+    if (!refuse) {
+      /* struct io_uring_params: sq_entries, cq_entries, flags. */
+      unsigned int head[3];
+      refuse = args[1] == 0 ||
+               ct_clone_args_read(head, args[1], sizeof(head)) != 0 ||
+               (head[2] & CT_IOU_SETUP_SQPOLL) != 0;
+    }
+    if (!refuse) return 0;
+    __atomic_fetch_or(&ct_iou_flags, CT_IOU_SETUP_REFUSED, __ATOMIC_ACQ_REL);
+    *result = -ENOSYS;
+    return 1;
+  }
+  if (nr == SYS_io_uring_enter) {
+    if ((unsigned int)args[1] != 0 ||
+        ((unsigned int)args[3] & CT_IOU_ENTER_SQ_WAKEUP) != 0)
+      ct_iou_submissions_lost();
+    return 0;
+  }
+#ifdef SYS_mmap
+  if (nr == SYS_mmap) ct_iou_check_mapping(args[4], args[3]);
+#endif
+#ifdef SYS_mmap2
+  if (nr == SYS_mmap2) ct_iou_check_mapping(args[4], args[3]);
+#endif
   return 0;
 }
 
@@ -1619,6 +1886,9 @@ static int ct_raw_child_class_now(long nr, long a1, long a2) {
 #define CT_CLONE3_SNAP_COPY 1       /* block[] is what the kernel reads */
 #define CT_CLONE3_SNAP_TAIL 2       /* refused (E2BIG): block[] says so too */
 #define CT_CLONE3_SNAP_UNREADABLE 3 /* refused (EFAULT) */
+#define CT_CLONE3_SNAP_UNCHECKED 4  /* no copy could be made: failed with
+                                       ENOMEM, never issued (its flags, which
+                                       decide where it may run, are unknown) */
 struct ct_clone3_snapshot {
   int state;
   long program_args, program_size;
@@ -1651,7 +1921,12 @@ static void ct_clone3_snapshot_take(long a1, long a2,
     return;
   }
   unsigned long head = size < CT_CLONE3_COPY_CAP ? size : CT_CLONE3_COPY_CAP;
-  if (a1 == 0 || ct_clone_args_read(snap->block, a1, head) != 0) {
+  int head_read = a1 == 0 ? -1 : ct_clone_args_read(snap->block, a1, head);
+  if (head_read == CT_CLONE_ARGS_UNCHECKED) {
+    snap->state = CT_CLONE3_SNAP_UNCHECKED;
+    return;
+  }
+  if (head_read != 0) {
     snap->state = CT_CLONE3_SNAP_UNREADABLE;
     return;
   }
@@ -1663,12 +1938,24 @@ static void ct_clone3_snapshot_take(long a1, long a2,
     unsigned long long tail[CT_CLONE3_COPY_CAP / 8];
     unsigned long n = size - at < sizeof(tail) ? size - at : sizeof(tail);
     memset(tail, 0, sizeof(tail));
-    if (ct_clone_args_read(tail, a1 + (long)at, n) != 0) {
+    int tail_read = ct_clone_args_read(tail, a1 + (long)at, n);
+    if (tail_read == CT_CLONE_ARGS_UNCHECKED) {
+      snap->state = CT_CLONE3_SNAP_UNCHECKED;
+      snap->kernel_size = a2;
+      return;
+    }
+    if (tail_read != 0) {
       /* A fault in this chunk: the kernel still refuses with E2BIG when a
        * non-zero byte comes before the first byte it cannot read. */
       for (unsigned long b = 0; b < n; ++b) {
         unsigned char byte = 0;
-        if (ct_clone_args_read(&byte, a1 + (long)(at + b), 1) != 0) break;
+        int byte_read = ct_clone_args_read(&byte, a1 + (long)(at + b), 1);
+        if (byte_read == CT_CLONE_ARGS_UNCHECKED) {
+          snap->state = CT_CLONE3_SNAP_UNCHECKED;
+          snap->kernel_size = a2;
+          return;
+        }
+        if (byte_read != 0) break;
         if (byte != 0) {
           snap->state = CT_CLONE3_SNAP_TAIL;
           snap->block[CT_CLONE3_COPY_CAP / 8] = 1;
@@ -2332,6 +2619,130 @@ static int ct_raw_capture_at(struct ct_raw_syscall_event *event, long dirfd,
 /* Everything the deferred classification of `event` reads indirectly. The
  * set of syscalls here is exactly the set `classifyRawFileSyscall` reads a
  * pointer or a descriptor's path for; anything else needs no capture. */
+/* A raw wait4 / waitid that reaped a child killed by a signal. The status is
+ * read now, from the buffer the kernel just wrote (a fault there made the call
+ * fail with EFAULT), because the program may reuse it before the event is
+ * classified. A waitid with WNOWAIT reaps nothing: the reap that follows is
+ * the one reported. A call that reached the kernel with no buffer for the
+ * status (ct_reap_substitute gives one wherever the shim issues the call)
+ * reaped a child whose end nobody can read any more: that is reported as
+ * CT_REAPED_UNKNOWN, a loss. */
+#define CT_REAPED_UNKNOWN (-1)
+static void ct_raw_capture_reaped(struct ct_raw_syscall_event *event) {
+  const long *a = event->args;
+  long r = event->result;
+  event->reaped_pid = 0;
+  event->reaped_signal = 0;
+#ifdef SYS_wait4
+  if (event->nr == SYS_wait4 && r > 0) {
+    event->reaped_pid = r;
+    if (a[1] == 0) {
+      event->reaped_signal = CT_REAPED_UNKNOWN;
+    } else {
+      int status;
+      memcpy(&status, (const void *)a[1], sizeof status);
+      if (WIFSIGNALED(status)) event->reaped_signal = WTERMSIG(status);
+    }
+  }
+#endif
+#ifdef SYS_waitid
+  if (event->nr == SYS_waitid && r == 0 && (a[3] & WNOWAIT) == 0) {
+    if (a[2] == 0) {
+      event->reaped_signal = CT_REAPED_UNKNOWN;
+    } else {
+      /* The three fields, read through the pointer: no siginfo copy on
+       * the program's stack, which the handler runs on. */
+      const siginfo_t *si = (const siginfo_t *)a[2];
+      pid_t reaped = si->si_pid;
+      int code = si->si_code;
+      int status = si->si_status;
+      if (reaped != 0 && (code == CLD_KILLED || code == CLD_DUMPED)) {
+        event->reaped_pid = reaped;
+        event->reaped_signal = status;
+      }
+    }
+  }
+#endif
+}
+
+/* A raw wait4 / waitid whose caller gave the kernel no status buffer is
+ * given one of the shim's own wherever the shim issues the call itself (the
+ * syscall(2) replacement, a trapped call replayed in the handler), so how the
+ * child ended is known and nothing has to be reported as unknown. The caller
+ * asked for no status, so nothing is copied back to it. Only a call the
+ * program's own context issues (a blocking call at a context stub) keeps its
+ * null buffer; it reaped a child, and that is reported as unknown. */
+struct ct_reap_buffers {
+  int status;
+  siginfo_t info;
+};
+/* The buffers live in a static pool, not on the stack of the hook that
+ * issues the call (the trap handler's frame is on the program's stack, under
+ * the hook stack budget). A buffer is busy from the call to its record, and
+ * the call returns at once or blocks only in the syscall(2) body. With every
+ * buffer busy the call keeps its null pointer, and its reap, if any, is
+ * reported as unknown. */
+#define CT_REAP_SLOTS 64
+struct ct_reap_slot {
+  volatile int busy;
+  struct ct_reap_buffers buffers;
+};
+static struct ct_reap_slot ct_reap_slots[CT_REAP_SLOTS];
+
+static struct ct_reap_buffers *ct_reap_take(void) {
+  for (int i = 0; i < CT_REAP_SLOTS; ++i) {
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&ct_reap_slots[i].busy, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      return &ct_reap_slots[i].buffers;
+  }
+  return NULL;
+}
+
+static void ct_reap_give(struct ct_reap_buffers *buffers) {
+  if (buffers == NULL) return;
+  struct ct_reap_slot *slot = (struct ct_reap_slot *)(
+      (char *)buffers - offsetof(struct ct_reap_slot, buffers));
+  __atomic_store_n(&slot->busy, 0, __ATOMIC_RELEASE);
+}
+
+/* Gives the call a buffer of the shim's own where it has none. Returns the
+ * buffers taken (to be given back once the call is recorded), or NULL. */
+static struct ct_reap_buffers *ct_reap_substitute(long nr, long *args) {
+  int slot_arg = -1;
+#ifdef SYS_wait4
+  if (nr == SYS_wait4 && args[1] == 0) slot_arg = 1;
+#endif
+#ifdef SYS_waitid
+  if (nr == SYS_waitid && args[2] == 0) slot_arg = 2;
+#endif
+  if (slot_arg < 0) return NULL;
+  struct ct_reap_buffers *buffers = ct_reap_take();
+  if (buffers == NULL) return NULL;
+  buffers->status = 0;
+  buffers->info.si_pid = 0;
+  args[slot_arg] = slot_arg == 1 ? (long)&buffers->status
+                                 : (long)&buffers->info;
+  return buffers;
+}
+
+/* After a call ct_reap_substitute gave a buffer to: the arguments the call
+ * is recorded with name that buffer again, where the program's null pointer
+ * was put back. */
+static void ct_reap_repoint(long nr, long *args,
+                            struct ct_reap_buffers *buffers) {
+  if (buffers == NULL) return;
+#ifdef SYS_wait4
+  if (nr == SYS_wait4 && args[1] == 0) args[1] = (long)&buffers->status;
+#endif
+#ifdef SYS_waitid
+  if (nr == SYS_waitid && args[2] == 0) args[2] = (long)&buffers->info;
+#endif
+  (void)nr;
+  (void)args;
+  (void)buffers;
+}
+
 static void ct_raw_capture_event(struct ct_raw_syscall_event *event) {
   const long *a = event->args;
   long r = event->result;
@@ -2340,6 +2751,7 @@ static void ct_raw_capture_event(struct ct_raw_syscall_event *event) {
   event->capture = CT_RAW_CAPTURE_NONE;
   event->cap_mask = 0;
   event->how_set = 0;
+  ct_raw_capture_reaped(event);
   if (r == -EFAULT) return; /* the classifier treats a fault as loss */
   switch (event->nr) {
 #ifdef SYS_open
@@ -2799,6 +3211,68 @@ static int ct_unseen_fork_state_pid = 0;
 #define CT_UNSEEN_CLAIMED(v) (((v) & 3) == 2)
 static ct_fork_loss_frame ct_unseen_fork_loss;
 static int ct_unseen_fork_loss_reported_pid = 0;
+
+/* One more loss a process reports where it finds it, through a frame the
+ * shim pre-encoded at init: raw system calls, no lock, no allocation, once
+ * per process. A program pointer could not be copied (C note "A PROGRAM
+ * POINTER IS COPIED THROUGH THE KERNEL"). */
+static ct_fork_loss_frame ct_copy_unchecked_loss;
+static int ct_copy_unchecked_loss_reported_pid = 0;
+static void ct_report_armed_frame_once(ct_fork_loss_frame *slot,
+                                       int *reported_pid, const char *suffix,
+                                       long pid) {
+  long frame_len = __atomic_load_n(&slot->len, __ATOMIC_ACQUIRE);
+  if (frame_len <= 0) return;
+  if (__atomic_load_n(reported_pid, __ATOMIC_ACQUIRE) == (int)pid) return;
+  long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  if (ct_write_loss_frame(slot->bytes, frame_len, slot->pid_offset,
+                          slot->tid_offset, suffix, pid, tid))
+    __atomic_store_n(reported_pid, (int)pid, __ATOMIC_RELEASE);
+}
+
+int ct_linux_preload_arm_copy_unchecked_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_copy_unchecked_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_copy_unchecked_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+/* io_uring submissions that are not recorded (C note "IO_URING RINGS ARE
+ * REFUSED, OR A LOSS"): written where they are found, once per process. */
+static ct_fork_loss_frame ct_iou_loss;
+static int ct_iou_loss_reported_pid = 0;
+int ct_linux_preload_arm_io_uring_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_io_uring_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_iou_loss, frame, frame_len, pid_offset,
+                           tid_offset);
+}
+static void ct_iou_submissions_lost(void) {
+  __atomic_fetch_or(&ct_iou_flags, CT_IOU_SUBMISSIONS, __ATOMIC_ACQ_REL);
+  ct_report_armed_frame_once(&ct_iou_loss, &ct_iou_loss_reported_pid,
+                             "-io-uring-loss.iomon-frag",
+                             ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
+}
+static volatile int ct_copy_unchecked_pending = 0;
+/* Taken (and cleared) where the shim reports losses from normal context:
+ * when no descriptor was available, the frame could not be written either. */
+int ct_linux_take_copy_unchecked(void) {
+  return __atomic_exchange_n(&ct_copy_unchecked_pending, 0,
+                             __ATOMIC_SEQ_CST) != 0;
+}
+void ct_linux_report_copy_unchecked(void) __attribute__((visibility("hidden")));
+void ct_linux_report_copy_unchecked(void) {
+  int saved_errno = errno;
+  __atomic_store_n(&ct_copy_unchecked_pending, 1, __ATOMIC_SEQ_CST);
+  ct_report_armed_frame_once(&ct_copy_unchecked_loss,
+                             &ct_copy_unchecked_loss_reported_pid,
+                             "-copy-unchecked-loss.iomon-frag",
+                             ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
+  errno = saved_errno;
+}
 #ifndef MADV_WIPEONFORK
 #define MADV_WIPEONFORK 18
 #endif
@@ -4083,6 +4557,15 @@ int ct_linux_raw_syscall_event_child_class(long index) {
   return ct_raw_syscall_events[index].child_class;
 }
 
+/* The child event `index` reaped, killed by the signal returned; 0 when it
+ * reaped none, or none that a signal killed; CT_REAPED_UNKNOWN when it may
+ * have reaped one whose status it did not read (see ct_raw_capture_reaped). */
+int ct_linux_raw_syscall_event_reaped(long index, long *pid) {
+  if (index < 0 || index >= ct_linux_raw_syscall_event_count()) return 0;
+  *pid = ct_raw_syscall_events[index].reaped_pid;
+  return ct_raw_syscall_events[index].reaped_signal;
+}
+
 int ct_linux_raw_syscall_event_open_how(long index, unsigned long long *flags,
                                         unsigned long long *mode) {
   if (index < 0 || index >= ct_linux_raw_syscall_event_count()) return 0;
@@ -4962,6 +5445,12 @@ static int ct_inline_ctx_can_block(long nr, const long *a) {
            op == 9 /* WAIT_BITSET */ || op == 11 /* WAIT_REQUEUE_PI */ ||
            op == 13 /* LOCK_PI2 */;
   }
+  /* A wait with WNOHANG returns at once. Replayed in the handler, it is given
+   * the shim's own status buffer when the program passed none
+   * (ct_reap_substitute), so a poll that reaped nothing is not reported as a
+   * reap whose end is unknown. */
+  if (nr == SYS_wait4) return (a[2] & WNOHANG) == 0;
+  if (nr == SYS_waitid) return (a[3] & WNOHANG) == 0;
   return 1;
 }
 
@@ -5055,7 +5544,8 @@ static void ct_inline_ctx_stub_trap(
     }
   }
   if (call->kind == CT_CTX_MASK)
-    ct_trapsig_stub_mask_end(args, result, call->param >> 1, call->param & 1);
+    result = ct_trapsig_stub_mask_end(args, result, call->param >> 1,
+                                      call->param & 1);
   else if (call->kind == CT_CTX_WAIT)
     ct_trapsig_stub_wait_end(call->param);
   else if (call->kind == CT_CTX_TWAIT)
@@ -5304,8 +5794,20 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   int child_forks = ct_raw_call_forks(regs.nr, regs.args[0], clone3_class);
   int forks = child_forks && ct_raw_fork_child != NULL;
   /* Set when the call is failed with ENOMEM without being issued: a clone3
-   * sent through a stub whose copy has no slot to live in. */
+   * sent through a stub whose copy has no slot to live in, or one whose
+   * block could not be copied at all (C note "A PROGRAM POINTER IS COPIED
+   * THROUGH THE KERNEL"): where a clone3 may be issued depends on its flags,
+   * and replaying an unread one here could make a child that must never be
+   * made inside this handler. */
   int unissued_nomem = 0;
+#ifdef SYS_clone3
+  if (regs.nr == SYS_clone3 && clone3.state == CT_CLONE3_SNAP_UNCHECKED)
+    unissued_nomem = 1;
+#endif
+  /* An io_uring_setup refused here, or a call checked before it runs (see
+   * "IO_URING RINGS ARE REFUSED, OR A LOSS"). */
+  long iou_answer = 0;
+  int unissued_iou = ct_io_uring_before(regs.nr, regs.args, &iou_answer);
   int parent_single = forks ? ct_raw_process_is_single_threaded() : 1;
   /* Arm the loss before the call runs (see "AN ARMED LOSS"). A call that
    * ends the image or the thread is not armed: the drains above have just
@@ -5345,9 +5847,9 @@ static void ct_linux_inline_syscall_sigtrap_handler(
    * it. rax still holds the call's number. */
   int clone_kind = 0, clone_class = 0;
   struct ct_clone3_copy *clone3_slot = NULL;
-  int outside = !read_only && ct_inline_clone_runs_outside_handler(
-                                  regs.nr, regs.args, &clone3, &clone_kind,
-                                  &clone_class);
+  int outside = !read_only && !unissued_nomem &&
+                ct_inline_clone_runs_outside_handler(
+                    regs.nr, regs.args, &clone3, &clone_kind, &clone_class);
   if (outside && clone_kind == CT_INLINE_CLONE_KIND_CLONE3) {
     /* Issued from a slot's copy (see "A TRAPPED CLONE3 SENT THROUGH A STUB
      * IS ISSUED FROM A SLOT'S COPY"), without CLONE_CLEAR_SIGHAND where the
@@ -5475,6 +5977,8 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   long program_args[2] = {regs.args[0], regs.args[1]};
   long kernel_args[6];
   memcpy(kernel_args, regs.args, sizeof(kernel_args));
+  /* Given back once the call is recorded below, which reads the status. */
+  struct ct_reap_buffers *reap = NULL;
 #ifdef SYS_clone3
   if (regs.nr == SYS_clone3) {
     ct_clone3_snapshot_kernel_args(&clone3, clone3.block, &kernel_args[0],
@@ -5485,14 +5989,19 @@ static void ct_linux_inline_syscall_sigtrap_handler(
 #endif
   if (unissued_nomem) {
     result = -ENOMEM;
+  } else if (unissued_iou) {
+    result = iou_answer;
   } else {
     ct_trapsig_clone_before(regs.nr, kernel_args);
+    reap = ct_reap_substitute(regs.nr, regs.args);
     if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
       result = stackable_linux_replay_syscall_regs(&regs);
     ct_trapsig_clone_after(regs.nr, kernel_args, result);
   }
   regs.args[0] = program_args[0];
   regs.args[1] = program_args[1];
+  /* The record reads the status from the buffer the kernel was given. */
+  ct_reap_repoint(regs.nr, regs.args, reap);
   if (execs) ct_trapsig_exec_failed(&trap_exec);
   if (read_only)
     __atomic_add_fetch(in_flight, 1, __ATOMIC_SEQ_CST);
@@ -5518,6 +6027,7 @@ static void ct_linux_inline_syscall_sigtrap_handler(
                                     CT_RAW_SYSCALL_SOURCE_INLINE,
                                     regs.syscall_address, clone3_class,
                                     kernel_args);
+  ct_reap_give(reap);
   if (!exits) __atomic_sub_fetch(in_flight, 1, __ATOMIC_RELEASE);
   rc = stackable_linux_write_syscall_result_to_ucontext(
       ucontext, result, regs.resume_rip);
@@ -6104,6 +6614,9 @@ void ct_linux_preload_register_fread_hook(ct_fread_hook_fn hook) { ct_fread_hook
 void ct_linux_preload_register_fclose_hook(ct_fclose_hook_fn hook) { ct_fclose_hook = hook; }
 void ct_linux_preload_register_connect_hook(ct_connect_hook_fn hook) { ct_connect_hook = hook; }
 void ct_linux_preload_register_pipe_hook(ct_pipe_hook_fn hook) { ct_pipe_hook = hook; }
+void ct_linux_preload_register_reaped_hook(ct_reaped_hook_fn hook) {
+  ct_reaped_hook = hook;
+}
 void ct_linux_preload_register_pipe2_hook(ct_pipe2_hook_fn hook) { ct_pipe2_hook = hook; }
 void ct_linux_preload_register_socketpair_hook(ct_socketpair_hook_fn hook) { ct_socketpair_hook = hook; }
 void ct_linux_preload_register_sendfile_hook(ct_sendfile_hook_fn hook) { ct_sendfile_hook = hook; }
@@ -6618,6 +7131,12 @@ ct_linux_syscall_front_clone3_begin(long *frame, int route) {
   int saved_errno = errno;
   struct ct_clone3_snapshot snap;
   ct_clone3_snapshot_take(frame[1], frame[2], &snap);
+  if (snap.state == CT_CLONE3_SNAP_UNCHECKED) {
+    /* No copy could be made: the body fails it with ENOMEM
+     * (ct_linux_syscall_clone3_unprepared), never issuing an unread one. */
+    errno = saved_errno;
+    return CT_SYSCALL_FRONT_ORDINARY;
+  }
   unsigned long long flags = ct_clone3_snapshot_flags(&snap);
   ct_raw_clone3_capture(frame[1], ct_clone3_snapshot_class(&snap));
   int kind = CT_SYSCALL_FRONT_ORDINARY;
@@ -6705,7 +7224,10 @@ ct_linux_syscall_clone3_unprepared(const long *args, long *kernel, void *buf,
                                    unsigned long buf_size) {
   struct ct_clone3_snapshot snap;
   ct_clone3_snapshot_take(args[0], args[1], &snap);
-  if (snap.state == CT_CLONE3_SNAP_COPY || buf_size < sizeof(snap.block))
+  /* A block that could not be copied is failed with ENOMEM too: its flags,
+   * which decide where it may be issued, are unknown. */
+  if (snap.state == CT_CLONE3_SNAP_COPY ||
+      snap.state == CT_CLONE3_SNAP_UNCHECKED || buf_size < sizeof(snap.block))
     return 0;
   memcpy(buf, snap.block, sizeof(snap.block));
   ct_clone3_snapshot_kernel_args(&snap, (const unsigned long long *)buf,
@@ -6826,6 +7348,12 @@ ct_linux_preload_syscall_front_finish(long result, const long *frame) {
   return result;
 }
 
+/* A syscall(2) wait4 / waitid that reaped a child killed by a signal, told to
+ * the shim like a reap through the C runtime's wait family ("THE WAIT
+ * FAMILY"). A call left without a status buffer (every pooled buffer busy)
+ * that reaped is told as a reap whose end is unknown. */
+static void ct_raw_note_reaped(long nr, const long *kernel_args, long result);
+
 /* The C replacement: every call but one whose child shares the caller's
  * stack, which the front (ct_linux_preload_syscall_replacement,
  * linux_syscall_replacement_front.c) finishes itself. */
@@ -6896,7 +7424,9 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   long result;
   if (execs) ct_trapsig_exec_prepare(&trap_exec);
   ct_trapsig_clone_before(nr, kernel_args);
-  if (!ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
+  struct ct_reap_buffers *reap = ct_reap_substitute(nr, kernel_args);
+  if (!ct_io_uring_before(nr, trap_args, &result) &&
+      !ct_trapsig_filter_syscall(nr, trap_args, &result, NULL))
     result = ct_raw_syscall6(nr, kernel_args[0], kernel_args[1],
                              kernel_args[2], kernel_args[3], kernel_args[4],
                              kernel_args[5]);
@@ -6905,6 +7435,8 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   ct_raw_owner_after_raw_fork(child_forks, result);
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   ct_raw_notify_libc_hooks(nr, trap_args, kernel_args, result);
+  ct_raw_note_reaped(nr, kernel_args, result);
+  ct_reap_give(reap);
   if (clone3_handle != 0)
     ct_linux_syscall_clone3_done(clone3_handle, result, child_forks);
   if (result < 0 && result >= -4095) {
@@ -7229,6 +7761,23 @@ int ct_linux_preload_real_connect(int fd, void *addr, unsigned int addrlen) {
    `socketpair` are thin libc wrappers, but they are resolved through the same
    `ct_resolve` next-object walk as every other real forwarder so the shim never
    re-enters its own interposed symbol. */
+pid_t ct_linux_preload_real_waitpid(pid_t pid, int *status, int options) {
+  CT_REAL("waitpid", real_waitpid_ptr, ct_waitpid_real_fn);
+  return real_waitpid_ptr(pid, status, options);
+}
+
+pid_t ct_linux_preload_real_wait4(pid_t pid, int *status, int options,
+                                  void *usage) {
+  CT_REAL("wait4", real_wait4_ptr, ct_wait4_real_fn);
+  return real_wait4_ptr(pid, status, options, usage);
+}
+
+int ct_linux_preload_real_waitid(int idtype, long id, siginfo_t *info,
+                                 int options) {
+  CT_REAL("waitid", real_waitid_ptr, ct_waitid_real_fn);
+  return real_waitid_ptr(idtype, id, info, options);
+}
+
 int ct_linux_preload_real_pipe(void *fds) {
   CT_REAL("pipe", real_pipe_ptr, ct_pipe_real_fn);
   return real_pipe_ptr((int *)fds);
@@ -8536,6 +9085,9 @@ void ct_linux_preload_prime_real_functions(void) {
   CT_PRIME(real_fclose_ptr, ct_fclose_real_fn, "fclose");
   CT_PRIME(real_connect_ptr, ct_connect_real_fn, "connect");
   CT_PRIME(real_pipe_ptr, ct_pipe_real_fn, "pipe");
+  CT_PRIME(real_waitpid_ptr, ct_waitpid_real_fn, "waitpid");
+  CT_PRIME(real_wait4_ptr, ct_wait4_real_fn, "wait4");
+  CT_PRIME(real_waitid_ptr, ct_waitid_real_fn, "waitid");
   CT_PRIME(real_pipe2_ptr, ct_pipe2_real_fn, "pipe2");
   CT_PRIME(real_socketpair_ptr, ct_socketpair_real_fn, "socketpair");
   CT_PRIME(real_sendfile_ptr, ct_sendfile_real_fn, "sendfile");
@@ -8579,6 +9131,7 @@ void ct_linux_preload_prime_real_functions(void) {
   CT_PRIME(real_wordexp_ptr, ct_wordexp_real_fn, "wordexp");
   CT_PRIME(real_system_ptr, ct_system_real_fn, "system");
   CT_PRIME(real_popen_ptr, ct_popen_real_fn, "popen");
+  CT_PRIME(real_pclose_ptr, ct_pclose_real_fn, "pclose");
   CT_PRIME(real_access_ptr, ct_access_real_fn, "access");
   CT_PRIME(real_faccessat_ptr, ct_faccessat_real_fn, "faccessat");
   CT_PRIME(real_readlink_ptr, ct_readlink_real_fn, "readlink");
@@ -8875,6 +9428,135 @@ int connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
   if (CT_BYPASS() || ct_connect_hook == NULL)
     return ct_linux_preload_real_connect(fd, (void *)addr, (unsigned int)addrlen);
   return CT_CALL_HOOK(ct_connect_hook(fd, (void *)addr, (unsigned int)addrlen));
+}
+
+/* THE WAIT FAMILY. A child this process reaps never reaches the monitor's
+ * reaper, so its parent's shim reports how it ended: a child killed by a
+ * fault signal is an event loss (docs/contributors/architecture.md,
+ * "Processes killed by a fault signal"). The call itself is unchanged; a
+ * caller that asked for no status gets none, but the shim reads one. */
+static int ct_note_reaped_call(long pid, int signal) {
+  ct_reaped_hook(pid, signal);
+  return 0;
+}
+
+static void ct_note_reaped_signal(long pid, int signal) {
+  if (CT_BYPASS() || ct_reaped_hook == NULL) return;
+  int saved = errno;
+  (void)CT_CALL_HOOK(ct_note_reaped_call(pid, signal));
+  errno = saved;
+}
+
+static void ct_note_reaped(long pid, int status) {
+  if (pid <= 0 || !WIFSIGNALED(status)) return;
+  ct_note_reaped_signal(pid, WTERMSIG(status));
+}
+
+/* A wait4 or waitid that failed with EFAULT: the kernel reaps the child
+ * before it copies the status (or the rusage) out, so a child was reaped
+ * whose end nobody can read. Call with errno as the wait left it. */
+static void ct_note_wait_fault(long r) {
+  if (r < 0 && errno == EFAULT) ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
+}
+
+/* The wait status of a shell that system(3) or pclose(3) reaped inside the C
+ * runtime, where no wait wrapper of the shim runs. Its pid is not known. */
+static void ct_note_shell_status(int status) {
+  if (status != -1 && WIFSIGNALED(status))
+    ct_note_reaped_signal(0, WTERMSIG(status));
+}
+
+static void ct_raw_note_reaped(long nr, const long *kernel_args, long result) {
+#if defined(SYS_wait4) && defined(SYS_waitid)
+  if ((nr == SYS_wait4 || nr == SYS_waitid) && result == -EFAULT)
+    ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
+#endif
+#ifdef SYS_wait4
+  if (nr == SYS_wait4 && result > 0) {
+    if (kernel_args[1] == 0)
+      ct_note_reaped_signal(result, CT_REAPED_UNKNOWN);
+    else
+      ct_note_reaped(result, *(const int *)kernel_args[1]);
+  }
+#endif
+#ifdef SYS_waitid
+  if (nr == SYS_waitid && result == 0 && (kernel_args[3] & WNOWAIT) == 0) {
+    const siginfo_t *si = (const siginfo_t *)kernel_args[2];
+    if (si == NULL)
+      ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
+    else if (si->si_pid != 0 &&
+             (si->si_code == CLD_KILLED || si->si_code == CLD_DUMPED))
+      ct_note_reaped_signal(si->si_pid, si->si_status);
+  }
+#endif
+  (void)nr;
+  (void)kernel_args;
+  (void)result;
+}
+
+pid_t waitpid(pid_t pid, int *status, int options)
+    __attribute__((visibility("default")));
+pid_t waitpid(pid_t pid, int *status, int options) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_waitpid(pid, st, options);
+  if (r > 0) ct_note_reaped(r, *st);
+  else ct_note_wait_fault(r);
+  return r;
+}
+
+pid_t wait(int *status) __attribute__((visibility("default")));
+pid_t wait(int *status) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_waitpid(-1, st, 0);
+  if (r > 0) ct_note_reaped(r, *st);
+  else ct_note_wait_fault(r);
+  return r;
+}
+
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage)
+    __attribute__((visibility("default")));
+pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_wait4(pid, st, options, usage);
+  if (r > 0) ct_note_reaped(r, *st);
+  else ct_note_wait_fault(r);
+  return r;
+}
+
+pid_t wait3(int *status, int options, struct rusage *usage)
+    __attribute__((visibility("default")));
+pid_t wait3(int *status, int options, struct rusage *usage) {
+  int local = 0;
+  int *st = status != NULL ? status : &local;
+  pid_t r = ct_linux_preload_real_wait4(-1, st, options, usage);
+  if (r > 0) ct_note_reaped(r, *st);
+  else ct_note_wait_fault(r);
+  return r;
+}
+
+int waitid(idtype_t idtype, id_t id, siginfo_t *info, int options)
+    __attribute__((visibility("default")));
+int waitid(idtype_t idtype, id_t id, siginfo_t *info, int options) {
+  /* A caller with no siginfo gets a pooled one (not 128 bytes of this
+   * hook's stack); with every one busy, the call goes as it came, and a
+   * reap it may have made is reported as unknown. */
+  struct ct_reap_buffers *pooled = info == NULL ? ct_reap_take() : NULL;
+  siginfo_t *si = info != NULL ? info : pooled != NULL ? &pooled->info : NULL;
+  if (si != NULL) si->si_pid = 0;
+  int r = ct_linux_preload_real_waitid((int)idtype, (long)id, si, options);
+  ct_note_wait_fault(r);
+  if (r == 0 && (options & WNOWAIT) == 0) {
+    if (si == NULL)
+      ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
+    else if (si->si_pid != 0 &&
+             (si->si_code == CLD_KILLED || si->si_code == CLD_DUMPED))
+      ct_note_reaped_signal(si->si_pid, si->si_status);
+  }
+  ct_reap_give(pooled);
+  return r;
 }
 
 int pipe(int fds[2]) __attribute__((visibility("default")));
@@ -10849,9 +11531,21 @@ int pidfd_spawnp(int *pidfd, const char *file, const posix_spawn_file_actions_t 
 int wordexp(const char *words, void *pwordexp, int flags)
     __attribute__((visibility("default")));
 int wordexp(const char *words, void *pwordexp, int flags) {
+  int r;
   if (CT_BYPASS() || ct_wordexp_hook == NULL)
-    return ct_linux_preload_real_wordexp((char *)words, pwordexp, flags);
-  return CT_CALL_HOOK(ct_wordexp_hook((char *)words, pwordexp, flags));
+    r = ct_linux_preload_real_wordexp((char *)words, pwordexp, flags);
+  else
+    r = CT_CALL_HOOK(ct_wordexp_hook((char *)words, pwordexp, flags));
+  /* A command substitution's shell is reaped inside the C runtime, and
+   * wordexp returns no status for it: a child was reaped whose end nobody
+   * can read. (WRDE_NOCMD is 4 in glibc's <wordexp.h>.) */
+  if ((flags & 4) == 0 && words != NULL &&
+      (strstr(words, "$(") != NULL || strchr(words, 0x60 /* a backquote */) != NULL)) {
+    int saved_errno = errno;
+    ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
+    errno = saved_errno;
+  }
+  return r;
 }
 
 /* system(3) and popen(3): see "SYSTEM(3) AND POPEN(3) START A SHELL NO OTHER
@@ -10880,6 +11574,7 @@ int system(const char *command) {
   pthread_cleanup_pop(0);
   int saved_errno = errno;
   ct_trapsig_shell_done(trap_blocked);
+  ct_note_shell_status(status);
   errno = saved_errno;
   return status;
 }
@@ -10903,6 +11598,17 @@ FILE *popen(const char *command, const char *mode) {
   }
   if (stream != NULL && reportable) ct_report_shell_entry("popen");
   return stream;
+}
+
+/* pclose(3) reaps popen's shell inside the C runtime: report its status. */
+int pclose(FILE *stream) __attribute__((visibility("default")));
+int pclose(FILE *stream) {
+  CT_REAL("pclose", real_pclose_ptr, ct_pclose_real_fn);
+  int status = real_pclose_ptr(stream);
+  int saved_errno = errno;
+  ct_note_shell_status(status);
+  errno = saved_errno;
+  return status;
 }
 
 void _exit(int status) __attribute__((visibility("default"), noreturn));
@@ -12283,6 +12989,59 @@ proc armUnseenForkLossReport*(frame: openArray[byte];
   cArmUnseenForkLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
 
+proc cIoUringSetAllow(allow: cint)
+  {.importc: "ct_linux_io_uring_set_allow", nodecl, raises: [].}
+proc cIoUringTakeFlags(): cuint
+  {.importc: "ct_linux_io_uring_take_flags", nodecl, raises: [].}
+proc cIoUringCheckMapping(fd, flags: clong)
+  {.importc: "ct_linux_io_uring_check_mapping", nodecl, raises: [].}
+proc ioUringSetAllow*(allow: bool) {.raises: [].} =
+  ## The host's io_uring policy (C note "IO_URING RINGS ARE REFUSED, OR A
+  ## LOSS"): true lets io_uring_setup reach the kernel.
+  cIoUringSetAllow(cint(allow))
+proc ioUringTakeFlags*(): uint32 {.raises: [].} =
+  ## What the runtime decided since the last call: a refused setup (bit 1),
+  ## submissions that are not recorded (bit 2).
+  uint32(cIoUringTakeFlags())
+proc cArmIoUringLossReport(frame: pointer; frameLen: clong;
+                           pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_io_uring_loss_report", nodecl,
+    raises: [].}
+proc armIoUringLossReport*(frame: openArray[byte];
+                           pidOffset, tidOffset: int): bool {.raises: [].} =
+  ## The pre-encoded loss frame written where io_uring submissions are lost.
+  if frame.len == 0:
+    return false
+  cArmIoUringLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+proc ioUringCheckMapping*(fd, flags: int) {.raises: [].} =
+  ## A shared mapping of an io_uring ring is flagged as a loss (errno is
+  ## kept).
+  cIoUringCheckMapping(clong(fd), clong(flags))
+
+proc cTakeCopyUnchecked(): cint
+  {.importc: "ct_linux_take_copy_unchecked", nodecl, raises: [].}
+proc takeCopyUnchecked*(): bool {.raises: [].} =
+  ## A program pointer could not be copied through the kernel since the last
+  ## report (C note "A PROGRAM POINTER IS COPIED THROUGH THE KERNEL").
+  cTakeCopyUnchecked() != 0
+
+proc cArmCopyUncheckedLossReport(frame: pointer; frameLen: clong;
+                                  pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_copy_unchecked_loss_report", nodecl,
+    raises: [].}
+
+proc armCopyUncheckedLossReport*(frame: openArray[byte];
+                                 pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## The pre-encoded loss frame a process writes when a program pointer
+  ## could not be copied (C note "A PROGRAM POINTER IS COPIED THROUGH THE
+  ## KERNEL").
+  if frame.len == 0:
+    return false
+  cArmCopyUncheckedLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
 proc unseenForkCheck*(): bool {.inline, raises: [].} =
   ## The first act of every hook (`shouldBypass`, `bypassEvidence`), before
   ## any thread-local access, lock or allocation. True: pass the call through
@@ -12305,6 +13064,23 @@ proc reportInlineEventsIfPending*() {.raises: [].} =
   ## Report unclassified trapped events of this process as event-loss, for
   ## an image end that runs no drain (see `armInlineLossReport`).
   cReportInlineEventsIfPending()
+
+proc cRawSyscallEventReaped(index: clong; pid: ptr clong): cint
+  {.importc: "ct_linux_raw_syscall_event_reaped", raises: [].}
+
+proc rawSyscallEventReaped*(index: int): tuple[pid: int64, signal: int]
+    {.raises: [].} =
+  ## The child a trapped wait4 / waitid reaped, and the signal that killed
+  ## it; signal 0 when it reaped none (or none a signal killed), -1 when it
+  ## may have reaped one without reading how it ended (pid 0 when even the
+  ## child is unknown).
+  var pid: clong
+  let sig = cRawSyscallEventReaped(clong(index), addr pid)
+  (int64(pid), int(sig))
+
+type ReapedHook* = proc (pid: clong; signal: cint) {.cdecl, raises: [].}
+proc registerReapedHook*(hook: ReapedHook)
+  {.importc: "ct_linux_preload_register_reaped_hook", raises: [].}
 
 proc rawSyscallEventAt*(index: int):
     tuple[ok: bool, number, a1, a2, a3, a4, a5, a6, result: clong,
@@ -14288,7 +15064,12 @@ var
     ## (not the executable, not an anonymous range) the scans have patched.
     ## The loader runs a shared object's initializers before any scan can
     ## reach its code, so each such site was live, unpatched, while they ran
-    ## (`librarySitesPatchedCount`).
+    ## (`librarySitesPatchedCount`). At start-up the executable's sites count
+    ## too when it ran an IFUNC resolver (`executableSitesLate`).
+  executableSitesLate = false
+    ## The executable ran an IFUNC resolver while the loader relocated it,
+    ## before the first scan (`inspectLibraryInitializerWindow`): the next
+    ## scan counts its sites as late, as a shared object's, and clears this.
   inlineScanEpoch = 0
     ## Raised by every scan, so the guard runs at most once per scan.
   trapGuardEpoch = -1
@@ -14844,12 +15625,20 @@ proc installInlineSyscallPatches*(): InlineSyscallPatchStatus {.raises: [].} =
     inlineSyscallPatchStatus = status
     return status
   inc inlineScanEpoch
+  let executableLate = executableSitesLate
+  executableSitesLate = false
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
                                            mappingExemption(mapping)):
       continue
-    patchInlineSyscallMapping(mapping, status, librarySite =
-      isLibraryImageMapping(mapping, executableMapping))
+    let library = isLibraryImageMapping(mapping, executableMapping)
+    # The executable's own file (by its device and inode, as
+    # `isLibraryImageMapping` tells it), when it ran a resolver.
+    let executable = executableLate and executableMapping.inode != 0 and
+      mapping.inode == executableMapping.inode and
+      mapping.device == executableMapping.device
+    patchInlineSyscallMapping(mapping, status,
+      librarySite = library or executable)
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -14919,12 +15708,20 @@ proc scanInlineSyscallPatchesForNewMappings*(): InlineSyscallPatchStatus
     inlineSyscallPatchStatus = status
     return status
   inc inlineScanEpoch
+  let executableLate = executableSitesLate
+  executableSitesLate = false
   for mapping in coalesceSplitImageMappings(mappings.mappings):
     if not shouldPatchInlineSyscallMapping(mapping, executablePath, own,
                                            mappingExemption(mapping)):
       continue
-    patchInlineSyscallMapping(mapping, status, librarySite =
-      isLibraryImageMapping(mapping, executableMapping))
+    let library = isLibraryImageMapping(mapping, executableMapping)
+    # The executable's own file (by its device and inode, as
+    # `isLibraryImageMapping` tells it), when it ran a resolver.
+    let executable = executableLate and executableMapping.inode != 0 and
+      mapping.inode == executableMapping.inode and
+      mapping.device == executableMapping.device
+    patchInlineSyscallMapping(mapping, status,
+      librarySite = library or executable)
   # A scan that patched no site of the program can still have mapped an
   # excluded image, whose raw syscalls the sites patched before must be
   # protected from.
@@ -15045,18 +15842,21 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
   let executableMapping = executableMappingOf(mappings.view)
   let own = runtimeOwnImageOf(mappings.mappings)
   for o in window.objects:
-    # The main program: its initializers run after the shim's own.
-    if o.name.len == 0:
-      continue
-    if o.flags != 0:
+    let main = o.name.len == 0
+    if o.flags != 0 and not main:
       # Its entries could not be read, or one lies outside its own code, so
       # no mapping of it can be trusted to say which file it is; no name
       # exempts it (SEC-747).
       noteInitializerMayReach(afterScan, o.name & ": " & flagsText(o.flags))
       continue
-    # Every entry lies in the object's own executable segments, so the
-    # mapping that holds the first is the object's file.
-    let probe = o.bias + uint(o.entries[0].vaddr)
+    # The mapping that holds the object's code: where its first initializer
+    # lies (every entry lies in its own executable segments), else its first
+    # executable segment (its IFUNC resolvers are weighed too).
+    let hasEntries = not main and o.entries.len > 0
+    if not hasEntries and not o.hasCode:
+      continue
+    let probe = if hasEntries: o.bias + uint(o.entries[0].vaddr)
+                else: o.bias + uint(o.codeVaddr)
     var found = false
     var mapping: LinuxExecutableMapping
     for m in mappings.mappings:
@@ -15065,8 +15865,11 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
         found = true
         break
     if not found:
-      noteInitializerMayReach(afterScan, o.name &
-        ": its initializers are not in an executable mapping")
+      # Code in no file mapping (the kernel's vDSO) has no file to hold a
+      # resolver; initializers there are another matter.
+      if hasEntries:
+        noteInitializerMayReach(afterScan, o.name &
+          ": its initializers are not in an executable mapping")
       continue
     if isOwnImageMapping(mapping, own):
       continue
@@ -15074,16 +15877,32 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # the monitor shims and the listed objects. Their raw syscalls are not
     # what the capture monitors (a listed object's are patched only to keep
     # the trap signal safe, and are not counted as late sites), so their
-    # initializers are not weighed. Every other object is, whatever its path.
+    # initializers and resolvers are not weighed. Every other object is,
+    # whatever its path.
     if mappingExemption(mapping) in {meCRuntime, meMonitorShim, meListed}:
       continue
     # The executable, by identity (its mapping at AT_PHDR in the same view),
-    # never by path.
+    # never by path. Its initializers run after the shim's own, but its IFUNC
+    # resolvers ran while the loader relocated it, before the first scan, so
+    # at start-up its own sites then count as late (`executableSitesLate`).
     if not isLibraryImageMapping(mapping, executableMapping):
+      if main and not afterScan:
+        let resolvers = judgeMappedResolvers(mapping.path, mapping.device,
+                                             mapping.inode, o.bias, o.image)
+        if not resolvers.toolchainOnly:
+          noteInitializerMayReach(afterScan, "the executable: " &
+                                  resolvers.detail)
+          executableSitesLate = true
       continue
-    let judged = judgeInitializers(mapping.path, mapping.inode, o.entries)
+    let judged = judgeInitializers(mapping.path, mapping.inode, o.entries,
+                                   mapping.device)
     if not judged.toolchainOnly:
       noteInitializerMayReach(afterScan, judged.detail)
+      continue
+    let resolvers = judgeMappedResolvers(mapping.path, mapping.device,
+                                         mapping.inode, o.bias, o.image)
+    if not resolvers.toolchainOnly:
+      noteInitializerMayReach(afterScan, resolvers.detail)
 
 proc libraryInitializersMayReachCount*(): int {.raises: [].} =
   ## How many objects in the windows inspected so far had an initializer

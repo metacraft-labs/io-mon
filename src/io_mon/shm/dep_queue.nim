@@ -495,8 +495,9 @@ proc encodeDepRecordIdentity*(record: MonitorRecord; buf: var openArray[byte]): 
   ## (plus ignores any trailing incarnation-identity bytes the caller appends), so
   ## the consumer feeds the SAME `mergeFragments` canonicalization the file path
   ## uses. Ordering determinism (two distinct keys that tie in `canonicalOrder`
-  ## because `seq` is 0) is restored by the consumer sorting the snapshot by raw
-  ## element bytes before decode (see fs_snoop).
+  ## because `seq` is 0) is restored by the consumer sorting the decoded snapshot
+  ## by `detail`, then by raw element bytes (see `collectMonitorEvidence` in
+  ## fs_snoop).
   encodeDepRecordWithSeq(record, buf, 0'u64, applyIdentityScope = true)
 
 proc decodeDepRecord*(buf: openArray[byte]; ok: var bool): MonitorRecord =

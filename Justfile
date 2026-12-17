@@ -32,11 +32,15 @@ test:
 test-realbuild-oracle tier="--fast":
     tests/realbuild/run_oracle.sh {{tier}}
 
-# Run portable tests only
+# Run portable tests only. A developer convenience: `test` (which CI runs)
+# runs every directory this selects, so CI covers it.
+# ci-test-audit: covered-by test
 test-portable:
     nim e -d:ioMonPortableTests scripts/run_tests.nims
 
-# Run platform tests only
+# Run platform tests only. A developer convenience: `test` (which CI runs)
+# runs every directory this selects, so CI covers it.
+# ci-test-audit: covered-by test
 test-platform:
     nim e -d:ioMonPlatformTests scripts/run_tests.nims
 

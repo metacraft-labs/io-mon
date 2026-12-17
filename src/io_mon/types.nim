@@ -593,6 +593,12 @@ type
     # from such a backend, which would be a false statement about what the
     # monitor could see.
     mcapObservationIdentityFold
+    # io_uring (Linux): the capability its informational records name (a
+    # refused io_uring_setup, rings allowed by the host). Appended at the END
+    # (see the note above). No backend advertises it in `supported=`: the
+    # Linux shim's handling is stated in its profile, and its losses are
+    # ordinary event losses.
+    mcapIoUring
 
   MonitorDiagnosticLevel* = enum
     mdlInfo
@@ -808,6 +814,13 @@ type
     diagnostic*: string
     summary*: MonitorSummary
 
+  IoUringPolicy* = enum
+    ## Linux: whether the monitored tree may create io_uring rings
+    ## (architecture.md, "io_uring submissions are refused, or checked").
+    iuRefuse  ## io_uring_setup fails with ENOSYS without reaching the kernel
+    iuAllow   ## setup reaches the kernel (a ring with a kernel submission
+              ## thread excepted); using a ring is an event loss
+
   FsSnoopRequest* = object
     command*: seq[string]
     captureBudgetBytes*: int64
@@ -875,6 +888,13 @@ type
       ## reaches the child, and whatever the child reads from it is an input
       ## nobody recorded. Executable resolution is unaffected (see `env`
       ## above), so pass an absolute `command[0]`.
+    ioUring*: IoUringPolicy
+      ## Linux: whether the monitored processes may create io_uring rings
+      ## (`iuRefuse`, the zero value, or `iuAllow`). The host's to decide: it
+      ## reaches the tree as an injection variable that wins over any
+      ## caller or inherited value (`REPRO_MONITOR_IO_URING`), and a program
+      ## that sets it for its own children gains only losses, since using a
+      ## ring is an event loss.
     exemptImages*: seq[string]
       ## Linux: files of the build's declared, hash-pinned toolchain closure
       ## whose raw syscalls the shim may leave untrapped (SEC-747), its C

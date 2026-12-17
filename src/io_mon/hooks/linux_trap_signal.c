@@ -720,6 +720,7 @@ static void ct_ts_run_held(struct ct_ts_thread *t);
 static void ct_ts_complete_unissued_wait(struct ct_ts_thread *t,
     void *ucontext);
 static int ct_ts_wait_set_has_trap(const void *set);
+static int ct_ts_wait_set_trap_state(const void *set);
 static long ct_ts_trap_wait_raw(long nr, const long *args, int in_handler);
 
 /* Whether a thread belongs in the forwarding registry: it blocks the trap
@@ -1250,14 +1251,28 @@ CT_TS_HIDDEN int ct_trapsig_handler_flags(void) {
 /* the call was handled here, with the kernel-convention result in       */
 /* `*result`; 0 to let the caller issue it unchanged.                    */
 
-/* The program's pointers are copied through the kernel, so a bad one
- * fails the call with EFAULT, as the kernel's own copy would, instead of
- * faulting inside the shim (where a trapped call runs in its signal
- * handler). process_vm_readv / process_vm_writev on the calling process
- * always pass the kernel's access check (the caller and the target are the
- * same thread group; ptrace(2) "Ptrace access mode checking"). Where a
- * seccomp filter refuses them, the copy is made directly, as before: a bad
- * pointer then faults as it did. Returns 0 or -EFAULT. */
+/* A PROGRAM POINTER IS COPIED THROUGH THE KERNEL (architecture.md, "A
+ * program pointer is copied through the kernel"). The shim never
+ * dereferences a program pointer the kernel would refuse; it returns the
+ * kernel's error. A bad pointer then fails the call with EFAULT, as the
+ * kernel's own copy would, instead of faulting inside the shim (where a
+ * trapped call runs in its signal handler). process_vm_readv /
+ * process_vm_writev on the calling process always pass the kernel's access
+ * check (the caller and the target are the same thread group; ptrace(2)
+ * "Ptrace access mode checking"). Where a seccomp filter refuses them, the
+ * copy goes through a pipe made for it (`ct_kernel_copy`). Returns 0,
+ * -EFAULT, or CT_COPY_UNCHECKED when no copy could be made; a caller that
+ * treats any non-zero answer as EFAULT is the fail-closed choice. */
+#define CT_COPY_UNCHECKED 1 /* == the runtime's CT_KCOPY_UNCHECKED */
+
+/* Defined in linux_preload_runtime.nim's C, for every architecture: the
+ * copy through a pipe made for it, its checks, and its loss report. */
+extern long ct_kernel_copy(void *to, const void *from, unsigned long n)
+    __attribute__((visibility("hidden")));
+extern long ct_kernel_copy_unreported(void *to, const void *from,
+                                      unsigned long n)
+    __attribute__((visibility("hidden")));
+
 static long ct_ts_copy_in(void *dst, const void *src, size_t n) {
   struct iovec local = {dst, n};
   struct iovec remote = {(void *)src, n};
@@ -1265,8 +1280,7 @@ static long ct_ts_copy_in(void *dst, const void *src, size_t n) {
                       (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -EFAULT; /* a partial copy too */
-  memcpy(dst, src, n);
-  return 0;
+  return ct_kernel_copy(dst, src, n);
 }
 static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
   struct iovec local = {(void *)src, n};
@@ -1275,8 +1289,7 @@ static long ct_ts_copy_out(void *dst, const void *src, size_t n) {
                       (long)&remote, 1, 0);
   if (r == (long)n) return 0;
   if (r >= 0 || r == -EFAULT) return -EFAULT;
-  memcpy(dst, src, n);
-  return 0;
+  return ct_kernel_copy(dst, src, n);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2052,15 +2065,13 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     if (!ct_ts_failed(r) && oact != NULL) {
       /* The owner's read-back is already the program's view. */
       if (!owner && !own) ct_ts_win_translate(sig, &prior);
+      if (old_trap) ct_kmask_set_trap(prior.mask, 1);
       if (ct_ts_copy_out(oact, &prior, sizeof(prior)) != 0) r = -EFAULT;
     }
     /* With the new action read here, an EFAULT names oact, written after
      * the change was made. */
-    if (!ct_ts_failed(r) || (r == -EFAULT && act != NULL)) {
-      if (!ct_ts_failed(r) && oact != NULL && old_trap)
-        ct_kmask_set_trap(oact->mask, 1);
-      if (act != NULL) ct_ts_samask_trap[sig] = (unsigned char)had_trap;
-    }
+    if ((!ct_ts_failed(r) || (r == -EFAULT && act != NULL)) && act != NULL)
+      ct_ts_samask_trap[sig] = (unsigned char)had_trap;
     *result = r;
     return 1;
   }
@@ -2070,9 +2081,16 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     unsigned char *oset = (unsigned char *)args[2];
     if (args[3] != CT_KSIGSET_SIZE) return 0;
     unsigned char copy[CT_KSIGSET_SIZE];
-    if (set != NULL && ct_ts_copy_in(copy, set, sizeof(copy)) != 0) {
-      *result = -EFAULT;
-      return 1;
+    if (set != NULL) {
+      /* A set that could not be copied (ct_kernel_copy, its loss
+       * reported) fails with EFAULT, as a bad one does: passed to the
+       * kernel as made, it could block the trap signal for real while a
+       * signal it unblocks runs program code. */
+      long c = ct_ts_copy_in(copy, set, sizeof(copy));
+      if (c != 0) {
+        *result = -EFAULT;
+        return 1;
+      }
     }
     struct ct_ts_thread *t = ct_ts_thread_for_task();
     if (ucontext != NULL) {
@@ -2132,9 +2150,13 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
       || nr == SYS_rt_sigtimedwait_time64
 #endif
       ) {
-    if (args[3] != CT_KSIGSET_SIZE ||
-        !ct_ts_wait_set_has_trap((const void *)args[0]))
-      return 0;
+    if (args[3] != CT_KSIGSET_SIZE) return 0;
+    int state = ct_ts_wait_set_trap_state((const void *)args[0]);
+    if (state < 0) {
+      *result = -EFAULT;
+      return 1;
+    }
+    if (state == 0) return 0;
     *result = ct_ts_trap_wait_raw(nr, args, ucontext != NULL);
     return 1;
   }
@@ -2518,13 +2540,22 @@ static void ct_ts_trap_wait_cleanup(void *w) {
 }
 
 /* Whether a wait's set (as the kernel will be given it) holds the trap
- * signal and the virtualisation must see to it. An unreadable set is the
- * kernel's to refuse. */
-static int ct_ts_wait_set_has_trap(const void *set) {
+ * signal and the virtualisation must see to it: 1 or 0, or -1 when it could
+ * not be copied (ct_kernel_copy, its loss reported), which a trapped or
+ * syscall(2) wait fails with EFAULT. A bad set is the kernel's to refuse
+ * (0). */
+static int ct_ts_wait_set_trap_state(const void *set) {
   if (!ct_ts_active || set == NULL) return 0;
   unsigned char copy[CT_KSIGSET_SIZE];
-  if (ct_ts_copy_in(copy, set, sizeof(copy)) != 0) return 0;
+  long c = ct_ts_copy_in(copy, set, sizeof(copy));
+  if (c == CT_COPY_UNCHECKED) return -1;
+  if (c != 0) return 0;
   return ct_kmask_has_trap(copy);
+}
+/* The libc wait hooks' view: the libc call reads the set itself, and is
+ * outside the rule (a set that could not be copied is taken as is). */
+static int ct_ts_wait_set_has_trap(const void *set) {
+  return ct_ts_wait_set_trap_state(set) == 1;
 }
 
 /* After a program handler ran behind ct_ts_win_stub: on a thread inside a
@@ -2573,10 +2604,16 @@ static void ct_ts_complete_unissued_wait(struct ct_ts_thread *t,
   /* The stub's registers carry the program's call: rax the number, rdi
    * the set, rsi the siginfo, rdx the timeout, r10 the set's size. */
   unsigned char set[CT_KSIGSET_SIZE];
-  if (g[REG_R10] != CT_KSIGSET_SIZE ||
-      ct_ts_copy_in(set, (const void *)g[REG_RDI], sizeof(set)) != 0 ||
-      !ct_kmask_has_trap(set))
+  if (g[REG_R10] != CT_KSIGSET_SIZE) return;
+  long c = ct_ts_copy_in(set, (const void *)g[REG_RDI], sizeof(set));
+  if (c == CT_COPY_UNCHECKED) {
+    /* Read when the wait was sent here, but not now: failed with EFAULT
+     * (ct_kernel_copy, its loss reported), never issued unread. */
+    g[REG_RAX] = (greg_t)-EFAULT;
+    g[REG_RIP] += 2;
     return;
+  }
+  if (c != 0 || !ct_kmask_has_trap(set)) return;
   siginfo_t info;
   unsigned char saved[CT_KSIGSET_SIZE];
   ct_ts_block_all(saved);
@@ -3981,18 +4018,25 @@ CT_TS_HIDDEN int ct_trapsig_stub_mask_begin(const long *args, int *old_v,
  * old_v. The change stands, as the kernel's does, unless the call failed
  * before making it (EFAULT after a readable set names oset, written after
  * the change). */
-CT_TS_HIDDEN void ct_trapsig_stub_mask_end(const long *args, long result,
+CT_TS_HIDDEN long ct_trapsig_stub_mask_end(const long *args, long result,
                                             int old_v, int new_v) {
   unsigned char *oset = (unsigned char *)args[2];
+  long answer = result;
   if (result == 0 && oset != NULL) {
+    /* The program's old set carries its virtual trap bit. One that cannot
+     * be read back and rewritten (ct_kernel_copy, its loss reported) fails
+     * the call with EFAULT, as a bad oset does; the change stands. */
     unsigned char old[CT_KSIGSET_SIZE];
-    if (ct_ts_copy_in(old, oset, sizeof(old)) == 0) {
+    if (ct_ts_copy_in(old, oset, sizeof(old)) != 0) {
+      answer = -EFAULT;
+    } else {
       ct_kmask_set_trap(old, old_v);
-      (void)ct_ts_copy_out(oset, old, sizeof(old));
+      if (ct_ts_copy_out(oset, old, sizeof(old)) != 0) answer = -EFAULT;
     }
   }
   if (args[1] != 0 && (result == 0 || result == -EFAULT))
     ct_ts_set_vblocked_in_handler(ct_ts_thread_for_task(), new_v);
+  return answer;
 }
 
 /* Before a mask-taking wait (rt_sigsuspend, ppoll, pselect6, epoll_pwait,
@@ -4072,9 +4116,12 @@ CT_TS_HIDDEN void ct_trapsig_stub_wait_end(int saved) {
  * here until the handler's rt_sigreturn installs the program's mask, so no
  * hold is made between this test and the stub's first instruction. */
 CT_TS_HIDDEN int ct_trapsig_stub_trap_wait_begin(const long *args) {
-  if (args[3] != CT_KSIGSET_SIZE ||
-      !ct_ts_wait_set_has_trap((const void *)args[0]))
-    return 2;
+  if (args[3] != CT_KSIGSET_SIZE) return 2;
+  int state = ct_ts_wait_set_trap_state((const void *)args[0]);
+  /* A set that could not be copied is answered in the handler, where
+   * ct_trapsig_filter_syscall fails it with EFAULT. */
+  if (state < 0) return 0;
+  if (state == 0) return 2;
   unsigned char interrupted[CT_KSIGSET_SIZE];
   ct_ts_block_all(interrupted);
   struct ct_ts_thread *t = ct_ts_thread_for_task();
@@ -4113,7 +4160,31 @@ CT_TS_HIDDEN void ct_trapsig_stub_trap_wait_end(void) {
  * installed for real, that would make the next patched site fatal, so the
  * bit is moved into the virtual mask, as for setcontext. A frame without
  * the bit leaves the virtual mask alone: the kernel builds every frame
- * with the real mask, which never carries it. */
+ * with the real mask, which never carries it.
+ *
+ * THE ONE BUFFER READ DIRECTLY. When no copy through the kernel can be made
+ * (ct_kernel_copy_unreported), the frame's mask is read and written
+ * directly: rt_sigreturn cannot fail, so there is no error to answer with,
+ * and the frame is the memory the kernel reads next, at this thread's own
+ * stack pointer. A frame that is not readable and writable makes the
+ * kernel's rt_sigreturn fail with a forced SIGSEGV; the direct access then
+ * faults first, with the same signal, so it adds no failure. With the
+ * access, a trap bit a handler put in its frame stays virtual instead of
+ * being installed for real (architecture.md, "A program pointer is copied
+ * through the kernel"). */
+static long ct_ts_frame_copy(void *dst, const void *src, size_t n,
+                             int out) {
+  struct iovec local = {out ? (void *)src : dst, n};
+  struct iovec remote = {out ? dst : (void *)src, n};
+  long r = ct_ts_raw(out ? SYS_process_vm_writev : SYS_process_vm_readv,
+                     ct_ts_getpid(), (long)&local, 1, (long)&remote, 1, 0);
+  if (r == (long)n) return 0;
+  if (r >= 0 || r == -EFAULT) return -EFAULT;
+  long c = ct_kernel_copy_unreported(dst, src, n);
+  if (c != CT_COPY_UNCHECKED) return c;
+  memcpy(dst, src, n);
+  return 0;
+}
 CT_TS_HIDDEN void ct_trapsig_before_sigreturn(unsigned long sp) {
   if (!ct_ts_active) return;
   /* glibc's ucontext_t has the kernel's layout up to uc_sigmask. */
@@ -4122,10 +4193,10 @@ CT_TS_HIDDEN void ct_trapsig_before_sigreturn(unsigned long sp) {
   unsigned char *mask =
       (unsigned char *)(sp + offsetof(ucontext_t, uc_sigmask));
   unsigned char copy[CT_KSIGSET_SIZE];
-  if (ct_ts_copy_in(copy, mask, sizeof(copy)) != 0) return;
+  if (ct_ts_frame_copy(copy, mask, sizeof(copy), 0) != 0) return;
   if (!ct_kmask_has_trap(copy)) return;
   ct_kmask_set_trap(copy, 0);
-  if (ct_ts_copy_out(mask, copy, sizeof(copy)) != 0) return;
+  if (ct_ts_frame_copy(mask, copy, sizeof(copy), 1) != 0) return;
   ct_ts_set_vblocked(ct_ts_thread_for_task(), 1);
 }
 #endif /* __x86_64__ */

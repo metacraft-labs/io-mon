@@ -45,6 +45,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -87,6 +88,36 @@ long stackable_linux_raw_syscall6(long nr, long a1, long a2, long a3, long a4,
                                   long a5, long a6) {
   long r = syscall(nr, a1, a2, a3, a4, a5, a6);
   return r == -1 ? -errno : r;
+}
+
+/* The runtime's copy through a pipe (ct_kernel_copy, linux_preload_runtime
+ * .nim), which linux_trap_signal.c uses where process_vm_readv and
+ * process_vm_writev are refused (as qemu-arm may refuse them). The runtime
+ * is not linked here, so this is that copy without its descriptor checks:
+ * the bytes still go through the kernel, so a bad pointer is EFAULT. */
+long ct_kernel_copy_unreported(void *to, const void *from, unsigned long n) {
+  int fds[2];
+  long result = 1; /* no copy could be made */
+  if (n == 0) return 0;
+  if (stackable_linux_raw_syscall6(SYS_pipe2, (long)fds, O_CLOEXEC, 0, 0, 0,
+                                   0) != 0)
+    return result;
+  long w = stackable_linux_raw_syscall6(SYS_write, fds[1], (long)from,
+                                        (long)n, 0, 0, 0);
+  long r = w == (long)n ? stackable_linux_raw_syscall6(
+                              SYS_read, fds[0], (long)to, (long)n, 0, 0, 0)
+                        : w;
+  if (w == -EFAULT || r == -EFAULT || (w >= 0 && w != (long)n) ||
+      (r >= 0 && r != (long)n))
+    result = -EFAULT;
+  else if (r == (long)n)
+    result = 0;
+  stackable_linux_raw_syscall6(SYS_close, fds[0], 0, 0, 0, 0, 0);
+  stackable_linux_raw_syscall6(SYS_close, fds[1], 0, 0, 0, 0, 0);
+  return result;
+}
+long ct_kernel_copy(void *to, const void *from, unsigned long n) {
+  return ct_kernel_copy_unreported(to, from, n);
 }
 
 static int recording;

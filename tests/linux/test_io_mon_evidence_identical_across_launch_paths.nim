@@ -1229,16 +1229,23 @@ suite "io-mon evidence is identical across launch paths":
         if m.records[k].childOsPid != 0: m.records[k].childOsPid += shift
         if m.records[k].kind == mrProcessSpawn and m.records[k].result != 0:
           m.records[k].result += int64(shift)
-      let d = m.records[lossIdx].detail
-      let at = d.find("pids=")
-      let start = at + len("pids=")
-      var stop = start
-      while stop < d.len and d[stop] != ' ': inc stop
-      var toks: seq[string] = @[]
-      for item in d[start ..< stop].split(','):
-        toks.add $(uint64(parseBiggestInt(item)) + shift)
-      m.records[lossIdx].detail =
-        d[0 ..< start] & toks.join(",") & d[stop .. ^1]
+      # Every `pids=` token: the descendant guard's, and the detach loss the
+      # monitor's reaper reports for the same survivor.
+      var renamed = 0
+      for k in 0 ..< m.records.len:
+        let d = m.records[k].detail
+        let at = d.find("pids=")
+        if m.records[k].kind != mrEventLoss or at < 0:
+          continue
+        let start = at + len("pids=")
+        var stop = start
+        while stop < d.len and d[stop] != ' ': inc stop
+        var toks: seq[string] = @[]
+        for item in d[start ..< stop].split(','):
+          toks.add $(uint64(parseBiggestInt(item)) + shift)
+        m.records[k].detail = d[0 ..< start] & toks.join(",") & d[stop .. ^1]
+        inc renamed
+      check renamed >= 1
       checkSame("rename every pid, structure preserved", m)
 
     removeDir(workRoot)
