@@ -778,6 +778,82 @@ int main(int argc, char **argv) {
     pid_t r = wait4(c, &status, 0, (struct rusage *)1);
     return r < 0 && errno == EFAULT ? 0 : 4;
   }
+  if (strncmp(mode, "krc-", 4) == 0) {
+    /* Children the kernel reaps. Each mode ends with a child killed by
+     * SIGSEGV that nobody waits for, unless it says otherwise. */
+    if (strcmp(mode, "krc-signal") == 0) {
+      signal(SIGCHLD, SIG_IGN);
+    } else if (strcmp(mode, "krc-nocldwait") == 0) {
+      struct sigaction sa;
+      memset(&sa, 0, sizeof sa);
+      sa.sa_handler = on_sigint; /* any handler: the flag is what counts */
+      sa.sa_flags = SA_NOCLDWAIT;
+      sigaction(SIGCHLD, &sa, NULL);
+    } else if (strcmp(mode, "krc-raw") == 0) {
+      struct {
+        void *handler;
+        unsigned long flags;
+        void *restorer;
+        unsigned long mask;
+      } k = {(void *)SIG_IGN, 0, NULL, 0};
+      if (syscall(SYS_rt_sigaction, SIGCHLD, &k, NULL, 8) != 0) return 6;
+    } else if (strcmp(mode, "krc-exec") == 0 && argc == 3) {
+      /* The ignored SIGCHLD is inherited by the image exec'd here. */
+      signal(SIGCHLD, SIG_IGN);
+      char *args[] = {argv[2], "krc-fork-only", NULL};
+      execv(argv[2], args);
+      return 8;
+    } else if (strcmp(mode, "krc-fork-only") == 0) {
+      /* nothing to set: inherited */
+    } else if (strcmp(mode, "krc-inherited-child") == 0 && argc == 3) {
+      /* A child created before the exec, inherited by the exec'd image. */
+      if (fork() == 0) {
+        usleep(400 * 1000);
+        die_by(SIGSEGV);
+      }
+      signal(SIGCHLD, SIG_IGN);
+      char *args[] = {argv[2], "sleep-ms", "900", NULL};
+      execv(argv[2], args);
+      return 8;
+    } else if (strcmp(mode, "krc-order") == 0) {
+      /* The child first, the ignored SIGCHLD after it. */
+      if (fork() == 0) {
+        usleep(300 * 1000);
+        die_by(SIGSEGV);
+      }
+      signal(SIGCHLD, SIG_IGN);
+      usleep(700 * 1000);
+      return 0;
+    } else if (strcmp(mode, "krc-no-child") == 0) {
+      signal(SIGCHLD, SIG_IGN);
+      usleep(100 * 1000);
+      return 0;
+    } else if (strcmp(mode, "krc-vfork") == 0 && argc == 3) {
+      /* glibc's own vfork, which no shim hook sees: only the child's own
+       * report can tell. */
+      signal(SIGCHLD, SIG_IGN);
+      pid_t c = vfork();
+      if (c == 0) {
+        char *args[] = {argv[2], "segv-now", NULL};
+        execv(argv[2], args);
+        _exit(8);
+      }
+      usleep(500 * 1000);
+      return 0;
+    } else {
+      return 2;
+    }
+    if (fork() == 0) die_by(SIGSEGV);
+    usleep(500 * 1000);
+    return 0;
+  }
+  if (strcmp(mode, "sleep-ms") == 0 && argc == 3) {
+    usleep(atoi(argv[2]) * 1000);
+    return 0;
+  }
+  if (strcmp(mode, "segv-now") == 0 && argc == 2) {
+    die_by(SIGSEGV);
+  }
   if (strcmp(mode, "wordexp-cmd") == 0 && argc == 2) {
     wordexp_t we;
     int r = wordexp("$(true)", &we, 0);
@@ -882,6 +958,49 @@ int main(int argc, char **argv) {
   if (strstr(self, "afterempty") != NULL) send_frame(4, 11, c + 1, 11);
   return 0;
 }
+"""
+
+const staticKrcWrapperSrc = """
+/* No C runtime and no loader, so no shim: it forks a child that sleeps and
+ * then dies by SIGSEGV, ignores SIGCHLD, and execs argv[1] sleep-ms 900. The
+ * exec'd image is the first anything monitors; its child is inherited. */
+static long sys4(long n, long a, long b, long c, long d) {
+  long r;
+  register long r10 __asm__("r10") = d;
+  __asm__ volatile("syscall"
+                   : "=a"(r)
+                   : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10)
+                   : "rcx", "r11", "memory");
+  return r;
+}
+void cmain(long *sp) {
+  long argc = sp[0];
+  char **argv = (char **)(sp + 1);
+  char **envp = argv + argc + 1;
+  if (sys4(57 /* fork */, 0, 0, 0, 0) == 0) {
+    long ts[2];
+    ts[0] = 0;
+    ts[1] = 400000000;
+    sys4(35 /* nanosleep */, (long)ts, 0, 0, 0);
+    sys4(62 /* kill */, sys4(39 /* getpid */, 0, 0, 0, 0), 11, 0, 0);
+    sys4(60 /* exit */, 1, 0, 0, 0);
+  }
+  long k[4];
+  k[0] = 1; /* SIG_IGN */
+  k[1] = 0;
+  k[2] = 0;
+  k[3] = 0;
+  sys4(13 /* rt_sigaction */, 17 /* SIGCHLD */, (long)k, 0, 8);
+  char *args[4];
+  args[0] = argv[1];
+  args[1] = "sleep-ms";
+  args[2] = "900";
+  args[3] = 0;
+  sys4(59 /* execve */, (long)argv[1], (long)args, (long)envp, 0);
+  sys4(60, 8, 0, 0, 0);
+}
+__asm__(".globl _start\n_start:\n  mov %rsp, %rdi\n  and $-16, %rsp\n"
+        "  call cmain\n  hlt\n");
 """
 
 proc lossText(detail: string): string =
@@ -1921,6 +2040,73 @@ suite "io-mon processes killed by a fault signal":
     check res.exitCode == 0
     check losses.anyIt("was reaped without its status" in it)
     removeDir(work)
+
+  test "t_children_the_kernel_reaps_are_a_loss":
+    # A monitored process whose children the kernel reaps (SIGCHLD ignored,
+    # or SA_NOCLDWAIT): no wait and no reparenting, so a child's death by a
+    # fault signal reaches nobody. Each way in records the loss once the
+    # process has a child; SA_NOCLDWAIT at once.
+    let work = faultWork("krc")
+    proc krcLosses(args: seq[string]; name: string;
+                   env: seq[(string, string)] = @[]): seq[string] =
+      var req = faultRequest(fixture, args, work, name)
+      req.env = env
+      let res = runMonitored(req)
+      checkpoint(name & ": exit " & $res.exitCode & " " &
+        $res.records.filterIt(it.kind == mrEventLoss).mapIt(
+          lossText(it.detail)))
+      res.records.filterIt(it.kind == mrEventLoss and
+        "are reaped by the kernel" in it.detail).mapIt(lossText(it.detail))
+    for mode in ["krc-signal", "krc-nocldwait", "krc-raw", "krc-order"]:
+      checkpoint(mode)
+      check krcLosses(@[mode], mode).len >= 1
+    # The ignored SIGCHLD inherited across an execve, the fork after it.
+    check krcLosses(@["krc-exec", fixture], "krc-exec").len >= 1
+    # A child created before the exec, alive in the exec'd image (counted
+    # from the image's children at init), through each list.
+    check krcLosses(@["krc-inherited-child", fixture], "inherited").len >= 1
+    check krcLosses(@["krc-inherited-child", fixture], "inherited-ppid",
+      @[("IO_MON_TEST_CHILDREN_LIST", "ppid")]).len >= 1
+    # glibc's own vfork, unseen by the parent's shim: the child's report.
+    check krcLosses(@["krc-vfork", fixture], "krc-vfork").len >= 1
+    # Controls: no child, no loss; a child waited for is the ordinary loss.
+    check krcLosses(@["krc-no-child"], "no-child").len == 0
+    # Children that cannot be listed count as a child (fail closed).
+    check krcLosses(@["krc-no-child"], "no-child-unlisted",
+      @[("IO_MON_TEST_CHILDREN_LIST", "none")]).len >= 1
+    let waited = runMonitored(faultRequest(fixture,
+      @["reap", "waitpid", $SIGSEGV, work / "waited.pid"], work, "waited"))
+    let waitedLosses = waited.records.filterIt(it.kind == mrEventLoss).mapIt(
+      lossText(it.detail))
+    checkpoint("waited: " & $waitedLosses)
+    check waitedLosses.anyIt(" died by SIGSEGV" in it)
+    check not waitedLosses.anyIt("are reaped by the kernel" in it)
+    removeDir(work)
+
+  test "t_a_child_inherited_across_exec_is_counted_at_start":
+    # The first monitored image is exec'd by a process no shim ran in, with
+    # SIGCHLD ignored and a child (no shim either) alive: only the image's
+    # own count of its children at start can see that child.
+    when defined(amd64):
+      let work = faultWork("krc-static")
+      let wrapper = work / "krc-wrapper"
+      writeFile(work / "krc-wrapper.c", staticKrcWrapperSrc)
+      let built = run(getEnv("CC", "cc"), @[work / "krc-wrapper.c", "-static",
+        "-nostdlib", "-nostartfiles", "-fno-stack-protector", "-fno-pie",
+        "-no-pie", "-o", wrapper])
+      checkpoint(built.output)
+      require built.code == 0
+      var req = faultRequest(wrapper, @[], work, "krc-static")
+      req.command = @[wrapper, fixture]
+      let res = runMonitored(req)
+      let losses = res.records.filterIt(it.kind == mrEventLoss).mapIt(
+        lossText(it.detail))
+      checkpoint("krc-static: exit " & $res.exitCode & " " & $losses)
+      check losses.anyIt("are reaped by the kernel" in it)
+      removeDir(work)
+    else:
+      echo "    SKIP: the static wrapper is x86_64 assembly"
+      skip()
 
   test "t_cancel_reaches_every_descendant_round_by_round":
     # root -> A -> B (a subreaper) -> C (setsid; B alive) -> D, and Y, a

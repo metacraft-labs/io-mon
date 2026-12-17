@@ -1075,6 +1075,13 @@ static ct_waitpid_real_fn real_waitpid_ptr = NULL;
 static ct_wait4_real_fn real_wait4_ptr = NULL;
 static ct_waitid_real_fn real_waitid_ptr = NULL;
 static ct_reaped_hook_fn ct_reaped_hook = NULL;
+/* Children the kernel reaps (SIGCHLD ignored, or SA_NOCLDWAIT): the shim
+ * hears of each SIGCHLD change (with ct_trapsig_sigchld_state's value) and
+ * of each child this image creates. */
+typedef void (*ct_sigchld_hook_fn)(int state);
+typedef void (*ct_child_hook_fn)(void);
+static ct_sigchld_hook_fn ct_sigchld_hook = NULL;
+static ct_child_hook_fn ct_child_hook = NULL;
 static ct_pipe2_real_fn real_pipe2_ptr = NULL;
 static ct_socketpair_real_fn real_socketpair_ptr = NULL;
 static ct_sendfile_real_fn real_sendfile_ptr = NULL;
@@ -1314,6 +1321,7 @@ extern void ct_trapsig_prime(void) __attribute__((visibility("hidden")));
 extern int ct_trapsig_deliver(int signum, siginfo_t *info, void *ucontext)
     __attribute__((visibility("hidden")));
 extern void ct_trapsig_die(int signum) __attribute__((visibility("hidden")));
+extern int ct_trapsig_sigchld_state(void);
 extern int ct_trapsig_filter_syscall(long nr, const long *args, long *result,
                                      void *ucontext)
     __attribute__((visibility("hidden")));
@@ -6614,6 +6622,12 @@ void ct_linux_preload_register_fread_hook(ct_fread_hook_fn hook) { ct_fread_hook
 void ct_linux_preload_register_fclose_hook(ct_fclose_hook_fn hook) { ct_fclose_hook = hook; }
 void ct_linux_preload_register_connect_hook(ct_connect_hook_fn hook) { ct_connect_hook = hook; }
 void ct_linux_preload_register_pipe_hook(ct_pipe_hook_fn hook) { ct_pipe_hook = hook; }
+void ct_linux_preload_register_sigchld_hook(ct_sigchld_hook_fn hook) {
+  ct_sigchld_hook = hook;
+}
+void ct_linux_preload_register_child_hook(ct_child_hook_fn hook) {
+  ct_child_hook = hook;
+}
 void ct_linux_preload_register_reaped_hook(ct_reaped_hook_fn hook) {
   ct_reaped_hook = hook;
 }
@@ -7353,6 +7367,9 @@ ct_linux_preload_syscall_front_finish(long result, const long *frame) {
  * FAMILY"). A call left without a status buffer (every pooled buffer busy)
  * that reaped is told as a reap whose end is unknown. */
 static void ct_raw_note_reaped(long nr, const long *kernel_args, long result);
+static void ct_raw_note_sigaction(long nr, const long *kernel_args,
+                                  long result);
+static void ct_note_child_created(void);
 
 /* The C replacement: every call but one whose child shares the caller's
  * stack, which the front (ct_linux_preload_syscall_replacement,
@@ -7436,6 +7453,7 @@ ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
   if (forks && result == 0) ct_raw_fork_child(parent_single);
   ct_raw_notify_libc_hooks(nr, trap_args, kernel_args, result);
   ct_raw_note_reaped(nr, kernel_args, result);
+  ct_raw_note_sigaction(nr, kernel_args, result);
   ct_reap_give(reap);
   if (clone3_handle != 0)
     ct_linux_syscall_clone3_done(clone3_handle, result, child_forks);
@@ -7495,6 +7513,7 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     ct_trapsig_libc_clone_after(flags, tls, pid);
     if (pid > 0 && ct_clone_flags_make_vm_process((unsigned long)flags))
       ct_note_vm_process_parent(pid);
+    if (pid > 0 && (flags & CLONE_THREAD) == 0) ct_note_child_created();
     return pid;
   }
   int saved_errno = errno;
@@ -7502,8 +7521,10 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
   if (!CT_BYPASS() && ct_raw_fork_sample != NULL)
     call.parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
   errno = saved_errno;
-  return real_clone_ptr(ct_clone_child_entry, stack, flags, &call,
-                        parent_tid, tls, child_tid);
+  int pid = real_clone_ptr(ct_clone_child_entry, stack, flags, &call,
+                           parent_tid, tls, child_tid);
+  if (pid > 0 && (flags & CLONE_THREAD) == 0) ct_note_child_created();
+  return pid;
 }
 
 /* glibc 2.34's _Fork(3) is fork(2) without the atfork handlers, for code
@@ -7537,6 +7558,7 @@ pid_t _Fork(void) {
     parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
   errno = saved_errno;
   pid_t pid = real();
+  if (pid > 0) ct_note_child_created();
   if (pid == 0) {
     saved_errno = errno;
     ct_raw_fork_child_reset();
@@ -9445,6 +9467,165 @@ static void ct_note_reaped_signal(long pid, int signal) {
   int saved = errno;
   (void)CT_CALL_HOOK(ct_note_reaped_call(pid, signal));
   errno = saved;
+}
+
+static int ct_note_sigchld_call(int state) {
+  ct_sigchld_hook(state);
+  return 0;
+}
+
+/* A SIGCHLD action changed (linux_trap_signal.c, after it took effect). */
+void ct_note_sigchld_changed(int state) __attribute__((visibility("hidden")));
+void ct_note_sigchld_changed(int state) {
+  if (CT_BYPASS() || ct_sigchld_hook == NULL) return;
+  int saved = errno;
+  (void)CT_CALL_HOOK(ct_note_sigchld_call(state));
+  errno = saved;
+}
+
+static int ct_note_child_call(void) {
+  ct_child_hook();
+  return 0;
+}
+
+/* This image created a child, through a route no spawn record covers. */
+static void ct_note_child_created(void) {
+  if (CT_BYPASS() || ct_child_hook == NULL) return;
+  int saved = errno;
+  (void)CT_CALL_HOOK(ct_note_child_call());
+  errno = saved;
+}
+
+/* Reads a small /proc file with raw calls (no hook of the shim's own sees
+ * it, so it is never recorded as a dependency). Returns the bytes read, NUL
+ * terminated, or a negative errno. */
+static long ct_proc_read_small(const char *path, char *buf, long cap) {
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) return fd;
+  long total = 0;
+  while (total < cap - 1) {
+    long n = ct_raw_syscall6(SYS_read, fd, (long)(buf + total),
+                             cap - 1 - total, 0, 0, 0);
+    if (n == -EINTR) continue;
+    if (n <= 0) break;
+    total += n;
+  }
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  buf[total] = 0;
+  return total;
+}
+
+static int ct_proc_digit_name(const char *s) {
+  if (*s == 0) return 0;
+  for (; *s != 0; s++)
+    if (*s < '0' || *s > '9') return 0;
+  return 1;
+}
+
+/* A test knob, read from environ itself (no hook sees it, so it is never a
+ * dependency): IO_MON_TEST_CHILDREN_LIST=ppid skips the children files, as
+ * on a kernel without them; =none makes both lists unreadable. Either can
+ * only make the answer below more conservative, never hide a child. */
+static int ct_children_list_knob(void) {
+  extern char **environ;
+  static const char key[] = "IO_MON_TEST_CHILDREN_LIST=";
+  for (char **e = environ; e != NULL && *e != NULL; e++)
+    if (strncmp(*e, key, sizeof key - 1) == 0) {
+      const char *v = *e + sizeof key - 1;
+      if (strcmp(v, "ppid") == 0) return 1;
+      if (strcmp(v, "none") == 0) return 2;
+    }
+  return 0;
+}
+
+/* Whether this process has a live child: every thread's
+ * /proc/self/task/<tid>/children, or, where those cannot be read, the parent
+ * field of every /proc/<pid>/stat. 1 or 0; -1 when neither can be read. */
+int ct_linux_preload_has_live_children(void) {
+  static const char task[] = "/proc/self/task";
+  int knob = ct_children_list_knob();
+  if (knob == 2) return -1;
+  char dents[1024];
+  char path[96];
+  char buf[256];
+  long self = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  long dfd = knob == 1 ? -ENOENT
+                      : ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)task,
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0,
+                                        0, 0);
+  int readable = dfd >= 0;
+  int found = 0;
+  while (readable && !found) {
+    long got = ct_raw_syscall6(SYS_getdents64, dfd, (long)dents, sizeof dents,
+                               0, 0, 0);
+    if (got < 0) readable = 0;
+    if (got <= 0) break;
+    for (long off = 0; off < got && readable && !found;) {
+      unsigned short reclen = *(unsigned short *)(dents + off + 16);
+      const char *name = dents + off + 19;
+      if (ct_proc_digit_name(name)) {
+        snprintf(path, sizeof path, "/proc/self/task/%s/children", name);
+        long n = ct_proc_read_small(path, buf, sizeof buf);
+        if (n < 0) readable = 0;
+        for (long i = 0; i < n; i++)
+          if (buf[i] >= '0' && buf[i] <= '9') found = 1;
+      }
+      off += reclen;
+    }
+  }
+  if (dfd >= 0) ct_raw_syscall6(SYS_close, dfd, 0, 0, 0, 0, 0);
+  if (readable) return found;
+  /* No children files: the parent of every process. */
+  dfd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc",
+                        O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0, 0, 0);
+  if (dfd < 0) return -1;
+  found = 0;
+  for (;;) {
+    long got = ct_raw_syscall6(SYS_getdents64, dfd, (long)dents, sizeof dents,
+                               0, 0, 0);
+    if (got <= 0) break;
+    for (long off = 0; off < got && !found;) {
+      unsigned short reclen = *(unsigned short *)(dents + off + 16);
+      const char *name = dents + off + 19;
+      if (ct_proc_digit_name(name)) {
+        snprintf(path, sizeof path, "/proc/%s/stat", name);
+        if (ct_proc_read_small(path, buf, sizeof buf) > 0) {
+          const char *close = strrchr(buf, ')');
+          long ppid = -1;
+          if (close != NULL && close[1] == ' ' && close[2] != 0 &&
+              close[3] == ' ')
+            ppid = strtol(close + 4, NULL, 10);
+          if (ppid == self) found = 1;
+        }
+      }
+      off += reclen;
+    }
+    if (found) break;
+  }
+  ct_raw_syscall6(SYS_close, dfd, 0, 0, 0, 0, 0);
+  return found;
+}
+
+/* Whether process `ppid` ignores SIGCHLD (the SigIgn mask of its
+ * /proc/<ppid>/status): 1 or 0, -1 when it cannot be read. */
+int ct_linux_preload_parent_ignores_sigchld(long ppid) {
+  static char buf[4096]; /* once per process start; not on a hook's stack */
+  char path[64];
+  snprintf(path, sizeof path, "/proc/%ld/status", ppid);
+  if (ct_proc_read_small(path, buf, sizeof buf) <= 0) return -1;
+  const char *line = strstr(buf, "\nSigIgn:");
+  if (line == NULL) return -1;
+  unsigned long long mask = strtoull(line + 9, NULL, 16);
+  return (mask >> (SIGCHLD - 1)) & 1ULL ? 1 : 0;
+}
+
+/* A raw rt_sigaction (syscall(2)) that set SIGCHLD. */
+static void ct_raw_note_sigaction(long nr, const long *kernel_args,
+                                  long result) {
+  if (nr == SYS_rt_sigaction && kernel_args[0] == SIGCHLD &&
+      kernel_args[1] != 0 && result == 0)
+    ct_note_sigchld_changed(ct_trapsig_sigchld_state());
 }
 
 static void ct_note_reaped(long pid, int status) {
@@ -11542,6 +11723,7 @@ int wordexp(const char *words, void *pwordexp, int flags) {
   if ((flags & 4) == 0 && words != NULL &&
       (strstr(words, "$(") != NULL || strchr(words, 0x60 /* a backquote */) != NULL)) {
     int saved_errno = errno;
+    ct_note_child_created();
     ct_note_reaped_signal(0, CT_REAPED_UNKNOWN);
     errno = saved_errno;
   }
@@ -11574,6 +11756,7 @@ int system(const char *command) {
   pthread_cleanup_pop(0);
   int saved_errno = errno;
   ct_trapsig_shell_done(trap_blocked);
+  if (status != -1) ct_note_child_created();
   ct_note_shell_status(status);
   errno = saved_errno;
   return status;
@@ -11597,6 +11780,7 @@ FILE *popen(const char *command, const char *mode) {
     errno = saved_errno;
   }
   if (stream != NULL && reportable) ct_report_shell_entry("popen");
+  if (stream != NULL) ct_note_child_created();
   return stream;
 }
 

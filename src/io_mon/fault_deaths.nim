@@ -47,6 +47,13 @@ proc unreadReapDetail*(pid: int64): string =
   (if pid > 0: "monitored process " & $pid else: "a monitored process") &
     " was reaped without its status: how it ended is not known"
 
+proc kernelReapsDetail*(pid: int64): string =
+  ## A monitored process whose children the kernel reaps itself (SIGCHLD
+  ## ignored, or SA_NOCLDWAIT): no wait and no reparenting, so how they end
+  ## is not observed.
+  "children of monitored process " & $pid &
+    " are reaped by the kernel: how they end is not observed"
+
 proc rawSignal*(rawStatus: cint): int =
   ## The terminating signal in a raw wait status, 0 when the process exited.
   ## The shell's 128+n folding is never used: a process that calls exit(139)
