@@ -281,6 +281,12 @@ done
 elapsed=$((SECONDS - started_at))
 echo
 echo "=== sanitizer arm finished in ${elapsed}s: ${#files[@]} files, ${#failed[@]} failed"
+# The same verdict in the cross-runner counter form, one line, so a CI-evidence
+# reader that knows no io-mon-specific summary can tell "ran and passed" from
+# "green with no tests". Every file is executed (there is no skip list, see
+# above), so `skipped` is 0 by construction and passed + failed = executed.
+# Printed before the exit-status decision below, which it does not change.
+echo "TEST-COUNTS: executed=${#files[@]} passed=$((${#files[@]} - ${#failed[@]})) failed=${#failed[@]} skipped=0"
 if [ "${#failed[@]}" -ne 0 ]; then
   for entry in "${failed[@]}"; do
     echo "    FAILED: $entry"
