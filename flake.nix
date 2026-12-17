@@ -59,7 +59,10 @@
       # engine refuses when it differs from this pin.
       # 88de09a -> af4cc49 (2026-12-10, `agents`): safe_tls refuses a pthread
       # key outside the inline range.
-      url = "github:metacraft-labs/nim-stackable-hooks/af4cc49aec9b72db67fbb394a4e56967834a0bce";
+      # af4cc49 -> 16a305f (2026-12-12, rbcat-toolchain/sec737-caller-check):
+      # the hook-depth guard and the patch bookkeeping accept only their own
+      # image as caller.
+      url = "github:metacraft-labs/nim-stackable-hooks/16a305ffdbe214c57903f4440f770beed2badded";
       flake = false;
     };
     shm-gset-src = {

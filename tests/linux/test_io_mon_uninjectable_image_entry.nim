@@ -63,6 +63,17 @@
 ## vacuously; on other hosts the i686 and x86_64-only cases report an explicit
 ## skip.
 ##
+## The cases that start an image "from a thread that cannot record" (the
+## `unrecorded-` modes) put their thread in the state of one inside a hook.
+## They used to do that through `repro_monitor_shim_disable_current_thread`,
+## which the shim exported to every program; that entry is gone (a program
+## could use it to hide its own reads, see
+## `test_io_mon_program_cannot_disable_recording`). Those captures now run a
+## private shim built with the test-only define `-d:ioMonShimMuteTest`, whose
+## only difference is the entry `repro_test_shim_mute_current_thread`; every
+## other capture runs the shim as shipped. The checks are unchanged, and a
+## shim without the entry fails those cases (the host exits 5).
+##
 ## Mocks: none. Real programs, the real shim, the real `io-mon run` driver.
 
 import foreign_preload_isolation
@@ -286,10 +297,12 @@ static int clone_child_exec(char *target, char **targv) {
 }
 
 /* Make this thread one the shim cannot record from, as it is inside a hook
- * (where a host signal handler can run), through the shim's own switch. */
+ * (where a host signal handler can run), through the test-only entry of a
+ * shim built with -d:ioMonShimMuteTest. A shipped shim has no such entry:
+ * 0 here fails the case (exit 5) instead of letting it pass unmuted. */
 static int disable_shim_recording(void) {
   void (*disable)(void) = (void (*)(void))dlsym(
-      RTLD_DEFAULT, "repro_monitor_shim_disable_current_thread");
+      RTLD_DEFAULT, "repro_test_shim_mute_current_thread");
   if (disable == NULL) return 0;
   disable();
   return 1;
@@ -527,6 +540,11 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
   removeDir(work)
   createDir(work)
   let shimLib = buildPrivateLinuxShim(repoRoot)
+  # The "unrecorded-" modes mute their thread through an entry only a
+  # test-only build exports (`repro_test_shim_mute_current_thread`); every
+  # other capture runs the shim as shipped.
+  let muteShimLib = buildPrivateLinuxShimWithFlags(repoRoot,
+    ["-d:ioMonShimMuteTest"])
   let snoopBin = work / "io-mon"
   let cli = run("nim", @[
     "c", "--hints:off", "--warnings:off", "--threads:on",
@@ -595,6 +613,8 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
     let depfile = work / ("capture-" & $captureIndex & ".iomon")
     let env = newStringTable(modeCaseSensitive)
     for k, v in spawnEnv.pairs: env[k] = v
+    if argv.anyIt(it.startsWith("unrecorded-")):
+      env["REPRO_MONITOR_SHIM_LIB"] = muteShimLib
     if extraPath.len > 0:
       env["PATH"] = extraPath & ":" & spawnEnv.getOrDefault("PATH")
     checkpoint("argv: " & argv.join(" "))
@@ -694,7 +714,7 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
 
   # A thread the shim cannot record from: inside a hook, where a host signal
   # handler that execs or spawns would run, and here reached deterministically
-  # through the shim's per-thread switch. The entry has to be reported anyway
+  # through the test-only mute entry (`muteShimLib`). The entry has to be reported anyway
   # (unnamed). At 06ee30af only a fork child skipping bookkeeping did.
   for mode in ["unrecorded-execve", "unrecorded-posix_spawn",
                "unrecorded-posix_spawn-chdir"]:

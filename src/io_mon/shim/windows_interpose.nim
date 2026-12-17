@@ -986,12 +986,17 @@ when defined(ioMonShimSpawnEscapeTest):
 var disabled {.threadvar.}: int
 
 template withShimMuted(body: untyped) =
+  ## `finally`, so a Defect or a non-catchable exception leaving `body` still
+  ## unmutes the thread: a mute left behind would make every later hook on
+  ## it forward without recording, and without a loss.
   inc disabled
   try:
-    body
-  except CatchableError:
-    discard
-  dec disabled
+    try:
+      body
+    except CatchableError:
+      discard
+  finally:
+    dec disabled
 
 # --- Helpers ---------------------------------------------------------------
 
@@ -2881,17 +2886,20 @@ proc snoopCloseHandle(ctx: var hr.HookContext) {.raises: [].} =
     return
   inc disabled
   try:
-    let hObject = cast[HANDLE](ctx.args[0])
-    forgetHandlePath(hObject)
-    # A section handle is closed through the same call; drop its
-    # mapping->file association so a recycled handle value cannot attribute a
-    # later view to the wrong file.
-    forgetMappingPath(hObject)
-    forgetHandleChannelClass(hObject)
-  except CatchableError:
-    discard
-  hr.callNext(ctx)
-  dec disabled
+    try:
+      let hObject = cast[HANDLE](ctx.args[0])
+      forgetHandlePath(hObject)
+      # A section handle is closed through the same call; drop its
+      # mapping->file association so a recycled handle value cannot
+      # attribute a later view to the wrong file.
+      forgetMappingPath(hObject)
+      forgetHandleChannelClass(hObject)
+    except CatchableError:
+      discard
+    hr.callNext(ctx)
+  finally:
+    # Unmuted however the block is left (see `withShimMuted`).
+    dec disabled
 
 proc snoopGetFileAttributesExW(ctx: var hr.HookContext) {.raises: [].} =
   hr.callNext(ctx)
@@ -7148,12 +7156,14 @@ proc repro_monitor_shim_shutdown*(): cint {.exportc, dynlib, cdecl.} =
     discard
   result = 0
 
-proc repro_monitor_shim_disable_current_thread*() {.exportc, dynlib, cdecl.} =
-  inc disabled
-
-proc repro_monitor_shim_enable_current_thread*() {.exportc, dynlib, cdecl.} =
-  if disabled > 0:
-    dec disabled
+# NO ENTRY POINT TURNS RECORDING OFF. The shim used to export
+# `repro_monitor_shim_disable_current_thread` / `_enable_current_thread`;
+# any monitored program could find them with `GetProcAddress` and call them,
+# and the shim then recorded nothing for that thread and reported no loss,
+# so the capture was graded complete without those records. They are
+# removed: only the shim's own muted regions raise `disabled`. The Linux
+# shim made the same change; its live test is
+# `tests/linux/test_io_mon_program_cannot_disable_recording.nim`.
 
 proc repro_monitor_shim_version*(): cstring {.exportc, dynlib, cdecl.} =
   "repro_monitor_shim_m26"
@@ -7235,3 +7245,17 @@ proc repro_hook_posix_spawn*(pid: ptr PidT; path: cstring;
   result = -1
 
 {.pop.}
+
+# The Nim runtime entry points the compiler generates for a library
+# (`NimMain`, `NimDestroyGlobals`) are for the DLL's own `DllMain` only, so
+# they are not exported: nothing outside the shim may start or tear down its
+# runtime. The compiler places this text after the module's prototypes, which
+# carry each export above, and before the runtime entry points, which then
+# lose `__declspec(dllexport)`. The DLL's export table is checked against a
+# reviewed list by
+# tests/windows/test_io_mon_windows_shim_exports_only_reviewed_symbols.nim.
+when appType == "lib":
+  {.emit: """
+#undef N_LIB_EXPORT
+#define N_LIB_EXPORT NIM_EXTERNC
+""".}

@@ -780,7 +780,9 @@ suite "io-mon macOS shim: a signal handler never runs inside the shim":
       ## The shim's own heap: the malloc/calloc/realloc/free contracts and the
       ## paths a host reaches only by accident (re-entry, a lock inherited
       ## from a vanished thread, a hold that never ends).
-      let f = setUpFixture("heap")
+      # The self-test is exported only by a test-only build: it reclaims the
+      # heap's locks, which a shipped shim must not let a program do.
+      let f = setUpFixture("heap", ["-d:ioMonPrivateHeapSelftest"])
       let o = capture(f, "heap", "heap-selftest")
       checkHandlerRecorded(o)
       check o.readRecorded

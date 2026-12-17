@@ -141,8 +141,19 @@ suite "macOS nested capture handoff":
     defer: removeDir(work)
     let root = currentSourcePath().parentDir.parentDir.parentDir
     let shim = buildPrivateMacosShim(root)
+    # The inner monitor is a DIFFERENT build of the shim (other code bytes),
+    # as in production, where a development build outside meets an
+    # installed one inside: the two must still recognise each other as
+    # shims (by the route that placed them, not by their code).
+    let variant = buildPrivateMacosShimWithFlags(root, ["--passC:-O1"])
     let second = work / "inner-shim.dylib"
-    copyMacosShimAsDistinctImage(shim, second)
+    copyMacosShimAsDistinctImage(variant, second)
+    block:
+      let a = execCmdEx("otool -s __TEXT __text " & quoteShell(shim))
+      let b = execCmdEx("otool -s __TEXT __text " & quoteShell(second))
+      doAssert a.exitCode == 0 and b.exitCode == 0, a.output & b.output
+      doAssert a.output.splitLines()[1 .. ^1] != b.output.splitLines()[1 .. ^1],
+        "the two shim builds must differ in code"
 
     test "buffered write failure retains the pending loss marker":
       let nested = expandFilename(work) / "flush-failure"

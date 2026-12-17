@@ -110,7 +110,8 @@ proc buildC(work, name, source: string; extraArgs: seq[string] = @[]): string =
   let sourcePath = work / (name & ".c")
   writeFile(sourcePath, source)
   let cc = getEnv("CC", "cc")
-  let built = run(cc, @[sourcePath, "-o", result] & extraArgs)
+  let built = run(cc, @["-I" & (repoRoot / "tests" / "helpers"), sourcePath,
+    "-o", result] & extraArgs)
   checkpoint(name & " cc: " & built.output)
   check built.code == 0
   check fileExists(result)
@@ -131,8 +132,17 @@ proc baseEnv(): StringTableRef =
   ## `unmonitored_env`). Monitored arms set `REPRO_MONITOR_SHIM_LIB` themselves.
   unmonitoredEnv()
 
+proc symbolsEnv(): StringTableRef =
+  ## This process's environment, with the shim's symbol table kept: the
+  ## hosts locate a private-heap function that is not exported
+  ## (`tests/helpers/shim_local_symbol.h`).
+  result = newStringTable(modeCaseSensitive)
+  for key, value in envPairs(): result[key] = value
+  result["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
+
 proc ensureShim(): string =
-  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"])
+  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"],
+    symbolsEnv())
   checkpoint(built.output)
   check built.code == 0
   findShimLibrary()
@@ -141,6 +151,7 @@ proc ensureReleaseShim(work: string): string =
   ## The shipped shim is a `-d:release` build; the suite's default is debug.
   var env = baseEnv()
   env["IO_MON_BUILD_MODE"] = "release"
+  env["IO_MON_SHIM_KEEP_SYMBOLS"] = "1"
   env["IO_MON_SHIM_OUT_DIR"] = work / "release-lib"
   env["IO_MON_SHIM_NIMCACHE_DIR"] = work / "release-nimcache"
   let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"], env)
@@ -162,6 +173,9 @@ const hostSource = """
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+/* The private heap's entry is not exported (the shim keeps its internals out
+ * of the dynamic symbol table); it is found in the shim's .symtab. */
+#include "shim_local_symbol.h"
 
 /* ---- the host allocator: a bump arena behind a non-recursive lock ------ */
 
@@ -322,7 +336,8 @@ int main(int argc, char **argv) {
    * allocates from. Outside the lock: dladdr may allocate. */
   int shim_loaded = dlsym(RTLD_DEFAULT, "repro_monitor_shim_init") != NULL;
   void *(*entry)(void) =
-      (void *(*)(void))dlsym(RTLD_DEFAULT, "repro_linux_private_heap_malloc_entry");
+      (void *(*)(void))shim_local_symbol(NULL,
+                                         "repro_linux_private_heap_malloc_entry");
   const char *heap = "missing";
   Dl_info info;
   if (entry != NULL) {

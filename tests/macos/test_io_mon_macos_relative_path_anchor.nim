@@ -70,7 +70,7 @@ import io_mon
 when defined(macosx):
   import std/[osproc, streams, strtabs, tempfiles]
   import macos_backend_toggle
-  from build_test_shim import buildPrivateMacosShim
+  from build_test_shim import buildPrivateMacosShimWithDebugSwitches
 
 const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
 
@@ -123,7 +123,7 @@ when defined(macosx):
 
 suite "macOS shim anchors relative paths on the cwd at call time":
   when defined(macosx):
-    let shim = buildPrivateMacosShim(repoRoot)
+    let shim = buildPrivateMacosShimWithDebugSwitches(repoRoot)
     let root = expandFilename(createTempDir("io-mon-relanchor-", ""))
     let oldDir = root / "old"
     let newDir = root / "new"

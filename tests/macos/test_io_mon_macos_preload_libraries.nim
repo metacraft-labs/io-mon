@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
 }
 """)
     compile(source, probe, "-O0")
-    let shim = buildPrivateMacosShim(root)
+    let shim = buildPrivateMacosShimWithDebugSwitches(root)
     for backend in ["both", "interpose"]:
       for mode in ["spawn", "setexec", "exec"]:
         test "requested dylibs survive " & mode & " with " & backend:
