@@ -1055,6 +1055,14 @@ that calls `exit(139)` is not a SIGSEGV death; `exitCode` keeps the shell's
 128+n form. The rule and its observers are in
 `docs/contributors/architecture.md`, "Processes killed by a fault signal".
 
+A monitored process whose children the kernel reaps itself, because it
+ignores SIGCHLD or set `SA_NOCLDWAIT`, gives nobody a chance to see how they
+end. Once such a process has a child (with `SA_NOCLDWAIT`, as soon as it is
+set), the capture records
+`children of monitored process <pid> are reaped by the kernel: how they end is not observed`
+and is `mcIncomplete`. An ignored SIGCHLD inherited across an `execve`
+counts, and so do the children inherited with it.
+
 On Linux the root's parent is the monitor's **reaper** (the shim file, run
 directly), which every orphan of the tree is reparented to. What a monitored
 program can see of that:

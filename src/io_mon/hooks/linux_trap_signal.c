@@ -1998,6 +1998,7 @@ static int ct_ts_read_wait_mask(long pointer, unsigned char *copy,
 
 static void ct_ts_own_mark(int sig);
 static int ct_ts_own_has(int sig);
+static void ct_ts_note_sigchld(void);
 
 CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
                                             long *result, void *ucontext) {
@@ -2073,6 +2074,7 @@ CT_TS_HIDDEN int ct_trapsig_filter_syscall(long nr, const long *args,
     if ((!ct_ts_failed(r) || (r == -EFAULT && act != NULL)) && act != NULL)
       ct_ts_samask_trap[sig] = (unsigned char)had_trap;
     *result = r;
+    if (sig == SIGCHLD && act != NULL) ct_ts_note_sigchld();
     return 1;
   }
   if (nr == SYS_rt_sigprocmask) {
@@ -2808,8 +2810,50 @@ static int ct_ts_win_sigaction(int sig, const struct sigaction *act,
   return r;
 }
 
+/* SIGCHLD (docs/contributors/architecture.md, "The parent's shim"): whether
+ * the kernel reaps this process's children itself, read from the kernel,
+ * never from the program's view: 1 when SIGCHLD is ignored, 2 when
+ * SA_NOCLDWAIT is set, 0 otherwise, -1 when it cannot be read. */
+CT_TS_HIDDEN int ct_trapsig_sigchld_state(void) {
+  struct ct_ksigaction k;
+  memset(&k, 0, sizeof(k));
+  if (ct_ts_failed(ct_ts_raw(SYS_rt_sigaction, SIGCHLD, 0, (long)&k,
+                             CT_KSIGSET_SIZE, 0, 0)))
+    return -1;
+  if (k.handler == (void *)SIG_IGN) return 1;
+  if ((k.flags & SA_NOCLDWAIT) != 0) return 2;
+  return 0;
+}
+
+/* The shim's note of a changed SIGCHLD action (linux_preload_runtime). */
+extern void ct_note_sigchld_changed(int state);
+
+static void ct_ts_note_sigchld(void) {
+  ct_note_sigchld_changed(ct_trapsig_sigchld_state());
+}
+
+static int ct_ts_sigaction_impl_inner(int sig, const struct sigaction *act,
+                                      struct sigaction *oact);
+
+/* Every libc way to set an action comes here (sigaction, signal, the System
+ * V and BSD calls); a SIGCHLD change is reported after it took effect. */
 static int ct_ts_sigaction_impl(int sig, const struct sigaction *act,
                                 struct sigaction *oact) {
+  int r = ct_ts_sigaction_impl_inner(sig, act, oact);
+  /* Whatever the result: a call that fails on the old action's pointer has
+   * already installed the new one. Only the active image notes it: a
+   * standing-down copy of the shim (a second preload) is reached through
+   * the active one's own calls, inside its windows, and must do nothing. */
+  if (ct_ts_active && act != NULL && sig == SIGCHLD) {
+    int saved_errno = errno;
+    ct_ts_note_sigchld();
+    errno = saved_errno;
+  }
+  return r;
+}
+
+static int ct_ts_sigaction_impl_inner(int sig, const struct sigaction *act,
+                                      struct sigaction *oact) {
   if (real_sigaction == NULL) ct_trapsig_prime();
   if (real_sigaction == NULL) { errno = ENOSYS; return -1; }
   /* The runtime's own installation of the handler, and anything before
@@ -3394,6 +3438,34 @@ CT_TS_EXPORT __sighandler_t signal(int sig, __sighandler_t handler) {
 }
 CT_TS_EXPORT __sighandler_t bsd_signal(int sig, __sighandler_t handler) {
   return signal(sig, handler);
+}
+/* ssignal(3) is glibc's BSD signal(). */
+CT_TS_EXPORT __sighandler_t ssignal(int sig, __sighandler_t handler) {
+  return signal(sig, handler);
+}
+
+/* System V signal(): the handler is reset when it runs and the signal is not
+ * blocked while it runs. In a strict-standard build (-std=c11, or
+ * _POSIX_C_SOURCE without _DEFAULT_SOURCE) the program's signal() is this
+ * call (__sysv_signal). */
+static __sighandler_t ct_ts_sysv_signal(int sig, __sighandler_t handler) {
+  struct sigaction act, old;
+  if (handler == SIG_ERR || sig <= 0 || sig >= NSIG) {
+    errno = EINVAL;
+    return SIG_ERR;
+  }
+  memset(&act, 0, sizeof(act));
+  act.sa_handler = handler;
+  sigemptyset(&act.sa_mask);
+  act.sa_flags = SA_RESETHAND | SA_NODEFER;
+  if (ct_ts_sigaction_impl(sig, &act, &old) < 0) return SIG_ERR;
+  return old.sa_handler;
+}
+CT_TS_EXPORT __sighandler_t sysv_signal(int sig, __sighandler_t handler) {
+  return ct_ts_sysv_signal(sig, handler);
+}
+CT_TS_EXPORT __sighandler_t __sysv_signal(int sig, __sighandler_t handler) {
+  return ct_ts_sysv_signal(sig, handler);
 }
 
 CT_TS_EXPORT int siginterrupt(int sig, int interrupt) {

@@ -116,6 +116,9 @@ long ct_kernel_copy_unreported(void *to, const void *from, unsigned long n) {
   stackable_linux_raw_syscall6(SYS_close, fds[1], 0, 0, 0, 0, 0);
   return result;
 }
+/* The runtime's note of a changed SIGCHLD action: nothing to note here. */
+void ct_note_sigchld_changed(int state) { (void)state; }
+
 long ct_kernel_copy(void *to, const void *from, unsigned long n) {
   return ct_kernel_copy_unreported(to, from, n);
 }

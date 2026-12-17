@@ -335,11 +335,14 @@ const faultFixtureSrc = """
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pty.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -376,6 +379,34 @@ static void append_pid(const char *path, const char *name, long pid) {
   if (fd < 0) _exit(94);
   if (write(fd, line, n) != n) _exit(95);
   close(fd);
+}
+
+extern __sighandler_t __sysv_signal(int, __sighandler_t);
+
+/* rt_sigaction(SIGCHLD, SIG_IGN), raw: through syscall(2), or at a syscall
+ * instruction of this program (which the shim traps). */
+struct raw_kaction {
+  void *handler;
+  unsigned long flags;
+  void *restorer;
+  unsigned long mask;
+};
+static long raw_ignore_sigchld(int inline_site, void *old) {
+  struct raw_kaction k = {(void *)SIG_IGN, 0, NULL, 0};
+#if defined(__x86_64__)
+  if (inline_site) {
+    long ret;
+    register long r10 __asm__("r10") = 8;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"((long)SYS_rt_sigaction), "D"((long)SIGCHLD),
+                       "S"(&k), "d"((long)old), "r"(r10)
+                     : "rcx", "r11", "memory");
+    return ret;
+  }
+#endif
+  (void)inline_site;
+  return syscall(SYS_rt_sigaction, SIGCHLD, &k, old, 8);
 }
 
 static volatile sig_atomic_t got_sigint;
@@ -778,6 +809,138 @@ int main(int argc, char **argv) {
     pid_t r = wait4(c, &status, 0, (struct rusage *)1);
     return r < 0 && errno == EFAULT ? 0 : 4;
   }
+  if (strncmp(mode, "krc-", 4) == 0) {
+    /* Children the kernel reaps. "-after" modes create the child FIRST, then
+     * ignore SIGCHLD through the named route, and only then let the child
+     * die (a pipe), so the child's own start saw SIGCHLD still handled and
+     * only the parent can tell. The others ignore SIGCHLD and then create a
+     * child that dies by SIGSEGV. */
+    const char *after = strstr(mode, "-after");
+    int p[2] = {-1, -1};
+    if (after != NULL) {
+      /* ready: the child is past its start (its check of this process's
+       * SIGCHLD); p: closed when it may die. */
+      int ready[2];
+      if (pipe(p) != 0 || pipe(ready) != 0) return 6;
+      pid_t c = fork();
+      if (c == 0) {
+        char b;
+        close(p[1]);
+        close(ready[0]);
+        if (write(ready[1], "r", 1) != 1) _exit(9);
+        close(ready[1]);
+        while (read(p[0], &b, 1) > 0) {
+        }
+        die_by(SIGSEGV);
+      }
+      close(p[0]);
+      close(ready[1]);
+      char r;
+      if (read(ready[0], &r, 1) != 1) return 6;
+      close(ready[0]);
+    }
+    if (strncmp(mode, "krc-signal", 10) == 0) {
+      signal(SIGCHLD, SIG_IGN);
+    } else if (strncmp(mode, "krc-sysv", 8) == 0) {
+      __sysv_signal(SIGCHLD, SIG_IGN);
+    } else if (strncmp(mode, "krc-ssignal", 11) == 0) {
+      ssignal(SIGCHLD, SIG_IGN);
+    } else if (strncmp(mode, "krc-raw-inline", 14) == 0) {
+      if (raw_ignore_sigchld(1, NULL) != 0) return 6;
+    } else if (strncmp(mode, "krc-raw-efault", 14) == 0) {
+      /* The old action's pointer is bad: the kernel installs the new action
+       * and then fails with EFAULT. */
+      if (raw_ignore_sigchld(0, (void *)1) == 0) return 6;
+    } else if (strncmp(mode, "krc-raw", 7) == 0) {
+      if (raw_ignore_sigchld(0, NULL) != 0) return 6;
+    } else if (strcmp(mode, "krc-nocldwait") == 0) {
+      /* At once: no child is needed. */
+      struct sigaction sa;
+      memset(&sa, 0, sizeof sa);
+      sa.sa_handler = on_sigint; /* any handler: the flag is what counts */
+      sa.sa_flags = SA_NOCLDWAIT;
+      sigaction(SIGCHLD, &sa, NULL);
+      return 0;
+    } else if (strcmp(mode, "krc-forkpty") == 0) {
+      /* A fork the C runtime makes itself. */
+      signal(SIGCHLD, SIG_IGN);
+      int master;
+      pid_t c = forkpty(&master, NULL, NULL, NULL);
+      if (c == 0) die_by(SIGSEGV);
+      usleep(300 * 1000);
+      return c > 0 ? 0 : 6;
+    } else if (strcmp(mode, "krc-exec") == 0 && argc == 3) {
+      /* The ignored SIGCHLD is inherited by the image exec'd here. */
+      signal(SIGCHLD, SIG_IGN);
+      char *args[] = {argv[2], "krc-fork-only", NULL};
+      execv(argv[2], args);
+      return 8;
+    } else if (strcmp(mode, "krc-fork-only") == 0) {
+      /* nothing to set: inherited */
+    } else if (strcmp(mode, "krc-no-child") == 0) {
+      signal(SIGCHLD, SIG_IGN);
+      usleep(100 * 1000);
+      return 0;
+    } else if (strcmp(mode, "krc-vfork") == 0 && argc == 3) {
+      /* glibc's own vfork, which no shim hook sees: only the child's own
+       * report can tell. */
+      signal(SIGCHLD, SIG_IGN);
+      pid_t c = vfork();
+      if (c == 0) {
+        char *args[] = {argv[2], "segv-now", NULL};
+        execv(argv[2], args);
+        _exit(8);
+      }
+      usleep(500 * 1000);
+      return 0;
+    } else {
+      return 2;
+    }
+    if (after != NULL) {
+      close(p[1]); /* now the child dies */
+    } else if (fork() == 0) {
+      die_by(SIGSEGV);
+    }
+    usleep(300 * 1000);
+    return 0;
+  }
+  if (strcmp(mode, "ns-mask") == 0 && argc >= 4) {
+    /* ns-mask task|proc <program> <args...>: in a user and mount namespace
+     * of its own, an empty tmpfs over this process's /proc/<pid>/task (its
+     * children files disappear) or over /proc (nothing of /proc is left),
+     * then <program> in this same pid. Exit 5: namespaces refused. */
+    char map[64];
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0) return 5;
+    int fd = open("/proc/self/setgroups", O_WRONLY);
+    if (fd < 0 || write(fd, "deny", 4) != 4) return 5;
+    close(fd);
+    snprintf(map, sizeof map, "0 %u 1", (unsigned)uid);
+    fd = open("/proc/self/uid_map", O_WRONLY);
+    if (fd < 0 || write(fd, map, strlen(map)) < 0) return 5;
+    close(fd);
+    snprintf(map, sizeof map, "0 %u 1", (unsigned)gid);
+    fd = open("/proc/self/gid_map", O_WRONLY);
+    if (fd < 0 || write(fd, map, strlen(map)) < 0) return 5;
+    close(fd);
+    if (mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL) != 0) return 5;
+    char target[64];
+    if (strcmp(argv[2], "task") == 0)
+      snprintf(target, sizeof target, "/proc/%ld/task", (long)getpid());
+    else
+      snprintf(target, sizeof target, "/proc");
+    if (mount("none", target, "tmpfs", 0, NULL) != 0) return 5;
+    execv(argv[3], argv + 3);
+    return 8;
+  }
+  if (strcmp(mode, "sleep-ms") == 0 && argc == 3) {
+    usleep(atoi(argv[2]) * 1000);
+    return 0;
+  }
+  if (strcmp(mode, "segv-now") == 0 && argc == 2) {
+    die_by(SIGSEGV);
+  }
   if (strcmp(mode, "wordexp-cmd") == 0 && argc == 2) {
     wordexp_t we;
     int r = wordexp("$(true)", &we, 0);
@@ -882,6 +1045,49 @@ int main(int argc, char **argv) {
   if (strstr(self, "afterempty") != NULL) send_frame(4, 11, c + 1, 11);
   return 0;
 }
+"""
+
+const staticKrcWrapperSrc = """
+/* No C runtime and no loader, so no shim: it forks a child that sleeps and
+ * then dies by SIGSEGV, ignores SIGCHLD, and execs argv[1] sleep-ms 900. The
+ * exec'd image is the first anything monitors; its child is inherited. */
+static long sys4(long n, long a, long b, long c, long d) {
+  long r;
+  register long r10 __asm__("r10") = d;
+  __asm__ volatile("syscall"
+                   : "=a"(r)
+                   : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10)
+                   : "rcx", "r11", "memory");
+  return r;
+}
+void cmain(long *sp) {
+  long argc = sp[0];
+  char **argv = (char **)(sp + 1);
+  char **envp = argv + argc + 1;
+  if (sys4(57 /* fork */, 0, 0, 0, 0) == 0) {
+    long ts[2];
+    ts[0] = 0;
+    ts[1] = 400000000;
+    sys4(35 /* nanosleep */, (long)ts, 0, 0, 0);
+    sys4(62 /* kill */, sys4(39 /* getpid */, 0, 0, 0, 0), 11, 0, 0);
+    sys4(60 /* exit */, 1, 0, 0, 0);
+  }
+  long k[4];
+  k[0] = 1; /* SIG_IGN */
+  k[1] = 0;
+  k[2] = 0;
+  k[3] = 0;
+  sys4(13 /* rt_sigaction */, 17 /* SIGCHLD */, (long)k, 0, 8);
+  char *args[4];
+  args[0] = argv[1];
+  args[1] = "sleep-ms";
+  args[2] = "900";
+  args[3] = 0;
+  sys4(59 /* execve */, (long)argv[1], (long)args, (long)envp, 0);
+  sys4(60, 8, 0, 0, 0);
+}
+__asm__(".globl _start\n_start:\n  mov %rsp, %rdi\n  and $-16, %rsp\n"
+        "  call cmain\n  hlt\n");
 """
 
 proc lossText(detail: string): string =
@@ -1921,6 +2127,136 @@ suite "io-mon processes killed by a fault signal":
     check res.exitCode == 0
     check losses.anyIt("was reaped without its status" in it)
     removeDir(work)
+
+  test "t_children_the_kernel_reaps_are_a_loss":
+    # A monitored process whose children the kernel reaps (SIGCHLD ignored,
+    # or SA_NOCLDWAIT): no wait and no reparenting, so a child's death by a
+    # fault signal reaches nobody. Each route must record the loss FROM THE
+    # PARENT itself (its pid on the record), not only through a child's own
+    # report at its start, which the "-after" cases rule out by creating the
+    # child before SIGCHLD is ignored.
+    let work = faultWork("krc")
+    proc krcRun(args: seq[string]; name: string):
+        tuple[root: int64, parent, child: seq[string], exit: int] =
+      let res = runMonitored(faultRequest(fixture, args, work, name))
+      result.exit = res.exitCode
+      for r in res.records:
+        if r.kind == mrProcessSpawn and "io-mon-root-spawn" in r.detail:
+          result.root = int64(r.childOsPid)
+      for r in res.records:
+        if r.kind == mrEventLoss and "are reaped by the kernel" in r.detail:
+          if int64(r.osPid) == result.root and
+              ("monitored process " & $result.root & " ") in r.detail:
+            result.parent.add lossText(r.detail)
+          else:
+            result.child.add lossText(r.detail)
+      checkpoint(name & ": exit " & $res.exitCode & " root " & $result.root &
+        " parent " & $result.parent & " child " & $result.child & " all " &
+        $res.records.filterIt(it.kind == mrEventLoss).mapIt(
+          lossText(it.detail)))
+    # Ignored, then a child: the parent records it when the child is made.
+    for mode in ["krc-signal", "krc-forkpty"]:
+      let r = krcRun(@[mode], mode)
+      check r.exit == 0
+      check r.parent.len >= 1
+    # A child, then ignored through each route: the parent records it when
+    # the action changes (a live child is counted then).
+    for mode in ["krc-signal-after", "krc-sysv-after", "krc-ssignal-after",
+                 "krc-raw-after", "krc-raw-inline-after",
+                 "krc-raw-efault-after"]:
+      let r = krcRun(@[mode], mode)
+      check r.exit == 0
+      check r.parent.len >= 1
+      check r.child.len == 0
+    # SA_NOCLDWAIT: at once, with no child at all.
+    block:
+      let r = krcRun(@["krc-nocldwait"], "krc-nocldwait")
+      check r.parent.len >= 1
+    # The ignored SIGCHLD inherited across an execve, the fork after it.
+    block:
+      let r = krcRun(@["krc-exec", fixture], "krc-exec")
+      check r.parent.len >= 1
+    # glibc's own vfork, unseen by the parent's shim: the child's report.
+    block:
+      let r = krcRun(@["krc-vfork", fixture], "krc-vfork")
+      check r.child.len >= 1
+    # Controls: no child, no loss; a child waited for is the ordinary loss.
+    block:
+      let r = krcRun(@["krc-no-child"], "no-child")
+      check r.parent.len == 0
+      check r.child.len == 0
+    # With no /proc at all (an empty tmpfs over it) nothing can be listed,
+    # and the shim of the image exec'd there cannot start either: the
+    # capture fails closed (incomplete, with a loss) rather than taking
+    # "nothing listed" for "no child".
+    block:
+      let res = runMonitored(faultRequest(fixture, @["ns-mask", "proc",
+        fixture, "krc-no-child"], work, "no-child-unlisted"))
+      if res.exitCode == 5:
+        skipOrRequireUserns("user and mount namespaces are unavailable")
+      else:
+        let losses = res.records.filterIt(it.kind == mrEventLoss).mapIt(
+          lossText(it.detail))
+        checkpoint("no-child-unlisted: exit " & $res.exitCode & " " &
+          $res.completeness & " " & $losses)
+        check res.completeness == mcIncomplete
+        check losses.len >= 1
+    let waited = runMonitored(faultRequest(fixture,
+      @["reap", "waitpid", $SIGSEGV, work / "waited.pid"], work, "waited"))
+    let waitedLosses = waited.records.filterIt(it.kind == mrEventLoss).mapIt(
+      lossText(it.detail))
+    checkpoint("waited: " & $waitedLosses)
+    check waitedLosses.anyIt(" died by SIGSEGV" in it)
+    check not waitedLosses.anyIt("are reaped by the kernel" in it)
+    removeDir(work)
+
+  test "t_a_child_inherited_across_exec_is_counted_at_start":
+    # The first monitored image is exec'd by a process no shim ran in, with
+    # SIGCHLD ignored and a child (no shim either) alive: only the image's
+    # own count of its children at start can see that child.
+    when defined(amd64):
+      let work = faultWork("krc-static")
+      let wrapper = work / "krc-wrapper"
+      writeFile(work / "krc-wrapper.c", staticKrcWrapperSrc)
+      let built = run(getEnv("CC", "cc"), @[work / "krc-wrapper.c", "-static",
+        "-nostdlib", "-nostartfiles", "-fno-stack-protector", "-fno-pie",
+        "-no-pie", "-o", wrapper])
+      checkpoint(built.output)
+      require built.code == 0
+      var req = faultRequest(wrapper, @[], work, "krc-static")
+      req.command = @[wrapper, fixture]
+      let res = runMonitored(req)
+      proc fromRoot(res: MonitorResult): bool =
+        ## The loss, recorded by the root (the wrapper's pid, which the
+        ## exec'd image keeps) and naming it.
+        var root = 0'i64
+        for r in res.records:
+          if r.kind == mrProcessSpawn and "io-mon-root-spawn" in r.detail:
+            root = int64(r.childOsPid)
+        res.records.anyIt(it.kind == mrEventLoss and
+          "are reaped by the kernel" in it.detail and int64(it.osPid) == root and
+          ("monitored process " & $root & " ") in it.detail)
+      let losses = res.records.filterIt(it.kind == mrEventLoss).mapIt(
+        lossText(it.detail))
+      checkpoint("krc-static: exit " & $res.exitCode & " " & $losses)
+      check fromRoot(res)
+      # The same without the children files (an empty tmpfs over this
+      # process's /proc/<pid>/task, mounted before the wrapper runs): the
+      # parent field of every /proc/<pid>/stat finds the child.
+      var masked = faultRequest(wrapper, @[], work, "krc-static-ppid")
+      masked.command = @[fixture, "ns-mask", "task", wrapper, fixture]
+      let mres = runMonitored(masked)
+      if mres.exitCode == 5:
+        skipOrRequireUserns("user and mount namespaces are unavailable")
+      else:
+        let mlosses = mres.records.filterIt(it.kind == mrEventLoss).mapIt(
+          lossText(it.detail))
+        checkpoint("krc-static-ppid: exit " & $mres.exitCode & " " & $mlosses)
+        check fromRoot(mres)
+      removeDir(work)
+    else:
+      echo "    SKIP: the static wrapper is x86_64 assembly"
+      skip()
 
   test "t_cancel_reaches_every_descendant_round_by_round":
     # root -> A -> B (a subreaper) -> C (setsid; B alive) -> D, and Y, a

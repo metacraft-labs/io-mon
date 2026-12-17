@@ -3041,8 +3041,13 @@ proc repro_linux_atfork_prepare() {.cdecl, raises: [].} =
   # mutable. Fork must copy that view only between complete publications.
   acquire(recordLock)
 
+proc noteChildCreatedOutsideHooks() {.raises: [].}
+
 proc repro_linux_atfork_parent() {.cdecl, raises: [].} =
   release(recordLock)
+  # Every fork through the C runtime, including the ones it makes itself
+  # (forkpty, daemon), runs this in the parent: the image has a child.
+  noteChildCreatedOutsideHooks()
 
 proc shimLocksFreeInForkChild(): bool {.raises: [].}
 
@@ -3524,6 +3529,8 @@ proc markChildInTreeLedger(childPid: int) {.raises: [].} =
   markTreeLedgerEntry(cint(childPid), linuxProcStartTicksSys(ledgerSyscall,
     childPid))
 
+proc checkKernelReapingAtStart() {.raises: [].}
+
 proc recordProcessStart() {.raises: [].} =
   # The tree-ledger entry first: it is the guard's liveness evidence, and it
   # must exist before this process runs any program code (shim init runs
@@ -3550,6 +3557,7 @@ proc recordProcessStart() {.raises: [].} =
   if selfImagePath.len == 0:
     record.detail.add " image=unresolved"
   emitRecord(record)
+  checkKernelReapingAtStart()
 
 proc emitEventLoss(detail: string; result: int64 = 0) {.raises: [].} =
   var record = baseRecord(mrEventLoss, moEventLoss)
@@ -4207,6 +4215,109 @@ proc ensureInitializedPreservingErrno() {.raises: [].} =
   let savedErrno = c_get_errno()
   ensureInitialized()
   c_set_errno(savedErrno)
+
+# CHILDREN THE KERNEL REAPS (docs/contributors/architecture.md, "The parent's
+# shim"). While SIGCHLD is ignored, or SA_NOCLDWAIT is set, the kernel reaps
+# this process's children itself: nobody waits and nothing is reparented, so
+# how a child ended is seen by no observer. That is a loss, recorded once per
+# image: for an ignored SIGCHLD once the image has a child (a route the shim
+# sees, a live child when it is turned on or found at init, or a child's own
+# report, below); for SA_NOCLDWAIT at once, as a child created through a route
+# the shim does not see cannot be ruled out. The action is always read from
+# the kernel. The state is per process: a fork child starts with no child.
+proc ct_trapsig_sigchld_state(): cint {.importc, cdecl, raises: [].}
+proc ct_linux_preload_has_live_children(): cint {.importc, cdecl,
+  raises: [].}
+proc ct_linux_preload_parent_ignores_sigchld(ppid: clong): cint {.importc,
+  cdecl, raises: [].}
+type
+  SigchldHook = proc (state: cint) {.cdecl, raises: [].}
+  ChildHook = proc () {.cdecl, raises: [].}
+proc registerSigchldHook(hook: SigchldHook)
+  {.importc: "ct_linux_preload_register_sigchld_hook", raises: [].}
+proc registerChildHook(hook: ChildHook)
+  {.importc: "ct_linux_preload_register_child_hook", raises: [].}
+
+var
+  krcPid: cint          ## the process the state below describes
+  krcState: cint        ## ct_trapsig_sigchld_state: 1 ignored, 2 NOCLDWAIT
+  krcChild: bool        ## this image has (had) a child
+  krcReported: bool     ## the loss is recorded
+
+proc krcCurrent() {.raises: [].} =
+  let pid = c_getpid()
+  if pid != krcPid:
+    krcPid = pid
+    krcChild = false
+    krcReported = false
+    krcState = ct_trapsig_sigchld_state()
+
+proc krcReport(initDone: bool) {.raises: [].} =
+  ## Records the loss once it is due: SA_NOCLDWAIT (or an action that could
+  ## not be read) at once, an ignored SIGCHLD once there is a child.
+  if krcReported or krcState == 0:
+    return
+  if krcState == 1 and not krcChild:
+    return
+  krcReported = true
+  if initDone:
+    ensureInitializedPreservingErrno()
+  emitEventLoss(kernelReapsDetail(int64(krcPid)))
+
+proc krcCountLiveChildren() {.raises: [].} =
+  ## When SIGCHLD is ignored: a child alive now (created earlier, or
+  ## inherited across an execve) counts; children that cannot be listed count
+  ## too (fail closed).
+  if krcState == 1 and not krcChild and
+      ct_linux_preload_has_live_children() != 0:
+    krcChild = true
+
+proc repro_hook_sigchld(state: cint) {.cdecl, raises: [].} =
+  ## A SIGCHLD action took effect (any thread: actions are per process).
+  ## Only the active image acts; a standing-down copy does nothing.
+  if bypassEvidence():
+    return
+  if ct_linux_preload_image_active() == 0:
+    return
+  krcCurrent()
+  krcState = state
+  krcCountLiveChildren()
+  krcReport(true)
+
+proc noteChildCreated() {.raises: [].} =
+  krcCurrent()
+  krcChild = true
+  # Read again: the action may have changed through a route that reported
+  # nothing, or in another thread.
+  krcState = ct_trapsig_sigchld_state()
+  krcReport(true)
+
+proc noteChildCreatedOutsideHooks() {.raises: [].} =
+  if ct_linux_preload_image_active() != 0 and not bypassEvidence():
+    noteChildCreated()
+
+proc repro_hook_child_created() {.cdecl, raises: [].} =
+  ## A child created through a route no spawn record covers (clone, _Fork,
+  ## system, popen, wordexp).
+  if bypassEvidence():
+    return
+  if ct_linux_preload_image_active() == 0:
+    return
+  noteChildCreated()
+
+proc checkKernelReapingAtStart() {.raises: [].} =
+  ## At process start: an ignored SIGCHLD inherited across an execve (with
+  ## the children inherited with it), and the backstop for routes this
+  ## process's parent's shim does not see: a parent that ignores SIGCHLD has
+  ## a child now, this process.
+  if ct_linux_preload_image_active() == 0:
+    return
+  krcCurrent()
+  krcCountLiveChildren()
+  krcReport(false)
+  let parent = c_getppid()
+  if parent > 1 and ct_linux_preload_parent_ignores_sigchld(clong(parent)) == 1:
+    emitEventLoss(kernelReapsDetail(int64(parent)))
 
 proc observationForOpen(flags: cint): MonitorObservationKind =
   if (flags and (OCreat or OTrunc or OAppend)) != 0:
@@ -5731,6 +5842,7 @@ proc classifyRawChildCreation(number, callResult: clong;
   case childClass
   of rccFork, rccVfork:
     let child = int(callResult)
+    noteChildCreated()
     if inlineTrap == 0:
       markChildInTreeLedger(child)
     var record = baseRecord(mrProcessSpawn, moExecute)
@@ -5742,6 +5854,7 @@ proc classifyRawChildCreation(number, callResult: clong;
     emitRecord(record)
     true
   of rccVmProcess:
+    noteChildCreated()
     true
   of rccForeignTls:
     emitEventLoss(rawSyscallSourceName(inlineTrap) & " nr=" & $number &
@@ -7445,6 +7558,7 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
   let savedErrno = c_get_errno()
   if ctx.result > 0:
     markChildInTreeLedger(int(ctx.result))
+    noteChildCreated()
     var record = baseRecord(mrProcessSpawn, moExecute)
     record.childOsPid = uint64(ctx.result)
     record.result = ctx.result.int64
@@ -7772,6 +7886,7 @@ proc recordPosixSpawn(ctx: var PosixSpawnContext; usePath: bool;
   # one naming the image a posix_spawn child runs (glibc's execve happens
   # below the interposed symbol), so a caller's NULL must not drop it.
   if ctx.result == 0 and childPid > 0:
+    noteChildCreated()
     var record = baseRecord(mrProcessSpawn, moExecute)
     record.childOsPid = uint64(childPid)
     record.result = ctx.result.int64
@@ -8329,6 +8444,8 @@ registerFcloseHook(repro_hook_fclose)
 registerConnectHook(repro_hook_connect)
 registerPipeHook(repro_hook_pipe)
 registerReapedHook(repro_hook_reaped)
+registerSigchldHook(repro_hook_sigchld)
+registerChildHook(repro_hook_child_created)
 registerPipe2Hook(repro_hook_pipe2)
 registerSocketpairHook(repro_hook_socketpair)
 registerSendfileHook(repro_hook_sendfile)
