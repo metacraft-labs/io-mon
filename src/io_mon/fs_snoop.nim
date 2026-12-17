@@ -3582,8 +3582,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
     #
     # DETERMINISM: `snapshot` yields elements in hash-slot order (non-deterministic
     # across runs), and two DISTINCT elements can tie in `canonicalOrder` because
-    # the identity key drops `seq` (decoded to 0). Sort the raw distinct elements —
-    # a total order, since they are unique — BEFORE decoding, so the stable
+    # the identity key drops `seq` (decoded to 0). Sort the distinct elements in a
+    # total order (detail, then raw bytes; see below), so the stable
     # canonical sort in `writeCanonicalInPlace` breaks those ties deterministically
     # and the depfile is byte-reproducible (the golden-regression invariant).
     var depDrained: seq[MonitorRecord] = @[]
@@ -3595,19 +3595,40 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
           observationKind: moEventLoss,
           detail: "dep-set blessing pin words changed during the run")
       var elems = h.depSet.snapshot()
-      elems.sort(proc (a, b: seq[byte]): int =
+      proc rawOrder(a, b: seq[byte]): int =
         let m = min(a.len, b.len)
         for i in 0 ..< m:
           if a[i] != b[i]: return cmp(a[i], b[i])
-        cmp(a.len, b.len))
+        cmp(a.len, b.len)
       # Words changed and then restored before the run ended pass the check
       # above; the stamps every blessed process put on its records catch them
       # in the merge (`expectedPinStamp` below).
-      for elem in elems:
+      # `elem` is an index into `elems`, so the sort does not copy the bytes.
+      var decoded: seq[tuple[rec: MonitorRecord, elem: int]] = @[]
+      for i, elem in elems:
         var ok = false
         let rec = decodeDepRecord(elem, ok)
         if ok:
-          depDrained.add rec
+          decoded.add (rec, i)
+      # The tie order is the record's `detail` first, and the raw bytes only
+      # after it. The raw bytes alone are not a content order: the element
+      # carries `detail` behind its LEB128 length, low 7 bits first, so two
+      # tied records were ordered by their detail lengths modulo 128. A
+      # detail carries the run id (`run=` token, `newRunId`), whose length
+      # varies from run to run (`$epochTime()` drops trailing zeros), so
+      # adding the same few bytes to every detail could move one across a
+      # multiple of 128 and swap two tied records: one process's in-band
+      # image-exemption reports (kind, pid, thread and path equal, seq 0)
+      # came out in a different order on two runs of one action, measured
+      # by tests/linux/test_io_mon_evidence_identical_across_launch_paths.
+      # The run id is the same in every record of a run, so comparing the
+      # details as strings orders such records by what they report.
+      decoded.sort(proc (a, b: typeof(decoded[0])): int =
+        result = cmp(a.rec.detail, b.rec.detail)
+        if result == 0:
+          result = rawOrder(elems[a.elem], elems[b.elem]))
+      for d in decoded:
+        depDrained.add d.rec
       # A SIGNALLED growth failure is never a silent drop: the set lacks an
       # element a producer had. It is an OOM growth failure, or an element a
       # producer published with `emitNoGrow` (the shim's descriptor-free loss
