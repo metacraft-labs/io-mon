@@ -36,10 +36,10 @@ const
   corpus = repoRoot / "research" / "adversarial-2026-06"
 
 when defined(macosx):
-  from build_test_shim import buildPrivateMacosShim
+  from build_test_shim import buildPrivateMacosShimWithDebugSwitches
 
   proc buildShim(): string =
-    buildPrivateMacosShim(repoRoot)
+    buildPrivateMacosShimWithDebugSwitches(repoRoot)
 
   proc cc(args: string) =
     let ccBin = getEnv("CC", "cc")

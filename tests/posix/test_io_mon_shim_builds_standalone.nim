@@ -119,8 +119,8 @@ suite "io-mon shim standalone relocation":
       check syms.contains("repro_monitor_shim_init")
       check syms.contains("repro_monitor_shim_version")
       when defined(linux):
-        check syms.contains("stackable_linux_preload_resolve_next")
-        check syms.contains("stackable_linux_preload_enter_hook")
-        check syms.contains("stackable_linux_preload_exit_hook")
-        check syms.contains("stackable_linux_raw_syscall6")
-        check syms.contains("stackable_linux_patch_absolute_jump_tx")
+        # The hook substrate is linked in, but is no longer exported: the
+        # version script keeps it out of the dynamic symbol table, because
+        # a monitored program could call it. The reviewed export list is
+        # `tests/linux/test_io_mon_shim_exports_only_reviewed_symbols.nim`.
+        check not syms.contains("stackable_linux_")

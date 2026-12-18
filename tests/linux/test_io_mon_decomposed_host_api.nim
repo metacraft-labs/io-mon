@@ -62,6 +62,7 @@ import foreign_preload_isolation
 import std/[monotimes, os, osproc, sequtils, streams, strutils, times, unittest]
 import std/posix except sleep
 import build_test_cli
+import build_test_shim
 import userns_requirement
 
 import io_mon                            # the PUBLIC host API
@@ -2224,25 +2225,49 @@ suite "io-mon processes killed by a fault signal":
       check built.code == 0
       checkpoint(level & ": " & reaperObjectFindings(obj).join("; "))
       check reaperObjectFindings(obj).len == 0
-    let linked = builtShimReaperFindings(shim)
+    # The published shim is linked with --strip-all, so the reaper's
+    # functions are located in a private build of the same image that keeps
+    # its static symbol table; the shared build/lib shim stays stripped.
+    let symbolized = buildPrivateLinuxShimWithSymbols(repoRoot)
+    let linked = builtShimReaperFindings(symbolized)
     checkpoint("built shim: " & linked.join("; "))
     check linked.len == 0
-    let program = run("readelf", @["-lhW", shim])
-    check program.code == 0
-    check "INTERP" notin program.output
-    let symbols = run("readelf", @["-sW", shim])
-    var entrySymbol = ""
-    for line in symbols.output.splitLines():
+    proc entryOf(image: string): int =
+      let header = run("readelf", @["-hW", image])
+      check header.code == 0
+      result = -1
+      for line in header.output.splitLines():
+        if "Entry point address:" in line:
+          result = parseHexInt(line.split(":")[1].strip())
+    var entrySymbol = -1
+    for line in run("readelf", @["-sW", symbolized]).output.splitLines():
       let f = line.splitWhitespace()
       if f.len >= 8 and f[7] == "ct_reaper_entry":
-        entrySymbol = f[1]
-    var entry = ""
-    for line in program.output.splitLines():
-      if "Entry point address:" in line:
-        entry = line.split(":")[1].strip()
-    checkpoint("entry " & entry & " ct_reaper_entry " & entrySymbol)
-    check entrySymbol.len > 0
-    check entry.len > 2 and parseHexInt(entry) == parseHexInt(entrySymbol)
+        entrySymbol = parseHexInt(f[1])
+    checkpoint("symbolized entry " & $entryOf(symbolized) &
+      " ct_reaper_entry " & $entrySymbol)
+    check entrySymbol > 0
+    check entryOf(symbolized) == entrySymbol
+    # The published (stripped) shim: no loader of its own, and its entry lies
+    # inside an executable section of the image (it has no symbol to name).
+    let program = run("readelf", @["-lW", shim])
+    check program.code == 0
+    check "INTERP" notin program.output
+    let entry = entryOf(shim)
+    checkpoint("stripped entry " & $entry)
+    check entry > 0
+    var inExecutableSection = false
+    for line in run("readelf", @["-SW", shim]).output.splitLines():
+      let open = line.find(']')
+      if open < 0 or not line.strip().startsWith("["): continue
+      let f = line[open + 1 .. ^1].splitWhitespace()
+      # Name Type Address Off Size ES Flg ...
+      if f.len >= 7 and f[1] == "PROGBITS":
+        let start = parseHexInt(f[2])
+        let size = parseHexInt(f[4])
+        if 'X' in f[6] and entry >= start and entry < start + size:
+          inExecutableSection = true
+    check inExecutableSection
     removeDir(work)
 
   removeDir(fixtureWork)

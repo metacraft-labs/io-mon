@@ -1,10 +1,10 @@
 ## Shared test helper: translate the legacy macOS "backend" A/B names into the
-## new DEBUG-ONLY per-mechanism diagnostic toggles.
+## new per-mechanism diagnostic toggles.
 ##
 ## The user-facing `IO_MON_MACOS_BACKEND` selector was REMOVED: on macOS the shim
 ## always runs BOTH monitoring mechanisms (interpose + body-patch) by default.
-## For DIAGNOSIS, NON-release (debug) shims honour two per-mechanism disable
-## toggles, each its own env var:
+## For DIAGNOSIS, a shim built with `-d:ioMonDebugEnvSwitches` honours two
+## per-mechanism disable toggles, each its own env var:
 ##   * IO_MON_DEBUG_DISABLE_BODYPATCH=1 → interpose only (body-patch skipped)
 ##   * IO_MON_DEBUG_DISABLE_INTERPOSE=1 → body-patch only (interpose stops
 ##     recording; its thunks forward to the named/body-patched entry)
@@ -15,11 +15,12 @@
 ##   * "interpose" → IO_MON_DEBUG_DISABLE_BODYPATCH=1 (interpose only).
 ##   * "bodypatch" → IO_MON_DEBUG_DISABLE_INTERPOSE=1 (body-patch only).
 ##
-## IMPORTANT: the toggles take effect ONLY in a NON-release (debug) shim. The
-## tests build the shim via `scripts/build_shim.sh`, whose default
-## `IO_MON_BUILD_MODE=debug` produces exactly such a shim, so the A/B arms work.
-## In a release shim the toggles are no-ops (both mechanisms always on), so an
-## A/B test built against a release shim would NOT see a disabled mechanism.
+## IMPORTANT: the toggles take effect ONLY in a shim built with
+## `-d:ioMonDebugEnvSwitches` (`buildPrivateMacosShimWithDebugSwitches` in
+## `build_test_shim.nim`). Every other shim, debug or release, ignores them,
+## because a monitored program sets its children's environment and must not
+## be able to switch their monitoring off; an A/B test against such a shim
+## would NOT see a disabled mechanism.
 
 import std/strtabs
 
