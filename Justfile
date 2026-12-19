@@ -44,6 +44,16 @@ test-portable:
 test-platform:
     nim e -d:ioMonPlatformTests scripts/run_tests.nims
 
+# Grade the foreign-preload isolation against agent-harbor's REAL
+# command-trace shim (tests/linux/test_io_mon_foreign_preload_isolation.nim,
+# built with -d:ioMonRealAgentHarborShim). Linux only. Run it in an
+# agent-harbor session, or with IO_MON_TEST_AGENT_HARBOR_SHIM naming the shim's
+# file; without one it fails. CI hosts have no agent-harbor, so no workflow
+# runs it (docs/contributors/building-and-testing.md, manual-only recipes).
+# ci-test-audit: manual-only (needs agent-harbor's command-trace shim, which CI hosts lack)
+test-real-agent-harbor-shim:
+    nim c -r --path:tests/helpers -d:ioMonRealAgentHarborShim --out:build/manual/test_io_mon_foreign_preload_isolation_real_shim tests/linux/test_io_mon_foreign_preload_isolation.nim
+
 # Lint all files
 lint: lint-nix lint-private-references
 

@@ -199,6 +199,42 @@ probe found no `unshare` and the cases skipped under `repro test` on any host.
 On a host that refuses unprivileged user namespaces, use `just test`, which
 keeps the skip.
 
+### Tests that need a btrfs the user can write
+
+The suite "a listed image on a shared-device file system (btrfs)" of
+`tests/linux/test_io_mon_image_exemption_by_identity.nim` checks how a listed
+image is matched where `/proc/self/maps` cannot tell two files apart: every
+btrfs subvolume shows the file system's one device there and numbers its
+inodes on its own. It creates two subvolumes, without privilege, in a btrfs
+this user can write: `IO_MON_TEST_BTRFS_DIR`, or else the first writable
+btrfs mount. btrfs cannot be mounted without privilege, not even in a user
+namespace, so where there is none its six cases skip, naming the reason.
+
+On a CI lane that skip is a runner defect. `IO_MON_REQUIRE_BTRFS=1` makes a
+missing btrfs fail the cases. The Linux Nix leg of `ci.yml` runs
+`scripts/ci_provide_btrfs.sh` first, which uses a writable btrfs the runner
+provides or mounts a fresh one on a loop device with sudo (GitHub-hosted
+runners) and exports `IO_MON_TEST_BTRFS_DIR`, and then sets
+`IO_MON_REQUIRE_BTRFS=1`. A self-hosted Linux image must provide a writable
+btrfs, or passwordless sudo with loop devices. To run the suite locally as
+root once:
+
+```sh
+truncate -s 512M /var/tmp/io-mon-btrfs.img && mkfs.btrfs -q /var/tmp/io-mon-btrfs.img
+sudo mkdir -p /mnt/io-mon-btrfs
+sudo mount -o loop,user_subvol_rm_allowed /var/tmp/io-mon-btrfs.img /mnt/io-mon-btrfs
+sudo chown "$(id -u):$(id -g)" /mnt/io-mon-btrfs
+IO_MON_TEST_BTRFS_DIR=/mnt/io-mon-btrfs IO_MON_REQUIRE_BTRFS=1 just test
+```
+
+`tests/portable/test_ci_linux_lane_requires_its_fixtures.nim` fails when a
+require switch that a test reads (`IO_MON_REQUIRE_*`,
+`IO_MON_TEST_REQUIRE_*`) is not set to `1` on every Linux Nix leg before the
+tests run, or when the leg stops running `scripts/ci_provide_btrfs.sh`.
+The Reprobuild flavour (`repro test`) does not forward
+`IO_MON_TEST_BTRFS_DIR`, so the suite skips there; the Nix leg is the one
+that checks it.
+
 ### Tests run without agent-harbor's command-trace shim
 
 In an agent-harbor session every process carries agent-harbor's
@@ -227,7 +263,8 @@ after two re-execs, the test stops with a message instead of running.
 `tests/portable/test_live_tests_isolate_foreign_preloads.nim` fails for a test
 file that does not import it first, and
 `tests/linux/test_io_mon_foreign_preload_isolation.nim` tests the module itself
-against a stand-in, and against the real shim when it is loaded.
+against a stand-in. `just test-real-agent-harbor-shim` (manual-only, see
+"Every test recipe runs in CI") runs the same file against the real shim.
 
 At `40a0adc` plus the workflow inventory repair, the macOS repeat passes all
 137 actions and launches all 45 isolated programs. The previous expectation
@@ -358,9 +395,23 @@ enforces this on every OS as part of `just test`. Its failure names each
 unscheduled recipe and its Justfile.
 
 When you add a test recipe, add the CI step with it. A recipe may skip CI
-only if it needs hardware that CI does not have. List such a recipe here as
-manual-only, give the reason, and extend the test with an explicit table for
-it. Do not loosen the matcher. No recipe is manual-only today.
+only if it needs hardware or software that CI does not have. List such a
+recipe here as manual-only, give the reason, mark it in the Justfile with a
+`# ci-test-audit: manual-only (<reason>)` line, and add it to the test's
+`ManualOnly` table. Do not loosen the matcher. A manual-only recipe fails,
+never skips, where its prerequisite is missing, and its cases are not part
+of `just test`, so CI reports no skip for them.
+
+Manual-only recipes:
+
+- `test-real-agent-harbor-shim` (Linux): grades the foreign-preload isolation
+  and the agent-harbor participant case of
+  `tests/linux/test_io_mon_foreign_preload_isolation.nim` against
+  agent-harbor's real command-trace shim, which CI hosts do not have. Run it
+  in an agent-harbor session (the shim the test starts with is used), or set
+  `IO_MON_TEST_AGENT_HARBOR_SHIM` to the shim's file. Run it before a
+  promotion from a host that has agent-harbor, and whenever the isolation
+  module or agent-harbor's shim changes.
 
 ### The downstream lane
 

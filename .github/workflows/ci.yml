@@ -253,6 +253,24 @@ jobs:
         shell: bash
         run: echo "IO_MON_TEST_REQUIRE_USERNS=1" >> "$GITHUB_ENV"
 
+      - name: Provide and require a btrfs the Linux tests can write
+        # The shared-device suite of
+        # tests/linux/test_io_mon_image_exemption_by_identity.nim needs a btrfs
+        # this user can write, where it creates subvolumes. Without one its six
+        # cases skipped on every Linux run. scripts/ci_provide_btrfs.sh uses
+        # one the runner provides, or mounts a fresh one on a loop device with
+        # sudo (GitHub-hosted runners), and exports IO_MON_TEST_BTRFS_DIR;
+        # IO_MON_REQUIRE_BTRFS=1 then makes a missing btrfs fail those cases
+        # instead of skipping them. A self-hosted Linux image must provide a
+        # writable btrfs, or passwordless sudo with loop devices.
+        # tests/portable/test_ci_linux_lane_requires_its_fixtures.nim fails if
+        # this step, or any other require switch the tests read, goes missing.
+        if: runner.os == 'Linux' && matrix.env == 'nix'
+        shell: bash
+        run: |
+          dev-exec bash scripts/ci_provide_btrfs.sh
+          echo "IO_MON_REQUIRE_BTRFS=1" >> "$GITHUB_ENV"
+
       - name: Run tests
         # See the note on `Run lint`: without pipefail, `| tee` masks failure.
         shell: bash

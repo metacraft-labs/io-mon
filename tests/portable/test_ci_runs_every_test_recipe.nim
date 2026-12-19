@@ -45,10 +45,13 @@
 ##   (d) it is a dependency of a scheduled recipe of the same Justfile
 ##       (`test: test-no-legacy-apis build` runs `test-no-legacy-apis`
 ##       first), directly or through other dependencies.
-## A recipe that genuinely cannot run in CI (it needs hardware CI lacks) is
-## not exempted here silently: it must be documented as manual-only in
-## building-and-testing.md, and this test extended with an explicit table for
-## it.
+## A recipe that genuinely cannot run in CI (it needs hardware or software CI
+## lacks) is not exempted silently: it is listed in `ManualOnly` below, and
+## is accepted as manual-only only while (e) the Justfile marks it with a
+## `# ci-test-audit: manual-only (...)` line among the comments right above
+## its header (the CI test audit reads the same marker), and
+## building-and-testing.md lists it as a manual-only recipe.  A `ManualOnly`
+## recipe that a workflow does schedule fails, so the table cannot go stale.
 ##
 ## CONTROLS.  The parser must find `test` and `test-realbuild-oracle` in the
 ## root Justfile, the walk must find `docs/site/Justfile` with its `test` and
@@ -95,8 +98,15 @@ const
     ## selects tests/portable, `-d:ioMonPlatformTests` the host-OS
     ## directories) out of the same directory set that `just test` runs in
     ## full on every lane.
+  ManualOnly = ["test-real-agent-harbor-shim"]
+    ## Root recipes no workflow can run, each listed as manual-only, with its
+    ## reason, in `ManualOnlyDoc`.  `test-real-agent-harbor-shim` needs
+    ## agent-harbor's real command-trace shim, which CI hosts do not have.
+  ManualOnlyDoc = "docs/contributors/building-and-testing.md"
+  ManualOnlyMarker = "# ci-test-audit: manual-only"
   RequiredRecipes = {
-    "Justfile": @["test", "test-realbuild-oracle"],
+    "Justfile": @["test", "test-realbuild-oracle",
+                 "test-real-agent-harbor-shim"],
     "docs/site/Justfile": @["test", "test-no-legacy-apis"],
   }
     ## Recipes the walk and the parser must find, or the verdict is vacuous.
@@ -646,11 +656,50 @@ for (path, required) in RequiredRecipes:
            "verdict is vacuous either way")
 
 echo "ci-schedules-tests: [2] every test recipe is scheduled"
+proc markedManualOnly(justfileText, name: string): bool =
+  ## Whether the comment block right above `name`'s header line holds the
+  ## manual-only marker.
+  let lines = justfileText.splitLines()
+  for i, line in lines:
+    if line.startsWith(name & ":") or line.startsWith(name & " ") or
+        line.startsWith("@" & name & ":"):
+      var j = i - 1
+      while j >= 0 and lines[j].strip().startsWith("#"):
+        if lines[j].strip().startsWith(ManualOnlyMarker): return true
+        dec j
+      return false
+
+proc documentedManualOnly(doc, name: string): bool =
+  ## Whether `doc` lists `name` in its manual-only recipe list.
+  let start = doc.find("Manual-only recipes:")
+  start >= 0 and ("- `" & name & "`") in doc[start .. ^1]
+
+let rootText = block:
+  var t = ""
+  for (path, text) in justfiles:
+    if path == RootJustfile: t = text
+  t
+let manualDoc = try: readFile(root / ManualOnlyDoc) except IOError: ""
+
 for v in classify(justfiles, workflowText, Subsumed):
   let label = (if v.justfile == RootJustfile: "" else: v.justfile & ": ") &
     "`" & v.name & "`"
-  if v.scheduled:
+  let manual = v.justfile == RootJustfile and v.name in ManualOnly
+  if v.scheduled and manual:
+    fail(label & " is listed in ManualOnly but a workflow runs it (" & v.how &
+         "): drop it from the table and from " & ManualOnlyDoc)
+  elif v.scheduled:
     pass(label & ": " & v.how)
+  elif manual:
+    if not markedManualOnly(rootText, v.name):
+      fail(label & " is listed in ManualOnly but the Justfile does not mark " &
+           "it with a `" & ManualOnlyMarker & " (<reason>)` line above it")
+    elif not documentedManualOnly(manualDoc, v.name):
+      fail(label & " is listed in ManualOnly but " & ManualOnlyDoc &
+           " does not list it under \"Manual-only recipes:\"")
+    else:
+      pass(label & ": manual-only, marked in the Justfile and listed in " &
+           ManualOnlyDoc)
   else:
     fail(label & " runs in no GitHub workflow (" & v.how & "). " &
          "Every test recipe must run in CI " &

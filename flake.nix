@@ -513,6 +513,10 @@
               pkgs.binutils
               pkgs.dpkg
               pkgs.rpm
+              # mkfs.btrfs for scripts/ci_provide_btrfs.sh, which gives the CI
+              # leg the btrfs that tests/linux/test_io_mon_image_exemption_by_identity.nim's
+              # shared-device suite requires there.
+              pkgs.btrfs-progs
             ]
             ++ config.pre-commit.settings.enabledPackages
             ++ [ config.pre-commit.settings.package ];

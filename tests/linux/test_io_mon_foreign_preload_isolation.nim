@@ -28,16 +28,22 @@
 ##      ignores agent-harbor's switch makes the probe stop with a message
 ##      after the bounded number of re-execs instead of running.
 ##   4. `t_isolation_removes_the_real_agent_harbor_shim`: the same as (2)
-##      with the real shim, when this test was started with one loaded.
-##      Skipped, saying so, where agent-harbor is not installed (CI).
+##      with the real shim. MANUAL-ONLY: it is compiled in only by
+##      `just test-real-agent-harbor-shim` (`-d:ioMonRealAgentHarborShim`),
+##      and there it fails, never skips, without a real shim. CI hosts do not
+##      have agent-harbor, so in `just test` it was a skip on every CI run;
+##      docs/contributors/building-and-testing.md lists the recipe as
+##      manual-only. The shim is the one this test was started with (an
+##      agent-harbor session), or else `IO_MON_TEST_AGENT_HARBOR_SHIM`.
 ##
 ## Mocks: the stand-in in (1)-(3) imitates the one property of agent-harbor's
 ## shim that matters here, re-adding itself to `LD_PRELOAD` at exec and
 ## `posix_spawn` unless `AH_CMDTRACE_DISABLE_AUTO_PROPAGATION` was set when
 ## it was initialised (agent-harbor `crates/ah-command-trace-shim/src/lib.rs`,
 ## `compute_init_decisions`). It is justified because CI hosts do not have
-## agent-harbor installed. Case (4) runs the real shim wherever it exists, so
-## the stand-in cannot drift from it unnoticed on the hosts where the problem
+## agent-harbor installed. Case (4), and the agent-harbor participant case of
+## the C-runtime suite below, run the real shim in the manual recipe, so the
+## stand-in cannot drift from it unnoticed on the hosts where the problem
 ## occurs.
 import foreign_preload_isolation
 
@@ -176,6 +182,21 @@ proc roleLine(output, role: string): string =
       return line
   ""
 
+const NoRealShim = "no real agent-harbor command-trace shim: this test " &
+  "was not started with one loaded, and IO_MON_TEST_AGENT_HARBOR_SHIM does " &
+  "not name one. Run `just test-real-agent-harbor-shim` in an agent-harbor " &
+  "session, or set IO_MON_TEST_AGENT_HARBOR_SHIM to the shim's file"
+
+proc realAgentHarborShim(): string =
+  ## The real agent-harbor command-trace shim: the one this test was started
+  ## with (the isolation module removed it and recorded its path), else the
+  ## file `IO_MON_TEST_AGENT_HARBOR_SHIM` names; "" when neither exists.
+  for candidate in [removedForeignPreload,
+                    getEnv("IO_MON_TEST_AGENT_HARBOR_SHIM")]:
+    if candidate.len > 0 and fileExists(candidate):
+      return candidate
+  ""
+
 suite "live tests run without a self-propagating foreign preload":
   let work = getTempDir() / ("io-mon-foreign-preload-" & $getCurrentProcessId())
   removeDir(work)
@@ -219,21 +240,21 @@ suite "live tests run without a self-propagating foreign preload":
     check "is still mapped after 2 re-execs" in r.output
     check roleLine(r.output, "self") == ""
 
-  test "t_isolation_removes_the_real_agent_harbor_shim":
-    let real = removedForeignPreload
-    if real.len == 0 or not fileExists(real):
-      checkpoint("this test was not started with agent-harbor's " &
-        "command-trace shim loaded, so the real shim cannot be graded here")
-      skip()
-    else:
-      let bare = run(control, @[AgentHarborShimName], probeEnv(real))
-      checkpoint("real shim, control (exit " & $bare.code & "):\n" & bare.output)
-      check "mapped=1" in roleLine(bare.output, "child")
-      let r = run(isolated, @[AgentHarborShimName], probeEnv(real))
-      checkpoint("real shim, isolated (exit " & $r.code & "):\n" & r.output)
-      check r.code == 0
-      check "mapped=0" in roleLine(r.output, "self")
-      check "mapped=0" in roleLine(r.output, "child")
+  when defined(ioMonRealAgentHarborShim):
+    test "t_isolation_removes_the_real_agent_harbor_shim":
+      let real = realAgentHarborShim()
+      if real.len == 0:
+        checkpoint(NoRealShim)
+        fail()
+      else:
+        let bare = run(control, @[AgentHarborShimName], probeEnv(real))
+        checkpoint("real shim, control (exit " & $bare.code & "):\n" & bare.output)
+        check "mapped=1" in roleLine(bare.output, "child")
+        let r = run(isolated, @[AgentHarborShimName], probeEnv(real))
+        checkpoint("real shim, isolated (exit " & $r.code & "):\n" & r.output)
+        check r.code == 0
+        check "mapped=0" in roleLine(r.output, "self")
+        check "mapped=0" in roleLine(r.output, "child")
 
   removeDir(work)
 
@@ -1261,11 +1282,15 @@ block cRuntimeFromList:
       # own entry is refused: its getppid and sched_yield resolve into libc,
       # not into one mapping of its own).
       var shims = @[("stand-in", getpidOnly)]
-      let real = getEnv("IO_MON_TEST_AGENT_HARBOR_SHIM")
-      if real.len > 0 and fileExists(real):
-        shims.add ("agent-harbor", real)
-      else:
-        checkpoint("IO_MON_TEST_AGENT_HARBOR_SHIM unset: the stand-in only")
+      # The real shim joins only in the manual build
+      # (`just test-real-agent-harbor-shim`), which fails without one.
+      when defined(ioMonRealAgentHarborShim):
+        let real = realAgentHarborShim()
+        if real.len > 0:
+          shims.add ("agent-harbor", real)
+        else:
+          checkpoint(NoRealShim)
+          fail()
       for (name, lib) in shims:
         for listed in [false, true]:
           let tag = "participant-" & name & (if listed: "-listed" else: "")
