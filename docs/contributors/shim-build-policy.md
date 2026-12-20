@@ -176,15 +176,34 @@ The `IO_MON_DEBUG_*` diagnostic toggles remain compiled in (they are
 All host threads publish through one process-local producer view. The shared
 table uses atomic inserts, but the view's list of mapped shards can grow and
 must have one caller at a time. Linux holds `recordLock` around publication,
-after muting recursive capture. The same lock already protects sequence-number
-assignment; neither operation nests the other.
+after muting recursive capture. A record's sequence number does not take that
+lock: it comes from an atomic counter, so a process the monitor does not
+record never waits on the lock at all.
 
-The fork prepare handler waits for that lock. Parent and child release their
-copies before further capture, and the child then replaces its inherited
-producer view. This keeps fork from copying a partially resized mapping list.
-The lock serializes publication within one process; separate processes retain
-the shared table's atomic publication protocol. Capture still finishes before
-the hook returns and reports loss on a failed publication.
+The fork prepare handler waits for that lock and holds it across the fork.
+Parent and child release their copies before further capture, and the child
+then replaces its inherited producer view. This keeps fork from copying a
+partially resized mapping list. The lock serializes publication within one
+process; separate processes retain the shared table's atomic publication
+protocol. Capture still finishes before the hook returns and reports loss on a
+failed publication.
+
+glibc's `fork` runs the prepare handlers before it takes its own stdio list
+lock and malloc arena locks, so a forking thread holds `recordLock` while it
+waits for those. A hooked call made by a thread that holds one of them (a
+signal handler that opens a file after interrupting `malloc`, or a
+`fopencookie` write callback that `fflush(NULL)` runs under the stdio list
+lock) must therefore never wait on `recordLock` without bound. A publication
+waits at most one second on one hold of the lock; then it drops its record and
+reports the loss through a pre-encoded frame written with raw system calls (or
+the dependency set's lock-free loss signal; when neither can be written, the
+loss stays pending and is published as an ordinary event-loss record at the
+shim's next report from normal context), so the capture reads incomplete,
+and every later publication that finds the same hold gives up at once.
+`tests/linux/test_io_mon_shim_record_lock_vs_fork.nim` makes such a call from
+a `fopencookie` callback while another thread is inside `fork`, preloaded and
+under `io-mon run`, and again with no file descriptor to spare on both
+transports.
 
 `test_io_mon_shared_producer_growth.nim` uses real pthreads, absent filesystem
 paths and fork/exec children to force growth and require complete capture of

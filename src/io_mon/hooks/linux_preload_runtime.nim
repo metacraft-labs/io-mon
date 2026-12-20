@@ -3256,6 +3256,200 @@ static void ct_iou_submissions_lost(void) {
                              "-io-uring-loss.iomon-frag",
                              ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0));
 }
+/* THE RECORD LOCK IS NEVER WAITED ON WITHOUT BOUND FROM A HOOK.
+ *
+ * The shim's record lock (`recordLock` in linux_preload.nim) serializes the
+ * publications of every host thread, and the shim's pthread_atfork prepare
+ * handler holds it across fork() so that a fork child copies the shared
+ * producer's process-local view only between complete publications. But
+ * glibc's fork() runs the prepare handlers FIRST and only then takes its own
+ * stdio list lock and the malloc arena locks, so a forking thread holds the
+ * record lock while it waits for those. A thread that holds one of them and
+ * makes a hooked call, such as a signal handler that opens a file after
+ * interrupting malloc, or a fopencookie write callback that fflush(NULL)
+ * runs under the stdio list lock, would wait on the record lock while the
+ * forking thread waits on it: the host would hang for ever.
+ *
+ * So a publication waits on the record lock for at most
+ * CT_RECORD_LOCK_PATIENCE_NS on any one hold of it. Every acquisition
+ * publishes a generation number of its own (`ct_record_lock_hold`) until it
+ * releases; a waiter that has seen the same hold for that long gives up and
+ * remembers its generation (`ct_record_lock_abandoned`), and every later
+ * publication that finds that same hold gives up without waiting. A hold
+ * that changes while a publication waits restarts its patience: the lock is
+ * making progress. The caller drops the record and reports the loss
+ * (ct_linux_report_record_lock_loss), so the capture reads incomplete.
+ *
+ * The wait itself is pthread_mutex_timedlock in short slices, so an
+ * ordinary release wakes the waiter at once; the slices' deadlines are on
+ * CLOCK_REALTIME, which is what timedlock takes (pthread_mutex_clocklock
+ * would need glibc 2.30), while the patience is measured on CLOCK_MONOTONIC
+ * through the system call itself (ct_raw_clock_gettime): a step of the wall
+ * clock can stretch one slice, never the patience. The clock reads take no
+ * lock and resolve nothing. A clock that cannot be read counts as the
+ * patience spent: the publication gives up, which costs a reported loss,
+ * never a hang. */
+#define CT_RECORD_LOCK_PATIENCE_NS 1000000000LL
+#define CT_RECORD_LOCK_SLICE_NS 10000000LL
+static unsigned long long ct_record_lock_generation = 0;
+static unsigned long long ct_record_lock_hold = 0;      /* 0: none noted */
+static unsigned long long ct_record_lock_abandoned = 0; /* 0: none */
+
+void ct_linux_record_lock_note_held(void) __attribute__((visibility("hidden")));
+void ct_linux_record_lock_note_held(void) {
+  unsigned long long g =
+      __atomic_add_fetch(&ct_record_lock_generation, 1, __ATOMIC_RELAXED);
+  if (g == 0) /* 0 means "no hold"; a 64-bit counter never gets here */
+    g = __atomic_add_fetch(&ct_record_lock_generation, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_record_lock_hold, g, __ATOMIC_RELEASE);
+}
+
+void ct_linux_record_lock_note_releasing(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_record_lock_note_releasing(void) {
+  __atomic_store_n(&ct_record_lock_hold, 0, __ATOMIC_RELEASE);
+}
+
+static long long ct_record_lock_mono_ns(void) {
+  struct timespec ts;
+  if (ct_raw_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+  return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
+}
+
+/* Take `lock` (the record lock) for a publication. Returns 1 with the lock
+ * held and the hold noted, or 0 when the publication must give up: the lock
+ * stayed with one hold for the whole patience, or with a hold some earlier
+ * publication already gave up on. errno is preserved. */
+int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock)
+    __attribute__((visibility("hidden")));
+int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock) {
+  if (pthread_mutex_trylock(lock) == 0) {
+    ct_linux_record_lock_note_held();
+    return 1;
+  }
+  int saved_errno = errno;
+  int acquired = 0;
+  unsigned long long seen = __atomic_load_n(&ct_record_lock_hold,
+                                            __ATOMIC_ACQUIRE);
+  long long since = ct_record_lock_mono_ns();
+  for (;;) {
+    if (seen != 0 &&
+        seen == __atomic_load_n(&ct_record_lock_abandoned, __ATOMIC_ACQUIRE)) {
+      /* The hold an earlier publication outlasted: do not wait on it again,
+       * unless it ended a moment ago. If it ended and another hold has
+       * begun since `seen` was read, that new hold is not the one given up
+       * on: wait for it with the whole patience. */
+      if (pthread_mutex_trylock(lock) == 0) {
+        ct_linux_record_lock_note_held();
+        acquired = 1;
+        break;
+      }
+      unsigned long long now_hold = __atomic_load_n(&ct_record_lock_hold,
+                                                    __ATOMIC_ACQUIRE);
+      if (now_hold != seen) {
+        seen = now_hold;
+        since = ct_record_lock_mono_ns();
+        continue;
+      }
+      break;
+    }
+    struct timespec until;
+    if (since < 0 || ct_raw_clock_gettime(CLOCK_REALTIME, &until) != 0) break;
+    until.tv_nsec += CT_RECORD_LOCK_SLICE_NS;
+    if (until.tv_nsec >= 1000000000L) {
+      until.tv_sec += 1;
+      until.tv_nsec -= 1000000000L;
+    }
+    int rc = pthread_mutex_timedlock(lock, &until);
+    if (rc == 0) {
+      ct_linux_record_lock_note_held();
+      acquired = 1;
+      break;
+    }
+    if (rc != ETIMEDOUT) break; /* not a wait this can finish: give up */
+    unsigned long long now_hold = __atomic_load_n(&ct_record_lock_hold,
+                                                  __ATOMIC_ACQUIRE);
+    long long now = ct_record_lock_mono_ns();
+    if (now < 0) break;
+    if (now_hold != seen) {
+      /* Another acquisition since: a new hold gets the whole patience. */
+      seen = now_hold;
+      since = now;
+      continue;
+    }
+    if (now - since >= CT_RECORD_LOCK_PATIENCE_NS) {
+      /* One hold for the whole patience. Remembered only when it is known:
+       * a hold not yet noted (its owner is between the acquisition and the
+       * note) is not anyone's to give up on for later publications. */
+      if (seen != 0)
+        __atomic_store_n(&ct_record_lock_abandoned, seen, __ATOMIC_RELEASE);
+      break;
+    }
+  }
+  errno = saved_errno;
+  return acquired;
+}
+
+/* A record dropped because the record lock could not be taken (above) is
+ * reported through a frame the shim pre-encoded at init: appended with raw
+ * system calls to this thread's own loss file in the fragment directory,
+ * which the host merges on both transports. When that file cannot be
+ * written (no descriptor left, or the report could not be armed), the loss
+ * is published into the dependency set without growing it
+ * (repro_dep_set_signal_loss), which the host grades incomplete too. When
+ * neither could be written (a process on the file transport has no set),
+ * the loss is left pending, and the shim publishes it as an ordinary
+ * event-loss record at its next report from normal context, at the latest
+ * at shutdown or before an exec (`reportShimSiteLosses`), as it does for a
+ * program pointer it could not copy. No lock, no allocation; once per
+ * process, since one loss is enough to keep the capture from reading
+ * complete. */
+static ct_fork_loss_frame ct_record_lock_loss;
+static int ct_record_lock_loss_reported_pid = 0;
+static volatile int ct_record_lock_loss_pending = 0;
+int ct_linux_take_record_lock_loss_pending(void)
+    __attribute__((visibility("hidden")));
+int ct_linux_take_record_lock_loss_pending(void) {
+  return __atomic_exchange_n(&ct_record_lock_loss_pending, 0,
+                             __ATOMIC_SEQ_CST) != 0;
+}
+int ct_linux_preload_arm_record_lock_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_arm_record_lock_loss_report(const unsigned char *frame,
+    long frame_len, long pid_offset, long tid_offset) {
+  return ct_arm_loss_frame(&ct_record_lock_loss, frame, frame_len,
+                           pid_offset, tid_offset);
+}
+void ct_linux_report_record_lock_loss(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_report_record_lock_loss(void) {
+  int saved_errno = errno;
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  if (__atomic_load_n(&ct_record_lock_loss_reported_pid, __ATOMIC_ACQUIRE) ==
+      (int)pid) {
+    errno = saved_errno;
+    return;
+  }
+  int written = 0;
+  long frame_len = __atomic_load_n(&ct_record_lock_loss.len, __ATOMIC_ACQUIRE);
+  if (frame_len > 0) {
+    long tid = ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+    written = ct_write_loss_frame(ct_record_lock_loss.bytes, frame_len,
+                                  ct_record_lock_loss.pid_offset,
+                                  ct_record_lock_loss.tid_offset,
+                                  "-record-lock-loss.iomon-frag", pid, tid);
+  }
+  if (!written && repro_dep_set_signal_loss != NULL)
+    written = repro_dep_set_signal_loss();
+  if (written)
+    __atomic_store_n(&ct_record_lock_loss_reported_pid, (int)pid,
+                     __ATOMIC_RELEASE);
+  else
+    __atomic_store_n(&ct_record_lock_loss_pending, 1, __ATOMIC_SEQ_CST);
+  errno = saved_errno;
+}
+
 static volatile int ct_copy_unchecked_pending = 0;
 /* Taken (and cleared) where the shim reports losses from normal context:
  * when no descriptor was available, the frame could not be written either. */
@@ -13041,6 +13235,59 @@ proc armCopyUncheckedLossReport*(frame: openArray[byte];
     return false
   cArmCopyUncheckedLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
+
+proc cRecordLockNoteHeld()
+  {.importc: "ct_linux_record_lock_note_held", nodecl, raises: [].}
+proc cRecordLockNoteReleasing()
+  {.importc: "ct_linux_record_lock_note_releasing", nodecl, raises: [].}
+proc cRecordLockAcquireBounded(lock: pointer): cint
+  {.importc: "ct_linux_record_lock_acquire_bounded", nodecl, raises: [].}
+proc cArmRecordLockLossReport(frame: pointer; frameLen: clong;
+                              pidOffset, tidOffset: clong): cint
+  {.importc: "ct_linux_preload_arm_record_lock_loss_report", nodecl,
+    raises: [].}
+proc cReportRecordLockLoss()
+  {.importc: "ct_linux_report_record_lock_loss", nodecl, raises: [].}
+
+proc recordLockNoteHeld*() {.raises: [].} =
+  ## The calling thread has just acquired the record lock: give this hold a
+  ## generation of its own (C note "THE RECORD LOCK IS NEVER WAITED ON
+  ## WITHOUT BOUND FROM A HOOK"). Every acquisition calls this.
+  cRecordLockNoteHeld()
+
+proc recordLockNoteReleasing*() {.raises: [].} =
+  ## The calling thread is about to release the record lock (or, in a fork
+  ## child, its copy of the forking thread's hold). Every release calls this.
+  cRecordLockNoteReleasing()
+
+proc recordLockAcquireBounded*(lock: pointer): bool {.raises: [].} =
+  ## Take the record lock (`lock` is its pthread mutex) for a publication,
+  ## noting the hold, or answer false after waiting one second on one hold,
+  ## or at once on a hold an earlier publication gave up on.
+  cRecordLockAcquireBounded(lock) == 1
+
+proc armRecordLockLossReport*(frame: openArray[byte];
+                              pidOffset, tidOffset: int): bool
+    {.raises: [].} =
+  ## The pre-encoded loss frame a process writes when it drops a record
+  ## because the record lock could not be taken.
+  if frame.len == 0:
+    return false
+  cArmRecordLockLossReport(unsafeAddr frame[0], clong(frame.len),
+    clong(pidOffset), clong(tidOffset)) == 1
+
+proc reportRecordLockLoss*() {.raises: [].} =
+  ## Report, once per process and without taking any lock, that a record was
+  ## dropped because the record lock could not be taken.
+  cReportRecordLockLoss()
+
+proc cTakeRecordLockLossPending(): cint
+  {.importc: "ct_linux_take_record_lock_loss_pending", nodecl, raises: [].}
+proc takeRecordLockLossPending*(): bool {.raises: [].} =
+  ## A record was dropped because the record lock could not be taken, and
+  ## neither the pre-encoded frame nor the dependency set's loss signal could
+  ## carry the report (`reportRecordLockLoss`): it is still owed.
+  cTakeRecordLockLossPending() != 0
 
 proc unseenForkCheck*(): bool {.inline, raises: [].} =
   ## The first act of every hook (`shouldBypass`, `bypassEvidence`), before

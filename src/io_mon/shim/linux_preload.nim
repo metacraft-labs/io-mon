@@ -2889,10 +2889,47 @@ proc resetIdentityCaches() {.raises: [].} =
   cachedPpid = 0
 
 proc processSeq(): uint64 =
+  ## The sequence number of the next record of this process: one atomic
+  ## add, taking no lock. `baseRecord` calls it for EVERY record, in a
+  ## process the monitor does not record too, from any hooked call,
+  ## including one a signal handler makes, or one a thread makes while it
+  ## holds a lock glibc's fork() takes after the pthread_atfork prepare
+  ## handlers (the stdio list lock, a malloc arena lock). It used to take
+  ## `recordLock`, which the shim's prepare handler holds across fork, so
+  ## such a call waited for ever on a forking thread that waited for the
+  ## glibc lock (`repro_linux_atfork_prepare`). Nothing relied on the lock
+  ## here beyond each number being unique and increasing: the number is
+  ## never paired with the order of publication, which the lock did not
+  ## serialize either. A fork child copies the counter as it was at the fork
+  ## and goes on counting from there, as before.
+  atomicAddFetch(addr nextProcessSeq, 1'u64, ATOMIC_RELAXED)
+
+proc acquireRecordLock() {.raises: [].} =
+  ## `recordLock`, waited on without bound, and the hold noted for the
+  ## bounded waiters (`recordLockNoteHeld`). Only for the atfork prepare
+  ## handler: no hook may wait on this lock without bound
+  ## (`acquireRecordLockForPublication`).
   acquire(recordLock)
-  inc nextProcessSeq
-  result = nextProcessSeq
+  recordLockNoteHeld()
+
+proc releaseRecordLock() {.raises: [].} =
+  ## Every release of `recordLock`, in the parent and, for the copy of the
+  ## forking thread's hold, in a fork child.
+  recordLockNoteReleasing()
   release(recordLock)
+
+proc acquireRecordLockForPublication(): bool {.raises: [].} =
+  ## `recordLock` for one publication, or false when the publication must
+  ## drop its record: a hook MUST NOT wait on it without bound, because the
+  ## atfork prepare handler holds it while the forking thread waits for
+  ## glibc locks the hook's own thread may hold
+  ## (`repro_linux_atfork_prepare`). A publication or fork in progress ends
+  ## in microseconds, so the wait is bounded at one second on one hold of
+  ## the lock, and a hold an earlier publication already gave up on is not
+  ## waited on at all (C note "THE RECORD LOCK IS NEVER WAITED ON WITHOUT
+  ## BOUND FROM A HOOK" in linux_preload_runtime.nim). A caller that gets
+  ## false reports the loss (`reportRecordLockLoss`).
+  recordLockAcquireBounded(addr recordLock)
 
 template withShimMuted(body: untyped) =
   inc disabled
@@ -3039,10 +3076,25 @@ proc markForkChildInTreeLedger() {.raises: [].} =
 proc repro_linux_atfork_prepare() {.cdecl, raises: [].} =
   # The shared table is atomic; its process-local mapped-shard sequence is
   # mutable. Fork must copy that view only between complete publications.
-  acquire(recordLock)
+  #
+  # LOCK ORDER WITH GLIBC'S FORK. glibc's fork() runs the prepare handlers
+  # FIRST and takes its own stdio list lock and the malloc arena locks only
+  # afterwards, so from here until the parent or child handler the forking
+  # thread holds `recordLock` while it waits for those glibc locks. Another
+  # thread may hold one of them and make a hooked call: a signal handler
+  # that opens a file after interrupting malloc, or a fopencookie write
+  # callback that fflush(NULL) runs under the stdio list lock. Had that hook
+  # waited here without bound, neither thread would ever go on. So no hook
+  # waits on `recordLock` without bound: a record's sequence number takes no
+  # lock (`processSeq`), and a publication waits at most one second on one
+  # hold, then drops its record and reports the loss
+  # (`acquireRecordLockForPublication`). This handler itself waits without
+  # bound, but only for a publication in progress, which takes microseconds
+  # and waits on nothing a forking thread holds.
+  acquireRecordLock()
 
 proc repro_linux_atfork_parent() {.cdecl, raises: [].} =
-  release(recordLock)
+  releaseRecordLock()
 
 proc shimLocksFreeInForkChild(): bool {.raises: [].}
 
@@ -3054,8 +3106,10 @@ proc repro_linux_atfork_child() {.exportc, cdecl, raises: [].} =
   # so `baseRecord` re-fetches them for the child's records. Runs inside fork()
   # in the child before fork() returns, so every child record sees fresh values.
   # prepare acquired this lock on the forking thread. Release the child's
-  # copy before detaching/re-attaching its private producer view.
-  release(recordLock)
+  # copy before detaching/re-attaching its private producer view. The hold's
+  # note goes with it, so the child's own publications never take the copy
+  # for a hold still in progress.
+  releaseRecordLock()
   # This child was seen: a hook must not take it for an unseen one.
   noteForkChildReset()
   # Sampled before anything below can take a lock: the memory is the
@@ -3441,11 +3495,27 @@ proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
     # All host threads share one producer. Its local shard mapping sequence
     # can grow even though the shared-memory inserts themselves are atomic.
     # Muting precedes the lock so allocation/file hooks cannot reenter it.
-    acquire(recordLock)
+    #
+    # The wait is bounded: the atfork prepare handler holds this lock while
+    # its thread waits for glibc locks this thread may hold
+    # (`repro_linux_atfork_prepare`). A record that cannot get the lock is
+    # dropped, and the loss is reported without taking any lock, through
+    # the pre-encoded frame this process armed at init, appended to a loss
+    # file in the fragment directory, which the host merges whichever
+    # transport the records take; or, when no file can be written, through
+    # the dependency set's lock-free loss signal
+    # (`repro_dep_set_signal_loss`); when neither can be written, the loss
+    # stays pending until `reportShimSiteLosses` publishes it from normal
+    # context. Either way the capture reads incomplete, never complete
+    # without the record. The record was not
+    # handed off, so the resolution dedup must not remember it.
+    if not acquireRecordLockForPublication():
+      reportRecordLockLoss()
+      return false
     try:
       appendFragmentRecord(fragmentDir, stamped)
     finally:
-      release(recordLock)
+      releaseRecordLock()
     # Arm the pthread-key thread-exit flush once per thread,
     # right after this thread's slot is open (appendFragmentRecord opened /
     # registered it above). libc then fires the value-destructor on this
@@ -3956,6 +4026,10 @@ const
     "a program pointer could not be copied through the kernel: a call the " &
     "shim must inspect failed (EFAULT; ENOMEM for a clone3), or one it " &
     "only observes went to the kernel unread"
+  RecordLockLossDetail =
+    "linux record lock held for over a second by one acquisition: a " &
+    "record was dropped rather than wait on, most likely, a fork in " &
+    "progress that waits for a lock the recording thread holds"
 
 # io_uring (architecture.md, "io_uring rings are refused, or a loss";
 # linux_preload_runtime.nim, "IO_URING RINGS ARE REFUSED, OR A LOSS"). The
@@ -4018,6 +4092,11 @@ proc reportShimSiteLosses() {.raises: [].} =
   # be what was missing.
   if takeCopyUnchecked():
     emitEventLoss(CopyUncheckedDetail)
+  # A record dropped because the record lock could not be taken, whose
+  # lock-free report could not be written either (no descriptor, and no
+  # dependency set to signal).
+  if takeRecordLockLossPending():
+    emitEventLoss(RecordLockLossDetail)
 
 proc reportImageExemptions() {.raises: [].} =
   ## In-band, after each scan: each listed object exempted from raw-syscall
@@ -4615,6 +4694,7 @@ var
   unseenForkReportArmed = true
   copyUncheckedReportArmed = true
   ioUringReportArmed = true
+  recordLockReportArmed = true
 
 proc encodeLossFrame(detail: string): tuple[frame: seq[byte];
                                             pidOffset, tidOffset: int] =
@@ -4690,6 +4770,19 @@ proc armCopyUncheckedReport(): bool {.raises: [].} =
   try:
     let encoded = encodeLossFrame(CopyUncheckedDetail)
     result = armCopyUncheckedLossReport(encoded.frame, encoded.pidOffset,
+      encoded.tidOffset)
+  except CatchableError:
+    result = false
+
+proc armRecordLockReport(): bool {.raises: [].} =
+  ## Pre-encode the event-loss frame written where a record is dropped
+  ## because the record lock could not be taken
+  ## (`acquireRecordLockForPublication`). False when it could not be armed.
+  if fragmentDir.len == 0:
+    return true
+  try:
+    let encoded = encodeLossFrame(RecordLockLossDetail)
+    result = armRecordLockLossReport(encoded.frame, encoded.pidOffset,
       encoded.tidOffset)
   except CatchableError:
     result = false
@@ -4938,6 +5031,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     copyUncheckedReportArmed =
       inlineLossReportArmed and armCopyUncheckedReport()
     ioUringReportArmed = inlineLossReportArmed and armIoUringReport()
+    recordLockReportArmed = inlineLossReportArmed and armRecordLockReport()
     # Read THIS incarnation's exec generation
     # (REPRO_MONITOR_EXEC_GEN, set/incremented by the parent's exec hook through
     # the child env; absent ⇒ 0, the root launch). Folded into the incarnation
@@ -5022,6 +5116,11 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   if not vmProcessReportArmed:
     # Likewise, the creation of a CLONE_VM process could not be reported.
     emitEventLoss("CLONE_VM process loss report unavailable")
+  if not recordLockReportArmed:
+    # Likewise, a record dropped because the record lock could not be taken
+    # could not be reported on the file transport (the set's loss signal
+    # needs no frame).
+    emitEventLoss("record-lock loss report unavailable")
   let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
   if collection.len > 0 and collection != "full:" & runId:
     emitEventLoss("invalid internal collection scope for active capture route")
