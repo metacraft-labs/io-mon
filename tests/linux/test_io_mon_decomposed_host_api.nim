@@ -319,9 +319,11 @@ proc runMonitoredBodyLines(): seq[string] =
 ##                            wait4, waitid, raw (wait4 at a syscall
 ##                            instruction of this program's own)
 ##   orphan <file>            leave a grandchild that writes its pid to <file>
-##                            and dies by SIGSEGV after the root has exited
+##                            and dies by SIGSEGV 3 s after the root has
+##                            exited
 ##   daemon <file>            double-fork a daemon that writes "<pid> <ppid>"
-##                            to <file>, then lives 3 s
+##                            to <file>, then lives until killed (at most
+##                            120 s)
 ##   linger <file>            leave a setsid'd grandchild (pid in <file>) and
 ##                            sleep 30 s
 ##   orphan-linger <file>     leave a setsid'd grandchild (pid in <file>) and
@@ -433,9 +435,24 @@ int main(int argc, char **argv) {
   if (strcmp(mode, "reap") == 0 && argc == 5) {
     const char *how = argv[2];
     int sig = atoi(argv[3]);
+    /* raw-nohang-null holds its child on a gate until it has polled. */
+    int gated = strcmp(how, "raw-nohang-null") == 0;
+    int gate[2] = {-1, -1};
+    if (gated && pipe(gate) != 0) return 4;
     pid_t child = fork();
     if (child < 0) return 4;
-    if (child == 0) die_by(sig);
+    if (child == 0) {
+      if (gated) {
+        /* Released by the parent, then dies 5 s late, as a loaded host can
+         * make it. */
+        char go;
+        close(gate[1]);
+        if (read(gate[0], &go, 1) != 1) _exit(97);
+        usleep(5 * 1000 * 1000);
+      }
+      die_by(sig);
+    }
+    if (gated) close(gate[0]);
     put_pid(argv[4], child);
     int status = 0;
     long got;
@@ -453,11 +470,23 @@ int main(int argc, char **argv) {
     } else if (strcmp(how, "raw-null") == 0) {
       got = raw_wait4(child, NULL, 0);
     } else if (strcmp(how, "raw-nohang-null") == 0) {
-      /* Polls that reap nothing, then the one that reaps it. */
-      do {
-        got = raw_wait4(child, NULL, WNOHANG);
-        if (got == 0) usleep(1000);
-      } while (got == 0);
+      /* Polls that reap nothing, then the one that reaps it. The number of
+       * polls is fixed, not set by how long the child takes to die: the
+       * shim records every call trapped at a syscall instruction of the
+       * program's own in a buffer of 4096 entries per process, and a child
+       * that died seconds late (a loaded host) made thousands of polls
+       * here, overflowed it and lost the reaping call's record. So the
+       * child is held on the gate while the first polls find it alive;
+       * once released, the parent waits for its end without reaping it
+       * (WNOWAIT, which the shim does not report), and the next poll
+       * reaps it. */
+      for (int i = 0; i < 3; i++)
+        if (raw_wait4(child, NULL, WNOHANG) != 0) return 7;
+      if (write(gate[1], "x", 1) != 1) return 7;
+      close(gate[1]);
+      siginfo_t si;
+      if (waitid(P_PID, child, &si, WEXITED | WNOWAIT) != 0) return 7;
+      got = raw_wait4(child, NULL, WNOHANG);
     } else if (strcmp(how, "syscall-null") == 0) {
       got = syscall(SYS_wait4, child, NULL, 0, NULL);
     } else {
@@ -480,6 +509,11 @@ int main(int argc, char **argv) {
          * been reparented (to the monitor's reaper). */
         put_pid(argv[2], getpid());
         while (getppid() == parent) usleep(1000);
+        /* Then lives on for 3 s, longer than the monitor's default windows
+         * for the tree to end after the root (500 ms each for the
+         * descendant guard and the reaper, per monitor): a loaded host can
+         * delay a death that long, so the case must not depend on them. */
+        usleep(3 * 1000 * 1000);
         die_by(SIGSEGV);
       }
       _exit(0);
@@ -501,7 +535,11 @@ int main(int argc, char **argv) {
         char text[64];
         snprintf(text, sizeof text, "%ld %ld", (long)getpid(), (long)getppid());
         put(argv[2], text);
-        sleep(3);
+        /* Lives until the test kills it: a fixed lifetime made the case
+         * depend on how quickly the capture was graded, and on a loaded
+         * host the daemon had already ended by then. The bound only keeps
+         * it from lingering when the test does not get that far. */
+        sleep(120);
         _exit(0);
       }
       _exit(0);
@@ -1453,6 +1491,21 @@ suite "io-mon decomposed host API":
 
     removeDir(work)
 
+template withDescendantGraceMs(ms: int; body: untyped) =
+  ## Runs `body` with the monitor's window for the tree to end after the root
+  ## (`IO_MON_LINUX_DESCENDANT_GRACE_MS`, read by the descendant guard and by
+  ## the reaper's settle) set to `ms`, then restores it. The window only
+  ## bounds a wait that ends as soon as the tree is empty, so a wide one
+  ## grades exactly what the default grades for a tree that ends in time.
+  let hadGrace = existsEnv("IO_MON_LINUX_DESCENDANT_GRACE_MS")
+  let savedGrace = getEnv("IO_MON_LINUX_DESCENDANT_GRACE_MS")
+  putEnv("IO_MON_LINUX_DESCENDANT_GRACE_MS", $ms)
+  try:
+    body
+  finally:
+    if hadGrace: putEnv("IO_MON_LINUX_DESCENDANT_GRACE_MS", savedGrace)
+    else: delEnv("IO_MON_LINUX_DESCENDANT_GRACE_MS")
+
 suite "io-mon processes killed by a fault signal":
   let shim = ensureShim()
   let fixtureWork = faultWork("fixture")
@@ -1559,10 +1612,17 @@ suite "io-mon processes killed by a fault signal":
     removeDir(work)
 
   test "t_an_orphan_killed_by_a_fault_is_reported_by_the_reaper":
+    # The orphan dies 3 s after the root, past the default window for the
+    # tree to end. Its death is reported when it happens within the window,
+    # so the window is widened: with the default one this case graded the
+    # orphan as detached whenever the host delayed its death (a loaded host
+    # did), not as dead.
     let work = faultWork("orphan")
     let pidFile = work / "grandchild.pid"
-    let res = runMonitored(faultRequest(fixture, @["orphan", pidFile], work,
-      "orphan"))
+    var res: MonitorResult
+    withDescendantGraceMs(120_000):
+      res = runMonitored(faultRequest(fixture, @["orphan", pidFile], work,
+        "orphan"))
     let grandchild = readPid(pidFile)
     checkpoint("orphan: " & $res.completeness & " " &
       $faultLosses(res.records))
@@ -1576,9 +1636,11 @@ suite "io-mon processes killed by a fault signal":
     # Two monitors in one host at once, each with an orphan killed by
     # SIGSEGV, and an unmonitored child of the host's own: each loss lands in
     # its own capture only, and the host's child keeps its status.
+    # The window is widened as in the case above.
     let work = faultWork("two")
     let fileA = work / "a.pid"
     let fileB = work / "b.pid"
+    var resA, resB: MonitorResult
     var a = startMonitor(faultRequest(fixture, @["orphan", fileA], work, "a"))
     var b = startMonitor(faultRequest(fixture, @["orphan", fileB], work, "b"))
     let own = startProcess(fixture, args = ["exit", "7"])
@@ -1587,8 +1649,9 @@ suite "io-mon processes killed by a fault signal":
       if not aDone: aDone = pollMonitor(a)
       if not bDone: bDone = pollMonitor(b)
       sleep(5)
-    let resA = finishMonitor(move(a))
-    let resB = finishMonitor(move(b))
+    withDescendantGraceMs(120_000):
+      resA = finishMonitor(move(a))
+      resB = finishMonitor(move(b))
     check own.waitForExit() == 7
     own.close()
     let pidA = readPid(fileA)
@@ -1605,11 +1668,15 @@ suite "io-mon processes killed by a fault signal":
     # A double-forked daemon keeps running after the capture, as before; its
     # parent while the capture lasts is the reaper (the shim file itself), not
     # init. It outlived the root, so its later I/O is not captured: the
-    # capture is incomplete and names it.
+    # capture is incomplete and names it. The window is 4 s, so the capture
+    # is graded more than 4 s after the root ends, as on a loaded host: the
+    # daemon must still be running then.
     let work = faultWork("daemon")
     let infoFile = work / "daemon.txt"
-    let res = runMonitored(faultRequest(fixture, @["daemon", infoFile], work,
-      "daemon"))
+    var res: MonitorResult
+    withDescendantGraceMs(4000):
+      res = runMonitored(faultRequest(fixture, @["daemon", infoFile], work,
+        "daemon"))
     awaitFile(infoFile)
     let fields = readFile(infoFile).splitWhitespace()
     let daemon = parseInt(fields[0])
