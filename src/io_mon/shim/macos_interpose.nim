@@ -929,8 +929,9 @@ proc emitRecord(record: MonitorRecord) {.raises: [].} =
 # prepare handler holds its record lock across the fork, so that a fork child
 # copies its shared producer's view only between complete publications, and
 # because glibc's fork takes its stdio list lock and malloc arena locks only
-# after the prepare handlers, it bounds every hook's wait on that lock instead
-# (`acquireRecordLockForPublication` in linux_preload.nim). The prepare
+# after the prepare handlers, it bounds every hook's wait on the fork's hold
+# of that lock instead (`acquireRecordLockForPublication` in
+# linux_preload.nim). The prepare
 # handler mutes the forking thread, so that hooks reached from libsystem's own
 # fork handlers (which run before ours in the child, and read the environment)
 # forward without taking a lock. The child handler then looks at each lock:

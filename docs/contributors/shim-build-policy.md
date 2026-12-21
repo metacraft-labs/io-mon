@@ -193,17 +193,39 @@ lock and malloc arena locks, so a forking thread holds `recordLock` while it
 waits for those. A hooked call made by a thread that holds one of them (a
 signal handler that opens a file after interrupting `malloc`, or a
 `fopencookie` write callback that `fflush(NULL)` runs under the stdio list
-lock) must therefore never wait on `recordLock` without bound. A publication
-waits at most one second on one hold of the lock; then it drops its record and
-reports the loss through a pre-encoded frame written with raw system calls (or
-the dependency set's lock-free loss signal; when neither can be written, the
-loss stays pending and is published as an ordinary event-loss record at the
-shim's next report from normal context), so the capture reads incomplete,
-and every later publication that finds the same hold gives up at once.
-`tests/linux/test_io_mon_shim_record_lock_vs_fork.nim` makes such a call from
-a `fopencookie` callback while another thread is inside `fork`, preloaded and
-under `io-mon run`, and again with no file descriptor to spare on both
-transports.
+lock or `malloc_stats(3)` under an arena lock) must therefore never wait on
+`recordLock` without bound. Every wait, a publication's and the prepare
+handler's, lasts at most one second on one hold the prepare handler took and
+30 seconds on one hold a publication took (a prepare handler that gives up
+takes nothing and the fork goes on as an interrupted one), and ends at once
+in a fork child made while it waited, where the hold's owner does not exist:
+the caller reads its process id before it marks its thread busy with the
+lock, so a fork from a signal handler after that mark is still seen. A publication that gives up drops its
+record and reports the loss
+through a pre-encoded frame written with raw system calls (or the dependency
+set's lock-free loss signal; when neither can be written, the loss stays
+pending and is written beside the next record the process publishes, or at
+the shim's next report from normal context), so the capture reads
+incomplete, and every later publication that finds the same hold gives up at
+once. Another publication's hold is waited on for long, not for ever: a
+publication takes no glibc lock and makes no hooked call under `recordLock`,
+and code that did would reopen this cycle, but a signal handler can still
+interrupt it and wait for something a hooked call's thread holds. A
+publication also disables its thread's cancellation
+(`pthread_setcancelstate`, atomic operations on the thread's own descriptor,
+no lock) until it releases the lock. A thread never waits on its own hold: a
+publication or `fork` from a signal handler that interrupted its thread's
+publication or wait gives up, or takes nothing and leaves the release to
+the interrupted owner. A fork child that skips monitor bookkeeping (an
+interrupted fork, a shim lock held at the fork, a raw fork of a
+multi-threaded parent) does so process-wide, so threads it creates later
+skip too.
+
+The waits use `pthread_mutex_clocklock` on `CLOCK_MONOTONIC`. It needs glibc
+2.30, above this policy's 2.28 floor, so the shim resolves it at load with the
+other real functions instead of linking it, and polls on `CLOCK_MONOTONIC`
+where it is missing. `tests/linux/test_io_mon_shim_record_lock_vs_fork.nim`
+and `tests/linux/test_io_mon_shim_record_lock_waits.nim` cover these waits.
 
 `test_io_mon_shared_producer_growth.nim` uses real pthreads, absent filesystem
 paths and fork/exec children to force growth and require complete capture of

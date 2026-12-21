@@ -82,6 +82,12 @@ proc buildPrivateLinuxShimInEnv*(repoRoot: string;
   ## inherits are the experiment.
   buildPrivateShimInEnv(repoRoot, "librepro_monitor_shim.so", "", [], env)
 
+proc buildPrivateLinuxShimInEnvWithFlags*(repoRoot: string;
+    flags: openArray[string]; env: StringTableRef): string =
+  ## The production Linux shim built with extra compiler flags from exactly
+  ## `env` (for example a release build of a test-only define).
+  buildPrivateShimInEnv(repoRoot, "librepro_monitor_shim.so", "", flags, env)
+
 proc buildPrivateLinuxShimWithFlags*(repoRoot: string;
                                      flags: openArray[string]): string =
   ## The production Linux shim built with extra compiler flags; see

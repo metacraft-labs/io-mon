@@ -679,6 +679,13 @@ when defined(ioMonInlineWindowTest):
 #define CT_INLINE_WINDOW_TEST 1
 """.}
 
+when defined(ioMonShimForkLockTest):
+  # Test-only record-lock controls (`ct_linux_record_lock_test`); never set
+  # by the production build.
+  {.emit: """
+#define IO_MON_SHIM_FORK_LOCK_TEST 1
+""".}
+
 {.emit: """
 #define _GNU_SOURCE
 #include <alloca.h>
@@ -3266,47 +3273,153 @@ static void ct_iou_submissions_lost(void) {
  * stdio list lock and the malloc arena locks, so a forking thread holds the
  * record lock while it waits for those. A thread that holds one of them and
  * makes a hooked call, such as a signal handler that opens a file after
- * interrupting malloc, or a fopencookie write callback that fflush(NULL)
- * runs under the stdio list lock, would wait on the record lock while the
- * forking thread waits on it: the host would hang for ever.
+ * interrupting malloc, a fopencookie write callback that fflush(NULL) runs
+ * under the stdio list lock, or one that malloc_stats(3) runs under an
+ * arena lock, would wait on the record lock while the forking thread waits
+ * on it: the host would hang for ever. So would a second fork, made by a
+ * thread that holds a lock a later prepare handler of the first fork waits
+ * for (an application's handler, registered before the shim's): its own
+ * prepare handler would wait on the first fork's hold.
  *
- * So a publication waits on the record lock for at most
- * CT_RECORD_LOCK_PATIENCE_NS on any one hold of it. Every acquisition
- * publishes a generation number of its own (`ct_record_lock_hold`) until it
- * releases; a waiter that has seen the same hold for that long gives up and
- * remembers its generation (`ct_record_lock_abandoned`), and every later
- * publication that finds that same hold gives up without waiting. A hold
- * that changes while a publication waits restarts its patience: the lock is
- * making progress. The caller drops the record and reports the loss
- * (ct_linux_report_record_lock_loss), so the capture reads incomplete.
+ * So every wait on the record lock, a publication's and the prepare
+ * handler's alike (ct_record_lock_take), waits for at most
+ * CT_RECORD_LOCK_PATIENCE_NS on any one hold the prepare handler took, and
+ * at most CT_RECORD_LOCK_PUBLICATION_PATIENCE_NS on any one hold a
+ * publication took (below). Every acquisition publishes a generation number
+ * of its own (`ct_record_lock_hold`, with CT_RECORD_LOCK_FORK_HOLD set on
+ * the prepare handler's) until it releases; a waiter that has seen the same
+ * hold for its patience gives up and remembers its generation
+ * (`ct_record_lock_abandoned`), and every later wait that finds that same
+ * hold gives up without waiting. A hold that changes while a waiter waits
+ * restarts its patience: the lock is making progress. A publication that
+ * gives up drops its record and reports the loss
+ * (ct_linux_report_record_lock_loss), so the capture reads incomplete. A
+ * prepare handler that gives up takes nothing, as for an INTERRUPTED fork
+ * (below): the fork goes on without the lock, and its child, whose copy of
+ * the producer's view may be mid-update, skips monitor bookkeeping until
+ * exec and reports a loss.
  *
- * The wait itself is pthread_mutex_timedlock in short slices, so an
- * ordinary release wakes the waiter at once; the slices' deadlines are on
- * CLOCK_REALTIME, which is what timedlock takes (pthread_mutex_clocklock
- * would need glibc 2.30), while the patience is measured on CLOCK_MONOTONIC
- * through the system call itself (ct_raw_clock_gettime): a step of the wall
- * clock can stretch one slice, never the patience. The clock reads take no
- * lock and resolve nothing. A clock that cannot be read counts as the
- * patience spent: the publication gives up, which costs a reported loss,
- * never a hang. */
+ * ANOTHER PUBLICATION'S HOLD IS WAITED ON FOR LONG. A publication holds
+ * the record lock only while it writes one record, and waits there for
+ * nothing a hook's thread can hold: it takes no glibc lock (the fragment is
+ * opened with open(2) and written with write(2), never through stdio; the
+ * shim allocates from its private heap, whose waits are bounded themselves)
+ * and makes no hooked call (it is muted). Nor can its thread be cancelled
+ * while it holds the lock: open(2) and write(2) are cancellation points,
+ * and a thread cancelled there would never release it, so a publication
+ * disables cancellation (pthread_setcancelstate, which changes the thread's
+ * own descriptor with atomic operations and takes no lock) from before its
+ * wait until after its release. Its usual long holds are a thread
+ * descheduled or stopped (by a debugger, say) while it publishes, and
+ * dropping records while it does would make a loaded host report
+ * incomplete captures for no cause: so its patience is long,
+ * CT_RECORD_LOCK_PUBLICATION_PATIENCE_NS (30 s). It is not unbounded,
+ * because a signal handler can still interrupt the publishing thread and
+ * wait there for something a hook's thread holds: a mutex whose owner then
+ * makes a hooked call waits on the record lock while the handler waits on
+ * the mutex. A hold that is not noted (its owner is between the acquisition
+ * and the note, or between the release's note and the unlock) is of no
+ * known kind: it gets a publication's patience and, since 0 names no hold,
+ * is never remembered as given up on. It is not waited on without bound,
+ * because a signal handler can stop its owner in that window as well, and
+ * a fork child can inherit a copy of the lock held there by a thread it
+ * does not have. Code that takes a glibc lock, or
+ * anything a hooked call can hold, under the record lock in a publication
+ * would reopen the cycle above and must not be added.
+ *
+ * A WAIT ENDS IN A FORK CHILD. A signal handler can fork while its thread
+ * waits for the record lock (in a publication or in the prepare handler).
+ * In the child the interrupted wait resumes on a copy of the lock that a
+ * thread of the parent holds, and that thread does not exist in the child:
+ * the copy is never released. So every caller reads the process id with a
+ * raw system call BEFORE it marks its thread busy with the lock (a handler
+ * that forks after the mark makes an INTERRUPTED fork, whose child resumes
+ * this wait), and the wait compares it after every slice and gives up once
+ * it finds itself in another process. Read after the mark, the id could
+ * already be the child's. Unlocking another thread's mutex, or
+ * initializing a locked one, would be undefined behaviour instead.
+ *
+ * The wait itself is pthread_mutex_clocklock on CLOCK_MONOTONIC in short
+ * slices, so an ordinary release wakes the waiter at once and no step of the
+ * wall clock stretches a slice or the patience. pthread_mutex_clocklock
+ * needs glibc 2.30 and the shim builds for 2.28, so the constructor resolves
+ * it (real_pthread_mutex_clocklock_ptr, primed with the other real
+ * functions: resolving it here could call into the host's allocator while
+ * the host holds its lock). Where it is missing the waiter polls instead:
+ * trylock, then a nap of CT_RECORD_LOCK_POLL_NS on CLOCK_MONOTONIC through
+ * the system call itself. The patience is measured on CLOCK_MONOTONIC
+ * through the system call too (ct_raw_clock_gettime). The clock reads take
+ * no lock and resolve nothing. A clock that cannot be read counts as the
+ * patience spent: the wait gives up, which costs a reported loss, never a
+ * hang.
+ *
+ * A THREAD NEVER WAITS ON ITS OWN HOLD. A signal handler can interrupt a
+ * publication, or a fork between its prepare and its parent or child
+ * handler, on the thread that holds the record lock or waits for it. The
+ * thread then marks itself busy with the lock (`ct_record_lock_busy`, set
+ * before the first attempt and cleared after the release or the give-up),
+ * and from inside the handler:
+ *   - a publication gives up at once rather than wait on its own thread;
+ *   - a fork() runs the prepare handler again, which takes nothing and
+ *     notes the fork as INTERRUPTED, as the private heap's prepare handler
+ *     does (PH_FORK_INTERRUPTED in private_heap_core.h). The parent handler
+ *     then releases nothing, and the interrupted publication or prepare
+ *     finishes and releases the lock itself in the parent; in the child,
+ *     where the handler may return, an interrupted wait gives up (above)
+ *     and an interrupted hold is released by its owner. The child handler
+ *     releases nothing either, and the child skips monitor bookkeeping
+ *     until exec and reports a loss, as a child does when another thread
+ *     held a shim lock at the fork (repro_linux_atfork_child).
+ * Forks nest that way (a handler's fork inside another fork's window), so
+ * what each prepare did is kept per thread and per nesting level. */
 #define CT_RECORD_LOCK_PATIENCE_NS 1000000000LL
+#define CT_RECORD_LOCK_PUBLICATION_PATIENCE_NS 30000000000LL
 #define CT_RECORD_LOCK_SLICE_NS 10000000LL
+#define CT_RECORD_LOCK_POLL_NS 200000L
+typedef int (*ct_mutex_clocklock_fn)(pthread_mutex_t *, clockid_t,
+                                     const struct timespec *);
+static ct_mutex_clocklock_fn real_pthread_mutex_clocklock_ptr = NULL;
 static unsigned long long ct_record_lock_generation = 0;
 static unsigned long long ct_record_lock_hold = 0;      /* 0: none noted */
 static unsigned long long ct_record_lock_abandoned = 0; /* 0: none */
+static __thread unsigned char ct_record_lock_busy;
+/* The cancellation state a publication found, restored at its release. */
+static __thread int ct_record_lock_cancel_state;
+/* Bit n of ct_record_lock_fork_taken: the prepare handler at nesting level n
+ * took the record lock (else it took nothing: its thread was busy, or the
+ * wait gave up). */
+static __thread unsigned ct_record_lock_fork_depth;
+static __thread unsigned long long ct_record_lock_fork_taken;
+#ifdef IO_MON_SHIM_FORK_LOCK_TEST
+static volatile int ct_record_lock_force_poll = 0;
+static volatile int ct_record_lock_signal_while_held = 0;
+static volatile int ct_record_lock_sleep_while_held_ms = 0;
+static unsigned long ct_record_lock_clocklock_slices = 0;
+static unsigned long ct_record_lock_poll_slices = 0;
+static volatile int ct_record_lock_signal_before_wait = 0;
+static long long ct_record_lock_publication_patience_ns =
+    CT_RECORD_LOCK_PUBLICATION_PATIENCE_NS;
+#define CT_RECORD_LOCK_PUBLICATION_PATIENCE()                                \
+  __atomic_load_n(&ct_record_lock_publication_patience_ns, __ATOMIC_RELAXED)
+#else
+#define CT_RECORD_LOCK_PUBLICATION_PATIENCE()                                \
+  CT_RECORD_LOCK_PUBLICATION_PATIENCE_NS
+#endif
 
-void ct_linux_record_lock_note_held(void) __attribute__((visibility("hidden")));
-void ct_linux_record_lock_note_held(void) {
+/* A hold's generation counts in steps of 2 from 2, so 0 stays "no hold" and
+ * bit 0 marks a hold the fork's prepare handler took. */
+#define CT_RECORD_LOCK_FORK_HOLD 1ULL
+static void ct_linux_record_lock_note_held(int fork_hold) {
   unsigned long long g =
-      __atomic_add_fetch(&ct_record_lock_generation, 1, __ATOMIC_RELAXED);
-  if (g == 0) /* 0 means "no hold"; a 64-bit counter never gets here */
-    g = __atomic_add_fetch(&ct_record_lock_generation, 1, __ATOMIC_RELAXED);
-  __atomic_store_n(&ct_record_lock_hold, g, __ATOMIC_RELEASE);
+      __atomic_add_fetch(&ct_record_lock_generation, 2, __ATOMIC_RELAXED);
+  if (g == 0) /* a 64-bit counter never wraps; keep 0 "no hold" anyway */
+    g = __atomic_add_fetch(&ct_record_lock_generation, 2, __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_record_lock_hold,
+                   g | (fork_hold ? CT_RECORD_LOCK_FORK_HOLD : 0),
+                   __ATOMIC_RELEASE);
 }
 
-void ct_linux_record_lock_note_releasing(void)
-    __attribute__((visibility("hidden")));
-void ct_linux_record_lock_note_releasing(void) {
+static void ct_linux_record_lock_note_releasing(void) {
   __atomic_store_n(&ct_record_lock_hold, 0, __ATOMIC_RELEASE);
 }
 
@@ -3316,31 +3429,69 @@ static long long ct_record_lock_mono_ns(void) {
   return (long long)ts.tv_sec * 1000000000LL + (long long)ts.tv_nsec;
 }
 
-/* Take `lock` (the record lock) for a publication. Returns 1 with the lock
- * held and the hold noted, or 0 when the publication must give up: the lock
- * stayed with one hold for the whole patience, or with a hold some earlier
- * publication already gave up on. errno is preserved. */
-int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock)
-    __attribute__((visibility("hidden")));
-int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock) {
-  if (pthread_mutex_trylock(lock) == 0) {
-    ct_linux_record_lock_note_held();
-    return 1;
+/* One slice of the wait: 0 with the lock taken, ETIMEDOUT when the slice
+ * passed without it, anything else when this wait cannot finish. */
+static int ct_record_lock_wait_slice(pthread_mutex_t *lock) {
+  ct_mutex_clocklock_fn clocklock =
+      __atomic_load_n(&real_pthread_mutex_clocklock_ptr, __ATOMIC_RELAXED);
+#ifdef IO_MON_SHIM_FORK_LOCK_TEST
+  if (__atomic_load_n(&ct_record_lock_force_poll, __ATOMIC_RELAXED))
+    clocklock = NULL;
+#endif
+  if (clocklock != NULL) {
+#ifdef IO_MON_SHIM_FORK_LOCK_TEST
+    __atomic_add_fetch(&ct_record_lock_clocklock_slices, 1, __ATOMIC_RELAXED);
+#endif
+    struct timespec until;
+    if (ct_raw_clock_gettime(CLOCK_MONOTONIC, &until) != 0) return EINVAL;
+    until.tv_nsec += CT_RECORD_LOCK_SLICE_NS;
+    if (until.tv_nsec >= 1000000000L) {
+      until.tv_sec += 1;
+      until.tv_nsec -= 1000000000L;
+    }
+    return clocklock(lock, CLOCK_MONOTONIC, &until);
   }
+#ifdef IO_MON_SHIM_FORK_LOCK_TEST
+  __atomic_add_fetch(&ct_record_lock_poll_slices, 1, __ATOMIC_RELAXED);
+#endif
+  if (pthread_mutex_trylock(lock) == 0) return 0;
+  struct timespec nap = {0, CT_RECORD_LOCK_POLL_NS};
+  long nr = SYS_clock_nanosleep;
+#if defined(SYS_clock_nanosleep_time64) && __SIZEOF_LONG__ == 4
+  if (sizeof(nap.tv_sec) == 8) nr = SYS_clock_nanosleep_time64;
+#endif
+  /* An interrupted nap (EINTR) is a short slice: the caller loops. */
+  (void)ct_raw_syscall6(nr, (long)CLOCK_MONOTONIC, 0, (long)&nap, 0, 0, 0);
+  return pthread_mutex_trylock(lock) == 0 ? 0 : ETIMEDOUT;
+}
+
+/* Take `lock` (the record lock), noting the hold as a fork's (`fork_hold`,
+ * the prepare handler) or a publication's. Returns 1 with the lock held, or
+ * 0 when the wait must give up: the lock stayed with one hold for that
+ * hold's whole patience, or with a hold some earlier wait already gave up
+ * on, or the waiter finds itself in a process other than `pid`, which the
+ * caller read before it marked its thread busy (a fork child made since).
+ * errno is preserved. The caller deals with its thread's busy mark. */
+static int ct_record_lock_take(pthread_mutex_t *lock, int fork_hold,
+                               long pid) {
   int saved_errno = errno;
   int acquired = 0;
+  if (pthread_mutex_trylock(lock) == 0) {
+    ct_linux_record_lock_note_held(fork_hold);
+    errno = saved_errno;
+    return 1;
+  }
   unsigned long long seen = __atomic_load_n(&ct_record_lock_hold,
                                             __ATOMIC_ACQUIRE);
   long long since = ct_record_lock_mono_ns();
   for (;;) {
     if (seen != 0 &&
         seen == __atomic_load_n(&ct_record_lock_abandoned, __ATOMIC_ACQUIRE)) {
-      /* The hold an earlier publication outlasted: do not wait on it again,
+      /* The hold an earlier wait outlasted: do not wait on it again,
        * unless it ended a moment ago. If it ended and another hold has
        * begun since `seen` was read, that new hold is not the one given up
        * on: wait for it with the whole patience. */
       if (pthread_mutex_trylock(lock) == 0) {
-        ct_linux_record_lock_note_held();
         acquired = 1;
         break;
       }
@@ -3353,20 +3504,16 @@ int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock) {
       }
       break;
     }
-    struct timespec until;
-    if (since < 0 || ct_raw_clock_gettime(CLOCK_REALTIME, &until) != 0) break;
-    until.tv_nsec += CT_RECORD_LOCK_SLICE_NS;
-    if (until.tv_nsec >= 1000000000L) {
-      until.tv_sec += 1;
-      until.tv_nsec -= 1000000000L;
-    }
-    int rc = pthread_mutex_timedlock(lock, &until);
+    if (since < 0) break;
+    int rc = ct_record_lock_wait_slice(lock);
     if (rc == 0) {
-      ct_linux_record_lock_note_held();
       acquired = 1;
       break;
     }
     if (rc != ETIMEDOUT) break; /* not a wait this can finish: give up */
+    /* A signal handler forked while this thread waited, and this is the
+     * child: the hold it waits on belongs to a thread that is not here. */
+    if (ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) != pid) break;
     unsigned long long now_hold = __atomic_load_n(&ct_record_lock_hold,
                                                   __ATOMIC_ACQUIRE);
     long long now = ct_record_lock_mono_ns();
@@ -3377,18 +3524,201 @@ int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock) {
       since = now;
       continue;
     }
-    if (now - since >= CT_RECORD_LOCK_PATIENCE_NS) {
-      /* One hold for the whole patience. Remembered only when it is known:
-       * a hold not yet noted (its owner is between the acquisition and the
-       * note) is not anyone's to give up on for later publications. */
+    /* A hold that is not noted (0) gets a publication's patience: it must
+     * not be waited on without bound either (above). */
+    long long patience = (seen & CT_RECORD_LOCK_FORK_HOLD)
+                             ? CT_RECORD_LOCK_PATIENCE_NS
+                             : CT_RECORD_LOCK_PUBLICATION_PATIENCE();
+    if (now - since >= patience) {
+      /* One hold for the whole patience of its kind. Remembered only when
+       * it is known: 0 names no hold that a later wait could find. */
       if (seen != 0)
         __atomic_store_n(&ct_record_lock_abandoned, seen, __ATOMIC_RELEASE);
       break;
     }
   }
+  if (acquired) ct_linux_record_lock_note_held(fork_hold);
   errno = saved_errno;
   return acquired;
 }
+
+/* Give back the record lock, whoever took it. */
+static void ct_record_lock_unlock(pthread_mutex_t *lock) {
+  ct_linux_record_lock_note_releasing();
+  pthread_mutex_unlock(lock);
+  ct_record_lock_busy = 0;
+}
+
+/* Take `lock` (the record lock) for a publication. Returns 1 with the lock
+ * held, the hold noted, this thread marked busy and its cancellation
+ * disabled until ct_linux_record_lock_release, or 0 when the publication
+ * must give up: this thread already holds the lock or waits for it (a
+ * signal handler interrupted that), or the wait gave up
+ * (ct_record_lock_take). errno is preserved. */
+int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock)
+    __attribute__((visibility("hidden")));
+int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock) {
+  if (ct_record_lock_busy) return 0; /* never wait on this thread's own */
+  int saved_errno = errno;
+  /* Before the busy mark: see "A WAIT ENDS IN A FORK CHILD". */
+  long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  ct_record_lock_busy = 1;
+  int old_state = PTHREAD_CANCEL_ENABLE;
+  (void)pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &old_state);
+#ifdef IO_MON_SHIM_FORK_LOCK_TEST
+  /* Test only: deliver a signal to this thread after the busy mark and
+   * before the first attempt, so a test can fork from a handler there. */
+  int early_sig = __atomic_exchange_n(&ct_record_lock_signal_before_wait, 0,
+                                      __ATOMIC_ACQ_REL);
+  if (early_sig != 0)
+    (void)ct_raw_syscall6(SYS_tgkill, pid,
+                          ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0),
+                          early_sig, 0, 0, 0);
+#endif
+  int acquired = ct_record_lock_take(lock, 0, pid);
+  if (!acquired) {
+    ct_record_lock_busy = 0;
+    (void)pthread_setcancelstate(old_state, NULL);
+    errno = saved_errno;
+    return 0;
+  }
+  ct_record_lock_cancel_state = old_state;
+#ifdef IO_MON_SHIM_FORK_LOCK_TEST
+  /* Test only: deliver a signal to this thread while it holds the lock, so
+   * a test can fork from a handler that interrupted a publication; or wait
+   * at a cancellation point while holding it, so a test can cancel the
+   * thread there. */
+  int sig = __atomic_exchange_n(&ct_record_lock_signal_while_held, 0,
+                                __ATOMIC_ACQ_REL);
+  if (sig != 0)
+    (void)ct_raw_syscall6(SYS_tgkill,
+                          ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                          ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0),
+                          sig, 0, 0, 0);
+  int sleep_ms = __atomic_exchange_n(&ct_record_lock_sleep_while_held_ms, 0,
+                                     __ATOMIC_ACQ_REL);
+  if (sleep_ms > 0) {
+    struct timespec ts = {sleep_ms / 1000, (sleep_ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL); /* a cancellation point */
+  }
+#endif
+  errno = saved_errno;
+  return 1;
+}
+
+/* Give back a hold ct_linux_record_lock_acquire_bounded took, and the
+ * thread's cancellation state with it. */
+void ct_linux_record_lock_release(pthread_mutex_t *lock)
+    __attribute__((visibility("hidden")));
+void ct_linux_record_lock_release(pthread_mutex_t *lock) {
+  int saved_errno = errno;
+  int state = ct_record_lock_cancel_state;
+  ct_record_lock_unlock(lock);
+  (void)pthread_setcancelstate(state, NULL);
+  errno = saved_errno;
+}
+
+/* The pthread_atfork prepare handler's part: take the record lock, unless
+ * this thread is busy with it (a signal handler forked while the thread
+ * held the lock or waited for it) or the wait gives up
+ * (ct_record_lock_take: one hold for the whole patience of its kind, a
+ * fork's or a publication's, or a fork child made while waiting). Taking
+ * nothing makes the fork INTERRUPTED. */
+void ct_linux_record_lock_fork_prepare(pthread_mutex_t *lock)
+    __attribute__((visibility("hidden")));
+void ct_linux_record_lock_fork_prepare(pthread_mutex_t *lock) {
+  unsigned level = ct_record_lock_fork_depth++;
+  int taken = 0;
+  if (!ct_record_lock_busy && level < 64) {
+    /* Before the busy mark: see "A WAIT ENDS IN A FORK CHILD". */
+    long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+    ct_record_lock_busy = 1;
+    taken = ct_record_lock_take(lock, 1, pid);
+    if (!taken) ct_record_lock_busy = 0;
+  }
+  if (level < 64) {
+    if (taken) ct_record_lock_fork_taken |= 1ULL << level;
+    else ct_record_lock_fork_taken &= ~(1ULL << level);
+  }
+}
+
+/* The parent and child handlers' part: give back what the matching prepare
+ * took. Returns 1 when it had taken the lock, 0 when that fork was
+ * INTERRUPTED (nothing was taken, so nothing is released here). */
+int ct_linux_record_lock_fork_release(pthread_mutex_t *lock)
+    __attribute__((visibility("hidden")));
+int ct_linux_record_lock_fork_release(pthread_mutex_t *lock) {
+  if (ct_record_lock_fork_depth == 0) return 0; /* no matching prepare */
+  unsigned level = --ct_record_lock_fork_depth;
+  if (level >= 64 || !(ct_record_lock_fork_taken & (1ULL << level)))
+    return 0;
+  ct_record_lock_fork_taken &= ~(1ULL << level);
+  ct_record_lock_unlock(lock);
+  return 1;
+}
+
+#ifdef IO_MON_SHIM_FORK_LOCK_TEST
+/* Test only: take the record lock as the fork's prepare handler does (1) or
+ * as a publication does (7), or give it back (0), or (2) note a new fork
+ * hold while still holding it, so a waiter sees the lock change hands;
+ * force (3) or stop forcing (4) the polling wait; (5) deliver signal `arg`
+ * to the next thread that takes the lock for a publication, while it holds
+ * it; (6) whether the clocklock wait is available; (8) make the next
+ * publication wait `arg` ms at a cancellation point while it holds the
+ * lock; how many wait slices used clocklock (9) or polled (10); (11)
+ * deliver signal `arg` to the next thread that takes the lock for a
+ * publication, after it marks itself busy and before its first attempt;
+ * (12) set the patience on a publication's hold to `arg` ms; (13) the
+ * default patience on a publication's hold, in ms; (14) withdraw the note
+ * of the hold the calling thread has, without releasing the lock, so a
+ * waiter sees a hold that is not noted (as between a release's note and
+ * its unlock). */
+long ct_linux_record_lock_test(pthread_mutex_t *lock, int op, int arg)
+    __attribute__((visibility("hidden")));
+long ct_linux_record_lock_test(pthread_mutex_t *lock, int op, int arg) {
+  switch (op) {
+  case 0: ct_record_lock_unlock(lock); return 1;
+  case 1:
+  case 7:
+    pthread_mutex_lock(lock);
+    ct_record_lock_busy = 1;
+    ct_linux_record_lock_note_held(op == 1);
+    return 1;
+  case 2: ct_linux_record_lock_note_held(1); return 1;
+  case 3: __atomic_store_n(&ct_record_lock_force_poll, 1, __ATOMIC_RELAXED);
+    return 1;
+  case 4: __atomic_store_n(&ct_record_lock_force_poll, 0, __ATOMIC_RELAXED);
+    return 1;
+  case 5:
+    __atomic_store_n(&ct_record_lock_signal_while_held, arg, __ATOMIC_RELEASE);
+    return 1;
+  case 6:
+    return __atomic_load_n(&real_pthread_mutex_clocklock_ptr,
+                           __ATOMIC_RELAXED) != NULL;
+  case 8:
+    __atomic_store_n(&ct_record_lock_sleep_while_held_ms, arg,
+                     __ATOMIC_RELEASE);
+    return 1;
+  case 9:
+    return (long)__atomic_load_n(&ct_record_lock_clocklock_slices,
+                                 __ATOMIC_RELAXED);
+  case 10:
+    return (long)__atomic_load_n(&ct_record_lock_poll_slices,
+                                 __ATOMIC_RELAXED);
+  case 11:
+    __atomic_store_n(&ct_record_lock_signal_before_wait, arg,
+                     __ATOMIC_RELEASE);
+    return 1;
+  case 12:
+    __atomic_store_n(&ct_record_lock_publication_patience_ns,
+                     (long long)arg * 1000000LL, __ATOMIC_RELAXED);
+    return 1;
+  case 13: return (long)(CT_RECORD_LOCK_PUBLICATION_PATIENCE_NS / 1000000LL);
+  case 14: ct_linux_record_lock_note_releasing(); return 1;
+  default: return 0;
+  }
+}
+#endif
 
 /* A record dropped because the record lock could not be taken (above) is
  * reported through a frame the shim pre-encoded at init: appended with raw
@@ -3398,15 +3728,24 @@ int ct_linux_record_lock_acquire_bounded(pthread_mutex_t *lock) {
  * is published into the dependency set without growing it
  * (repro_dep_set_signal_loss), which the host grades incomplete too. When
  * neither could be written (a process on the file transport has no set),
- * the loss is left pending, and the shim publishes it as an ordinary
- * event-loss record at its next report from normal context, at the latest
- * at shutdown or before an exec (`reportShimSiteLosses`), as it does for a
- * program pointer it could not copy. No lock, no allocation; once per
+ * the loss is left pending, and the shim writes it as an ordinary
+ * event-loss record, flushed at once, beside the next record any thread of
+ * the process publishes (`publishRecord`), and otherwise at its next report
+ * from normal context, at the latest at shutdown or before an exec
+ * (`reportShimSiteLosses`), as it does for a program pointer it could not
+ * copy. A process that ends with no later publication and through no
+ * report (a raw exit_group, a fatal signal) still loses it. No lock, no
+ * allocation; once per
  * process, since one loss is enough to keep the capture from reading
  * complete. */
 static ct_fork_loss_frame ct_record_lock_loss;
 static int ct_record_lock_loss_reported_pid = 0;
 static volatile int ct_record_lock_loss_pending = 0;
+int ct_linux_record_lock_loss_is_pending(void)
+    __attribute__((visibility("hidden")));
+int ct_linux_record_lock_loss_is_pending(void) {
+  return __atomic_load_n(&ct_record_lock_loss_pending, __ATOMIC_ACQUIRE) != 0;
+}
 int ct_linux_take_record_lock_loss_pending(void)
     __attribute__((visibility("hidden")));
 int ct_linux_take_record_lock_loss_pending(void) {
@@ -9334,6 +9673,13 @@ void ct_linux_preload_prime_real_functions(void) {
   CT_PRIME(real_canonicalize_file_name_ptr, ct_canonicalize_real_fn,
            "canonicalize_file_name");
   CT_PRIME(real_clone_ptr, ct_clone_fn, "clone");
+  /* glibc 2.30 and later (libpthread before 2.34, libc since); NULL on an
+   * older glibc, where the record lock's bounded wait polls instead (C note
+   * "THE RECORD LOCK IS NEVER WAITED ON WITHOUT BOUND FROM A HOOK"). Never
+   * resolved lazily: that wait can run while the host holds its allocator
+   * lock. */
+  CT_PRIME(real_pthread_mutex_clocklock_ptr, ct_mutex_clocklock_fn,
+           "pthread_mutex_clocklock");
   /* _Fork exists only in glibc 2.34 and later, so on an older glibc this
    * slot stays NULL and the hook returns ENOSYS. The hook's own lazy lookup
    * stays as the fallback for a call made before this constructor ran. */
@@ -13236,12 +13582,14 @@ proc armCopyUncheckedLossReport*(frame: openArray[byte];
   cArmCopyUncheckedLossReport(unsafeAddr frame[0], clong(frame.len),
     clong(pidOffset), clong(tidOffset)) == 1
 
-proc cRecordLockNoteHeld()
-  {.importc: "ct_linux_record_lock_note_held", nodecl, raises: [].}
-proc cRecordLockNoteReleasing()
-  {.importc: "ct_linux_record_lock_note_releasing", nodecl, raises: [].}
 proc cRecordLockAcquireBounded(lock: pointer): cint
   {.importc: "ct_linux_record_lock_acquire_bounded", nodecl, raises: [].}
+proc cRecordLockRelease(lock: pointer)
+  {.importc: "ct_linux_record_lock_release", nodecl, raises: [].}
+proc cRecordLockForkPrepare(lock: pointer)
+  {.importc: "ct_linux_record_lock_fork_prepare", nodecl, raises: [].}
+proc cRecordLockForkRelease(lock: pointer): cint
+  {.importc: "ct_linux_record_lock_fork_release", nodecl, raises: [].}
 proc cArmRecordLockLossReport(frame: pointer; frameLen: clong;
                               pidOffset, tidOffset: clong): cint
   {.importc: "ct_linux_preload_arm_record_lock_loss_report", nodecl,
@@ -13249,22 +13597,41 @@ proc cArmRecordLockLossReport(frame: pointer; frameLen: clong;
 proc cReportRecordLockLoss()
   {.importc: "ct_linux_report_record_lock_loss", nodecl, raises: [].}
 
-proc recordLockNoteHeld*() {.raises: [].} =
-  ## The calling thread has just acquired the record lock: give this hold a
-  ## generation of its own (C note "THE RECORD LOCK IS NEVER WAITED ON
-  ## WITHOUT BOUND FROM A HOOK"). Every acquisition calls this.
-  cRecordLockNoteHeld()
-
-proc recordLockNoteReleasing*() {.raises: [].} =
-  ## The calling thread is about to release the record lock (or, in a fork
-  ## child, its copy of the forking thread's hold). Every release calls this.
-  cRecordLockNoteReleasing()
-
 proc recordLockAcquireBounded*(lock: pointer): bool {.raises: [].} =
   ## Take the record lock (`lock` is its pthread mutex) for a publication,
-  ## noting the hold, or answer false after waiting one second on one hold,
-  ## or at once on a hold an earlier publication gave up on.
+  ## noting the hold, or answer false: at once when this thread already
+  ## holds it or waits for it (a signal handler interrupted that), after one
+  ## second on one fork's hold or 30 seconds on one publication's, at once
+  ## on a hold an earlier wait gave up on, or in a fork child made while it
+  ## waited (C note "THE RECORD LOCK IS NEVER WAITED ON WITHOUT BOUND FROM A
+  ## HOOK"). True must be paired with `recordLockRelease`.
   cRecordLockAcquireBounded(lock) == 1
+
+proc recordLockRelease*(lock: pointer) {.raises: [].} =
+  ## Give back a hold `recordLockAcquireBounded` took.
+  cRecordLockRelease(lock)
+
+proc recordLockForkPrepare*(lock: pointer) {.raises: [].} =
+  ## The atfork prepare handler's part: take the record lock, unless this
+  ## thread is busy with it (a signal handler forked while the thread held
+  ## or awaited it) or the wait gives up as a publication's would: then take
+  ## nothing, and the fork is INTERRUPTED.
+  cRecordLockForkPrepare(lock)
+
+proc recordLockForkRelease*(lock: pointer): bool {.raises: [].} =
+  ## The atfork parent and child handlers' part: give back what the matching
+  ## prepare took. False when that fork was INTERRUPTED: nothing was taken,
+  ## and the interrupted publication on this thread still holds or awaits
+  ## the lock and releases it itself.
+  cRecordLockForkRelease(lock) == 1
+
+when defined(ioMonShimForkLockTest):
+  proc cRecordLockTest(lock: pointer; op, arg: cint): clong
+    {.importc: "ct_linux_record_lock_test", nodecl, raises: [].}
+  proc recordLockTest*(lock: pointer; op, arg: cint): clong {.raises: [].} =
+    ## Test-only (`-d:ioMonShimForkLockTest`): see
+    ## `ct_linux_record_lock_test`.
+    cRecordLockTest(lock, op, arg)
 
 proc armRecordLockLossReport*(frame: openArray[byte];
                               pidOffset, tidOffset: int): bool
@@ -13280,6 +13647,13 @@ proc reportRecordLockLoss*() {.raises: [].} =
   ## Report, once per process and without taking any lock, that a record was
   ## dropped because the record lock could not be taken.
   cReportRecordLockLoss()
+
+proc cRecordLockLossIsPending(): cint
+  {.importc: "ct_linux_record_lock_loss_is_pending", nodecl, raises: [].}
+proc recordLockLossIsPending*(): bool {.raises: [].} =
+  ## Whether a record-lock loss is still owed (`takeRecordLockLossPending`),
+  ## without taking it: one load, for the publication path.
+  cRecordLockLossIsPending() != 0
 
 proc cTakeRecordLockLossPending(): cint
   {.importc: "ct_linux_take_record_lock_loss_pending", nodecl, raises: [].}

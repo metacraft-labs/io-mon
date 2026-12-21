@@ -426,6 +426,7 @@ package io_mon:
           "test_io_mon_shim_path_mutations.nim",
           "test_io_mon_shim_private_heap.nim",
           "test_io_mon_shim_record_lock_vs_fork.nim",
+          "test_io_mon_shim_record_lock_waits.nim",
           "test_io_mon_shim_static_tls_small_stack_threads.nim",
           # These load a private shim under test into their children and
           # compare with bare controls: the code-sections-only scan gate and
