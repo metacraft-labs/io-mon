@@ -292,6 +292,41 @@ When such setup fails, the test fails with the setup failure as its reason,
 the listener's exit status and output included, and skips the capture checks
 that would otherwise all restate it.
 
+### Tests that drive a long-running child
+
+A test that runs a child for minutes (a stress or soak test) ends within a
+bound it states itself, and when it fails it says how far the child got. It
+never waits for a child without a limit: a child that is slow and a child that
+has stopped then look the same in the log, which holds nothing until the
+suite's own time limit kills the whole run, and nobody can tell afterwards
+whether the code under test hung.
+
+`tests/helpers/watched_child.nim` provides this. The child prints
+`progress <n>` lines, `<n>` a count of completed work, and `runWatched` ends it
+in one of three ways:
+
+- it exits by itself (`wcExited`);
+- its count has not grown for the stall limit (`wcStalled`): it has stopped,
+  which load does not explain;
+- the deadline passes while the count still grows (`wcOverDeadline`): it is
+  slow.
+
+When the watchdog ends a child, it first records each of the child's threads:
+the scheduler state and kernel wait channel from `/proc`, and every thread's
+backtrace from `gdb` when `gdb` is on `PATH`. A child that wants its
+backtraces taken calls `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` first,
+because under Yama `ptrace_scope = 1` only an ancestor may attach. These
+records tell a lock convoy (threads parked, the lock holder still advancing)
+from a deadlock.
+
+`test_io_mon_shim_fd_path_concurrency` is the example. Each child run prints
+one line with its duration and progress. No new child run starts after
+10 minutes, so a slow host runs fewer of them, each with the full per-child
+workload. A child still running at 25 minutes is killed, and the case fails.
+A second case builds the shim with `-d:ioMonShimFdPathStallTest`, which
+deadlocks the fd->path table on purpose, and requires the run to be reported
+as stalled.
+
 ### Run only portable tests
 
 ```sh
@@ -664,8 +699,9 @@ tier only.** It sweeps `tests/portable/` and nothing else:
 Within the tier it sweeps, nothing is sampled: every `test_*.nim` is compiled
 and run, and there is no skip list. The two tests that cannot be run
 unattended — `test_io_mon_allocator_clock_reentrancy`, which needs `rustc`,
-and `test_io_mon_shim_fd_path_concurrency`, which hangs before any case
-reports — are both in `tests/linux/` and so are outside this arm by
+and `test_io_mon_shim_fd_path_concurrency`, a soak of up to 25 minutes
+whose children would run under the arm's instrumentation besides — are both
+in `tests/linux/` and so are outside this arm by
 construction rather than by exclusion; no file in `tests/portable/` requires
 `rustc`. A caller who points the script at `tests/linux` inherits both
 problems and must deal with them deliberately.

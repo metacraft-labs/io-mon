@@ -106,8 +106,9 @@
 #
 # TWO KNOWN-BAD TESTS ARE NOT IN THE DEFAULT TIER, and that is checked rather
 # than hoped: `test_io_mon_allocator_clock_reentrancy` (needs `rustc`, absent
-# from a plain shell) and `test_io_mon_shim_fd_path_concurrency` (hangs before
-# any case reports) both live in `tests/linux/`, which this arm does not sweep.
+# from a plain shell) and `test_io_mon_shim_fd_path_concurrency` (a soak of up
+# to 25 minutes whose children would run under this arm's instrumentation
+# besides) both live in `tests/linux/`, which this arm does not sweep.
 # No file in `tests/portable/` requires `rustc`.  If a future caller points this
 # script at `tests/linux`, those two are its problem to deal with deliberately
 # -- this script has no skip list and will not invent one silently.

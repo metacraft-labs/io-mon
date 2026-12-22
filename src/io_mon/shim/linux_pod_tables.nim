@@ -95,6 +95,12 @@ var
 
   podTablesReady = false
 
+when defined(ioMonShimFdPathStallTest):
+  const fdPathStallAfterSets = 4096
+    ## Far past the shim's own start-up descriptors, and reached within the
+    ## first few milliseconds of the stress child's workers.
+  var fdPathStallSets = 0
+
 proc initPodTables*() {.raises: [].} =
   ## Initialise every lock exactly once. Idempotent; call from the shim's
   ## one-shot init under its existing init guard.
@@ -174,6 +180,17 @@ proc podFdPathSet*(fd: cint; path: cstring) {.raises: [].} =
   let old = fdPathPtr[fd]
   fdPathPtr[fd] = copy
   fdPathLen[fd] = int32(if copy == nil: 0 else: n)
+  when defined(ioMonShimFdPathStallTest):
+    # Test-only (`-d:ioMonShimFdPathStallTest`): a shim that deadlocks in
+    # this table, so tests/linux/test_io_mon_shim_fd_path_concurrency.nim can
+    # prove its watchdog reports a stalled child instead of waiting for it
+    # forever. The `fdPathStallAfterSets`-th update returns still holding
+    # `fdLockV`: the next fd->path update on any thread, this one included
+    # (the lock is not recursive), waits forever. `fdPathStallSets` is only
+    # touched under `fdLockV`.
+    inc fdPathStallSets
+    if fdPathStallSets == fdPathStallAfterSets:
+      return
   release(fdLockV)
   if old != nil:
     c_free(cast[pointer](old))
