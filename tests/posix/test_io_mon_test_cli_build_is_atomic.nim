@@ -29,6 +29,7 @@ import foreign_preload_isolation
 
 import std/[atomics, os, osproc, posix, streams, strutils, unittest]
 import build_test_cli
+import process_close_once
 
 when defined(linux):
   proc c_ptrace(request: clong; pid: Pid; address, data: pointer): clong
@@ -111,9 +112,14 @@ suite "the CLI fixture build is atomic":
         try:
           let p = startProcess(cli, args = ["--help"],
             options = {poStdErrToStdOut})
-          discard p.outputStream.readAll()
-          let code = p.waitForExit()
-          p.close()
+          var code: int
+          try:
+            discard p.outputStream.readAll()
+            code = p.waitForExit()
+          finally:
+            # Not p.close(): it closes the merged output descriptor twice,
+            # and the builder threads open descriptors meanwhile.
+            closeProcessOnce(p)
           inc starts
           # A partial image that does start dies of a signal.
           if code > 128 or code < 0:

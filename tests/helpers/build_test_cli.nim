@@ -15,6 +15,7 @@
 ## in this worktree's `build/bin`, so worktrees never contend. A failed build
 ## removes its temporary file and leaves the previous binary in place.
 import std/[os, osproc, strutils]
+import process_close_once
 
 when defined(posix):
   import std/posix
@@ -25,7 +26,9 @@ when defined(posix):
     LOCK_UN {.importc: "LOCK_UN", header: "<sys/file.h>".}: cint
 
 proc compileCli(nim, output, repoRoot: string) =
-  let (log, code) = execCmdEx(quoteShell(nim) &
+  # Callers build from several threads at once, so the compiler's process is
+  # released without osproc's double close (process_close_once).
+  let (log, code) = execCmdExCloseOnce(quoteShell(nim) &
     " c --threads:on --out:" & quoteShell(output) & " " &
     quoteShell(repoRoot / "cmd" / "io_mon_snoop.nim"))
   doAssert code == 0, "CLI fixture compilation failed: " & log
