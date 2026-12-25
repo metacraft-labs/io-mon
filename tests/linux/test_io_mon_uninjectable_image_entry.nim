@@ -55,6 +55,22 @@
 ## the fix (measured with agent-harbor's command-trace shim at io-mon
 ## f9e8ccca5).
 ##
+## Four controls run the host's own `/bin/sh` (a command substitution, and
+## system(3) and popen(3) before the swap). The launcher lists that shell's C
+## runtime by default only where it can see root own it all the way up
+## (`defaultListedImages`). In a user namespace that does not map root (bwrap,
+## an unprivileged container) the store shows the overflow uid, the runtime is
+## not listed, and the shell's process MUST be graded incomplete with "C
+## runtime could not be identified" (unless that runtime is the launcher's own,
+## which it always lists). There each such control asserts that
+## fail-closed grade, then runs the same capture with the shell's runtime and
+## loader listed by the launcher (`--exempt-image`, as a build lists its
+## toolchain's) and requires it complete: the control's own claim, no false
+## loss, holds on either kind of host and never accepts an unidentified
+## runtime. A separate case pins the launcher's rule that picks the arm
+## against this test's own reading of it (root-owned all the way up), in both
+## directions.
+##
 ## The i686 shell comes from io-mon's dev shell (`IO_MON_TEST_I686_SH`,
 ## `pkgsi686Linux.bash`) or the recipe's declared `io-mon-test-i686-sh`
 ## executable, which provisions that same shell for isolated actions.
@@ -68,7 +84,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
-from std/posix import geteuid
+from std/posix import geteuid, Stat, lstat, S_ISLNK
 
 import io_mon
 import build_test_shim
@@ -589,10 +605,11 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
 
   var captureIndex = 0
   proc runCapture(argv: seq[string]; extraPath: string;
-                  wrapper: seq[string] = @[]):
+                  wrapper: seq[string] = @[]; exempt: seq[string] = @[]):
       tuple[dep: MonitorDepFile; code: int; ok: bool] =
     ## `wrapper` (shell-swap and its shell) runs the capture, `io-mon run`
-    ## included, in the namespace it makes.
+    ## included, in the namespace it makes. `exempt` is what the launcher
+    ## lists beyond its defaults (`--exempt-image`).
     inc captureIndex
     let depfile = work / ("capture-" & $captureIndex & ".iomon")
     let env = newStringTable(modeCaseSensitive)
@@ -600,7 +617,12 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
     if extraPath.len > 0:
       env["PATH"] = extraPath & ":" & spawnEnv.getOrDefault("PATH")
     checkpoint("argv: " & argv.join(" "))
-    let snoopArgv = @[snoopBin, "run", "--depfile", depfile, "--"] & argv
+    var listing: seq[string]
+    for image in exempt:
+      listing.add "--exempt-image"
+      listing.add image
+    let snoopArgv = @[snoopBin, "run", "--depfile", depfile] & listing &
+      @["--"] & argv
     let res =
       if wrapper.len == 0: run(snoopArgv[0], snoopArgv[1 .. ^1], env)
       else: run(wrapper[0], wrapper[1 .. ^1] & snoopArgv, env)
@@ -611,8 +633,9 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
       result.dep = readMonitorDepFile(depfile)
       describe(result.dep)
 
-  template capture(argv: seq[string]; extraPath = ""): MonitorDepFile =
-    let captured = runCapture(argv, extraPath)
+  template capture(argv: seq[string]; extraPath = "";
+                   listing: seq[string] = @[]): MonitorDepFile =
+    let captured = runCapture(argv, extraPath, exempt = listing)
     # Every scenario ends in the helper reading its input and exiting 0, so
     # a non-zero code means the scenario did not run as designed.
     check captured.code == 0
@@ -638,6 +661,141 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
     check helperRanMonitored(dep)
     check lossDetails(dep).len == 0
     check dep.completeness == mcComplete
+
+  proc mapsRuntime(text: string): tuple[libc, loader: string] =
+    ## The C runtime and loader a maps text shows. Real paths; both empty
+    ## when it shows no glibc (a static or musl /bin/sh) or a path cannot be
+    ## resolved.
+    for line in text.splitLines():
+      let at = line.find('/')
+      if at < 0: continue
+      var path = line[at .. ^1]
+      path.removeSuffix(" (deleted)")
+      try:
+        if path.endsWith("/libc.so.6") and result.libc.len == 0:
+          result.libc = expandFilename(path)
+        elif path.extractFilename.startsWith("ld-linux") and
+            result.loader.len == 0:
+          result.loader = expandFilename(path)
+      except OSError:
+        return (libc: "", loader: "")
+    if result.libc.len == 0 or result.loader.len == 0:
+      return (libc: "", loader: "")
+
+  const MapsDump = "while IFS= read -r l; do printf '%s\\n' \"$l\"; done " &
+    "< /proc/$$/maps"
+
+  proc rootOwnedAllTheWayUp(path: string): bool =
+    ## This test's own reading of what the launcher requires of a system
+    ## runtime it lists by default: `path` and every directory above it, as
+    ## given and with symlinks resolved, show uid 0 and are writable by no
+    ## one else, the sticky /nix/store excepted. Kept apart from
+    ## `defaultListedImages` on purpose: it is the oracle the product's rule
+    ## is checked against.
+    var real = ""
+    try: real = expandFilename(path)
+    except OSError: return false
+    for chain in [path, real]:
+      var at = chain
+      var first = true
+      while true:
+        var st: Stat
+        if lstat(cstring(at), st) != 0 or st.st_uid != 0:
+          return false
+        if not S_ISLNK(st.st_mode):
+          let mode = int(st.st_mode)
+          if (mode and 0o002) != 0: return false
+          if (mode and 0o020) != 0 and
+              (first or at != "/nix/store" or (mode and 0o1000) == 0):
+            return false
+        first = false
+        if at == "/": break
+        at = at.parentDir
+        if at.len == 0: at = "/"
+    true
+
+  # The runtime of the host's own /bin/sh, and this process's own: the
+  # launcher (`snoopBin`, built like this program in the same environment)
+  # always lists the runtime it runs on itself, whoever owns it.
+  # The shell's maps are read by the shell itself, with builtins only (`read`,
+  # `printf`), so no image of another runtime answers for it.
+  let shellRuntime = block:
+    let (text, code) = execCmdEx("/bin/sh -c " & quoteShell(MapsDump))
+    if code == 0: mapsRuntime(text) else: (libc: "", loader: "")
+  let ownRuntime = mapsRuntime(readFile("/proc/self/maps"))
+  let shellRuntimeListed = block:
+    if shellRuntime.libc.len == 0:
+      # No glibc to identify: the controls keep their plain form.
+      true
+    else:
+      var listed: seq[string]
+      for path in defaultListedImages():
+        try: listed.add expandFilename(path)
+        except OSError: discard
+      shellRuntime.libc in listed and shellRuntime.loader in listed
+
+  template checkUnidentifiedRuntime(depExpr: MonitorDepFile) =
+    ## A capture whose process runs on a C runtime the launcher did not
+    ## list: graded incomplete, with the loss naming that runtime.
+    let dep = depExpr
+    check helperRanMonitored(dep)
+    check dep.completeness == mcIncomplete
+    checkpoint("expected a loss naming " & shellRuntime.libc)
+    check lossDetails(dep).anyIt("C runtime could not be identified" in it and
+      shellRuntime.libc in it)
+
+  template withHostShell(argvExpr: seq[string];
+                         checkCaptured: untyped) =
+    ## Run `checkCaptured` (which reads `captured`) on the capture of `argv`,
+    ## which runs the host's own /bin/sh. Where the launcher does not list
+    ## that shell's C runtime by default, first assert the fail-closed grade
+    ## of the same capture, then list the runtime and loader explicitly.
+    let argv = argvExpr
+    if shellRuntimeListed:
+      block:
+        let captured {.inject.} = capture(argv)
+        checkCaptured
+    else:
+      checkpoint("the host /bin/sh's C runtime is not listed by default " &
+        "here: " & shellRuntime.libc)
+      checkUnidentifiedRuntime(capture(argv))
+      block:
+        let captured {.inject.} = capture(argv,
+          listing = @[shellRuntime.libc, shellRuntime.loader])
+        checkCaptured
+
+  test "condition: the host shell's runtime is listed exactly when the launcher can vouch for it":
+    # The four host-shell controls take their arm from `shellRuntimeListed`,
+    # the launcher's own rule, so this case pins that rule against this
+    # test's own reading of it, in both directions: a launcher that lists an
+    # unvouched runtime, or stops listing a vouched one, fails here.
+    # The launcher takes the runtime from /bin/sh or /usr/bin/env, whichever
+    # is root-owned all the way up; /usr/bin/env is taken to run on the same
+    # runtime as /bin/sh, as on every host this suite runs on.
+    let vouched = shellRuntime.libc.len > 0 and
+      (rootOwnedAllTheWayUp("/bin/sh") or
+        rootOwnedAllTheWayUp("/usr/bin/env")) and
+      rootOwnedAllTheWayUp(shellRuntime.libc) and
+      rootOwnedAllTheWayUp(shellRuntime.loader)
+    let state = "host /bin/sh runs on " & shellRuntime.libc & " and " &
+      shellRuntime.loader & "; this process on " & ownRuntime.libc &
+      "; root-owned all the way up: " & $vouched &
+      "; listed by default: " & $shellRuntimeListed
+    # Printed on a pass too: the log then says which arm the host-shell
+    # controls took.
+    echo "    ", state
+    checkpoint(state)
+    if shellRuntime.libc.len == 0:
+      checkpoint("skipped: the host /bin/sh maps no glibc")
+      skip()
+    elif shellRuntime.libc == ownRuntime.libc:
+      check shellRuntimeListed
+    elif shellRuntime.libc.startsWith("/nix/store/"):
+      check shellRuntimeListed == vouched
+    else:
+      # A distribution's runtime is also listed by its install path
+      # (`HostCRuntimePaths`), which this test does not restate.
+      checkpoint("not graded: the runtime is outside the Nix store")
 
   # --- i686 dynamic shell -------------------------------------------------
 
@@ -768,8 +926,10 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
     test "control: " & mode & " of a 64-bit /bin/sh":
       # The host's own /bin/sh, then the 64-bit bash swapped in through the
       # same namespace the cases above use: neither may report a loss.
-      checkComplete(capture(@[host, mode, shellCommand]))
-      checkComplete(capture(@[host, "unrecorded-" & mode, shellCommand]))
+      withHostShell(@[host, mode, shellCommand]):
+        checkComplete(captured)
+      withHostShell(@[host, "unrecorded-" & mode, shellCommand]):
+        checkComplete(captured)
       if shellSwapAvailable():
         let bash64 = findExe("bash")
         require elfClass(bash64) == 2
@@ -951,19 +1111,20 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
     # known: exactly that one loss, recorded by the host that called
     # wordexp, and nothing about the image (the shell and the helper are
     # ordinary 64-bit images).
-    let dep = capture(@[host, "wordexp", "$(" & helper & " " & input & ")"])
-    describe(dep)
-    check helperRanMonitored(dep)
-    check dep.completeness == mcIncomplete
-    let losses = dep.records.filterIt(it.kind == mrEventLoss)
-    let hostStarts = dep.records.filterIt(it.kind == mrProcessStart and
-      it.path.extractFilename == host.extractFilename)
-    check losses.len == 1
-    check hostStarts.len == 1
-    if losses.len == 1 and hostStarts.len == 1:
-      check losses[0].detail.startsWith("a monitored process was reaped " &
-        "without its status: how it ended is not known")
-      check losses[0].osPid == hostStarts[0].osPid
+    withHostShell(@[host, "wordexp", "$(" & helper & " " & input & ")"]):
+      let dep = captured
+      describe(dep)
+      check helperRanMonitored(dep)
+      check dep.completeness == mcIncomplete
+      let losses = dep.records.filterIt(it.kind == mrEventLoss)
+      let hostStarts = dep.records.filterIt(it.kind == mrProcessStart and
+        it.path.extractFilename == host.extractFilename)
+      check losses.len == 1
+      check hostStarts.len == 1
+      if losses.len == 1 and hostStarts.len == 1:
+        check losses[0].detail.startsWith("a monitored process was reaped " &
+          "without its status: how it ended is not known")
+        check losses[0].osPid == hostStarts[0].osPid
 
   test "control: WRDE_NOCMD under the ordinary /bin/sh reaps no shell":
     # With WRDE_NOCMD wordexp(3) starts no shell, so nothing is reaped out of
@@ -983,8 +1144,9 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
   test "control: a command substitution /bin/sh runs itself":
     # The shell reaps its substitution's child through the wait family,
     # which the shim observes: the capture stays complete.
-    checkComplete(capture(@["/bin/sh", "-c",
-      "x=$(" & helper & " " & input & ") && test -n \"$x\" || true"]))
+    withHostShell(@["/bin/sh", "-c",
+        "x=$(" & helper & " " & input & ") && test -n \"$x\" || true"]):
+      checkComplete(captured)
 
   # --- negative controls: no false loss ----------------------------------
 

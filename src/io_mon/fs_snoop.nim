@@ -2791,7 +2791,7 @@ when defined(linux):
           rootOwnedChain(path):
         result.add path
 
-  proc defaultListedImages(): seq[string] =
+  proc defaultListedImages*(): seq[string] =
     ## The C runtimes and loaders this launcher trusts, never one derived
     ## from the command it launches (the program chooses that): the C
     ## runtime and loader it runs on itself; the host system's at the places
@@ -2801,6 +2801,14 @@ when defined(linux):
     ## up (`rootOwnedChain`), as on a NixOS host whose system C runtime lives
     ## in the Nix store. Any other runtime, a build's toolchain C runtime
     ## included, is listed by its launcher (`FsSnoopRequest.exemptImages`).
+    ##
+    ## Ownership is read as this process sees it. In a user namespace that
+    ## does not map root (bwrap, an unprivileged container), a root-owned
+    ## file shows the overflow uid, so a store-resident system C runtime is
+    ## not listed there (unless it is the one this launcher runs on), and a
+    ## process running on it is graded incomplete ("C runtime could not be
+    ## identified") unless its launcher lists that runtime. Exported so that
+    ## a test can choose which case its host is in by this rule itself.
     let own = ownCRuntimeFile()
     if own.len > 0: result.add own
     let base = c_getauxval(7) # AT_BASE
