@@ -181,10 +181,11 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
         # handles (file-handle reuse, deferred delete on close) can leave
         # directory entries that the regular ``removeDir`` cannot
         # immediately unlink. Surfacing that as an action failure would mask
-        # the monitored command's actual exit status, so the diagnostic is
-        # suppressed and the OS reaps the temp tree on the next scratch
-        # sweep. The temp directory's contents are evidence-only and never
-        # cross-process consumed.
+        # the monitored command's actual exit status: `removeLocalTempDir`
+        # warns and returns instead of raising, and the scratch reclaimer
+        # takes what it leaves once this host has exited. The temp
+        # directory's contents are evidence-only and never cross-process
+        # consumed.
         try:
           removeLocalTempDir(tempRoot)
         except OSError:

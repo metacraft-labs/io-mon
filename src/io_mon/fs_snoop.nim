@@ -1254,39 +1254,80 @@ proc createLocalTempDir*(prefix: string): string =
     $now.toUnix & "-" & $now.nanosecond & "-" & $nonce)
   createDir(extendedPath(result))
 
-proc removeLocalTempDir*(path: string) =
-  ## Recursive deletion can race a recently-exited Windows producer or a file
-  ## scanner that briefly holds a fragment without delete sharing. Cleanup must
-  ## not replace the monitored command's result after evidence was finalized.
+when defined(posix):
+  # The two errors `rmdir` returns for a directory that is not empty (POSIX
+  # allows either), from the C header: this module imports `std/posix` on
+  # Linux only.
+  var
+    ErrDirNotEmpty {.importc: "ENOTEMPTY", header: "<errno.h>".}: cint
+    ErrDirExists {.importc: "EEXIST", header: "<errno.h>".}: cint
+
+type
+  ScratchRemoval = enum
+    ## How `removeScratchDir` ended.
+    srRemoved      ## the directory is gone
+    srStillWritten ## POSIX: still not empty when the retry window closed
+    srFailed       ## any other failure, and every Windows one
+
+proc removeScratchDir(path: string): ScratchRemoval =
+  ## Delete a scratch directory of a capture. Cleanup
+  ## must not replace the monitored command's result, so a removal that
+  ## cannot finish is reported on stderr, naming the directory and the
+  ## operation, and never raised.
+  ##
+  ## The removal can race a writer that outlives the capture. On POSIX a
+  ## descendant the guard reported live (and graded the capture incomplete
+  ## for) keeps starting monitored processes, and each writes its tree-ledger
+  ## entry into the fragment directory (`io_mon/tree_ledger`): an entry
+  ## created behind the directory walk makes the final `rmdir` fail with
+  ## ENOTEMPTY. On Windows a recently-exited producer or a file scanner can
+  ## briefly hold a fragment without delete sharing. Each pass deletes what
+  ## the previous one missed, so the removal is retried for a short window
+  ## while the error is one of those. A tree that writes for longer leaves the
+  ## directory behind; once this host has exited, the scratch reclaimer
+  ## deletes it (`io_mon/scratch_reclaim`). Whether a late writer means the
+  ## capture's grade was wrong is the caller's to judge (`releaseMonitor`).
+  const
+    CleanupRetryMs = 2_000
+    CleanupPollMs = 20
   when defined(windows):
     const
-      CleanupRetryMs = 2_000
-      CleanupPollMs = 20
       WindowsAccessDenied = 5'i32
       WindowsSharingViolation = 32'i32
       WindowsLockViolation = 33'i32
       WindowsDirNotEmpty = 145'i32
-    var waitedMs = 0
-    while true:
-      try:
-        removeDir(extendedPath(path))
-        return
-      except OSError as error:
-        if not dirExists(extendedPath(path)):
-          return
-        if (error.errorCode != WindowsAccessDenied and
-            error.errorCode != WindowsSharingViolation and
-            error.errorCode != WindowsLockViolation and
-            error.errorCode != WindowsDirNotEmpty) or
-            waitedMs >= CleanupRetryMs:
-          stderr.writeLine("io-mon: warning: could not remove temporary " &
-            "directory " & path & ": " & error.msg)
-          return
-        let delayMs = min(CleanupPollMs, CleanupRetryMs - waitedMs)
-        sleep(delayMs)
-        inc(waitedMs, delayMs)
-  else:
-    removeDir(extendedPath(path))
+  var waitedMs = 0
+  while true:
+    try:
+      removeDir(extendedPath(path))
+      return srRemoved
+    except OSError as error:
+      if not dirExists(extendedPath(path)):
+        return srRemoved
+      let retryable =
+        when defined(windows):
+          error.errorCode == WindowsAccessDenied or
+            error.errorCode == WindowsSharingViolation or
+            error.errorCode == WindowsLockViolation or
+            error.errorCode == WindowsDirNotEmpty
+        else:
+          error.errorCode == ErrDirNotEmpty or error.errorCode == ErrDirExists
+      if not retryable or waitedMs >= CleanupRetryMs:
+        stderr.writeLine("io-mon: warning: could not remove temporary " &
+          "directory " & path & "; it is left for the scratch reclaimer: " &
+          error.msg.replace("\n", "; "))
+        when defined(windows):
+          return srFailed
+        else:
+          return (if retryable: srStillWritten else: srFailed)
+      let delayMs = min(CleanupPollMs, CleanupRetryMs - waitedMs)
+      sleep(delayMs)
+      inc(waitedMs, delayMs)
+
+proc removeLocalTempDir*(path: string): bool {.discardable.} =
+  ## Delete a scratch directory of a capture, as `removeScratchDir` does;
+  ## true when it is gone. Never raises.
+  removeScratchDir(path) == srRemoved
 
 proc parseOutputMode*(value: string): FsSnoopOutputMode =
   ## Decode a `--format` (`--events`) value of `io-mon run`: `none`, `text`,
@@ -1917,6 +1958,10 @@ type
     rootPid: uint64
     runId: string
     fragmentDir: string
+    evidenceComplete: bool
+      ## Set by `finishMonitor` once the evidence is graded complete:
+      ## `releaseMonitor` reports files still appearing in the fragment
+      ## directory after that as a monitor defect.
     request: FsSnoopRequest
     when defined(linux) or defined(macosx):
       process: Process
@@ -2314,7 +2359,21 @@ proc releaseMonitor(h: var MonitorHandle) =
     # exactly as a Linux descendant outlives its scan.
     closeTreeJob(h.treeJob)
   if h.fragmentDir.len > 0:
-    removeLocalTempDir(h.fragmentDir)
+    if removeScratchDir(h.fragmentDir) == srStillWritten and
+        h.evidenceComplete:
+      # Only the monitored tree writes this directory. Files that kept
+      # appearing for the whole retry window after the capture was graded
+      # complete came from a process the descendant guard did not see: the
+      # grade was wrong. Said loudly, like a budget hit, rather than left as
+      # a cleanup warning. This MAY report a miss, no more: one whose late
+      # files the retry did delete goes unreported, and the grade already
+      # issued is not corrected (recorded in io-mon's issues/).
+      stderr.writeLine("io-mon: MONITOR DEFECT: files kept appearing in " &
+        "the fragment directory " & h.fragmentDir & " after the capture " &
+        "was graded complete, so a process of the tree outlived the " &
+        "descendant guard unseen and that grade is wrong. This is " &
+        "presumed to be a defect in io-mon; please file an issue with " &
+        "this line.")
     h.fragmentDir = ""
   discard monitorsReleasedCount.fetchAdd(1'u64)
 
@@ -3826,6 +3885,7 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
   # is deliberately no per-arm merge in this proc: a second route to a
   # `MonitorDepFile` is a second route around the guard.
   result.depFile = collectMonitorEvidence(h)
+  h.evidenceComplete = result.depFile.completeness == mcComplete
 
   renderStreamToPath(h.request.depFilePath, h.request.streamMode,
     h.request.eventStreamPath)
