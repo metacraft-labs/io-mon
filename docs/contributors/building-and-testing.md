@@ -115,7 +115,7 @@ after a task exception.
 reruns the programs whose fixture must own its monitor environment. Their
 compilation stays monitored and their execution stays uncached. CI requires
 all selected programs to launch and succeed on the repeat: 53 on macOS
-(every `tests/macos` program plus eight named ones), 28 on Linux and eleven
+(every `tests/macos` program plus eight named ones), 28 on Linux and thirteen
 on Windows. Update that explicit inventory when adding an isolated program,
 including a new `tests/macos` program, which is isolated by directory; keep
 the complete report among failure artifacts.

@@ -945,6 +945,31 @@ const
     ## observation. One definition means the two cannot drift apart again.
     ## The record's `path` carries WHICH source (see `mrNonDeterministic`).
 
+  TelemetryCollectorInjectOutcome* = "telemetry-collector"
+    ## The `inject=` value a Windows `mrProcessSpawn` carries when the shim
+    ## deliberately did not inject the child because it is the Visual C++
+    ## telemetry collector that MSVC `link.exe` starts: the child's image, as
+    ## the kernel names it, is `vctip.exe` in the very directory of the
+    ## spawning process's own `link.exe` image (compared by the directory's
+    ## file identity), and the spawning process's image is `link.exe`. The
+    ## collector is a .NET image the shim cannot inject; injecting it parked
+    ## `link.exe` for the whole injection deadline. The child is resumed at
+    ## once and never waited for, and the record's `path` is the child's
+    ## image as the kernel names it.
+    ##
+    ## The spawn still has no `mrProcessStart`, so the merge still reports it
+    ## as an unmonitored child (`unmonitoredSubtreeLossDetails`): whether the
+    ## collector may be trusted to contribute nothing is the consumer's
+    ## decision, and the token only says why the child was not injected.
+
+  NamedPipeAccessToken* = "access"
+    ## The detail token a Windows named-pipe `mrIpcConnect` carries: the
+    ## access mask, eight hex digits, that the client's handle was opened
+    ## with (`CreateFileW`'s `dwDesiredAccess`, `NtCreateFile`'s
+    ## `DesiredAccess`), generic rights unmapped. A handle opened without
+    ## `GENERIC_READ`, `GENERIC_ALL`, `MAXIMUM_ALLOWED` or `FILE_READ_DATA`
+    ## cannot read from the pipe: the kernel refuses the read.
+
   GlobPatternDetailPrefix* = "glob pattern="
     ## How a backend writes the `detail` of a PATTERN-SCOPED
     ## `mrDirectoryEnumerate`: this prefix, then the one pattern component

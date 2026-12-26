@@ -107,6 +107,13 @@ suite "Windows ipc-connect: named pipes":
         if r.childOsPid == uint64(getCurrentProcessId()):
           sawOutOfTreePeer = true
       check sawOutOfTreePeer
+      # Each connect names the access the client's handle was opened with, so
+      # a consumer can tell a write-only client after the server is gone.
+      for r in ipc:
+        let access = detailToken(r.detail, NamedPipeAccessToken)
+        checkpoint r.detail
+        check access.len == 8
+        check access.allCharsInSet(HexDigits)
       # And the consequence, which is the whole point of recording it.
       let details = unmonitoredSubtreeLossDetails(res.records)
       var sawIpcLoss = false
