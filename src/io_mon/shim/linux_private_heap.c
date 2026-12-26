@@ -33,9 +33,18 @@
  * mappings and clock as raw system calls (this DSO interposes mmap/munmap,
  * and those interpositions record), and the raw-clone reclaim below.
  *
- * HOW CALLS GET HERE. GNU ld --wrap=malloc,calloc,realloc,free
- * (linux_preload.nim) redirects THIS DSO's own references to the __wrap_*
- * functions below; it does not change the host's allocator.
+ * HOW CALLS GET HERE. The entry points below are also this image's own hidden
+ * definitions of the symbols malloc, calloc, realloc and free. A linker takes
+ * a definition in an object file over one in a shared library, so every
+ * reference in the image binds to them: the shim's C, Nim's `-d:useMalloc`
+ * runtime, calls the compiler makes up, and any archive linked in (libgcc,
+ * compiler-rt). Hidden symbols never reach the dynamic symbol table, so the
+ * host and every other library keep their own allocator. No linker option is
+ * involved: GNU ld's `--wrap` did the same, and `zig cc` refuses it.
+ * macos_interpose.nim.cfg renames the four with -D instead, which reaches
+ * only what is compiled with the flag, and every identifier spelled that way.
+ * tests/linux/test_io_mon_shim_needs_only_the_c_runtime checks the linked
+ * image.
  *
  * OWNERSHIP. Memory from this heap never leaves the shim, and the shim never
  * frees memory it did not allocate here. In particular every hook hands the
@@ -97,10 +106,10 @@ static void ph_yield(void) {
   (void)repro_linux_raw_syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
 }
 
-#define PH_ENTRY_MALLOC __wrap_malloc
-#define PH_ENTRY_CALLOC __wrap_calloc
-#define PH_ENTRY_REALLOC __wrap_realloc
-#define PH_ENTRY_FREE __wrap_free
+#define PH_ENTRY_MALLOC io_mon_linux_ph_malloc
+#define PH_ENTRY_CALLOC io_mon_linux_ph_calloc
+#define PH_ENTRY_REALLOC io_mon_linux_ph_realloc
+#define PH_ENTRY_FREE io_mon_linux_ph_free
 #define PH_EXPORT_MALLOC_ENTRY repro_linux_private_heap_malloc_entry
 #define PH_EXPORT_SELFTEST repro_linux_private_heap_selftest
 #define PH_RECLAIM_ORPHANS_FOR_TEST() \
@@ -109,6 +118,21 @@ __attribute__((visibility("hidden")))
 void repro_linux_private_heap_after_raw_fork_child(void);
 
 #include "private_heap_core.h"
+
+/* The four symbols the shim's references carry, as hidden aliases of the
+ * entry points. The entry points keep names of their own because a compiler
+ * treats a function called `malloc` as its builtin: it may delete the
+ * selftest's allocations or turn the allocator's own code into a call to
+ * itself. LLVM goes by the assembler name, so an `__asm__("malloc")` on the
+ * entry point is not enough (the selftest then failed in optimised Clang and
+ * zig builds). */
+#define PH_SYMBOL(entry, symbol, target)                             \
+  extern __typeof__(entry) entry##_symbol __asm__(symbol)            \
+      __attribute__((alias(target), visibility("hidden")))
+PH_SYMBOL(io_mon_linux_ph_malloc, "malloc", "io_mon_linux_ph_malloc");
+PH_SYMBOL(io_mon_linux_ph_calloc, "calloc", "io_mon_linux_ph_calloc");
+PH_SYMBOL(io_mon_linux_ph_realloc, "realloc", "io_mon_linux_ph_realloc");
+PH_SYMBOL(io_mon_linux_ph_free, "free", "io_mon_linux_ph_free");
 
 /* For the shim's raw fork/clone observers (linux_preload_runtime.nim): in a
  * child created without CLONE_VM by a raw system call, no atfork handler

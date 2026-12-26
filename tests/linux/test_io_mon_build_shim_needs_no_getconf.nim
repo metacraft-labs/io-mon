@@ -25,8 +25,8 @@
 ## published shim with the real `readelf`:
 ##   * the default version of the exported `dlsym` is `GLIBC_2.34` (the map
 ##     was applied);
-##   * the private heap's `__wrap_malloc` is defined (the heap was compiled
-##     in).
+##   * the image defines its own `malloc`, the private heap's (the heap was
+##     compiled in).
 ## Anti-vacuity: `getconf` is NOT found under the test PATH, so a script that
 ## probed it would take its no-map branch on exactly this run (measured: the
 ## probing script failed here with the `version node not found` error above),
@@ -89,13 +89,13 @@ proc checkShim(lib: string) =
   let dynSyms = readelf(["--dyn-syms", "-W"], lib)
   checkpoint("dlsym entries:\n" & dynSyms.splitLines.filterIt("dlsym" in it).join("\n"))
   check " dlsym@@GLIBC_2.34" in dynSyms
-  var wrapDefined = false
+  var heapDefined = false
   for line in readelf(["-s", "-W"], lib).splitLines:
     let fields = line.splitWhitespace
     # Num: Value Size Type Bind Vis Ndx Name
-    if fields.len >= 8 and fields[7] == "__wrap_malloc" and fields[6] != "UND":
-      wrapDefined = true
-  check wrapDefined
+    if fields.len >= 8 and fields[7] == "malloc" and fields[6] != "UND":
+      heapDefined = true
+  check heapDefined
 
 suite "build_shim.sh does not depend on getconf":
 

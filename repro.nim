@@ -159,6 +159,8 @@ package io_mon:
         "io-mon-test-armhf-cc"
         "io-mon-test-qemu-arm"
         # tests/linux/test_io_mon_linux_syscall_front_probe.nim (AArch64)
+        # and, zig only, test_io_mon_shim_needs_only_the_c_runtime.nim and
+        # test_io_mon_shim_private_heap.nim
         "io-mon-test-zig"
         "io-mon-test-qemu-aarch64"
       when defined(amd64) or defined(arm64):
@@ -609,12 +611,17 @@ package io_mon:
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["go"])
         when defined(amd64):
           if stem in ["test_io_mon_linux_arm_time64_waits_strip_the_trap_signal",
-                      "test_io_mon_linux_syscall_front_probe"]:
+                      "test_io_mon_linux_syscall_front_probe",
+                      "test_io_mon_shim_private_heap"]:
             appendRegisteredActionToolIdentityRefs(executeEdge.id,
               ["io-mon-test-armhf-cc", "io-mon-test-qemu-arm"])
           if stem == "test_io_mon_linux_syscall_front_probe":
             appendRegisteredActionToolIdentityRefs(executeEdge.id,
               ["io-mon-test-zig", "io-mon-test-qemu-aarch64"])
+          if stem in ["test_io_mon_shim_needs_only_the_c_runtime",
+                      "test_io_mon_shim_private_heap"]:
+            appendRegisteredActionToolIdentityRefs(executeEdge.id,
+              ["io-mon-test-zig"])
         when defined(amd64) or defined(arm64):
           if stem == "test_io_mon_linux_shim_refuses_non_glibc":
             appendRegisteredActionToolIdentityRefs(executeEdge.id,

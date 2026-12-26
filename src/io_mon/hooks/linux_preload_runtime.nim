@@ -2346,7 +2346,8 @@ int ct_linux_raw_syscall_child_class(long nr, long a1, long a2) {
  * loaded and by every fork child's reset, before its count is reset; 0 means
  * not known yet, and every process then uses the static copy. */
 struct ct_inline_arm_state {
-  unsigned long armed;   /* pid << 32 | epoch, see "AN ARMED LOSS" */
+  unsigned long long armed;   /* pid << 32 | epoch, see "AN ARMED LOSS";
+                              * 64 bits on a 32-bit ABI too */
   long in_flight;
   long pid;              /* a borrowed-memory copy: the process it is for */
 };
@@ -2368,7 +2369,7 @@ static struct ct_inline_arm_state *ct_inline_arm_state_of(long pid) {
   if (__atomic_load_n(&guest->pid, __ATOMIC_SEQ_CST) != pid) {
     __atomic_store_n(&guest->pid, pid, __ATOMIC_SEQ_CST);
     __atomic_store_n(&guest->in_flight, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&guest->armed, (unsigned long)pid << 32,
+    __atomic_store_n(&guest->armed, (unsigned long long)pid << 32,
                      __ATOMIC_SEQ_CST);
   }
   return guest;
@@ -3019,8 +3020,8 @@ static int ct_writev_loss_frame(long fd, const unsigned char *frame,
                                 long tid) {
   unsigned char pid_bytes[8], tid_bytes[8];
   for (int i = 0; i < 8; ++i) {
-    pid_bytes[i] = (unsigned char)((unsigned long)pid >> (8 * i));
-    tid_bytes[i] = (unsigned char)((unsigned long)tid >> (8 * i));
+    pid_bytes[i] = (unsigned char)((unsigned long long)pid >> (8 * i));
+    tid_bytes[i] = (unsigned char)((unsigned long long)tid >> (8 * i));
   }
   /* One writev, so the frame lands whole even if another thread appends
    * to the same file (O_APPEND). */
@@ -3887,8 +3888,7 @@ void ct_linux_unseen_fork_arm(int force_fallback) {
       __atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE) != 0)
     return;
   int saved_errno = errno;
-  long m = ct_raw_syscall6(SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  long m = ct_clone3_map(4096, 0);
   if (m < 0 && m > -4096) m = 0;
   if (m != 0) {
     *(volatile int *)m = 1;
@@ -4544,8 +4544,8 @@ static int ct_inline_arm_fallback(long pid) {
 static void ct_inline_arm_loss_of(long pid) {
   if (__atomic_load_n(&ct_inline_loss_frame_len, __ATOMIC_ACQUIRE) <= 0)
     return;   /* not armed: init already published that it cannot report */
-  unsigned long *armed = &ct_inline_arm_state_of(pid)->armed;
-  unsigned long word = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
+  unsigned long long *armed = &ct_inline_arm_state_of(pid)->armed;
+  unsigned long long word = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
   if ((long)(word >> 32) == pid && (word & CT_INLINE_ARMED_EPOCH_MASK) != 0)
     return;
   int saved_errno = errno;
@@ -4571,9 +4571,9 @@ static void ct_inline_arm_loss_of(long pid) {
     }
     epoch = CT_INLINE_ARMED_PERMANENT;
   }
-  unsigned long desired = ((unsigned long)pid << 32) | epoch;
+  unsigned long long desired = ((unsigned long long)pid << 32) | epoch;
   for (;;) {
-    unsigned long cur = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
+    unsigned long long cur = __atomic_load_n(armed, __ATOMIC_SEQ_CST);
     if ((long)(cur >> 32) == pid && (cur & CT_INLINE_ARMED_EPOCH_MASK) != 0) {
       /* Another thread armed first; its file covers this call too. */
       if (created) ct_inline_arm_unlink(pid, epoch);
@@ -4641,7 +4641,7 @@ static unsigned long long ct_inline_exec_arm(long pid) {
    * the epoch word permanent so later traps do not retry. */
   if (ct_inline_arm_fallback(pid))
     __atomic_store_n(&ct_inline_arm_state_of(pid)->armed,
-                     ((unsigned long)pid << 32) | CT_INLINE_ARMED_PERMANENT,
+                     ((unsigned long long)pid << 32) | CT_INLINE_ARMED_PERMANENT,
                      __ATOMIC_SEQ_CST);
   errno = saved_errno;
   return 0;
@@ -4758,7 +4758,7 @@ void ct_linux_retract_inline_loss_if_drained(void)
 void ct_linux_retract_inline_loss_if_drained(void) {
   long pid = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
   struct ct_inline_arm_state *state = ct_inline_arm_state_of(pid);
-  unsigned long word = __atomic_load_n(&state->armed, __ATOMIC_SEQ_CST);
+  unsigned long long word = __atomic_load_n(&state->armed, __ATOMIC_SEQ_CST);
   unsigned long epoch = word & CT_INLINE_ARMED_EPOCH_MASK;
   if ((long)(word >> 32) != pid || epoch == 0 ||
       epoch == CT_INLINE_ARMED_PERMANENT)
@@ -4766,15 +4766,15 @@ void ct_linux_retract_inline_loss_if_drained(void) {
   if (__atomic_load_n(&state->in_flight, __ATOMIC_SEQ_CST) != 0 ||
       ct_linux_inline_events_unclassified((int)pid))
     return;
-  unsigned long disarmed = (unsigned long)pid << 32;
-  unsigned long expected = word;
+  unsigned long long disarmed = (unsigned long long)pid << 32;
+  unsigned long long expected = word;
   if (!__atomic_compare_exchange_n(&state->armed, &expected, disarmed, 0,
                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
     return;
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
   if (__atomic_load_n(&state->in_flight, __ATOMIC_SEQ_CST) != 0 ||
       ct_linux_inline_events_unclassified((int)pid)) {
-    unsigned long back = disarmed;
+    unsigned long long back = disarmed;
     if (__atomic_compare_exchange_n(&state->armed, &back, word, 0,
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
       return;   /* restored: this epoch's file stays */
@@ -5203,8 +5203,10 @@ struct ct_kernel_sigaction {
   void *handler;
   unsigned long flags;
   void *restorer;
-  unsigned long mask;
+  unsigned char mask[8];   /* the kernel's 64 signals, whatever the word */
 };
+_Static_assert(sizeof(struct ct_kernel_sigaction) == 3 * sizeof(void *) + 8,
+               "the kernel writes this much");
 #ifndef CT_SA_RESTORER
 #define CT_SA_RESTORER 0x04000000UL
 #endif
@@ -8617,7 +8619,7 @@ static int ct_dlopen_search_list(const char *list, const char *soname,
    frees it with ct_dlopen_scratch_free AFTER the real loader call, because
    `resolved` is the path that call consumes.
 
-   malloc here goes to the shim's private heap (linux_private_heap.c wraps
+   malloc here goes to the shim's private heap (linux_private_heap.c defines
    this DSO's malloc/free), is per call and is freed on the same thread before the
    hook returns, so there is no shared buffer a nested or concurrent dlopen
    could clobber. */
@@ -14517,7 +14519,11 @@ unsigned long ct_linux_view_nonce_create(unsigned long long *ino) {
   long addr = -1;
   if (ct_raw_syscall6(SYS_ftruncate, fd, 4096, 0, 0, 0, 0) == 0 &&
       ct_fd_statx(fd, &st))
+#ifdef SYS_mmap2
+    addr = ct_raw_syscall6(SYS_mmap2, 0, 4096, PROT_NONE, MAP_SHARED, fd, 0);
+#else
     addr = ct_raw_syscall6(SYS_mmap, 0, 4096, PROT_NONE, MAP_SHARED, fd, 0);
+#endif
   ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
   if (addr < 0 && addr >= -4095) return 0;
   *ino = st.ino;

@@ -26,6 +26,9 @@ when appType == "lib" and not defined(useMalloc):
     "scripts/build_shim.sh sets it, and says why".}
 
 when defined(ioMonGlibcPrivateHeap):
+  # The heap's object defines this image's own hidden malloc, calloc, realloc
+  # and free; linking it is all it takes, whatever the linker.
+  #
   # Object named after a hash of the C sources (the file and the allocator
   # core it includes), so a C-only edit always rebuilds it (a plain
   # `{.compile.}` trusts the object's newer mtime; see io_mon/macos_tree_guard
@@ -35,7 +38,6 @@ when defined(ioMonGlibcPrivateHeap):
     staticRead("private_heap_core.h")))
   {.compile: ("linux_private_heap.c",
               "linux_private_heap_" & PrivateHeapCHash & ".o").}
-  {.passL: "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free".}
 
 # The `syscall` interposer's assembly front (a child that shares the
 # caller's stack runs no C): see ../hooks/linux_syscall_front.h. Its object

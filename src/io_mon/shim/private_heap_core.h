@@ -321,7 +321,7 @@ static void ph_free_block(void *ptr) {
   ph_inside = 0;
 }
 
-/* ---- the wrapped entry points ------------------------------------------- */
+/* ---- the entry points --------------------------------------------------- */
 
 __attribute__((visibility("hidden")))
 void *PH_ENTRY_MALLOC(size_t size) { return ph_malloc(size); }

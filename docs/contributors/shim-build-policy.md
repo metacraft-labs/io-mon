@@ -80,19 +80,26 @@ pointer through a test-only include immediately before and after vfork; this
 catches an abandoned frame even when later stack reuse does not crash. This is separate from allocation ownership and exception handling.
 
 On Linux/glibc, `-d:useMalloc` is paired with `ioMonGlibcPrivateHeap`. The
-shim's own malloc/calloc/realloc/free references are linked (`--wrap`) to
-private, hidden wrappers over the shim's own allocator in
+shim's own malloc/calloc/realloc/free references bind to hidden definitions
+of those four symbols inside the shim, over the shim's own allocator in
 `src/io_mon/shim/linux_private_heap.c`: size classes carved from anonymous
 `mmap` issued as raw system calls. It uses neither an executable's replacement
 allocator (rustc calls `clock_gettime` and Chromium's PartitionAlloc calls
 `syscall(SYS_mprotect)` under their allocator locks) nor glibc's (whose main
 arena grows the program break, which bash's bundled sbrk allocator assumes it
 owns). This retains process-lifetime ownership (including frees after the
-allocating host thread exits). The wrappers do not interpose malloc for the
-host or change its allocation policy. The allocator never waits forever: a call
-re-entered from a signal handler, or one facing a lock inherited from a thread
-that does not exist in the process, is served by its own mapping instead; see
-the file's header and `tests/linux/test_io_mon_shim_private_heap.nim`.
+allocating host thread exits). The definitions are absent from the shim's
+dynamic symbol table, so they do not interpose malloc for the host or change
+its allocation policy. They need no linker option: GNU ld's `--wrap`, used
+before, is refused by `zig cc`, which cross-builds the shim for 32-bit ARM.
+`tests/linux/test_io_mon_shim_needs_only_the_c_runtime.nim` links the shim
+with GCC, with Clang where it is installed, and on x86-64 with zig for 32-bit
+ARM, and requires that it imports none of the four.
+
+The allocator never waits forever: a call re-entered from a signal handler, or
+one facing a lock inherited from a thread that does not exist in the process,
+is served by its own mapping instead; see the file's header and
+`tests/linux/test_io_mon_shim_private_heap.nim`.
 
 macOS uses the same allocator (`src/io_mon/shim/private_heap_core.h`, shared
 by `linux_private_heap.c` and `macos_private_heap.c`), for the same reason
@@ -148,7 +155,7 @@ The enclosing monitored vfork-frame test remains an additional release gate.
 Successful startup does not establish independent nested-session delivery.
 
 This depends on an ownership boundary: only shim-owned pointers may reach the
-wrapped frees. The current callers are Nim's `useMalloc` runtime, the Linux POD
+shim's `free`. The current callers are Nim's `useMalloc` runtime, the Linux POD
 tables, raw-syscall snapshots, and exec-environment construction. Each frees its
 own allocations. A future foreign API returning an allocated pointer must use
 that API's matching deallocator; it must not pass the pointer to the shim heap

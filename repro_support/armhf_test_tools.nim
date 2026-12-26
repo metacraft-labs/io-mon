@@ -16,7 +16,7 @@ package `io-mon-test-qemu-arm`:
 
 ## zig (its `cc` carries an AArch64 musl libc) and the qemu-aarch64 user-mode
 ## emulator, for the test that builds the shim's syscall(2) front for AArch64
-## and runs it.
+## and runs it. Two more tests build the whole shim with zig.
 package `io-mon-test-zig`:
   provisioning:
     nixPackage ".#io-mon-test-zig",

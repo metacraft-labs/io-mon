@@ -21,7 +21,13 @@
 ##      a re-entered call neither waits nor touches the interrupted class,
 ##      that a lock inherited from a vanished thread is reclaimed by the
 ##      raw-fork child hook, and that a hold which never ends delays one
-##      caller by a bounded time and none after it.
+##      caller by a bounded time and none after it. The same selftest runs
+##      in a shim compiled by `zig cc` with optimisation: LLVM, unlike GCC,
+##      recognises the C allocator by its symbol names and deletes or folds
+##      calls to it, so a heap defined under those names fails in optimised
+##      Clang and zig builds while GCC's pass. And it runs in the whole
+##      shim built by zig for 32-bit ARM, under qemu-arm, which is also the
+##      check that the shim's start-up works with 32-bit words at all.
 ##   2. `t_private_heap_survives_signals_forks_and_raw_clones` — a host whose
 ##      threads make hooked calls in a loop while a profiling timer runs a
 ##      signal handler making hooked calls, and other threads create children
@@ -61,6 +67,7 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
 import unmonitored_env
+import zig_cc
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -98,15 +105,17 @@ proc ensureShim(): string =
   check built.code == 0
   findShimLibrary()
 
-proc ensureReleaseShim(work: string): string =
+proc ensureReleaseShim(work: string; name = "release";
+    nimFlags: seq[string] = @[]): string =
   var env = baseEnv()
   env["IO_MON_BUILD_MODE"] = "release"
-  env["IO_MON_SHIM_OUT_DIR"] = work / "release-lib"
-  env["IO_MON_SHIM_NIMCACHE_DIR"] = work / "release-nimcache"
-  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"], env)
+  env["IO_MON_SHIM_OUT_DIR"] = work / (name & "-lib")
+  env["IO_MON_SHIM_NIMCACHE_DIR"] = work / (name & "-nimcache")
+  let built = run("bash", @[repoRoot / "scripts" / "build_shim.sh"] & nimFlags,
+    env)
   checkpoint(built.output)
   check built.code == 0
-  result = work / "release-lib" / "librepro_monitor_shim.so"
+  result = work / (name & "-lib") / "librepro_monitor_shim.so"
 
 proc ensureSnoop(work: string): string =
   result = work / "io-mon"
@@ -435,6 +444,65 @@ suite "io-mon shim's private heap stays live":
       checkpoint(mode & " (exit " & $r.code & "):\n" & r.output)
       check "selftest result=0" in r.output
       check r.code == 0
+
+  test "t_private_heap_selftest_in_a_shim_compiled_by_zig":
+    when not defined(amd64):
+      checkpoint("skipped: zig is provisioned on x86_64-linux only")
+      skip()
+    else:
+      let zig = testZig()
+      checkpoint("IO_MON_TEST_ZIG=" & zig)
+      # Not `require`: that would end the program before `work` is removed.
+      check zig.len > 0 and fileExists(zig)
+      if zig.len > 0 and fileExists(zig):
+        let zigWork = work / "zig"
+        createDir(zigWork)
+        var env = baseEnv()
+        env["LD_PRELOAD"] = ensureReleaseShim(work, "zig-release",
+          zigCcFlags(zigWork, zig, "x86_64-linux-gnu.2.34"))
+        let r = runHost(@[selftestHost], env)
+        checkpoint("exit " & $r.code & ":\n" & r.output)
+        check "selftest result=0" in r.output
+        check r.code == 0
+
+  test "t_private_heap_selftest_in_the_32_bit_arm_shim":
+    when not defined(amd64):
+      checkpoint("skipped: zig and the ARM tools are provisioned on " &
+        "x86_64-linux only")
+      skip()
+    else:
+      let zig = testZig()
+      let armCc = getEnv("IO_MON_TEST_ARMHF_CC",
+        findExe("io-mon-test-armhf-cc"))
+      let qemu = getEnv("IO_MON_TEST_QEMU_ARM",
+        findExe("io-mon-test-qemu-arm"))
+      checkpoint("IO_MON_TEST_ZIG=" & zig)
+      checkpoint("IO_MON_TEST_ARMHF_CC=" & armCc)
+      checkpoint("IO_MON_TEST_QEMU_ARM=" & qemu)
+      let provisioned = fileExists(zig) and fileExists(armCc) and
+        fileExists(qemu)
+      check provisioned
+      if provisioned:
+        let armWork = work / "arm"
+        createDir(armWork)
+        writeFile(armWork / "host.c", selftestHostSource)
+        let host = armWork / "host"
+        let cc = run(armCc, @["-O1", "-o", host, armWork / "host.c", "-ldl"],
+          baseEnv())
+        checkpoint(cc.output)
+        check cc.code == 0
+        # Without the shim the host runs and finds no selftest, so a failure
+        # below is the shim's.
+        let control = runHost(@[qemu, host], baseEnv())
+        checkpoint("control: exit " & $control.code & ":\n" & control.output)
+        check control.code == 2
+        let shim = ensureReleaseShim(work, "arm-release",
+          zigCcFlags(armWork, zig, "arm-linux-gnueabihf.2.38") &
+          @["--os:linux", "--cpu:arm"])
+        let r = runHost(@[qemu, "-E", "LD_PRELOAD=" & shim, host], baseEnv())
+        checkpoint("exit " & $r.code & ":\n" & r.output)
+        check "selftest result=0" in r.output
+        check r.code == 0
 
   test "t_raw_clone_children_survive_a_mismatched_shim_override":
     let snoopBin = ensureSnoop(work)

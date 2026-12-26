@@ -276,8 +276,10 @@
           # qemu-aarch64 user-mode emulator, for
           # tests/linux/test_io_mon_linux_syscall_front_probe.nim, which builds
           # the shim's hand-written syscall(2) front for AArch64 and runs it:
-          # the CI hosts are x86-64. Both are already in the dev shell's
-          # closure (zig, and qemu-user for qemu-arm).
+          # the CI hosts are x86-64. Two more tests there build the whole shim
+          # with zig: test_io_mon_shim_needs_only_the_c_runtime.nim and
+          # test_io_mon_shim_private_heap.nim. Both tools are already in the
+          # dev shell's closure (zig, and qemu-user for qemu-arm).
           zigTest = if system == "x86_64-linux" then "${pkgs.zig}/bin/zig" else null;
           qemuAarch64Test = if system == "x86_64-linux" then "${pkgs.qemu-user}/bin/qemu-aarch64" else null;
           # The dev shell's `cc`/`clang`, and so the sanitizer arm's, is
@@ -413,7 +415,9 @@
             # zig and qemu-aarch64.
             # tests/linux/test_io_mon_linux_syscall_front_probe.nim requires
             # both on x86_64-linux (a missing value fails that test there) and
-            # skips elsewhere, where they are empty.
+            # skips elsewhere, where they are empty. zig is required the same
+            # way by test_io_mon_shim_needs_only_the_c_runtime.nim and
+            # test_io_mon_shim_private_heap.nim.
             IO_MON_TEST_ZIG = if zigTest == null then "" else "${zigTest}";
             IO_MON_TEST_QEMU_AARCH64 = if qemuAarch64Test == null then "" else "${qemuAarch64Test}";
             # Paired workspace editing keeps using siblings. Release scripts
