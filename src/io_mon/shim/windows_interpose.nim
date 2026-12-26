@@ -41,6 +41,7 @@ import io_mon/shim/windows_iat_patcher
 import io_mon/shim/windows_hook_registry as hr
 import io_mon/shim/install_audit
 import io_mon/winsock_connect
+import io_mon/windows_search_pattern
 
 # Framework's safer grandchild-injection primitive — replaces the
 # bespoke INFINITE-wait inject_dll path with concurrent-injection cap
@@ -1548,7 +1549,8 @@ proc sockaddrDestination(name: pointer; namelen: int32;
     return ""
 
 proc emitIpcConnect(dest: string; peerPid: uint64; family: uint16;
-                    callResult: int64; kind: string) {.raises: [].} =
+                    callResult: int64; kind: string;
+                    extra = "") {.raises: [].} =
   ## Record a connection to a peer, with the peer's pid when the OS names one.
   ##
   ## This is what lets the merge (`writer.unmonitoredSubtreeLossCount` case (c))
@@ -1576,7 +1578,7 @@ proc emitIpcConnect(dest: string; peerPid: uint64; family: uint16;
   record.childOsPid = peerPid
   record.path = dest
   record.detail = "connect " & kind &
-    (if peerPid != 0'u64: " peer=" & $peerPid else: " peer=unknown")
+    (if peerPid != 0'u64: " peer=" & $peerPid else: " peer=unknown") & extra
   emitRecord(record)
 
 proc emitConnectAttempt(dest: string; family: uint16; callResult: int64;
@@ -2009,8 +2011,15 @@ proc classifyOpenedPath(path: string; h: HANDLE; desiredAccess: DWORD;
   # prefix stripped and is then indistinguishable from a relative path.
   let asSpelled = if spelledPath.len > 0: spelledPath else: path
   if mayBeNamedPipe(asSpelled) and isNamedPipePath(asSpelled):
+    # `access=`: the access the client's handle was opened with. A handle
+    # opened without read access cannot read from the pipe whatever the
+    # server does (the kernel refuses `ReadFile` on it), so a consumer can
+    # tell a write-only client from the record alone, after the server is
+    # gone. Eight hex digits, the mask as the caller passed it (generic
+    # rights unmapped).
     emitIpcConnect(path, namedPipeServerPid(h), 0'u16,
-      int64(cast[int](h)), "named-pipe")
+      int64(cast[int](h)), "named-pipe",
+      " " & NamedPipeAccessToken & "=" & toHex(desiredAccess, 8))
     return
   let stream = adsStreamOf(path)
   if stream.len > 0:
@@ -3551,6 +3560,151 @@ proc injectSpawnedChild(record: var MonitorRecord;
     record.detail.add(" inject-wait-ms=" & $report.waitedMs)
   report.outcome == shProp.ioChildTerminated
 
+# --- The Visual C++ telemetry collector ---------------------------------
+#
+# MSVC `link.exe` reports usage telemetry to `vctip.exe`, the collector that
+# ships in its own directory, and starts it when none is running. The
+# collector is a .NET image that this shim cannot inject: the injector parked
+# `link.exe` for its whole deadline (10 minutes) and then terminated the
+# collector. Such a child is therefore created, checked and resumed without
+# injection; see `TelemetryCollectorInjectOutcome` for the record it leaves.
+
+const
+  TelemetryCollectorClient = "link.exe"
+  TelemetryCollectorImage = "vctip.exe"
+  FILE_FLAG_BACKUP_SEMANTICS_DIR = 0x02000000'u32
+  FILE_READ_ATTRIBUTES_DIR = 0x80'u32
+  FILE_SHARE_ALL_DIR = 0x7'u32
+
+type
+  ByHandleFileInformation {.bycopy.} = object
+    ## BY_HANDLE_FILE_INFORMATION.
+    dwFileAttributes: DWORD
+    ftCreationTime, ftLastAccessTime, ftLastWriteTime: array[2, DWORD]
+    dwVolumeSerialNumber: DWORD
+    nFileSizeHigh, nFileSizeLow: DWORD
+    nNumberOfLinks: DWORD
+    nFileIndexHigh, nFileIndexLow: DWORD
+
+proc CreateFileWDirRaw(lpFileName: LPCWSTR, dwDesiredAccess: DWORD,
+                       dwShareMode: DWORD,
+                       lpSecurityAttributes: LPSECURITY_ATTRIBUTES,
+                       dwCreationDisposition: DWORD,
+                       dwFlagsAndAttributes: DWORD,
+                       hTemplateFile: HANDLE): HANDLE
+  {.importc: "CreateFileW", stdcall, dynlib: "kernel32".}
+proc GetFileInformationByHandleRaw(hFile: HANDLE;
+    info: ptr ByHandleFileInformation): BOOL
+  {.importc: "GetFileInformationByHandle", stdcall, dynlib: "kernel32".}
+
+type
+  FileIdInfo {.bycopy.} = object
+    ## FILE_ID_INFO: the volume serial and the 128-bit file id, which ReFS
+    ## needs (its 64-bit `nFileIndex` is not guaranteed unique).
+    ## https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_id_info
+    volumeSerialNumber: uint64
+    fileId: array[16, uint8]
+
+  DirectoryIdentity = tuple[wide: bool; volume: uint64; id: array[16, uint8]]
+    ## A directory's identity: `wide` when it came from FILE_ID_INFO, else
+    ## the 64-bit index of BY_HANDLE_FILE_INFORMATION in the first eight
+    ## bytes of `id`. Two identities of different forms never compare equal.
+
+const FileIdInfoClass = 18'i32 # FILE_INFO_BY_HANDLE_CLASS::FileIdInfo
+
+proc GetFileInformationByHandleExRaw(hFile: HANDLE; infoClass: int32;
+    info: pointer; size: DWORD): BOOL
+  {.importc: "GetFileInformationByHandleEx", stdcall, dynlib: "kernel32".}
+
+proc processImageWide(hProcess: HANDLE): seq[uint16] {.raises: [].} =
+  ## The image of `hProcess` as the kernel names it (Win32 form), UTF-16
+  ## without a terminator, or empty.
+  var buf: array[32768, uint16]
+  var size = DWORD(buf.len)
+  if QueryFullProcessImageNameW(hProcess, 0'u32,
+      cast[LPWSTR](addr buf[0]), addr size) == 0 or size == 0 or
+      size >= DWORD(buf.len):
+    return @[]
+  result = newSeq[uint16](int(size))
+  for i in 0 ..< int(size):
+    result[i] = buf[i]
+
+proc lastSeparator(image: seq[uint16]): int {.raises: [].} =
+  result = -1
+  for i, c in image:
+    if c == uint16(ord('\\')) or c == uint16(ord('/')):
+      result = i
+
+proc lowerAsciiBaseName(image: seq[uint16]): string {.raises: [].} =
+  ## The base name, ASCII-lower-cased; a non-ASCII unit reads as `?`, which
+  ## no name compared against it contains.
+  for i in lastSeparator(image) + 1 ..< image.len:
+    let c = image[i]
+    result.add(if c < 128'u16: toLowerAscii(char(c)) else: '?')
+
+proc directoryIdentity(image: seq[uint16]; ok: var bool):
+    DirectoryIdentity {.raises: [].} =
+  ## The volume serial and file id of the directory that holds `image`: two
+  ## spellings of one directory (a short name, another case, a link) answer
+  ## the same. The 128-bit id of FILE_ID_INFO where the file system gives
+  ## one (every id is unique there, ReFS included), the 64-bit
+  ## `nFileIndex` otherwise (FAT, or a system without the class).
+  ok = false
+  let cut = lastSeparator(image)
+  if cut <= 0:
+    return
+  var wide: seq[uint16]
+  # A drive path may exceed MAX_PATH; the `\\?\` form lifts the limit. A
+  # UNC path (`\\server\share`) is opened as it is.
+  if not (image[0] == uint16(ord('\\')) and image[1] == uint16(ord('\\'))):
+    for c in "\\\\?\\":
+      wide.add uint16(ord(c))
+  for i in 0 ..< cut:
+    wide.add image[i]
+  wide.add 0'u16
+  let h = CreateFileWDirRaw(cast[LPCWSTR](addr wide[0]),
+    FILE_READ_ATTRIBUTES_DIR, FILE_SHARE_ALL_DIR, nil, OPEN_EXISTING,
+    FILE_FLAG_BACKUP_SEMANTICS_DIR, nil)
+  if h == nil or h == INVALID_HANDLE_VALUE:
+    return
+  var wideInfo: FileIdInfo
+  if GetFileInformationByHandleExRaw(h, FileIdInfoClass, addr wideInfo,
+      DWORD(sizeof(wideInfo))) != 0:
+    ok = true
+    result = (true, wideInfo.volumeSerialNumber, wideInfo.fileId)
+  else:
+    var info: ByHandleFileInformation
+    if GetFileInformationByHandleRaw(h, addr info) != 0:
+      ok = true
+      var id: array[16, uint8]
+      let index = (uint64(info.nFileIndexHigh) shl 32) or
+        uint64(info.nFileIndexLow)
+      for i in 0 .. 7:
+        id[i] = uint8((index shr (8 * i)) and 0xFF'u64)
+      result = (false, uint64(info.dwVolumeSerialNumber), id)
+  discard CloseHandleRaw(h)
+
+proc telemetryCollectorChild(hProcess: HANDLE): string {.raises: [].} =
+  ## The child's image when this process is `link.exe` and the child it just
+  ## created is `vctip.exe` in the same directory, else "". Every fact is the
+  ## kernel's: both images from `QueryFullProcessImageNameW`, and the two
+  ## directories compared by file identity, not by spelling.
+  var found = ""
+  withShimMuted:
+    let selfImage = processImageWide(GetCurrentProcess())
+    if selfImage.len > 0 and
+        lowerAsciiBaseName(selfImage) == TelemetryCollectorClient:
+      var childImage = processImageWide(hProcess)
+      if childImage.len > 0 and
+          lowerAsciiBaseName(childImage) == TelemetryCollectorImage:
+        var selfOk, childOk = false
+        let a = directoryIdentity(selfImage, selfOk)
+        let b = directoryIdentity(childImage, childOk)
+        if selfOk and childOk and a == b:
+          childImage.add 0'u16
+          found = widePtrToString(cast[LPCWSTR](addr childImage[0]))
+  found
+
 proc snoopCreateProcessW(ctx: var hr.HookContext) {.raises: [].} =
   # Grandchild injection (Windows fs-snoop): force CREATE_SUSPENDED into
   # the child's creation flags BEFORE the real CreateProcessW runs, so
@@ -3717,7 +3871,16 @@ proc snoopCreateProcessW(ctx: var hr.HookContext) {.raises: [].} =
       # returns FALSE with ERROR_TIMEOUT, the handles are closed and zeroed,
       # and the resume owed in the `finally` is cancelled -- the one case
       # where the debt is discharged by the child no longer existing.
-      if created and selfDllPathW.len > 0:
+      # The Visual C++ telemetry collector `link.exe` starts is not injected
+      # and not waited for: it is resumed in the `finally` below like any
+      # child we suspended, and the record says why it has no process-start.
+      let collectorImage =
+        if created: telemetryCollectorChild(lpProcessInfo[].hProcess)
+        else: ""
+      if collectorImage.len > 0:
+        record.path = collectorImage
+        record.detail.add(" inject=" & TelemetryCollectorInjectOutcome)
+      elif created and selfDllPathW.len > 0:
         if injectSpawnedChild(record, lpProcessInfo,
             (if shimForcedSuspend: lpProcessInfo[].hThread else: nil)):
           childMainThread = nil
@@ -4243,34 +4406,167 @@ proc snoopNtQueryInformationByName(ctx: var hr.HookContext) {.raises: [].} =
   ## libuv's uv_fs_stat fast-path on Win11. Emits an mrPathProbe.
   snoopNtQueryAttributesFileImpl(ctx, "NtQueryInformationByName")
 
+proc GetFullPathNameWRaw(lpFileName: LPCWSTR; nBufferLength: DWORD;
+                         lpBuffer: LPWSTR; lpFilePart: ptr LPWSTR): DWORD
+  {.importc: "GetFullPathNameW", stdcall, dynlib: "kernel32".}
+
+proc MultiByteToWideCharRaw(CodePage: DWORD; dwFlags: DWORD;
+                            lpMultiByteStr: cstring; cbMultiByte: int32;
+                            lpWideCharStr: LPWSTR; cchWideChar: int32): int32
+  {.importc: "MultiByteToWideChar", stdcall, dynlib: "kernel32".}
+
+proc isSearchSeparator(c: char): bool {.inline.} =
+  c == '\\' or c == '/'
+
+proc splitSearchPath(searchPath: string): tuple[dir, component: string] =
+  ## Split a `FindFirstFile*W` search into the directory part, as spelled,
+  ## and the last component. Win32 reads the directory part of each spelling
+  ## this way (the directory part is then resolved by `searchedDirectory`):
+  ##
+  ## * `*.nimble` (no directory part): `dir` is "", the current directory;
+  ## * `M:*.nimble` (a drive and no separator): `dir` is `M:`, the current
+  ##   directory of drive `M`;
+  ## * `\*.nimble` (separator first): `dir` is `\`, the root of the current
+  ##   drive;
+  ## * `M:\*.nimble`, `\\server\share\*`, `\\?\C:\*`: a root keeps its
+  ##   separator (`M:\`), since `M:` alone names the drive's current
+  ##   directory, not its root;
+  ## * `<dir>\<component>`: `dir` without its last separator.
+  var lastSep = -1
+  for i in countdown(searchPath.high, 0):
+    if isSearchSeparator(searchPath[i]):
+      lastSep = i
+      break
+  if lastSep < 0:
+    if searchPath.len >= 2 and searchPath[1] == ':' and
+        searchPath[0] in {'A' .. 'Z', 'a' .. 'z'}:
+      return (searchPath[0 .. 1], searchPath[2 .. ^1])
+    return ("", searchPath)
+  let head = searchPath[0 ..< lastSep]
+  if head.len == 0 or head[^1] == ':':
+    return (searchPath[0 .. lastSep], searchPath[lastSep + 1 .. ^1])
+  (head, searchPath[lastSep + 1 .. ^1])
+
+proc isFullyQualifiedDirectory(dir: string): bool =
+  ## `X:\...` or `\\...` (UNC, `\\?\`, `\\.\`): Win32 searches the
+  ## directory as spelled, whatever the current directories are.
+  (dir.len >= 2 and isSearchSeparator(dir[0]) and isSearchSeparator(dir[1])) or
+    (dir.len >= 3 and dir[0] in {'A' .. 'Z', 'a' .. 'z'} and dir[1] == ':' and
+     isSearchSeparator(dir[2]))
+
+proc searchedDirectory(dir: string): string {.raises: [].} =
+  ## The directory Win32 searches for the directory part `dir` of a search
+  ## (`splitSearchPath`). A fully qualified one is returned as spelled. Any
+  ## other spelling depends on the process's current directories, and is
+  ## resolved the way `FindFirstFileExW` itself resolves it, by
+  ## `GetFullPathNameW`: "" (as `.`) is the current directory, `M:` the
+  ## current directory of drive `M` (the hidden `=M:` variable, or the root),
+  ## `\` the root of the current drive, `sub` and `M:sub` the directory under
+  ## those. "" when `GetFullPathNameW` cannot resolve it.
+  ## https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfullpathnamew
+  if isFullyQualifiedDirectory(dir):
+    return dir
+  let utf8 = if dir.len == 0: "." else: dir
+  var spelled = newSeq[uint16](utf8.len + 1)
+  let units = MultiByteToWideCharRaw(65001'u32, 0'u32, cstring(utf8),
+    int32(utf8.len), cast[LPWSTR](addr spelled[0]), int32(utf8.len))
+  if units <= 0:
+    return ""
+  spelled[int(units)] = 0'u16
+  var buf: array[32768, uint16]
+  let n = GetFullPathNameWRaw(cast[LPCWSTR](addr spelled[0]), DWORD(buf.len),
+    cast[LPWSTR](addr buf[0]), nil)
+  if n == 0 or n >= DWORD(buf.len):
+    return ""
+  buf[int(n)] = 0'u16
+  widePtrToString(cast[LPCWSTR](addr buf[0]))
+
+proc searchedDirectoryBefore(searchPath: string): string {.raises: [].} =
+  ## The directory a search with a wildcard is about to list, read BEFORE the
+  ## call (`emitFindFirstRecord` reads it again after): "" for a search that
+  ## is a lookup or names its directory fully, which needs no second reading.
+  if disabled > 0 or not initialized or searchPath.len == 0:
+    return ""
+  try:
+    let (dir, component) = splitSearchPath(searchPath)
+    if isFullyQualifiedDirectory(dir) or
+        windowsSearchScope(component).kind == wskLookup:
+      return ""
+    searchedDirectory(dir)
+  except CatchableError:
+    ""
+
 proc emitFindFirstRecord(searchPath: string; resultHandle: HANDLE;
-                         detail: string) {.raises: [].} =
-  ## Emit mrDirectoryEnumerate for a FindFirstFile*W call. The search
-  ## ``lpFileName`` is typically a directory followed by ``\*`` or
-  ## ``\<pattern>``; strip the trailing pattern so the path identifies
-  ## the directory itself. We don't track the returned HANDLE for
-  ## subsequent FindNextFileW because each readdir() typically issues
-  ## ONE FindFirstFileExW plus FindNextFileW calls until end-of-list,
-  ## so one mrDirectoryEnumerate per FindFirstFileExW is the right
-  ## granularity.
+                         detail: string; searchOp = 0'u32;
+                         dirBefore = "") {.raises: [].} =
+  ## Emit mrDirectoryEnumerate for a FindFirstFile*W call. We don't track
+  ## the returned HANDLE for subsequent FindNextFileW because each readdir()
+  ## typically issues ONE FindFirstFileExW plus FindNextFileW calls until
+  ## end-of-list, so one mrDirectoryEnumerate per FindFirstFileExW is the
+  ## right granularity.
+  ##
+  ## The search ``lpFileName`` is a directory part followed by a last
+  ## component (`splitSearchPath`). When the last component holds a
+  ## wildcard, the record names the directory Win32 searched
+  ## (`searchedDirectory`): the directory part as spelled when it is fully
+  ## qualified, and otherwise the absolute directory it resolves to against
+  ## the process's current directories, so a search with no directory part
+  ## (`*.nimble`), a drive-relative one (`M:*.nimble`), a root-relative one
+  ## (`\*.nimble`) and a relative one (`sub\*.nimble`) are each recorded
+  ## against the directory Windows listed. The current directory is read
+  ## just before the call (`dirBefore`) and again after it; when another
+  ## thread changed it in between, both directories are recorded. If it
+  ## cannot be resolved at all, the directory part is recorded as spelled
+  ## (`.` for none) and the search as a full listing.
+  ##
+  ## The record is PATTERN-SCOPED (detail ``GlobPatternDetailPrefix &
+  ## <component>``, then the API's name) when `windowsSearchScope` can write
+  ## the pattern as a component the consumer matches soundly: the search
+  ## observed only which names match it, as a Linux glob(3) scan does. A
+  ## plain ``*``, a pattern that could match a short (8.3) name, and every
+  ## case it does not reason about stay the full listing, detail the API's
+  ## name. ``searchOp`` is ``FindFirstFileExW``'s ``fSearchOp``; anything
+  ## but a name match (0) or a directories-only match (1) is a full listing.
+  ## A last component with no wildcard names one entry and is recorded as
+  ## the path it is.
   if searchPath.len == 0:
     return
-  var dirPath = searchPath
-  # Strip trailing "\*" or "\\*" or "/*"/"\*.<ext>" — keep the directory.
-  let lastSep = max(dirPath.rfind('\\'), dirPath.rfind('/'))
-  if lastSep > 0:
-    let tail = dirPath[lastSep + 1 .. ^1]
-    if tail.startsWith("*") or tail == "*.*" or tail == "*":
-      dirPath = dirPath[0 ..< lastSep]
+  let (dirPart, component) = splitSearchPath(searchPath)
+  var scope = windowsSearchScope(component)
+  if scope.kind == wskPattern and searchOp > 1'u32:
+    scope = WindowsSearchScope(kind: wskFullListing)
+  var dirs: seq[string]
+  if scope.kind == wskLookup:
+    dirs.add searchPath
+  elif isFullyQualifiedDirectory(dirPart):
+    dirs.add dirPart
+  else:
+    let dirAfter = searchedDirectory(dirPart)
+    for d in [dirBefore, dirAfter]:
+      if d.len > 0 and d notin dirs:
+        dirs.add d
+    if dirs.len == 0:
+      # Unresolvable: name the directory part as spelled and record no
+      # narrowing, so whatever the consumer makes of the spelling it keys on
+      # a whole listing rather than on nothing.
+      dirs.add(if dirPart.len == 0: "." else: dirPart)
+      scope = WindowsSearchScope(kind: wskFullListing)
   let success =
     resultHandle != INVALID_HANDLE_VALUE and resultHandle != nil
-  var record = baseRecord(mrDirectoryEnumerate, moDirectoryEnumerate)
-  record.path = dirPath
-  record.result = if success: 1'i64 else: 0'i64
-  record.detail = detail
-  emitRecord(record)
+  for dirPath in dirs:
+    var record = baseRecord(mrDirectoryEnumerate, moDirectoryEnumerate)
+    record.path = dirPath
+    record.result = if success: 1'i64 else: 0'i64
+    record.detail =
+      if scope.kind == wskPattern:
+        GlobPatternDetailPrefix & scope.component & " " & detail
+      else:
+        detail
+    emitRecord(record)
 
 proc snoopFindFirstFileW(ctx: var hr.HookContext) {.raises: [].} =
+  let dirBefore = searchedDirectoryBefore(
+    widePtrToString(cast[LPCWSTR](ctx.args[0])))
   hr.callNext(ctx)
   let savedLastError = GetLastError()
   if disabled > 0 or not initialized:
@@ -4280,12 +4576,14 @@ proc snoopFindFirstFileW(ctx: var hr.HookContext) {.raises: [].} =
     let lpFileName = cast[LPCWSTR](ctx.args[0])
     let searchPath = widePtrToString(lpFileName)
     let hFind = cast[HANDLE](ctx.result)
-    emitFindFirstRecord(searchPath, hFind, "FindFirstFileW")
+    emitFindFirstRecord(searchPath, hFind, "FindFirstFileW", 0'u32, dirBefore)
   except CatchableError:
     discard
   SetLastError(savedLastError)
 
 proc snoopFindFirstFileExW(ctx: var hr.HookContext) {.raises: [].} =
+  let dirBefore = searchedDirectoryBefore(
+    widePtrToString(cast[LPCWSTR](ctx.args[0])))
   hr.callNext(ctx)
   let savedLastError = GetLastError()
   if disabled > 0 or not initialized:
@@ -4295,7 +4593,8 @@ proc snoopFindFirstFileExW(ctx: var hr.HookContext) {.raises: [].} =
     let lpFileName = cast[LPCWSTR](ctx.args[0])
     let searchPath = widePtrToString(lpFileName)
     let hFind = cast[HANDLE](ctx.result)
-    emitFindFirstRecord(searchPath, hFind, "FindFirstFileExW")
+    emitFindFirstRecord(searchPath, hFind, "FindFirstFileExW",
+      uint32(ctx.args[3] and 0xFFFF_FFFF'u64), dirBefore)
   except CatchableError:
     discard
   SetLastError(savedLastError)
@@ -4314,6 +4613,15 @@ proc snoopNtQueryDirectoryFileEx(ctx: var hr.HookContext) {.raises: [].} =
   ## NtCreateFile / CreateFileW with FILE_LIST_DIRECTORY; lookup its
   ## remembered path. Multiple chunked calls per readdir() — record
   ## only the first per handle.
+  ##
+  ## Always a FULL listing, even when the call carries a `FileName`
+  ## expression, unlike `FindFirstFileW` (`emitFindFirstRecord`). The file
+  ## system captures the expression on the FIRST query of a handle and
+  ## ignores it on every later one, and this hook cannot prove the call it
+  ## sees is that first query: a handle can be queried through an entry point
+  ## the shim does not hook before it is queried through this one. A pattern
+  ## taken from a later call could then name a narrower set than the one the
+  ## search really used, so the listing is recorded whole, which is sound.
   hr.callNext(ctx)
   let savedLastError = GetLastError()
   if disabled > 0 or not initialized:
