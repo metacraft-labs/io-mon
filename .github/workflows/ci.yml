@@ -299,6 +299,18 @@ jobs:
         shell: bash
         run: dev-exec just test-dev-shell 2>&1 | tee -a test.log
 
+      - name: Run the check-license hook test
+        # The check-license pre-commit hook, as flake.nix generates it, must
+        # run on every commit and refuse one that leaves the repository root
+        # without a licence file (tests/test_check_license_hook_fires.py).
+        # The test reads the generated hook by evaluating the flake and runs
+        # it with the dev shell's hook runner, so only the Nix flavour has it.
+        # tests/portable/test_ci_runs_every_test_recipe.nim fails if no
+        # workflow runs this recipe.
+        if: matrix.env == 'nix'
+        shell: bash
+        run: dev-exec just test-check-license-hook 2>&1 | tee -a test.log
+
       - name: Run real-build completeness oracle
         # The cardinal-sin gate: real cmake+ninja and cargo builds run
         # under the monitor, and the captured inputs are checked against the

@@ -123,3 +123,9 @@ test-docs-site:
 # and Reprobuild Git checkouts, the latter containing the pinned revision.
 test-ci-engine-lock:
     python3 tests/test_ci_engine_reads_committed_lock.py
+
+# The check-license pre-commit hook, exactly as the flake generates it, runs
+# and fails on a repository with no LICENSE (and passes with one). Evaluates
+# the flake with `nix` (nothing is built); needs prek or pre-commit on PATH.
+test-check-license-hook:
+    python3 tests/test_check_license_hook_fires.py
