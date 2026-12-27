@@ -38,8 +38,8 @@ proc gnuDevMajor(d: Dev): cuint {.importc: "gnu_dev_major",
   header: "<sys/sysmacros.h>".}
 proc gnuDevMinor(d: Dev): cuint {.importc: "gnu_dev_minor",
   header: "<sys/sysmacros.h>".}
-import ../helpers/[capture_control_fixtures, build_test_shim, monitor_image_list,
-                   userns_requirement]
+import ../helpers/[capture_control_fixtures, build_test_shim, control_shell,
+                   monitor_image_list, userns_requirement]
 
 when defined(amd64):
   let work = captureFixtureDirectory()
@@ -223,7 +223,7 @@ int main(int argc, char **argv) {
     inc runs
     let report = work / ("run-" & $runs & ".out")
     var request: FsSnoopRequest
-    request.command = @["sh", "-c", "exec " &
+    request.command = @[controlShell(), "-c", "exec " &
       command.mapIt(quoteShell(it)).join(" ") & " > " & quoteShell(report)]
     request.depFilePath = work / ("run-" & $runs & ".iomon")
     request.streamMode = fsoNone
@@ -379,7 +379,7 @@ int main(int argc, char **argv) {
       # exemption, and is on no copy the launcher holds.
       let copy = ownLibcDir / "libc.so.6"
       let script = work / "forge-libc.sh"
-      writeFile(script, "#!/bin/sh\nset -e\nL=\"$REPRO_MONITOR_FRAGMENT_DIR/" &
+      writeFile(script, "#!" & controlShell() & "\nset -e\nL=\"$REPRO_MONITOR_FRAGMENT_DIR/" &
         ListedImagesFileName & "\"\nrm -f \"$L\"\nprintf '%s\\n' " &
         quoteShell(listText(copy) & "\n" & listLineFor(loaderPath)) &
         " > \"$L\"\nexec " & quoteShell(ownLibc) &

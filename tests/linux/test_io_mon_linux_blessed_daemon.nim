@@ -35,6 +35,7 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
+import control_shell
 import monitor_image_list
 
 when defined(linux):
@@ -164,8 +165,14 @@ when defined(linux):
 suite "the blessed daemon connection on Linux":
   when defined(linux):
     let shim = buildPrivateLinuxShim(repoRoot)
-    # Short: an AF_UNIX path is capped at 108 bytes on Linux.
-    let work = "/tmp" / ("iomlb-" & $getCurrentProcessId())
+    # Below TMPDIR, where the monitor host makes its fragment directory: the
+    # hard-link cases need both on one file system. Short names: an AF_UNIX
+    # path is capped at 108 bytes on Linux, its NUL included.
+    let tmp = getEnv("TMPDIR")
+    let work = (if tmp.len > 0: tmp else: "/tmp") /
+      ("iomlb-" & $getCurrentProcessId())
+    doAssert work.len + len("/e-link.sock") <= 107,
+      "TMPDIR is too long for a Unix socket below it: " & tmp
     removeDir(work)
     createDir(work)
     let daemonBin = work / "daemon"
@@ -238,7 +245,7 @@ suite "the blessed daemon connection on Linux":
         quoteShell(otherSock) & " " & quoteShell(input)
       let dep = runUnderShim(shim, work / "fg",
         "endpoint=unix:" & blessedSock & ";client=" & SomeClient,
-        @["/bin/sh", "-c", script])
+        @[controlShell(), "-c", script])
       stopDaemon(blessedDaemon, clientBin, blessedSock)
       stopDaemon(otherDaemon, clientBin, otherSock)
       let connects = connectDetails(dep)
@@ -264,7 +271,7 @@ suite "the blessed daemon connection on Linux":
         quoteShell(input)
       let dep = runUnderShim(shim, work / "fr",
         "endpoint=unix:" & rootSock & ";client=" & SomeClient,
-        @["/bin/sh", "-c", script])
+        @[controlShell(), "-c", script])
       stopDaemon(ownDaemon, clientBin, ownSock)
       let connects = connectDetails(dep)
       checkpoint($connects)
@@ -306,7 +313,7 @@ suite "the blessed daemon connection on Linux":
       var res: MonitorResult
       try:
         res = runMonitored(FsSnoopRequest(
-          command: @["/bin/sh", "-c", script],
+          command: @[controlShell(), "-c", script],
           depFilePath: work / (tag & "-redirect.iomon"), env: env))
       finally:
         if previousShim.len > 0: putEnv("REPRO_MONITOR_SHIM_LIB", previousShim)
@@ -385,7 +392,7 @@ suite "the blessed daemon connection on Linux":
         quoteShell(input)
       var res: MonitorResult
       try:
-        res = hostRun(@["/bin/sh", "-c", script],
+        res = hostRun(@[controlShell(), "-c", script],
           [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient)],
           work / "forged.iomon")
       finally:
@@ -506,7 +513,7 @@ suite "the blessed daemon connection on Linux":
         (pathFile, childPathFile, forgedFile, goFile, childValue))
       var res: MonitorResult
       try:
-        res = hostRun(@["/bin/sh", "-c", script],
+        res = hostRun(@[controlShell(), "-c", script],
           [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient)],
           work / "forged-restored.iomon")
       finally:
@@ -594,7 +601,7 @@ suite "the blessed daemon connection on Linux":
         quoteShell(input)
       result.ownDir = ownDir
       try:
-        result.res = hostRun(@["/bin/sh", "-c", script],
+        result.res = hostRun(@[controlShell(), "-c", script],
           [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient),
            ("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
           work / (tag & "-linkforge.iomon"))
@@ -620,6 +627,8 @@ suite "the blessed daemon connection on Linux":
       check not res.depFile.records.anyIt("busy=" in it.detail or
         it.kind == mrParticipantElision)
       check res.completeness != mcComplete
+      # Not because of the C runtime of the tools that built the link.
+      check res.depFile.records.runtimeLosses.len == 0
 
     test "a symlink at a fragment's name does not carry a forged pin's records to the host":
       checkLinkForgeRefused(linkForgeRun("ls", hard = false, respell = false))
@@ -665,7 +674,7 @@ suite "the blessed daemon connection on Linux":
         "/*.iomon-frag \"$H/\""
       var res: MonitorResult
       try:
-        res = hostRun(@["/bin/sh", "-c", script],
+        res = hostRun(@[controlShell(), "-c", script],
           [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient),
            ("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
           work / "moved.iomon")
@@ -689,7 +698,7 @@ suite "the blessed daemon connection on Linux":
         quoteShell(input)
       var res: MonitorResult
       try:
-        res = hostRun(@["/bin/sh", "-c", script],
+        res = hostRun(@[controlShell(), "-c", script],
           [(BlessedVar, "endpoint=unix:" & rootSock & ";client=" & SomeClient),
            ("REPRO_MONITOR_DEP_SHM_DISABLE", "1")],
           work / "rewritten.iomon")

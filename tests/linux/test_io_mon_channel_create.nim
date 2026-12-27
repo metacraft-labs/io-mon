@@ -45,6 +45,7 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import control_shell
 
 from std/posix import Pid, SIGKILL, kill
 
@@ -177,7 +178,7 @@ suite "io-mon Linux channel-create records (pipe/pipe2/socketpair)":
     let depfile = work / "self-pipe.iomon"
 
     let cap = run(snoopBin, @["run", "--depfile", depfile, "--",
-      "/bin/sh", "-c", "echo hi | cat"], monitorEnv(shimLib))
+      controlShell(), "-c", "echo hi | cat"], monitorEnv(shimLib))
     checkpoint(cap.output)
     check cap.code == 0
     check "hi" in cap.output

@@ -83,9 +83,10 @@ proc readelf(args: openArray[string]; lib: string): string =
   doAssert code == 0, output
   output
 
-proc checkShim(lib: string) =
+template checkShim(lib: string) =
   ## The two facts the version script and the private heap leave in the
-  ## image.
+  ## image. A template, not a proc: `check` marks the case failed only from
+  ## the test's own scope, and from a proc a failing case prints [OK].
   let dynSyms = readelf(["--dyn-syms", "-W"], lib)
   checkpoint("dlsym entries:\n" & dynSyms.splitLines.filterIt("dlsym" in it).join("\n"))
   check " dlsym@@GLIBC_2.34" in dynSyms

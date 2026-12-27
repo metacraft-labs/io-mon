@@ -17,11 +17,12 @@
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, strutils, unittest]
+from std/posix import nil
 import ../../src/io_mon/[fs_snoop, types, writer]
 import ../../src/io_mon/hooks/linux_library_initializers
 import stackable_hooks/platform/linux_image_code_ranges
 import ../helpers/[capture_control_fixtures, build_test_shim, userns_requirement,
-                   monitor_image_list]
+                   control_shell, monitor_image_list]
 
 let work = captureFixtureDirectory()
 let compiler = findExe("gcc")
@@ -655,6 +656,13 @@ proc monitored(command: seq[string]; env: seq[(string, string)];
     if record.kind == mrEventLoss:
       checkpoint("  loss: " & record.detail)
 
+proc realLibmPath(): string =
+  ## glibc's own libm: the one beside this program's C runtime.
+  for line in lines("/proc/self/maps"):
+    let path = line.splitWhitespace()[^1]
+    if path.startsWith("/") and path.extractFilename == "libc.so.6":
+      return path.parentDir / "libm.so.6"
+
 proc unmonitored(command: seq[string]; env: seq[(string, string)]): string =
   ## The program's output without the monitor: the anti-vacuity check that
   ## the initializer really did what the monitored case is about.
@@ -939,7 +947,7 @@ suite "a library initializer's reads are recorded or graded incomplete":
       let nl = text.find('\n')
       let marked = text[0 .. nl] & MonitorShimListPrefix & text[nl + 1 .. ^1]
       let script = work / "mark-cross.sh"
-      writeFile(script, "#!/bin/sh\nL=\"$REPRO_MONITOR_FRAGMENT_DIR/" &
+      writeFile(script, "#!" & controlShell() & "\nL=\"$REPRO_MONITOR_FRAGMENT_DIR/" &
         ListedImagesFileName & "\"\nrm -f \"$L\"\nprintf '%s\\n' " &
         quoteShell(marked) & " > \"$L\"\nexec " & quoteShell(startupCross) &
         "\n")
@@ -1130,12 +1138,28 @@ suite "a library initializer's reads are recorded or graded incomplete":
       check run.completeness == mcIncomplete
 
     test "glibc's own libm beside a library with raw sites reached only by main: complete":
-      # libm's resolvers are part of the C runtime the launcher lists.
-      let run = monitored(@[realLibmWithSites, input], @[])
-      check run.exitCode == 0
-      check run.mentions(input)
-      check run.losses(LateSitesLoss) == 0
-      check run.completeness == mcComplete
+      # libm's resolvers are part of the C runtime the launcher lists. It
+      # lists libm by itself only where it sees that root owns the file. In a
+      # user namespace that does not map root it cannot, and the capture must
+      # then be graded incomplete, until the launcher is told to list it.
+      let libm = realLibmPath()
+      checkpoint("libm: " & libm)
+      var st: posix.Stat
+      require posix.stat(cstring(libm), st) == 0
+      let byDefault = monitored(@[realLibmWithSites, input], @[])
+      check byDefault.exitCode == 0
+      check byDefault.mentions(input)
+      if st.st_uid == 0:
+        check byDefault.losses(LateSitesLoss) == 0
+        check byDefault.completeness == mcComplete
+      else:
+        check byDefault.losses(LateSitesLoss) >= 1
+        check byDefault.completeness == mcIncomplete
+        let run = monitored(@[realLibmWithSites, input], @[], @[libm])
+        check run.exitCode == 0
+        check run.mentions(input)
+        check run.losses(LateSitesLoss) == 0
+        check run.completeness == mcComplete
 
     test "another library's constructor reaching a start-up library's raw sites: incomplete":
       # The library with the sites has only the toolchain's initializers; the

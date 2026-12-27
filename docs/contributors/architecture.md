@@ -372,7 +372,11 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   reports through its plain twin's observer; the shim's own C is compiled with
   `_TIME_BITS` / `_FILE_OFFSET_BITS` undefined so its plain definitions keep the
   plain ABI. The ARM EABI raw syscall is issued with `svc #0` (number in r7,
-  swapped in around the trap because r7 is Thumb's frame pointer). 8-byte atomics
+  swapped in around the trap because r7 is Thumb's frame pointer). A raw call can
+  differ from its 64-bit twin in more than its number: `fstat` is `SYS_fstat64`
+  filling `struct stat64`, and `pread64`'s 64-bit offset starts at an even register,
+  so r3 is skipped. Both are written once, in `src/io_mon/hooks/linux_raw_file_io.h`
+  (test: `tests/linux/test_io_mon_linux_arm_raw_file_io.nim`). 8-byte atomics
   are inline only from ARMv7 on (`ldrexd`/`strexd`), so the shim and its consumers
   are built for ARMv7; an ARMv6 build turns them into libatomic calls, which nothing
   links. Do not read the baseline off the linked image: `readelf -A` on it reports

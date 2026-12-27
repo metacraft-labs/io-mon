@@ -23,10 +23,26 @@ import ./exec_image_header
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* A 32-bit glibc's plain calls refuse a file of 2 GiB or more, which the
+ * kernel runs all the same; these are the calls that take one. */
+#if defined(__GLIBC__) && __SIZEOF_LONG__ < 8
+#define IOMON_LIBC_PREAD pread64
+#define IOMON_LIBC_FSTAT fstat64
+#define IOMON_LIBC_STAT stat64
+typedef struct stat64 iomon_libc_stat;
+typedef off64_t iomon_libc_off;
+#else
+#define IOMON_LIBC_PREAD pread
+#define IOMON_LIBC_FSTAT fstat
+#define IOMON_LIBC_STAT stat
+typedef struct stat iomon_libc_stat;
+typedef off_t iomon_libc_off;
+#endif
+
 /* libc file access for the classifier: -errno on failure, errno kept. */
 static long iomon_exec_libc_openat(int dirfd, const char *path, int flags) {
   int saved = errno;
-  int fd = openat(dirfd, path, flags);
+  int fd = openat(dirfd, path, flags | O_LARGEFILE);
   long rc = fd >= 0 ? fd : -(long)errno;
   errno = saved;
   return rc;
@@ -35,7 +51,10 @@ static long iomon_exec_libc_pread(int fd, void *buf, unsigned long len,
                                   long offset) {
   int saved = errno;
   ssize_t n;
-  do { n = pread(fd, buf, (size_t)len, (off_t)offset); }
+  do {
+    n = IOMON_LIBC_PREAD(fd, buf, (size_t)len,
+                         (iomon_libc_off)(unsigned long)offset);
+  }
   while (n < 0 && errno == EINTR);
   long rc = n >= 0 ? (long)n : -(long)errno;
   errno = saved;
@@ -43,9 +62,9 @@ static long iomon_exec_libc_pread(int fd, void *buf, unsigned long len,
 }
 static long iomon_exec_libc_is_regular(int fd) {
   int saved = errno;
-  struct stat st;
-  long rc = fstat(fd, &st) == 0 ? (S_ISREG(st.st_mode) ? 1 : 0)
-                                : -(long)errno;
+  iomon_libc_stat st;
+  long rc = IOMON_LIBC_FSTAT(fd, &st) == 0 ? (S_ISREG(st.st_mode) ? 1 : 0)
+                                           : -(long)errno;
   errno = saved;
   return rc;
 }
@@ -54,6 +73,14 @@ static long iomon_exec_libc_access_x(int dirfd, const char *path) {
   long rc = faccessat(dirfd, path, X_OK, 0) == 0 ? 0 : -(long)errno;
   errno = saved;
   return rc;
+}
+/* What `fileExists` answers, for a file of any size. */
+static int iomon_exec_libc_file_exists(const char *path) {
+  int saved = errno;
+  iomon_libc_stat st;
+  int found = IOMON_LIBC_STAT(path, &st) == 0 && S_ISREG(st.st_mode);
+  errno = saved;
+  return found;
 }
 static void iomon_exec_libc_close(int fd) {
   int saved = errno;
@@ -74,6 +101,9 @@ static int iomon_exec_libc_classify(const char *path, char *detail,
 
 proc cClassify(path: cstring; detail: cstring; cap: csize_t): cint
   {.importc: "iomon_exec_libc_classify", nodecl, raises: [].}
+
+proc cFileExists(path: cstring): cint
+  {.importc: "iomon_exec_libc_file_exists", nodecl, raises: [].}
 
 const detailCap = 4096 + 512
   ## A full path plus the reason and a `#!` script's path.
@@ -103,11 +133,11 @@ proc resolveSpawnTarget*(command, cwd: string): string {.raises: [].} =
     if p.isAbsolute or cwd.len == 0: p else: cwd / p
   if '/' in command:
     let candidate = anchored(command)
-    return (if fileExists(candidate): candidate else: "")
+    return (if cFileExists(cstring(candidate)) != 0: candidate else: "")
   for entry in getEnv("PATH").split(PathSep):
     if entry.len == 0:
       continue
     let candidate = anchored(expandTilde(entry) / command)
-    if fileExists(candidate):
+    if cFileExists(cstring(candidate)) != 0:
       return candidate
   ""

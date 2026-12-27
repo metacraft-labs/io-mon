@@ -68,6 +68,7 @@
 #if defined(__linux__) &&                                                    \
     (defined(__x86_64__) || defined(__aarch64__) || defined(__arm__))
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -391,8 +392,7 @@ CT_RP int ct_rp_children(int what) {
   static const char proc[] CT_RP_RODATA = "/proc";
   static const char stat[] CT_RP_RODATA = "stat";
   long dfd = ct_rp_sys6(SYS_openat, -100, (long)proc,
-                        02000000 | 0200000 /* O_CLOEXEC|O_DIRECTORY */, 0, 0,
-                        0);
+                        O_CLOEXEC | O_DIRECTORY, 0, 0, 0);
   if (dfd < 0) return -1;
   char *dents = buf + 4096;
   for (;;) {
@@ -510,8 +510,7 @@ CT_RP void ct_rp_close_except(long a, long b, long c) {
    * reclen(2) type(1) name. */
   static const char fds[] CT_RP_RODATA = "/proc/self/fd";
   long dfd = ct_rp_sys6(SYS_openat, -100, (long)fds,
-                        02000000 | 0200000 /* O_CLOEXEC|O_DIRECTORY */, 0, 0,
-                        0);
+                        O_CLOEXEC | O_DIRECTORY, 0, 0, 0);
   if (dfd < 0) return;
   char *dents = ct_rp_scratch;
   for (;;) {

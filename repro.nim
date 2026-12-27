@@ -426,6 +426,8 @@ package io_mon:
           "test_io_mon_shim_fork_child_evidence.nim",
           "test_io_mon_shim_host_allocator_isolation.nim",
           "test_io_mon_shim_path_mutations.nim",
+          # Preloads a shim of its own into an ARM program under qemu-arm.
+          "test_io_mon_linux_arm_raw_file_io.nim",
           "test_io_mon_shim_private_heap.nim",
           "test_io_mon_shim_record_lock_vs_fork.nim",
           "test_io_mon_shim_record_lock_waits.nim",
@@ -610,7 +612,8 @@ package io_mon:
                     "test_io_mon_shim_inline_shared_stack_child_and_sigaltstack"]:
           appendRegisteredActionToolIdentityRefs(executeEdge.id, ["go"])
         when defined(amd64):
-          if stem in ["test_io_mon_linux_arm_time64_waits_strip_the_trap_signal",
+          if stem in ["test_io_mon_linux_arm_raw_file_io",
+                      "test_io_mon_linux_arm_time64_waits_strip_the_trap_signal",
                       "test_io_mon_linux_syscall_front_probe",
                       "test_io_mon_shim_private_heap"]:
             appendRegisteredActionToolIdentityRefs(executeEdge.id,
@@ -618,7 +621,8 @@ package io_mon:
           if stem == "test_io_mon_linux_syscall_front_probe":
             appendRegisteredActionToolIdentityRefs(executeEdge.id,
               ["io-mon-test-zig", "io-mon-test-qemu-aarch64"])
-          if stem in ["test_io_mon_shim_needs_only_the_c_runtime",
+          if stem in ["test_io_mon_linux_arm_raw_file_io",
+                      "test_io_mon_shim_needs_only_the_c_runtime",
                       "test_io_mon_shim_private_heap"]:
             appendRegisteredActionToolIdentityRefs(executeEdge.id,
               ["io-mon-test-zig"])

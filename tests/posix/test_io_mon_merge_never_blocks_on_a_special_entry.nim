@@ -45,6 +45,7 @@ import io_mon
 import io_mon/writer
 import build_test_cli
 import build_test_shim
+import control_shell
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -236,18 +237,23 @@ when defined(linux):
         # Control first: the same command without the FIFO is complete.
         let ctlDep = work / "control.iomon"
         let ctl = runBounded(cli, @["run", "--depfile", ctlDep, "--",
-          "/bin/sh", "-c", "true"], env, 60_000)
+          controlShell(), "-c", "true"], env, 60_000)
         require not ctl.timedOut
         check ctl.code == 0
         check readMonitorDepFile(ctlDep).completeness == mcComplete
         let dep = work / "fifo.iomon"
         let r = runBounded(cli, @["run", "--depfile", dep, "--",
-          "/bin/sh", "-c", "mkfifo \"$REPRO_MONITOR_FRAGMENT_DIR/zz.iomon-frag\""],
+          controlShell(), "-c", "mkfifo \"$REPRO_MONITOR_FRAGMENT_DIR/zz.iomon-frag\""],
           env, 60_000)
         check not r.timedOut
         if not r.timedOut:
           require fileExists(dep)
-          check readMonitorDepFile(dep).completeness == mcIncomplete
+          let graded = readMonitorDepFile(dep)
+          checkpoint($graded.lossDetails)
+          check graded.completeness == mcIncomplete
+          # The FIFO made it so, not the C runtime of `mkfifo`.
+          check graded.lossDetails.join("\n").contains("zz.iomon-frag")
+          check graded.records.runtimeLosses.len == 0
 
     test "a FIFO at the root's own fragment name does not block its shim (file transport)":
       # On the file transport the root shell's shim has already written its
@@ -269,16 +275,20 @@ when defined(linux):
       let script = "cd \"$REPRO_MONITOR_FRAGMENT_DIR\" || exit 9; " &
         "n=0; for f in repro-monitor-*.iomon-frag; do " &
         "[ -f \"$f\" ] || continue; unlink \"$f\"; mkfifo \"$f\"; n=$((n+1)); " &
-        "done; [ $n -gt 0 ] || exit 8; exec /bin/sh -c :"
+        "done; [ $n -gt 0 ] || exit 8; exec " & quoteShell(controlShell()) & " -c :"
       let dep = work / "own-fifo.iomon"
       let r = runBounded(cli, @["run", "--depfile", dep, "--",
-        "/bin/sh", "-c", script], env, 60_000)
+        controlShell(), "-c", script], env, 60_000)
       check not r.timedOut
       if not r.timedOut:
         # 8 or 9 would mean the scenario never set up its FIFO.
         check r.code == 0
         require fileExists(dep)
-        check readMonitorDepFile(dep).completeness == mcIncomplete
+        let graded = readMonitorDepFile(dep)
+        checkpoint($graded.lossDetails)
+        check graded.completeness == mcIncomplete
+        check graded.lossDetails.join("\n").contains(".iomon-frag")
+        check graded.records.runtimeLosses.len == 0
 
     when defined(amd64):
       test "a FIFO at a loss frame's name does not block the shim's loss writer":
@@ -378,7 +388,7 @@ int main(int argc, char **argv) {
         "[ -e \"/nonexistent-io-mon-probe-$i\" ]; i=$((i+1)); done"
       let ctlDep = work / "control.iomon"
       let ctl = runBounded(cli, @["run", "--depfile", ctlDep, "--",
-        "/bin/sh", "-c", grow], env, 60_000)
+        controlShell(), "-c", grow], env, 60_000)
       require not ctl.timedOut
       check ctl.code == 0
       check readMonitorDepFile(ctlDep).completeness == mcComplete
@@ -388,10 +398,13 @@ int main(int argc, char **argv) {
         "[ $n -gt 0 ] || exit 8; cd /; " & grow
       let dep = work / "shard-fifo.iomon"
       let r = runBounded(cli, @["run", "--depfile", dep, "--",
-        "/bin/sh", "-c", script], env, 60_000)
+        controlShell(), "-c", script], env, 60_000)
       check not r.timedOut
       if not r.timedOut:
         # 8 or 9 would mean the scenario never set up its FIFO.
         check r.code == 0
         require fileExists(dep)
-        check readMonitorDepFile(dep).completeness == mcIncomplete
+        let graded = readMonitorDepFile(dep)
+        checkpoint($graded.lossDetails)
+        check graded.completeness == mcIncomplete
+        check graded.records.runtimeLosses.len == 0

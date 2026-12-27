@@ -61,8 +61,6 @@
 #               checkout beside it, the names are read through the GitHub
 #               API from the organisation's private planning repositories
 #               when the private-repo rule (below) can list them.
-#               IO_MON_PRIVATE_RULES=required (CI sets it) turns a skip of
-#               this rule or the private-repo rule into a failure.
 #   section     a section reference (`§`) outside a Markdown document that
 #               does not say which document it means: within three lines of
 #               it there must be the name or path of one of this repository's
@@ -71,10 +69,15 @@
 #               section of a private specification gets cited after its name
 #               is gone. Inside a Markdown document a `§` names a section of
 #               that document.
-#   private-repo  WHERE THE GITHUB API ANSWERS: the name of any private
-#               repository of this repository's GitHub organisation, read at
-#               run time from the API (`gh`, with whatever credentials it
-#               has) and never published. Only names with a hyphen, dot or
+#   private-repo  ONLY WHEN ASKED FOR, and where the GitHub API answers: the
+#               name of any private repository of this repository's GitHub
+#               organisation, read at run time from the API (`gh`, with
+#               whatever credentials it has) and never published. `gh` uses
+#               the login stored on the machine, and a lint run must not do
+#               that unasked, so it is run only when IO_MON_PRIVATE_RULES is
+#               `github` (look the names up; a lookup that fails skips the
+#               rule) or `required` (CI sets it: a skip of this rule or of
+#               the name rule is a failure). Unset, `gh` is never run. Only names with a hyphen, dot or
 #               underscore count: a one-word name (`infra`, `website`) is an
 #               ordinary word. A name matches in any case, as GitHub treats
 #               it, and only whole: a character that can continue a
@@ -448,6 +451,13 @@ private_list=""
 repo_skip=""
 private_repos() {
   local listing status=0
+  case ${IO_MON_PRIVATE_RULES:-} in
+  github | required) ;;
+  *)
+    repo_skip="the GitHub lookup is off (IO_MON_PRIVATE_RULES=github turns it on)"
+    return 0
+    ;;
+  esac
   if ! command -v gh >/dev/null 2>&1; then
     repo_skip="gh is not installed"
     return 0
@@ -463,6 +473,23 @@ private_repos() {
     repo_skip="the GitHub API listed no private repository of $1 with a hyphen, dot or underscore in its name (are the credentials a member's?)"
   fi
 }
+
+# `gh` runs only when it is asked for: with a stand-in `gh` that leaves a
+# mark, the default leaves none, and `github` does.
+for rules in '' github; do
+  (
+    # shellcheck disable=SC2317,SC2329  # private_repos runs it
+    gh() {
+      : >"$scratch/gh-ran${rules:+-$rules}"
+      printf 'acme-site\n'
+    }
+    IO_MON_PRIVATE_RULES=$rules private_repos acme
+  )
+done
+if [[ -e $scratch/gh-ran || ! -e $scratch/gh-ran-github ]]; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: gh must run when IO_MON_PRIVATE_RULES asks for it, and only then" >&2
+  exit 1
+fi
 
 # unanchored_sections <tracked .md names> <pathspec...>: the `§` lines
 # (`path:line:text`) of non-Markdown files whose ±3-line window names no

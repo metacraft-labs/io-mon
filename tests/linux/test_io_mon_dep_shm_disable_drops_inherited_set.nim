@@ -35,6 +35,7 @@
 ## No mocks: the shell, the shim, the monitor host and both sets are real.
 ## Linux-only; a no-op pass elsewhere.
 import foreign_preload_isolation
+import control_shell
 
 import std/[os, osproc, sequtils, streams, strtabs, strutils, tempfiles,
             unittest]
@@ -96,7 +97,7 @@ suite "a host without a set does not forward an inherited one":
       else: putEnv("REPRO_MONITOR_DEP_SHM", outer.path0)
       try:
         result.res = runMonitored(FsSnoopRequest(
-          command: @["/bin/sh", "-c",
+          command: @[controlShell(), "-c",
             "cat " & quoteShell(result.marker) & " >/dev/null && " &
             "printf %s \"${REPRO_MONITOR_DEP_SHM-UNSET}\" > " &
             quoteShell(report)],

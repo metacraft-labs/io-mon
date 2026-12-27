@@ -22,11 +22,12 @@
 ##      that a lock inherited from a vanished thread is reclaimed by the
 ##      raw-fork child hook, and that a hold which never ends delays one
 ##      caller by a bounded time and none after it. The same selftest runs
-##      in a shim compiled by `zig cc` with optimisation: LLVM, unlike GCC,
-##      recognises the C allocator by its symbol names and deletes or folds
-##      calls to it, so a heap defined under those names fails in optimised
-##      Clang and zig builds while GCC's pass. And it runs in the whole
-##      shim built by zig for 32-bit ARM, under qemu-arm, which is also the
+##      in a shim compiled by `zig cc` with optimisation. LLVM and GCC alike
+##      (GCC 15.2.0 does it too) recognise direct calls to `malloc` and
+##      `free` and delete or fold them, so the heap defines its functions
+##      under names of its own and gives them the C names as hidden aliases,
+##      whichever compiler builds it. And it runs in the whole shim built by
+##      zig for 32-bit ARM, under qemu-arm, which is also the
 ##      check that the shim's start-up works with 32-bit words at all.
 ##   2. `t_private_heap_survives_signals_forks_and_raw_clones` — a host whose
 ##      threads make hooked calls in a loop while a profiling timer runs a

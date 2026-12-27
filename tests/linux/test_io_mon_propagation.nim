@@ -60,6 +60,7 @@ import foreign_preload_isolation
 import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
+import control_shell
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -159,9 +160,9 @@ suite "io-mon Linux propagation to descendants":
     let depfile = work / "grandchild.iomon"
 
     let inner = reader & " " & marker & "; :"
-    let outer = "/bin/sh -c '" & inner & "'; :"
+    let outer = quoteShell(controlShell()) & " -c '" & inner & "'; :"
     let cap = run(snoopBin, @["run", "--depfile", depfile, "--",
-      "/bin/sh", "-c", outer], childEnvWith(shimLib))
+      controlShell(), "-c", outer], childEnvWith(shimLib))
     checkpoint(cap.output)
     check cap.code == 0
 

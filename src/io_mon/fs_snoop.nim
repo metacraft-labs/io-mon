@@ -2690,8 +2690,9 @@ when defined(linux):
     ## so that host programs (a /usr/bin tool on a distribution host) run on
     ## a listed C runtime.
 
-  proc elfInterpreter(path: string): string =
+  proc elfInterpreter*(path: string): string =
     ## The program interpreter (PT_INTERP) an ELF executable names, or "".
+    ## Exported for tests/helpers/control_shell.nim.
     var f: File
     if not open(f, path, fmRead):
       return

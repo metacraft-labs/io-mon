@@ -59,6 +59,7 @@ import io_mon/nested_capture
 import build_test_shim
 import std/[posix]
 import build_test_cli
+import control_shell
 import unmonitored_env
 
 const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -573,8 +574,8 @@ when defined(amd64):
           env["LD_PRELOAD"] = inherited
         env["REPRO_MONITOR_SHIM_LIB"] = shim
         let depfile = work / (name & ".iomon")
-        let ran = run(snoopBin, @["run", "--depfile", depfile, "--", "/bin/sh",
-          "-c", "exec " & quoteShellCommand([program, library])], env)
+        let ran = run(snoopBin, @["run", "--depfile", depfile, "--",
+          controlShell(), "-c", "exec " & quoteShellCommand([program, library])], env)
         checkpoint(name & ": exit " & $ran.code & ": " & ran.output)
         result.output = ran.output
         result.code = ran.code

@@ -18,6 +18,7 @@ import std/[os, osproc, posix, sequtils, streams, strtabs, strutils, tempfiles,
 import io_mon
 import build_test_cli
 import build_test_shim
+import control_shell
 
 const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
 const probeSource = """
@@ -129,14 +130,14 @@ suite "Linux distinct preload image ownership":
     # The second copy goes to the monitored shell's child only: a first shell
     # (under the launcher's copy) appends it, so the launcher never loads it.
     let inner = "exec " & quoteShellCommand([probe, shims[0], shims[1], input])
-    let outer = "LD_PRELOAD=\"$LD_PRELOAD:" & shims[1] & "\" exec /bin/sh -c " &
-      quoteShell(inner)
+    let outer = "LD_PRELOAD=\"$LD_PRELOAD:" & shims[1] & "\" exec " &
+      quoteShell(controlShell()) & " -c " & quoteShell(inner)
     let depfile = work / "run.iomon"
     # A process group of its own (`poDaemon`), so a hang is ended for the
     # whole tree. No external `setsid`: an isolated build environment may
     # not have one.
     let child = startProcess(snoopBin, args = @["run", "--depfile",
-      depfile, "--", "/bin/sh", "-c", outer], env = env,
+      depfile, "--", controlShell(), "-c", outer], env = env,
       options = {poStdErrToStdOut, poDaemon})
     try:
       var code = child.waitForExit(60_000)

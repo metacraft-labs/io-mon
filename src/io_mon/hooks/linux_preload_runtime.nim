@@ -1522,20 +1522,27 @@ static void ct_note_vm_process_parent(long child_pid) {
  * trap backend (linux_trap_signal.c) uses it too. */
 #define CT_KCOPY_UNCHECKED 1 /* == linux_trap_signal.c's CT_COPY_UNCHECKED */
 #define CT_KCOPY_MAX 128
-#if defined(SYS_fstat64)
-typedef struct stat64 ct_kcopy_stat;
-#define CT_KCOPY_FSTAT SYS_fstat64
-#else
-typedef struct stat ct_kcopy_stat;
-#define CT_KCOPY_FSTAT SYS_fstat
-#endif
+""".}
+
+# The raw fstat and pread64, whose system call or argument registers differ
+# on 32-bit ARM, and the exec-target classifier's file access made of them:
+# a header, so that a test can run them under qemu-arm on their own
+# (tests/linux/test_io_mon_linux_arm_raw_file_io.nim). Included by absolute
+# path with its digest, as linux_syscall_front.h above.
+const rawFileIoHeaderPath = currentSourcePath().parentDir() /
+  "linux_raw_file_io.h"
+{.emit: "/* linux_raw_file_io.h digest " &
+  $trapSignalHashes.hash(staticRead(rawFileIoHeaderPath)) & " */\n" &
+  "#include \"" & rawFileIoHeaderPath & "\"\n".}
+
+{.emit: """
 static char *ct_proc_scratch_map(unsigned long size);
 static void ct_proc_scratch_unmap(char *p, unsigned long size);
 void ct_linux_report_copy_unchecked(void) __attribute__((visibility("hidden")));
 
-static int ct_kcopy_is_pipe(long fd, ct_kcopy_stat *st,
+static int ct_kcopy_is_pipe(long fd, ct_kernel_stat *st,
                             unsigned long long dev, unsigned long long ino) {
-  if (ct_raw_syscall6(CT_KCOPY_FSTAT, fd, (long)st, 0, 0, 0, 0) != 0)
+  if (ct_raw_fstat(fd, st) != 0)
     return 0;
   return S_ISFIFO(st->st_mode) && (unsigned long long)st->st_dev == dev &&
          (unsigned long long)st->st_ino == ino;
@@ -1570,18 +1577,16 @@ long ct_kernel_copy_unreported(void *to, const void *from, unsigned long n) {
   int fds[2] = {-1, -1};
   int known = 0;
   unsigned long long dev = 0, ino = 0;
-  ct_kcopy_stat *st = NULL;
+  ct_kernel_stat *st = NULL;
   if (n > CT_KCOPY_MAX) goto out;
-  st = (ct_kcopy_stat *)ct_proc_scratch_map(4096);
+  st = (ct_kernel_stat *)ct_proc_scratch_map(4096);
   if (st == NULL) goto out;
   if (ct_raw_syscall6(SYS_pipe2, (long)fds, O_CLOEXEC | O_NONBLOCK, 0, 0, 0,
                       0) != 0) {
     fds[0] = fds[1] = -1;
     goto out;
   }
-  if (ct_raw_syscall6(CT_KCOPY_FSTAT, fds[0], (long)st, 0, 0, 0, 0) != 0 ||
-      !S_ISFIFO(st->st_mode))
-    goto out;
+  if (ct_raw_fstat(fds[0], st) != 0 || !S_ISFIFO(st->st_mode)) goto out;
   dev = (unsigned long long)st->st_dev;
   ino = (unsigned long long)st->st_ino;
   known = 1;
@@ -4075,35 +4080,9 @@ int ct_linux_unseen_fork_hands_off(int skip_reset_child) {
  * handler that interrupted a hook, or a fork child skipping bookkeeping until
  * exec -- a pre-encoded event-loss frame is written instead, with raw
  * syscalls, as for unclassified inline events; it cannot name the image, but
- * the capture is still graded incomplete. */
-static long ct_exec_io_openat(int dirfd, const char *path, int flags) {
-  return ct_raw_syscall6(SYS_openat, dirfd, (long)path, flags, 0, 0, 0);
-}
-static long ct_exec_io_pread(int fd, void *buf, unsigned long len,
-                             long offset) {
-  long n;
-  do {
-    n = ct_raw_syscall6(SYS_pread64, fd, (long)buf, (long)len, offset, 0, 0);
-  } while (n == -EINTR);
-  return n;
-}
-static long ct_exec_io_is_regular(int fd) {
-  /* The kernel's struct stat is glibc's on x86_64 and on the generic ABI
-   * (aarch64), so st_mode is where <sys/stat.h> says. */
-  struct stat st;
-  long rc = ct_raw_syscall6(SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
-  return rc < 0 ? rc : (S_ISREG(st.st_mode) ? 1 : 0);
-}
-static long ct_exec_io_access_x(int dirfd, const char *path) {
-  return ct_raw_syscall6(SYS_faccessat, dirfd, (long)path, X_OK, 0, 0, 0);
-}
-static void ct_exec_io_close(int fd) {
-  (void)ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
-}
-static const iomon_exec_io ct_exec_raw_io = {
-  ct_exec_io_openat, ct_exec_io_pread, ct_exec_io_is_regular,
-  ct_exec_io_access_x, ct_exec_io_close
-};
+ * the capture is still graded incomplete.
+ *
+ * The file access is linux_raw_file_io.h's ct_exec_raw_io. */
 
 /* Room for the reason, an image path and a script path on the paths that
  * keep the detail on the stack (the trap handler may run on a small
@@ -14562,8 +14541,7 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
   ElfW(Ehdr) eh;
   unsigned long page = getauxval(AT_PAGESZ);
   if (page == 0) page = 4096;
-  if (ct_raw_syscall6(SYS_pread64, fd, (long)&eh, sizeof eh, 0, 0, 0) !=
-          (long)sizeof eh ||
+  if (ct_raw_pread64(fd, &eh, sizeof eh, 0) != (long)sizeof eh ||
       memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
       eh.e_phentsize != sizeof(ElfW(Phdr)) ||
       eh.e_shentsize != sizeof(ElfW(Shdr)))
@@ -14573,8 +14551,7 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
   int have_bias = 0;
   for (unsigned i = 0; i < eh.e_phnum && !have_bias; ++i) {
     ElfW(Phdr) ph;
-    if (ct_raw_syscall6(SYS_pread64, fd, (long)&ph, sizeof ph,
-                        (long)(eh.e_phoff + i * sizeof ph), 0, 0) !=
+    if (ct_raw_pread64(fd, &ph, sizeof ph, eh.e_phoff + i * sizeof ph) !=
         (long)sizeof ph)
       goto done;
     if (ph.p_type == PT_LOAD && (ph.p_offset & ~(page - 1)) == offset) {
@@ -14585,15 +14562,14 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
   if (!have_bias) goto done;
   for (unsigned i = 0; i < eh.e_shnum && !found; ++i) {
     ElfW(Shdr) sh, strsh;
-    if (ct_raw_syscall6(SYS_pread64, fd, (long)&sh, sizeof sh,
-                        (long)(eh.e_shoff + i * sizeof sh), 0, 0) !=
+    if (ct_raw_pread64(fd, &sh, sizeof sh, eh.e_shoff + i * sizeof sh) !=
         (long)sizeof sh)
       goto done;
     if (sh.sh_type != SHT_DYNSYM || sh.sh_entsize != sizeof(ElfW(Sym)))
       continue;
-    if (ct_raw_syscall6(SYS_pread64, fd, (long)&strsh, sizeof strsh,
-                        (long)(eh.e_shoff + sh.sh_link * sizeof strsh), 0,
-                        0) != (long)sizeof strsh)
+    if (ct_raw_pread64(fd, &strsh, sizeof strsh,
+                       eh.e_shoff + sh.sh_link * sizeof strsh) !=
+        (long)sizeof strsh)
       goto done;
     size_t want = strlen(name);
     unsigned long count = sh.sh_size / sizeof(ElfW(Sym));
@@ -14603,10 +14579,8 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
     if (syms == NULL) goto done;
     for (unsigned long k = 0; k < count && !found;) {
       unsigned long batch = count - k < 128 ? count - k : 128;
-      long got = ct_raw_syscall6(SYS_pread64, fd, (long)syms,
-                                 (long)(batch * sizeof(ElfW(Sym))),
-                                 (long)(sh.sh_offset + k * sizeof(ElfW(Sym))),
-                                 0, 0);
+      long got = ct_raw_pread64(fd, syms, batch * sizeof(ElfW(Sym)),
+                                sh.sh_offset + k * sizeof(ElfW(Sym)));
       if (got != (long)(batch * sizeof(ElfW(Sym)))) goto done;
       for (unsigned long b = 0; b < batch; ++b) {
         ElfW(Sym) *sym = &syms[b];
@@ -14627,8 +14601,7 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
           continue;
         char text[64];
         size_t len = want + 1 < sizeof text ? want + 1 : sizeof text;
-        if (ct_raw_syscall6(SYS_pread64, fd, (long)text, (long)len,
-                            (long)(strsh.sh_offset + sym->st_name), 0, 0) ==
+        if (ct_raw_pread64(fd, text, len, strsh.sh_offset + sym->st_name) ==
                 (long)len &&
             memcmp(text, name, want) == 0 && text[want] == '\0')
           found = 1;

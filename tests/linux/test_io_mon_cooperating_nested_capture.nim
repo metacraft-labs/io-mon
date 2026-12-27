@@ -5,7 +5,7 @@ import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, sets, strutils, unittest]
 import io_mon
-import ../helpers/capture_control_fixtures
+import ../helpers/[capture_control_fixtures, control_shell]
 
 # Fixture paths/modes are inputs, not test-name filters. Run every named oracle.
 disableParamFiltering()
@@ -169,7 +169,7 @@ suite "Linux actual cooperating nested capture":
         let own = work / "forged-outer"
         let innerValue = "endpoint=unix:" & sock &
           ";client=/nix/store/x-agent-harbor-cli/lib/libah_command_trace_shim.so"
-        request.command = @["/bin/sh", "-c",
+        request.command = @[controlShell(), "-c",
           "mkdir -p " & quoteShell(own) & " && ln -s \"$(dirname " &
           "\"$REPRO_MONITOR_DEP_SHM\")\"/*.shard* " & quoteShell(own) &
           "/ && printf %s " & quoteShell("set:" & innerValue) & " > " &
@@ -193,6 +193,8 @@ suite "Linux actual cooperating nested capture":
       require connects.anyIt(it.path == sock)
       check not connects.anyIt("blessed=1" in it.detail)
       check observed.completeness == mcIncomplete
+      # Not because of the C runtime of the tools the outer root ran.
+      check observed.records.runtimeLosses.len == 0
   for nestedMode in ["inner-abandon", "inner-loss", "inner-finish-failure"]:
     test nestedMode & " remains incomplete in parent":
       var request: FsSnoopRequest

@@ -15,6 +15,8 @@
 ##
 ## No mocks: real children, real descriptors.
 
+import foreign_preload_isolation
+
 import std/[osproc, posix, streams, strutils, unittest]
 import process_close_once
 

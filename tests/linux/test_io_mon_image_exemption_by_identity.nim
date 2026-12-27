@@ -21,7 +21,7 @@ import foreign_preload_isolation
 import std/[os, osproc, posix, sequtils, strutils, unittest]
 import ../../src/io_mon/[fs_snoop, sha256, types, writer]
 import ../helpers/[capture_control_fixtures, build_test_shim,
-                   userns_requirement, monitor_image_list]
+                   control_shell, userns_requirement, monitor_image_list]
 
 proc gnuDevMajor(d: Dev): cuint {.importc: "gnu_dev_major",
   header: "<sys/sysmacros.h>".}
@@ -309,7 +309,7 @@ int main(int argc, char **argv) {
       # The launcher listed it; the program then rewrites it, same bytes and
       # size, so only its change time moves.
       let script = work / "rewrite.sh"
-      writeFile(script, "#!/bin/sh\nset -e\ncp " & quoteShell(listed) &
+      writeFile(script, "#!" & controlShell() & "\nset -e\ncp " & quoteShell(listed) &
         " " & quoteShell(listed & ".bak") & "\ncat " &
         quoteShell(listed & ".bak") & " > " & quoteShell(listed) &
         "\nexec " & quoteShell(loader) & " " & quoteShell(listed) & " " &
@@ -521,8 +521,9 @@ int main(int argc, char **argv) {
       let hooked = work / "unlist-hooked-input.txt"
       writeFile(hooked, "read through libc\n")
       let script = work / "unlist.sh"
-      writeFile(script, "#!/bin/sh\nset -e\nrm -f \"$REPRO_MONITOR_FRAGMENT_DIR/" &
-        ListedImagesFileName & "\"\nexec /bin/sh -c 'read x < \"$0\"; exec " &
+      writeFile(script, "#!" & controlShell() & "\nset -e\nrm -f \"$REPRO_MONITOR_FRAGMENT_DIR/" &
+        ListedImagesFileName & "\"\nexec " & quoteShell(controlShell()) &
+        " -c 'read x < \"$0\"; exec " &
         "\"$1\" \"$2\" \"$3\"' " & quoteShell(hooked) & " " &
         quoteShell(loader) & " " & quoteShell(listed) & " " & quoteShell(input) &
         "\n")
@@ -554,7 +555,7 @@ int main(int argc, char **argv) {
         discard posix.unlink(cstring(fifo))
         doAssert mkfifo(cstring(fifo), 0o600) == 0
       let script = work / "readmit.sh"
-      writeFile(script, "#!/bin/sh\nset -e\ncp " & quoteShell(copy) & " " &
+      writeFile(script, "#!" & controlShell() & "\nset -e\ncp " & quoteShell(copy) & " " &
         quoteShell(copy & ".bak") & "\ncat " & quoteShell(copy & ".bak") &
         " > " & quoteShell(copy) & "\necho \"$REPRO_MONITOR_FRAGMENT_DIR\" > " &
         quoteShell(rewritten) & "\nread go < " & quoteShell(proceed) &
@@ -604,7 +605,7 @@ int main(int argc, char **argv) {
         # one file differs. The exemption the shim reports carries it, so the
         # merge's token comparison sees it.
         let script = work / "forge-other.sh"
-        writeFile(script, "#!/bin/sh\nexec " & quoteShell(loader) & " " &
+        writeFile(script, "#!" & controlShell() & "\nexec " & quoteShell(loader) & " " &
           quoteShell(listed) & " " & quoteShell(input) &
           " forge \"$REPRO_MONITOR_FRAGMENT_DIR/" & ListedImagesFileName &
           "\" " & quoteShell(forge()) & "\n")
@@ -630,7 +631,7 @@ int main(int argc, char **argv) {
       let nl = text.find('\n')
       let remarked = text[0 .. nl] & MonitorShimListPrefix & text[nl + 1 .. ^1]
       let script = work / "remark.sh"
-      writeFile(script, "#!/bin/sh\nexec " & quoteShell(loader) & " " &
+      writeFile(script, "#!" & controlShell() & "\nexec " & quoteShell(loader) & " " &
         quoteShell(listed) & " " & quoteShell(input) &
         " forge \"$REPRO_MONITOR_FRAGMENT_DIR/" & ListedImagesFileName &
         "\" " & quoteShell(remarked) & "\n")
@@ -649,7 +650,7 @@ int main(int argc, char **argv) {
       # library; the exemption its child then reports is on no copy the
       # launcher holds.
       let script = work / "forge.sh"
-      writeFile(script, "#!/bin/sh\nexec " & quoteShell(loader) & " " &
+      writeFile(script, "#!" & controlShell() & "\nexec " & quoteShell(loader) & " " &
         quoteShell(listed) & " " & quoteShell(input) &
         " forge \"$REPRO_MONITOR_FRAGMENT_DIR/" & ListedImagesFileName &
         "\" " & quoteShell(listText(listed)) & "\n")
