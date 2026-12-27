@@ -23,6 +23,7 @@
 
 when defined(linux):
   import std/[os, posix, times]
+  import ./linux_inherited_ignores
 
   const
     ReaperFrameSize = 40
@@ -360,11 +361,18 @@ when defined(linux):
     discard posix_spawn_file_actions_init(actions)
     discard posix_spawn_file_actions_adddup2(actions, planRead, planRead)
     discard posix_spawn_file_actions_adddup2(actions, reportWrite, reportWrite)
-    # No attributes: the reaper gets this thread's signal mask and this
-    # process's dispositions, as `osproc.startProcess`'s fork gave the root,
-    # and hands both on to the root.
+    # The reaper gets this thread's signal mask and this process's
+    # dispositions, as `osproc.startProcess`'s fork gave the root, and hands
+    # both on to the root. SIGPIPE is the exception: the root gets what this
+    # process was started with, not Nim's own ignore.
     var attr: Tposix_spawnattr
     discard posix_spawnattr_init(attr)
+    if not hostInheritedIgnore(SIGPIPE):
+      var defaults: Sigset
+      discard sigemptyset(defaults)
+      discard sigaddset(defaults, SIGPIPE)
+      discard posix_spawnattr_setsigdefault(attr, defaults)
+      discard posix_spawnattr_setflags(attr, POSIX_SPAWN_SETSIGDEF)
     var argvC = allocCStringArray(["io-mon-reaper", $planRead, $reportWrite])
     var envC = allocCStringArray([])
     var pid: Pid

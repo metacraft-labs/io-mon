@@ -54,6 +54,7 @@ when defined(linux):
   from io_mon/proc_start_time import predatesRoot
   import io_mon/exec_image_injectability
   import io_mon/linux_reaper_host
+  import io_mon/linux_inherited_ignores
 
   const
     LinuxInjectedDescendantGraceMsDefault = 500
@@ -3225,6 +3226,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       h.launcherPreloads = own
     h.ownCRuntimeUnknown = ownCRuntimeFile().len == 0
     let spawnEnv = childEnv(request, injected)
+    # Set below for this root alone, never inherited from an enclosing host.
+    spawnEnv.del(SigpipeDefaultEnvVar)
     if not h.depSetLive:
       # No set of our own (`REPRO_MONITOR_DEP_SHM_DISABLE`, or the host could
       # not create one): the child must write to THIS run's fragment
@@ -3301,6 +3304,11 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       # (`NestedContingentLoss`), and the enclosing monitor's reaper receives
       # this tree's orphans. The root itself is still graded from its raw
       # wait status.
+      # `osproc` gives the root this process's SIGPIPE disposition, which is
+      # Nim's ignore. The shim in the root sets the default action back; a
+      # root the shim cannot enter keeps the ignore.
+      if not hostInheritedIgnore(SIGPIPE):
+        spawnEnv[SigpipeDefaultEnvVar] = $getCurrentProcessId()
       h.process = startProcess(request.command[0],
         workingDir = request.cwd,
         args = childArgs,

@@ -349,12 +349,10 @@ when defined(linux):
         splitWhitespace()[1])
       require expandSymlink("/proc/" & $innerHost & "/exe") ==
         expandFilename(cli)
-      # Positive controls: the inner host runs under the enclosing shim, whose
-      # handler replaced the inherited ignore before the guard looked (so the
-      # kernel no longer reports SIGHUP as ignored, and only the disposition
-      # the shim saved says it was), and it did create scratch.
+      # Positive controls: the inner host runs under the enclosing shim, which
+      # leaves an inherited ignore in place, and it did create scratch.
       check "librepro_monitor_shim" in readFile("/proc/" & $innerHost & "/maps")
-      check not ignoresSignal(innerHost, SIGHUP)
+      check ignoresSignal(innerHost, SIGHUP)
       check scratchDirs(tmp).anyIt(it.startsWith("repro-fs-snoop-fragments-"))
       checkIgnoredHupThenTerm(innerHost, childPid, tmp,
         outer.running, outer.waitForExit())

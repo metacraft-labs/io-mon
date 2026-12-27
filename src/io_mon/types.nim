@@ -1,6 +1,10 @@
 import std/[options, strutils]
 
 const
+  SigpipeDefaultEnvVar* = "REPRO_MONITOR_SIGPIPE_DEFAULT"
+    ## Set by a Linux monitor host for a root it spawns without the reaper: the
+    ## host's pid. The shim in that root then gives SIGPIPE its default action
+    ## back, which the start-up code of the Nim host had taken away.
   SiteTableServedDetail* = "inline syscall site table served"
     ## Prefix of the event-loss record a Linux shim emits once it has patched
     ## a mapping from an inline site table (`io_mon/inline_site_table`),

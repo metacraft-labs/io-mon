@@ -52,7 +52,11 @@ While the command runs, the CLI takes those signals over (unless the program
 embedding it has already installed a handler or ignores them) and sends the same
 signal to the monitored command. A signal the CLI's process inherited as ignored
 (`nohup io-mon run …`) stays ignored, also when the CLI itself runs under an
-enclosing io-mon capture. Once that command exits, `run` finishes as
+enclosing io-mon capture. On Linux the monitored command starts with
+SIGPIPE and SIGINT ignored only if the CLI was started so (a static program under
+a CLI that is itself monitored still starts with SIGPIPE ignored). An ignored SIGHUP,
+SIGINT, SIGQUIT or SIGTERM also reaches the programs the command starts; an
+ignored SIGPIPE does not yet. Once that command exits, `run` finishes as
 usual: it writes the depfile and deletes its scratch directories. Then it ends,
 killed by the signal it received, so a shell or `timeout` sees the same exit
 status as before. A second signal ends the CLI at once. SIGKILL cannot be

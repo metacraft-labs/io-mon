@@ -1423,10 +1423,37 @@ static int repro_linux_install_one_signal_handler(int signum) {
    * if the caller is inside a masked signal region (rare in the target
    * workload — clang/meson/bash don't block SIGPIPE). */
   sa.sa_flags = SA_RESETHAND | SA_NODEFER;
+  if (sigaction(signum, NULL, &prev) != 0) return 0;
+  /* Found ignored: leave it ignored. execve keeps an ignore and resets a
+   * handler to the default (execve(2)), so a handler here would take the
+   * ignore away from every program this one starts, and a tree under `nohup`
+   * would end at the hangup. An ignored signal of this group never ends the
+   * process, so there is nothing to flush for. The fault signals are not in
+   * the group: a real fault, and abort(), end the process although the signal
+   * is ignored. Nor is SIGPIPE yet: a Nim program ignores it for itself and
+   * hands that to what it starts, so a build tool written in Nim would have
+   * its whole tree ignore it. The disposition is saved in every case, for the
+   * query below. */
+  if ((prev.sa_flags & SA_SIGINFO) == 0 && prev.sa_handler == SIG_IGN &&
+      (signum == SIGHUP || signum == SIGINT || signum == SIGQUIT ||
+       signum == SIGTERM)) {
+    repro_prev_sigaction[signum] = prev;
+    repro_prev_sigaction_valid[signum] = 1;
+    return 0;
+  }
   if (sigaction(signum, &sa, &prev) != 0) return 0;
   repro_prev_sigaction[signum] = prev;
   repro_prev_sigaction_valid[signum] = 1;
   return 1;
+}
+
+/* Undo the SIGPIPE ignore a Nim host has of its own and hands to its root
+ * (linux_inherited_ignores.nim). */
+void repro_linux_default_sigpipe(void) {
+  struct sigaction dfl;
+  memset(&dfl, 0, sizeof(dfl));
+  dfl.sa_handler = SIG_DFL;
+  sigaction(SIGPIPE, &dfl, NULL);
 }
 
 /* The set of terminating signals we hook. Deliberately CONSERVATIVE:
@@ -1489,6 +1516,17 @@ int repro_linux_monitor_shim_restores_default_disposition(int signum) {
   if (!repro_prev_sigaction_valid[signum]) return 1;
   return (repro_prev_sigaction[signum].sa_flags & SA_SIGINFO) == 0 &&
          repro_prev_sigaction[signum].sa_handler == SIG_DFL;
+}
+
+/* Public query, for a monitored io-mon host (linux_inherited_ignores.nim):
+ * whether this image found `signum` ignored when it was loaded. The host runs
+ * after that, and sees this image's handler where the ignore was. */
+__attribute__((visibility("default")))
+int repro_linux_monitor_shim_found_ignored(int signum) {
+  if (signum <= 0 || signum >= 32) return 0;
+  return repro_prev_sigaction_valid[signum] &&
+         (repro_prev_sigaction[signum].sa_flags & SA_SIGINFO) == 0 &&
+         repro_prev_sigaction[signum].sa_handler == SIG_IGN;
 }
 
 int repro_linux_install_terminating_signal_handlers(void) {
@@ -2839,6 +2877,8 @@ proc repro_linux_sig_safe_note_signal(signum: clong)
   setKillDiagDeepSignalCode(int(signum))
 
 proc repro_linux_install_terminating_signal_handlers(): cint
+  {.importc, cdecl, raises: [].}
+proc repro_linux_default_sigpipe()
   {.importc, cdecl, raises: [].}
 
 # C-side bridges (imported). The exported Nim halves that
@@ -5232,6 +5272,13 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   discard c_pthread_atfork(cast[pointer](repro_linux_atfork_prepare),
     cast[pointer](repro_linux_atfork_parent),
     cast[pointer](repro_linux_atfork_child_c))
+  # A host that spawns its root without the reaper cannot give it the default
+  # SIGPIPE action, so it asks for it here. Only the root itself, before its
+  # first exec, is meant: its parent is that host and no exec has counted up.
+  # A program the root starts gets what the root gives it.
+  if currentExecGen == 0 and
+      getEnv(SigpipeDefaultEnvVar) == $currentPpid():
+    repro_linux_default_sigpipe()
   let sigInstalled = repro_linux_install_terminating_signal_handlers()
   if killDiagDeepIsOn() and sigInstalled > 0:
     # Correction: install returns the COUNT of successfully

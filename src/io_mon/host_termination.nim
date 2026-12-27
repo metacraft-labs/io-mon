@@ -44,9 +44,10 @@
 ##   terminated monitored host orphaned its tree and left its scratch behind.
 ##   Restoring the shim's handler on release and re-raising runs the shim's
 ##   flush last, as before.
-##   The shim installs its handler over `SIG_IGN` too, and restores the
-##   ignore before it re-raises, so its handler alone does not say whether
-##   the signal would end the host. The host asks the shim image which
+##   The shim leaves an inherited ignore of these signals in place, but its
+##   handler may stand in for a handler of the program's own, and an older
+##   shim installed it over `SIG_IGN` too, so the handler alone does not say
+##   whether the signal would end the host. The host asks the shim image which
 ##   disposition its handler replaced
 ##   (`repro_linux_monitor_shim_restores_default_disposition`), and treats
 ##   the handler as the default only when that was `SIG_DFL`. A host started
@@ -71,6 +72,8 @@
 
 when defined(posix):
   import std/posix
+  when defined(linux):
+    import ./linux_inherited_ignores
 
   const GuardedSignalCount = 3
 
@@ -221,6 +224,14 @@ when defined(posix):
       var current: Sigaction
       if not isDefaultDisposition(sig, current):
         continue
+      when defined(linux) and declared(nimRuntimeSignalHandler):
+        # Started with SIGINT ignored: Nim's start-up code replaced the ignore
+        # with its handler. Put it back, for this host and for its command.
+        if sig == SIGINT and hostInheritedIgnore(SIGINT) and
+            cast[pointer](current.sa_handler) ==
+              cast[pointer](nimRuntimeSignalHandler):
+          posix.signal(SIGINT, SIG_IGN)
+          continue
       var handler: Sigaction
       handler.sa_handler = onHostTerminationSignal
       discard sigemptyset(handler.sa_mask)
