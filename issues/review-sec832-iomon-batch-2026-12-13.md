@@ -1,16 +1,14 @@
-# review-sec832-iomon-batch-2026-12-13
+# Review of the io-mon batch landed on 2026-12-13
 
-Fleet review (fleet-review-1, via landing-mgr/main-manager; SEC-832 post-hoc)
-of m-dev-manager's io-mon batch landed on io-mon `agents` on 2026-12-13
+Review, after landing, of the io-mon batch landed on `agents` on 2026-12-13
 (vfork 13d690b/7d972ec, clear-sighand a2eaddf/d79eb2c, fopen 04fca1c,
 clone3-from-flags 470b8be/8d7b81a, raw-sites 702d534).
 
 ## Verdict
 
 - The batch **stays landed**. No High findings.
-- Findings are **fixed forward under sec-742** — SEC-835 (MEDIUM) plus ordinary
-  items — not by rewriting the landed commits.
-- This completes SEC-832's post-hoc review queue.
+- Findings, one of them MEDIUM and the others ordinary items, are **fixed
+  forward**, not by rewriting the landed commits.
 
 ## Action taken here
 
@@ -23,5 +21,4 @@ clone3-from-flags 470b8be/8d7b81a, raw-sites 702d534).
   32-bit ARM front remains open and blocked. No code or test change; doc
   currency only.
 
-Refresh applied by m-dev-manager and signed with the org identity; the SEC-835
-and ordinary code items are owned by sec-742.
+The MEDIUM finding and the ordinary code items are followed up separately.
