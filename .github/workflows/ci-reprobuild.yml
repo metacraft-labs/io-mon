@@ -75,6 +75,7 @@ jobs:
       fallback: '["self-hosted","linux","x64"]'
 
   reprobuild:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: [choose-linux, choose-macos, choose-windows, choose-windows-arm]
     name: ${{ matrix.os }}-${{ matrix.arch }} — repro build/test ${{ contains(matrix.runner, 'windows') && contains(matrix.runner, 'arm64') && '(x64 emulation)' || '' }}
     strategy:

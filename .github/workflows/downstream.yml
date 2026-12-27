@@ -72,6 +72,7 @@ permissions:
 
 jobs:
   reprobuild:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: reprobuild (engine + io-mon-importing tests)
     runs-on: [self-hosted, linux, x64] # nix job
     # Not measured in CI yet. Basis: reprobuild's own CI measured its dev
@@ -130,6 +131,7 @@ jobs:
           if-no-files-found: warn
 
   codetracer:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: codetracer (ct package + ct test run)
     runs-on: [self-hosted, linux, x64] # nix job
     # Not measured in CI yet. Basis: CodeTracer's own ct-test-certificates job,

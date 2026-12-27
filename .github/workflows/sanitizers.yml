@@ -118,6 +118,7 @@ jobs:
       fallback: '["self-hosted","linux","x64"]'
 
   memory-safety:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: choose-linux
     name: Memory safety (portable tests, linux-x64)
     runs-on: ${{ fromJSON(needs.choose-linux.outputs.runs_on) }}
