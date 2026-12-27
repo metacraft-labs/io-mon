@@ -10227,7 +10227,8 @@ void *dlmopen(Lmid_t namespace_id, const char *path, int flags) {
  * loaded after the object that CALLED dlsym, and finds that object from
  * dlsym's return address (musl does the same). It answers
  * dlsym(RTLD_DEFAULT, name) from the CALLER's lookup scope, found the same
- * way. The shim interposes dlsym for the vDSO replacement, and the hooked path
+ * way. The shim interposes dlsym for the vDSO replacement and for the exec
+ * and spawn functions (ct_linux_preload_start_hook_for), and the hooked path
  * reaches the real dlsym from inside the shim, so a lookup forwarded that way
  * is answered relative to the SHIM:
  *
@@ -10249,9 +10250,10 @@ void *dlmopen(Lmid_t namespace_id, const char *path, int flags) {
  * small entry stub that sends an RTLD_NEXT or RTLD_DEFAULT lookup to the real
  * dlsym with a TAIL JUMP, leaving the caller's return address in place for
  * the loader to read. A lookup on any other handle does not depend on the
- * caller and takes the hooked path. The hooked path only replaces vDSO entry
- * points, and neither pseudo-handle resolves those: the vDSO is not in any
- * object's search scope (measured: dlsym(RTLD_NEXT, "__vdso_clock_gettime")
+ * caller and takes the hooked path. That path replaces exec and spawn
+ * functions, which a pseudo-handle lookup finds by the ordinary preload
+ * order, and vDSO entry points, which neither pseudo-handle resolves:
+ * the vDSO is not in any object's search scope (measured: dlsym(RTLD_NEXT, "__vdso_clock_gettime")
  * and dlsym(RTLD_DEFAULT, "__vdso_clock_gettime") are NULL, while the vDSO's
  * own handle answers). The one exception is a program that first promotes
  * the vDSO into the global scope with dlopen("linux-vdso.so.1", RTLD_NOW |
@@ -12047,6 +12049,58 @@ int pidfd_spawnp(int *pidfd, const char *file, const posix_spawn_file_actions_t 
                                            (void *)attrp, (char **)argv, (char **)envp));
 }
 
+/* The interposer for a function that starts a program, when `found` is what a
+ * dlsym on an ordinary handle answered for `name` and is libc's own, with no
+ * other hook library behind this shim; else NULL.
+ *
+ * A program that opens libc by name and asks that handle for `execve` gets
+ * libc's own. A program started through it ran without the shim whenever the
+ * environment passed did not already name it, and nothing recorded the exec.
+ *
+ * A hook library behind the shim asks libc's handle too, for the function IT
+ * forwards to. With this shim's function as the answer the two would call
+ * each other without end. Comparing the next definition of `name` alone does
+ * not prevent that: `execv` here forwards to the next `execve`, and a library
+ * that defines only `execve` may forward to libc's `execv`. So the answer is
+ * replaced only when the next definition of `name` is `found` itself and
+ * every function in the table has its next definition in that same image:
+ * then no such library is there, and the endless call cannot arise.
+ *
+ * An RTLD_NEXT or RTLD_DEFAULT lookup does not get here once the entry stub
+ * above has the real dlsym: the loader answers it in the preload order. */
+void *ct_linux_preload_start_hook_for(const char *name, void *found)
+    __attribute__((visibility("hidden")));
+void *ct_linux_preload_start_hook_for(const char *name, void *found) {
+  static const struct { const char *name; void *hook; } starts[] = {
+    {"execve", (void *)execve},           {"execv", (void *)execv},
+    {"execvp", (void *)execvp},           {"execvpe", (void *)execvpe},
+    {"execl", (void *)execl},             {"execle", (void *)execle},
+    {"execlp", (void *)execlp},           {"fexecve", (void *)fexecve},
+    {"execveat", (void *)execveat},       {"posix_spawn", (void *)posix_spawn},
+    {"posix_spawnp", (void *)posix_spawnp},
+    {"pidfd_spawn", (void *)pidfd_spawn}, {"pidfd_spawnp", (void *)pidfd_spawnp},
+  };
+  const size_t count = sizeof(starts) / sizeof(starts[0]);
+  if (name == NULL || found == NULL) return NULL;
+  void *hook = NULL;
+  for (size_t i = 0; i < count && hook == NULL; i++)
+    if (strcmp(name, starts[i].name) == 0) hook = starts[i].hook;
+  if (hook == NULL) return NULL;
+  Dl_info libc, next;
+  if (found != ct_resolve(name) || !dladdr(found, &libc)) hook = NULL;
+  for (size_t i = 0; i < count && hook != NULL; i++) {
+    void *behind = ct_resolve(starts[i].name);
+    /* An older libc lacks some of these names. */
+    if (behind != NULL &&
+        (!dladdr(behind, &next) || next.dli_fbase != libc.dli_fbase))
+      hook = NULL;
+  }
+  /* The program's lookup succeeded, so its next dlerror() must answer NULL.
+   * A name that this libc lacks has left a message here; consume it. */
+  (void)dlerror();
+  return hook;
+}
+
 /* glibc's wordexp runs each command substitution as `/bin/sh -c` through an
  * internal posix_spawn call, which no exported spawn hook reaches. */
 int wordexp(const char *words, void *pwordexp, int flags)
@@ -12346,6 +12400,11 @@ proc programDlmopen(namespaceId: clong; path: cstring; flags: cint): pointer
   {.importc: "ct_linux_preload_program_dlmopen", raises: [].}
 proc realDlsym*(handle: pointer; name: cstring): pointer
   {.importc: "ct_linux_preload_real_dlsym", raises: [].}
+proc startHookFor*(name: cstring; found: pointer): pointer
+  {.importc: "ct_linux_preload_start_hook_for", raises: [].}
+  ## The shim's interposer for a function that starts a program, when a lookup
+  ## answered `found` with libc's own and no hook library is behind the shim;
+  ## else nil.
 proc realMmap*(address: pointer; length: csize_t; prot, flags, fd: cint;
                offset: clong): pointer
   {.importc: "ct_linux_preload_real_mmap", raises: [].}

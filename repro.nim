@@ -441,6 +441,11 @@ package io_mon:
           # those under a private shim; an outer shim is itself an
           # interposer in the lookup order the test asserts.
           "test_io_mon_foreign_preload_rtld_next.nim",
+          # Starts a child without the shim in its environment and asks
+          # whether the private shim followed it. An outer shim re-injects
+          # itself across exec, and it is one more hook library in the lookup
+          # order that the test asserts.
+          "test_io_mon_shim_start_function_from_libc_handle.nim",
           # Preloads a stand-in for agent-harbor's self-propagating shim into
           # probe children and asserts their exact LD_PRELOAD and mappings;
           # an outer shim re-injected across exec would be one more entry.

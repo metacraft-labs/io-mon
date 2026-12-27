@@ -7111,6 +7111,11 @@ proc repro_hook_dlsym*(ctx: var DlsymContext) {.raises: [].} =
     if linuxVdsoPatchFailureDetails.len > 0:
       emitLinuxVdsoPatchFailures("dlsym")
     ctx.result = replacement
+  # A program that takes `execve` or `posix_spawn` from libc's own handle must
+  # still start its children through the shim.
+  let startHook = startHookFor(ctx.name, ctx.result)
+  if startHook != nil:
+    ctx.result = startHook
   c_set_errno(savedErrno)
 
 proc repro_hook_mmap*(ctx: var MmapContext) {.raises: [].} =
