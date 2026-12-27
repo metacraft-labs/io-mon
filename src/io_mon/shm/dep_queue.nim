@@ -502,9 +502,9 @@ proc encodeDepRecordIdentity*(record: MonitorRecord; buf: var openArray[byte]): 
 
 proc decodeDepRecord*(buf: openArray[byte]; ok: var bool): MonitorRecord =
   ## Decode a record produced by `encodeDepRecord`. `ok` is false on any
-  ## malformed / truncated buffer (the consumer then drops that slot — it can
-  ## never corrupt the depfile because the file fallback still carries the
-  ## record's authoritative copy on any oversize/failure path).
+  ## malformed / truncated buffer, and for a kind this build does not know. It
+  ## never raises, whatever the bytes. The host counts such elements and reports
+  ## the count as one event loss (`fs_snoop`), so none disappears silently.
   ok = false
   if buf.len < DepFixedHeaderLen:
     return
@@ -527,13 +527,15 @@ proc decodeDepRecord*(buf: openArray[byte]; ok: var bool): MonitorRecord =
   result.result = cast[int64](getU64(buf, pos))
   result.flags = getU32(buf, pos)
   let probeOrd = getU32(buf, pos)
-  if probeOrd.int > ord(high(ProbeResult)):
+  # Compared before the conversion: 2^31 or more has no `int` on 32 bits.
+  if probeOrd > uint32(ord(high(ProbeResult))):
     return
   result.probeResult = ProbeResult(probeOrd.int)
   var pathLen: uint64
   if not getVarint(buf, pos, pathLen):
     return
-  if pos + int(pathLen) > buf.len:
+  # Compared before the conversion: a length of 2^63 or more has no `int`.
+  if pathLen > uint64(buf.len - pos):
     return
   if pathLen > 0:
     result.path = newString(int(pathLen))
@@ -543,7 +545,7 @@ proc decodeDepRecord*(buf: openArray[byte]; ok: var bool): MonitorRecord =
   var detailLen: uint64
   if not getVarint(buf, pos, detailLen):
     return
-  if pos + int(detailLen) > buf.len:
+  if detailLen > uint64(buf.len - pos):
     return
   if detailLen > 0:
     result.detail = newString(int(detailLen))

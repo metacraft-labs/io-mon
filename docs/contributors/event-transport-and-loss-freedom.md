@@ -311,6 +311,10 @@ lock-freedom.
   union, independently of enumerating the set, and a non-zero count makes the edge
   `mcIncomplete`.
 
+- **An element the consumer cannot decode is a loss.** It is damaged, or it holds a
+  record kind of a newer shim. The consumer counts such elements, and a non-zero
+  count makes the edge `mcIncomplete`.
+
 - **Loose shards, tight tally.** Shards run at low load factor (short probes; and
   the sum of shard capacities exceeds the true distinct-key count, so the final
   table is guaranteed room). The parent's final merge is **single-threaded** —

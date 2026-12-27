@@ -3673,11 +3673,14 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       # in the merge (`expectedPinStamp` below).
       # `elem` is an index into `elems`, so the sort does not copy the bytes.
       var decoded: seq[tuple[rec: MonitorRecord, elem: int]] = @[]
+      var undecodable = 0
       for i, elem in elems:
         var ok = false
         let rec = decodeDepRecord(elem, ok)
         if ok:
           decoded.add (rec, i)
+        else:
+          inc undecodable
       # The tie order is the record's `detail` first, and the raw bytes only
       # after it. The raw bytes alone are not a content order: the element
       # carries `detail` behind its LEB128 length, low 7 bits first, so two
@@ -3710,6 +3713,14 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
         depDrained.add MonitorRecord(kind: mrEventLoss,
           observationKind: moEventLoss,
           detail: "dep-set growth failed " & $growthFailed & " time(s)")
+      # A producer published something this host cannot read: a record kind of
+      # a newer shim, or a damaged element. What it said is unknown, so the
+      # capture cannot claim to hold everything that was reported.
+      if undecodable > 0:
+        depDrained.add MonitorRecord(kind: mrEventLoss,
+          observationKind: moEventLoss,
+          detail: "dep-set held " & $undecodable &
+            " element(s) this host cannot decode")
     if h.nestedCapture.active:
       # This capture's grade is not its own (`NestedContingentLoss`).
       depDrained.add MonitorRecord(kind: mrEventLoss,

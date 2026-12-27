@@ -28,6 +28,8 @@
 ##     here as literal sets, INDEPENDENTLY of the implementation, so moving a
 ##     completeness-bearing kind across the line in `dep_queue.nim` alone turns
 ##     this file red instead of silently agreeing with itself.
+##   * An element that was cut short, or that holds an unknown kind, an unknown
+##     enum value or a length beyond its end, is refused and raises nothing.
 ##
 ## Falsifiable: dropping any field from `decodeDepRecord` (verified in review by
 ## breaking `childOsPid`/`flags` in a scratch copy) fails the matching `check`.
@@ -169,6 +171,41 @@ suite "io-mon dep record codec round-trip":
       check okSuffix
       checkAllFields(dec, expected, 0'u64)
       check dec == bare
+
+  test "t_an_element_that_cannot_be_decoded_is_refused_and_never_raises":
+    let rec = MonitorRecord(kind: mrPathProbe, observationKind: moPathProbe,
+      path: "/p", detail: "run=x", probeResult: prExistingFile)
+    var good: array[CodecBufCap, byte]
+    let n = encodeDepRecordIdentity(rec, good)
+    var ok = false
+    discard decodeDepRecord(good.toOpenArray(0, n - 1), ok)
+    check ok    # the control: the changes below start from a good element
+    for cut in 0 ..< n:
+      ok = true
+      discard decodeDepRecord(good.toOpenArray(0, cut - 1), ok)
+      check not ok
+    var newer = good
+    newer[0] = byte(ord(high(MonitorRecordKind)) + 1)
+    ok = true
+    discard decodeDepRecord(newer.toOpenArray(0, n - 1), ok)
+    check not ok
+    # The observation kind follows the kind; the probe result ends the fixed
+    # header. All ones is a value of neither.
+    for (at, size) in [(2, 2), (DepFixedHeaderLen - 4, 4)]:
+      var odd = good
+      for i in 0 ..< size: odd[at + i] = 0xff
+      ok = true
+      discard decodeDepRecord(odd.toOpenArray(0, n - 1), ok)
+      check not ok
+    # The path's length, right after the fixed header, and the detail's, after
+    # the one byte of the path's length and the path, as 2^64 - 1.
+    for at in [DepFixedHeaderLen, DepFixedHeaderLen + 1 + rec.path.len]:
+      var huge = good
+      for i in 0 ..< 9: huge[at + i] = 0xff
+      huge[at + 9] = 1
+      ok = true
+      discard decodeDepRecord(huge.toOpenArray(0, at + 40), ok)
+      check not ok
 
   test "t_path_identity_folds_process_local_coordinates":
     let openA = MonitorRecord(kind: mrFileOpen, observationKind: moFileOpen,

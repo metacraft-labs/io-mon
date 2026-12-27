@@ -1,5 +1,5 @@
-## A growth failure in the shared-memory dependency set grades the capture
-## incomplete.
+## A growth failure in the shared-memory dependency set, or an element in it
+## that the host cannot decode, grades the capture incomplete.
 ##
 ## WHY. On Linux the shim publishes every record into the edge's
 ## shared-memory set (nim-shm-gset). When the set cannot take an element, it
@@ -13,10 +13,13 @@
 ## attaches to the set the monitor named (`REPRO_MONITOR_DEP_SHM`) and fills
 ## shard0 through `emitNoGrow` until it reports `emSaturated`, i.e. until the
 ## counter is bumped. The capture must carry a `dep-set growth failed` loss
-## and must not be complete. A control producer publishes one element and
-## stops: its capture has no such loss and is complete. The elements are not
-## records io-mon can decode, so the merge skips them; only the counter is at
-## stake.
+## and must not be complete. A control producer publishes one real record and
+## stops: its capture holds the record, has no such loss and is complete.
+##
+## AN ELEMENT THE HOST CANNOT DECODE. `unknown` publishes the control's record
+## with a kind one past the newest this build knows, as a shim newer than the
+## host would. The host used to skip it without a word and grade the capture
+## complete. It must carry a loss that says so, and must not be complete.
 ##
 ## Linux only: the set is the Linux shim's transport.
 ##
@@ -49,16 +52,31 @@ proc run(cmd: string; args: seq[string]; env: StringTableRef = nil):
 const producerSource = """
 import std/[os, strutils]
 import shm_gset/transport
-import io_mon/shm/dep_set_policy
+import io_mon/types
+import io_mon/shm/[dep_queue, dep_set_policy]
 
 # argv[1]: "fill" publishes until shard0 is full (the counter is bumped),
-# "one" publishes a single element.
+# "one" publishes a single record, "unknown" the same with an unknown kind.
 let path = getEnv("REPRO_MONITOR_DEP_SHM")
 var p = attachProducerT(path, IoMonKey)
 if not p.available: quit(3)
-let fill = paramCount() >= 1 and paramStr(1) == "fill"
+let mode = paramStr(1)
+if mode != "fill":
+  var buf: array[4096, byte]
+  let n = encodeDepRecordIdentity(MonitorRecord(kind: mrPathProbe,
+    observationKind: moPathProbe, path: "/dep-set-test-record",
+    probeResult: prExistingFile,
+    detail: "run=" & getEnv("REPRO_MONITOR_SESSION")), buf)
+  if n <= 0: quit(6)
+  if mode == "unknown":
+    let kind = uint16(ord(high(MonitorRecordKind)) + 1)
+    buf[0] = byte(kind and 0xff)
+    buf[1] = byte(kind shr 8)
+  let published = p.emitNoGrow(buf.toOpenArray(0, n - 1))
+  p.detach()
+  quit(if published == emInserted: 0 else: 4)
 var saturated = false
-for i in 0 ..< (if fill: 1_000_000 else: 1):
+for i in 0 ..< 1_000_000:
   let s = "growth-failure-test-" & $i & "-" & repeat('x', 200)
   case p.emitNoGrow(s.toOpenArrayByte(0, s.high))
   of emSaturated:
@@ -67,7 +85,7 @@ for i in 0 ..< (if fill: 1_000_000 else: 1):
   of emInserted, emExists: discard
   else: quit(4)
 p.detach()
-quit(if fill and not saturated: 5 else: 0)
+quit(if saturated: 0 else: 5)
 """
 
 suite "io-mon Linux: dependency-set growth failure":
@@ -104,7 +122,7 @@ suite "io-mon Linux: dependency-set growth failure":
       env.del("REPRO_MONITOR_DEP_SHM_DISABLE")
       env["REPRO_MONITOR_SHIM_LIB"] = shimLib
 
-      for mode in ["one", "fill"]:
+      for mode in ["one", "fill", "unknown"]:
         checkpoint("mode: " & mode)
         let depfile = work / (mode & ".iomon")
         let cap = run(snoopBin, @["run", "--depfile", depfile, "--",
@@ -114,6 +132,8 @@ suite "io-mon Linux: dependency-set growth failure":
         let dep = readMonitorDepFile(depfile)
         let growthLoss = dep.records.anyIt(it.kind == mrEventLoss and
           it.detail.startsWith("dep-set growth failed"))
+        let unreadLoss = dep.records.anyIt(it.kind == mrEventLoss and
+          it.detail.startsWith("dep-set held 1 element(s)"))
         for r in dep.records:
           if r.kind == mrEventLoss:
             checkpoint("event-loss " & r.detail)
@@ -122,7 +142,13 @@ suite "io-mon Linux: dependency-set growth failure":
         if mode == "fill":
           check growthLoss
           check dep.completeness != mcComplete
+        elif mode == "unknown":
+          check not growthLoss
+          check unreadLoss
+          check dep.completeness != mcComplete
         else:
           check not growthLoss
+          check not unreadLoss
+          check dep.records.anyIt(it.path == "/dep-set-test-record")
           check dep.completeness == mcComplete
       removeDir(work)

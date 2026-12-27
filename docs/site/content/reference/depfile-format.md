@@ -45,7 +45,7 @@ The depfile body consists of a sequence of binary records representing discrete 
 | `mrIpcConnect`         | Connection to a UNIX or TCP socket              | `osPid`, `path`, `detail`          |
 | `mrConnectAttempt`     | Failed TCP (AF_INET/AF_INET6) connect           | `osPid`, `path`, `detail`          |
 | `mrParticipantElision` | An observation elided as a hook participant's own work (see below) | `osPid`, `result` (ordinal), `flags` (elided kind) |
-| `mrEventLoss`          | Transport buffer saturation or dropped event    | `osPid`, `detail`                  |
+| `mrEventLoss`          | Transport saturation, lost or unreadable event  | `osPid`, `detail`                  |
 | `mrBackendProfile`     | Environmental telemetry and host flags          | `detail`                           |
 | `mrCapabilityGap`      | Platform boundary that prevented observation    | `detail`                           |
 
