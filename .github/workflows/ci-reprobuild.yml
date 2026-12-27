@@ -29,6 +29,9 @@ on:
   pull_request:
     branches: [main, dev, stable]
 
+permissions:
+  contents: read
+
 # Cancel superseded PR runs only: a new push to a PR makes its previous run
 # moot, and stale runs otherwise hold scarce self-hosted runners. Every other
 # event (mainline push, merge_group, tag, dispatch, schedule) gets a group
@@ -400,8 +403,10 @@ jobs:
           include-hidden-files: true
           retention-days: 1
           if-no-files-found: warn
+      # The S3 key is given to this step on push only. On any other event the
+      # upload is skipped, and the next step says so in the log.
       - name: Mirror logs to S3 (non-blocking)
-        if: failure()
+        if: failure() && github.event_name == 'push'
         continue-on-error: true
         # Bounded: on run 41065157413 this step retried failing uploads of
         # build/nimcache for five hours and held the macOS runner until the
@@ -416,3 +421,9 @@ jobs:
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
           access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
           secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+      - name: Say that the S3 mirror is skipped
+        if: failure() && github.event_name != 'push'
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: echo "Logs are not mirrored to S3 on a ${EVENT_NAME} run; the S3 key is given to push runs only. The upload step above keeps the run's logs as an artifact."

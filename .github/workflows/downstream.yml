@@ -103,7 +103,10 @@ jobs:
           gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          # A pull request gets the pull-only cache token and never the
+          # push-capable ATTIC_TOKEN. Either may be unset: setup-nix then
+          # keeps the host's cache credential and builds what it cannot fetch.
+          attic-token: ${{ github.event_name == 'pull_request' && secrets.ATTIC_PULL_TOKEN || github.event_name != 'pull_request' && secrets.ATTIC_TOKEN || '' }}
       # The leg's fetches (flake inputs, the dev shell) start straight away, but
       # an installation token lasts an hour; refresh it right before the lane.
       - name: Refresh authentication before the lane
@@ -161,7 +164,10 @@ jobs:
           gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
+          # A pull request gets the pull-only cache token and never the
+          # push-capable ATTIC_TOKEN. Either may be unset: setup-nix then
+          # keeps the host's cache credential and builds what it cannot fetch.
+          attic-token: ${{ github.event_name == 'pull_request' && secrets.ATTIC_PULL_TOKEN || github.event_name != 'pull_request' && secrets.ATTIC_TOKEN || '' }}
       - name: Refresh authentication before the lane
         uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
         with:
