@@ -128,6 +128,15 @@ breakaway report (`IO_MON_BREAKAWAY_REPORT_DIR`, below) that a process in the
 tree wrote, and it can tell only from those records. So a report is judged the
 same way at every interest, and a capture grades as the full capture would.
 
+`--exempt-image` has one use besides a build's own toolchain. `io-mon` trusts
+the C runtime of the system's `/bin/sh` by itself only when root owns the files.
+In a user namespace that does not map root it cannot see that, so where that
+runtime is in a store and not at a distribution's usual place, as on NixOS, a
+step started through `/bin/sh` is graded incomplete. A tool that creates such a
+namespace calls `defaultListedImages()` (`io_mon/fs_snoop`) outside it and passes
+the paths on, as `--exempt-image` or `exemptImages`. Each path must name the same
+file inside the namespace, and none may come from the build.
+
 With `--events text` / `--events jsonl` and no `--event-stream`, the rendered
 event stream goes to **stderr**.
 

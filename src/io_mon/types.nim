@@ -910,6 +910,9 @@ type
       ## reports each exemption in-band, and the merge grades any exemption
       ## not on the host's copy as a loss. Nothing is exempt by name, directory
       ## or displayed path; a loader or C runtime not listed is a loss.
+      ## A launcher that runs this host in a user namespace not mapping root
+      ## also names what `defaultListedImages` returns OUTSIDE that namespace,
+      ## since the ownership it judges by cannot be seen inside.
     inlineSiteTables*: string
       ## Linux x86-64: a path this host can open (normally
       ## `/proc/<pid>/fd/<n>`) naming a SEALED inline site table file produced
