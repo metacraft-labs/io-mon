@@ -118,14 +118,6 @@ jobs:
           - slug: macos-arm64
             runs-on: [self-hosted, macos, arm64]
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -133,7 +125,6 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
 
       - name: Run build
         # See the note on `Run lint`: without pipefail, `| tee` masks failure.
@@ -181,14 +172,6 @@ jobs:
             slug: linux-x64
             runs-on: [self-hosted, linux, x64]
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -199,7 +182,6 @@ jobs:
           # The reprobuild leg runs the fleet pin, the action's default, as
           # ci-reprobuild.yml does: no override, so both run one engine
           # (tests/test_ci_engine_reads_committed_lock.py checks both files).
-          gh-token: ${{ steps.app-token.outputs.token }}
 
       - name: Point sibling source overrides at the locked checkouts
         # The engine seeds STACKABLE_HOOKS_SRC, SHM_QUEUE_SRC and SHM_GSET_SRC

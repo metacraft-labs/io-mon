@@ -131,14 +131,6 @@ jobs:
     # self-hosted fallback, tight enough that a hang is caught the same hour.
     timeout-minutes: 60
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -146,7 +138,6 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
 
       - name: Run the portable tests under ASan + UBSan
         # NO `| tee`. Every other run step in this repo pipes to `tee` and
