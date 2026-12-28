@@ -53,6 +53,13 @@ and a passing full native suite.
    `dev` and descended from the current `stable`
    (`git merge-base --is-ancestor origin/stable <commit>`), so that step 6 can
    fast-forward `stable` to it.
+   A tag push runs `release.yml` as it is in the tagged commit, not as it is on
+   `dev`. So before tagging, check that the commit carries the current one:
+   `git diff --exit-code origin/dev <commit> -- .github/workflows/release.yml`
+   prints nothing. Being on `dev` is not enough, since old commits are on it
+   too. Never push an existing tag again, delete and recreate one, or tag an
+   old commit; `v0.2.0` in particular is an early tag from before this release
+   process, and stays as it is.
    The tag workflow checks the successful dispatch at the same SHA,
    repeats the builds and tests, and verifies every draft asset's uploaded bytes
    before publication. For a signed release it first verifies the Sigstore
