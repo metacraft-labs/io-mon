@@ -257,6 +257,31 @@ jobs:
           dev-exec bash scripts/ci_provide_btrfs.sh
           echo "IO_MON_REQUIRE_BTRFS=1" >> "$GITHUB_ENV"
 
+      - name: Add subordinate ids on the GitHub-hosted Linux runner
+        # The secure-execution cases of
+        # tests/linux/test_io_mon_uninjectable_image_entry.nim map this user
+        # and two of its subordinate ids into a user namespace with newuidmap
+        # and newgidmap. On a GitHub-hosted runner, which is ephemeral,
+        # `scripts/ci_provide_subordinate_ids.sh --provide` adds a subordinate
+        # range and the uidmap package with sudo where they are missing. It
+        # changes nothing on any other runner, and refuses there itself as
+        # well: a self-hosted Linux image must provide them.
+        if: runner.os == 'Linux' && matrix.env == 'nix' && runner.environment == 'github-hosted'
+        shell: bash
+        run: dev-exec bash scripts/ci_provide_subordinate_ids.sh --provide
+
+      - name: Require subordinate ids in the Linux tests
+        # On every Linux Nix leg, and changing nothing: the script maps a user
+        # namespace as the tests do and fails, naming what is missing, if it
+        # cannot. IO_MON_TEST_REQUIRE_SUBORDINATE_UIDS=1 then makes a missing
+        # range fail those cases instead of skipping them. It runs after the
+        # user namespace step above, which it needs.
+        if: runner.os == 'Linux' && matrix.env == 'nix'
+        shell: bash
+        run: |
+          dev-exec bash scripts/ci_provide_subordinate_ids.sh
+          echo "IO_MON_TEST_REQUIRE_SUBORDINATE_UIDS=1" >> "$GITHUB_ENV"
+
       - name: Run tests
         # See the note on `Run lint`: without pipefail, `| tee` masks failure.
         shell: bash

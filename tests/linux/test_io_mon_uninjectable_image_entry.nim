@@ -128,6 +128,117 @@ int main(int argc, char **argv) {
 }
 """
 
+const seccompExecSource = """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <string.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+/* seccomp-exec MODE IMAGE ARGS...: takes no_new_privs, installs a filter that
+ * acts on one system call, then execs IMAGE. MODE is kill-prctl,
+ * errno-fgetxattr or kill-fgetxattr. */
+int main(int argc, char **argv) {
+  if (argc < 3) return 40;
+  long nr;
+  unsigned action;
+  if (strcmp(argv[1], "kill-prctl") == 0) {
+    nr = SYS_prctl;
+    action = SECCOMP_RET_KILL_PROCESS;
+  } else if (strcmp(argv[1], "errno-fgetxattr") == 0) {
+    nr = SYS_fgetxattr;
+    action = SECCOMP_RET_ERRNO | EPERM;
+  } else if (strcmp(argv[1], "kill-fgetxattr") == 0) {
+    nr = SYS_fgetxattr;
+    action = SECCOMP_RET_KILL_PROCESS;
+  } else {
+    return 41;
+  }
+  struct sock_filter filter[] = {
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_X86_64, 1, 0),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_KILL_PROCESS),
+    BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)nr, 0, 1),
+    BPF_STMT(BPF_RET | BPF_K, action),
+    BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = { sizeof(filter) / sizeof(filter[0]), filter };
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 42;
+  /* Through prctl, not syscall(2): the shim records a raw syscall(2) it
+   * does not classify as a loss, which would mask what the case grades. */
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) != 0) return 43;
+  execv(argv[2], argv + 2);
+  return 44;
+}
+"""
+
+const rawIoProbeSource = """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+static long ct_raw_syscall6(long nr, long a1, long a2, long a3, long a4,
+                            long a5, long a6) {
+  long r = syscall(nr, a1, a2, a3, a4, a5, a6);
+  return r == -1 ? -(long)errno : r;
+}
+#include "@CLASSIFIER@"
+#include "@RAW_IO@"
+/* raw-io-probe FILE...: for each FILE, whether the shim's raw provider
+ * (linux_raw_file_io.h) answers what the C runtime answers. */
+int main(int argc, char **argv) {
+  printf("fstat64=%d fstatfs64=%d id32=%d\n",
+         CT_SYS_FSTAT != SYS_fstat ? 1 : 0,
+#if defined(SYS_fstatfs64)
+         1,
+#else
+         0,
+#endif
+         CT_SYS_GETUID != SYS_getuid ? 1 : 0);
+  struct iomon_exec_cred cred;
+  ct_exec_raw_io.cred(&cred);
+  printf("ids=%d nnp=%d\n",
+         cred.ruid == getuid() && cred.euid == geteuid() &&
+             cred.rgid == getgid() && cred.egid == getegid(),
+         ct_exec_raw_io.no_new_privs() == prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0,
+                                                0));
+  for (int i = 1; i < argc; i++) {
+    int fd = open(argv[i], O_RDONLY);
+    struct stat st;
+    struct statvfs sv;
+    if (fd < 0 || fstat(fd, &st) != 0 || fstatvfs(fd, &sv) != 0) {
+      printf("file=%d unreadable\n", i);
+      continue;
+    }
+    unsigned mode = 0, uid = 0, gid = 0;
+    long owner = ct_exec_raw_io.owner(fd, &mode, &uid, &gid);
+    long nosuid = (sv.f_flag & ST_NOSUID) ? 1 : 0;
+    ssize_t n = fgetxattr(fd, "security.capability", NULL, 0);
+    long caps = n > 0 ? 1 : (n == 0 || errno == ENODATA || errno == ENOTSUP ||
+                             errno == EOPNOTSUPP) ? 0 : -(long)errno;
+    printf("file=%d owner=%d regular=%d nosuid=%d libc-nosuid=%ld caps=%d\n",
+           i, owner == 0 && mode == st.st_mode && uid == st.st_uid &&
+               gid == st.st_gid,
+           ct_exec_raw_io.is_regular(fd) == (S_ISREG(st.st_mode) ? 1 : 0),
+           ct_exec_raw_io.nosuid(fd) == nosuid, nosuid,
+           ct_exec_raw_io.file_caps(fd) == caps);
+    close(fd);
+  }
+  return 0;
+}
+"""
+
 const hostSource = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -332,14 +443,52 @@ static int popen_and_status(const char *command) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : 54;
 }
 
+/* vfork, and execve TARGET in the child: the exec runs in a child that
+ * shares the parent's memory, where only the execve hook sees it. */
+static int vfork_exec_and_wait(char *target, char **argv) {
+  pid_t pid = vfork();
+  if (pid < 0) return 45;
+  if (pid == 0) {
+    execve(target, argv, environ);
+    _exit(46);
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) return 47;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 48;
+}
+
 /* exec-host MODE TARGET ARG...: start TARGET with argv TARGET ARG...
- * (for the system and popen modes TARGET is the shell command). */
+ * (for the system and popen modes TARGET is the shell command).
+ * exec-host preload:MODE TARGET ARG... does the same with this process's
+ * LD_PRELOAD inserted as TARGET's first argument: the set-id image (see
+ * dropExecSource) puts it back, because the loader drops it in secure mode.
+ * preload:elevate:MODE first makes uid 1 this process's effective uid,
+ * keeping its real one, so that even a plain image's exec is secure. */
 int main(int argc, char **argv) {
   if (argc < 3) return 2;
   const char *mode = argv[1];
   char *target = argv[2];
   char **targv = &argv[2];
-  if (strcmp(mode, "execve") == 0) {
+  static char *with_preload[64];
+  if (strncmp(mode, "preload:", 8) == 0) {
+    const char *preload = getenv("LD_PRELOAD");
+    if (argc - 1 >= 64) return 2;
+    with_preload[0] = target;
+    with_preload[1] = (char *)(preload != NULL ? preload : "");
+    for (int i = 3; i < argc; i++) with_preload[i - 1] = argv[i];
+    with_preload[argc - 1] = NULL;
+    targv = with_preload;
+    mode += 8;
+  }
+  if (strncmp(mode, "elevate:", 8) == 0) {
+    /* Keep the real and saved uid; take uid 1 as the effective one. */
+    uid_t r = getuid();
+    if (setresuid(r, 1, r) != 0) return 49;
+    mode += 8;
+  }
+  if (strcmp(mode, "vfork-execve") == 0) {
+    return vfork_exec_and_wait(target, targv);
+  } else if (strcmp(mode, "execve") == 0) {
     execve(target, targv, environ);
   } else if (strcmp(mode, "execvp") == 0) {
     execvp(target, targv);
@@ -415,6 +564,322 @@ int main(int argc, char **argv) {
     execve(argv[3], &argv[3], environ);
   }
   return 10;
+}
+"""
+
+const dropExecSource = """
+#define _GNU_SOURCE
+#include <stdlib.h>
+#include <unistd.h>
+/* The set-id image: secure-img PRELOAD PROGRAM ARG.... Run set-id or with
+ * file capabilities it is in secure-execution mode, so the loader does not
+ * load the shim into it and glibc removes LD_PRELOAD from its environment.
+ * It gives up the ids it gained, puts PRELOAD back (as a set-id wrapper that
+ * keeps the caller's environment does) and execs PROGRAM in the same pid,
+ * which the shim enters again: the shape whose process-start balances the
+ * exec the monitored caller recorded. */
+int main(int argc, char **argv) {
+  if (argc < 3) return 2;
+  gid_t g = getgid();
+  uid_t u = getuid();
+  if (setresgid(g, g, g) != 0) return 60;
+  if (setresuid(u, u, u) != 0) return 61;
+  if (argv[1][0] != '\0' && setenv("LD_PRELOAD", argv[1], 1) != 0) return 62;
+  execv(argv[2], &argv[2]);
+  return 63;
+}
+"""
+
+const SecureNsRefused = 77
+  ## secure-ns's exit code when the host cannot give it a user namespace with
+  ## more than one id (no unprivileged user namespaces, no newuidmap or
+  ## newgidmap, or no subordinate id range for this user).
+
+const secureNsSource = """
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <linux/capability.h>
+#include <pwd.h>
+#include <sched.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+/* secure-ns KIND MNT IMAGE SHIM HELPER -- COMMAND ARG...
+ *
+ * Runs COMMAND in a new user and mount namespace whose ids 0, 1 and 2 are
+ * this user and two of its subordinate ids, with a
+ * tmpfs on MNT (an empty directory under /tmp, which every id can reach)
+ * holding MNT/secure-img (a copy of IMAGE), MNT/shim.so, MNT/helper,
+ * MNT/in.txt and MNT/tmp (mode 1777, the capture's TMPDIR). KIND says what the image is and who runs COMMAND:
+ *   setuid      owner 1, mode 4755; COMMAND runs as 0
+ *   setgid      group 1, mode 2755; COMMAND runs as 0
+ *   caps        a file capability (cap_net_raw, effective); COMMAND runs as
+ *               2 with CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH ambient, so
+ *               it can reach the host files the capture uses; the image's
+ *               file capability clears them
+ *   plain       no bits; COMMAND runs as 0
+ *   own         owner 0, mode 4755: no id changes; COMMAND runs as 0
+ *   nosuid      as setgid, on a nosuid tmpfs
+ *   nnp         as setgid, and COMMAND runs with no_new_privs
+ *   caps-none   as caps without the capability: no secure mode
+ * Group ids always come from a subordinate range (newgidmap). User ids do
+ * for the kinds that use uid 1 or 2 (setuid, caps, caps-none, and plain when
+ * MAP_UIDS is "uids"), and otherwise only this user is mapped, as 0.
+ * newuidmap and newgidmap are used only to set the mapping up; nothing here
+ * execs a set-id program of the host's as a fixture.
+ * Exits 77 when the namespace cannot be made, else COMMAND's status (or a
+ * code above 100 naming the setup step that failed). */
+
+static int write_all(int fd, const char *buf, size_t len) {
+  while (len > 0) {
+    ssize_t n = write(fd, buf, len);
+    if (n <= 0) return -1;
+    buf += n;
+    len -= (size_t)n;
+  }
+  return 0;
+}
+
+static int copy_file(const char *from, const char *to, mode_t mode) {
+  int in = open(from, O_RDONLY | O_CLOEXEC);
+  if (in < 0) return -1;
+  int out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+  if (out < 0) { close(in); return -1; }
+  char buf[65536];
+  ssize_t n;
+  int rc = 0;
+  while ((n = read(in, buf, sizeof(buf))) > 0)
+    if (write_all(out, buf, (size_t)n) != 0) { rc = -1; break; }
+  if (n < 0) rc = -1;
+  close(in);
+  if (close(out) != 0) rc = -1;
+  return rc;
+}
+
+/* The first subordinate range of at least 2 ids /etc/sub{u,g}id gives this
+ * user (by name or number). */
+static int sub_range(const char *file, const char *name, unsigned id,
+                     unsigned long *start) {
+  FILE *f = fopen(file, "re");
+  if (f == NULL) return -1;
+  char line[256], idtext[32];
+  snprintf(idtext, sizeof(idtext), "%u", id);
+  int found = -1;
+  while (fgets(line, sizeof(line), f) != NULL) {
+    char *a = strtok(line, ":\n"), *b = strtok(NULL, ":\n"),
+         *c = strtok(NULL, ":\n");
+    if (a == NULL || b == NULL || c == NULL) continue;
+    if (strcmp(a, name) != 0 && strcmp(a, idtext) != 0) continue;
+    if (strtoul(c, NULL, 10) < 2) continue;
+    *start = strtoul(b, NULL, 10);
+    found = 0;
+    break;
+  }
+  fclose(f);
+  return found;
+}
+
+static const char *find_tool(const char *name, char *buf, size_t cap) {
+  const char *dirs[] = {"/run/wrappers/bin", "/usr/bin", "/bin", "/usr/sbin",
+                        NULL};
+  const char *path = getenv("PATH");
+  if (path != NULL) {
+    char copy[4096];
+    snprintf(copy, sizeof(copy), "%s", path);
+    for (char *d = strtok(copy, ":"); d != NULL; d = strtok(NULL, ":")) {
+      snprintf(buf, cap, "%s/%s", d, name);
+      if (access(buf, X_OK) == 0) return buf;
+    }
+  }
+  for (int i = 0; dirs[i] != NULL; i++) {
+    snprintf(buf, cap, "%s/%s", dirs[i], name);
+    if (access(buf, X_OK) == 0) return buf;
+  }
+  return NULL;
+}
+
+static int run_map(const char *tool, pid_t pid, unsigned own,
+                   unsigned long sub) {
+  char tbuf[512], a[32], o[32], s[32];
+  const char *path = find_tool(tool, tbuf, sizeof(tbuf));
+  if (path == NULL) {
+    fprintf(stderr, "secure-ns: no %s\n", tool);
+    return -1;
+  }
+  snprintf(a, sizeof(a), "%d", (int)pid);
+  snprintf(o, sizeof(o), "%u", own);
+  snprintf(s, sizeof(s), "%lu", sub);
+  pid_t c = fork();
+  if (c < 0) return -1;
+  if (c == 0) {
+    execl(path, path, a, "0", o, "1", "1", s, "2", (char *)NULL);
+    _exit(127);
+  }
+  int status = 0;
+  if (waitpid(c, &status, 0) != c) return -1;
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    fprintf(stderr, "secure-ns: %s failed\n", tool);
+    return -1;
+  }
+  return 0;
+}
+
+static int drop_to_uid2_with_dac(void) {
+  if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) != 0) return -1;
+  if (setgroups(0, NULL) != 0) return -1;
+  if (setresgid(2, 2, 2) != 0) return -1;
+  if (setresuid(2, 2, 2) != 0) return -1;
+  struct __user_cap_header_struct h = {_LINUX_CAPABILITY_VERSION_3, 0};
+  struct __user_cap_data_struct d[2];
+  memset(d, 0, sizeof(d));
+  unsigned keep = (1u << CAP_DAC_OVERRIDE) | (1u << CAP_DAC_READ_SEARCH);
+  d[0].effective = d[0].permitted = d[0].inheritable = keep;
+  if (syscall(SYS_capset, &h, d) != 0) return -1;
+  if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_DAC_OVERRIDE, 0, 0) != 0)
+    return -1;
+  if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, CAP_DAC_READ_SEARCH, 0, 0) !=
+      0)
+    return -1;
+  return 0;
+}
+
+static int setup(const char *kind, const char *mnt, const char *image,
+                 const char *shim, const char *helper) {
+  int nosuid = strcmp(kind, "nosuid") == 0;
+  int caps = strncmp(kind, "caps", 4) == 0;
+  if (mount("none", "/", NULL, MS_REC | MS_SLAVE, NULL) != 0) return 101;
+  if (mount("tmpfs", mnt, "tmpfs", nosuid ? MS_NOSUID : 0, "mode=0755") != 0)
+    return 102;
+  char img[4096], path[4096];
+  snprintf(img, sizeof(img), "%s/secure-img", mnt);
+  if (copy_file(image, img, 0755) != 0) return 103;
+  snprintf(path, sizeof(path), "%s/shim.so", mnt);
+  if (copy_file(shim, path, 0755) != 0) return 104;
+  snprintf(path, sizeof(path), "%s/helper", mnt);
+  if (copy_file(helper, path, 0755) != 0) return 105;
+  snprintf(path, sizeof(path), "%s/in.txt", mnt);
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0 || write_all(fd, "input\n", 6) != 0 || close(fd) != 0)
+    return 106;
+  /* MNT/tmp: the capture's TMPDIR, where the consumer keeps the scratch
+   * directories the tree writes into. Every id must reach it: after a
+   * capability image the helper runs as id 2 without the DAC capabilities
+   * that let COMMAND reach the host's private temporary directory. */
+  snprintf(path, sizeof(path), "%s/tmp", mnt);
+  if (mkdir(path, 0777) != 0 || chmod(path, 01777) != 0) return 114;
+  if (strcmp(kind, "setuid") == 0) {
+    if (chown(img, 1, 0) != 0 || chmod(img, 04755) != 0) return 107;
+  } else if (strcmp(kind, "setgid") == 0 || nosuid ||
+             strcmp(kind, "nnp") == 0) {
+    if (chown(img, 0, 1) != 0 || chmod(img, 02755) != 0) return 108;
+  } else if (strcmp(kind, "own") == 0) {
+    if (chmod(img, 04755) != 0) return 109;
+  } else if (strcmp(kind, "plain") == 0) {
+  } else if (strcmp(kind, "caps") == 0) {
+    /* VFS_CAP_REVISION_2; the kernel records it as a namespaced (v3)
+     * capability owned by this namespace's root. */
+    struct vfs_cap_data cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.magic_etc = VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE;
+    cap.data[0].permitted = 1u << CAP_NET_RAW;
+    if (setxattr(img, "security.capability", &cap, XATTR_CAPS_SZ_2, 0) != 0)
+      return 110;
+  } else if (strcmp(kind, "caps-none") != 0) {
+    return 111;
+  }
+  if (strcmp(kind, "caps") == 0 || strcmp(kind, "caps-none") == 0) {
+    if (drop_to_uid2_with_dac() != 0) return 112;
+  } else if (strcmp(kind, "nnp") == 0) {
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 113;
+  }
+  (void)caps;
+  return 0;
+}
+
+/* Kinds whose image or command uses a second user id. */
+static int needs_sub_uids(const char *kind, const char *map) {
+  return strcmp(kind, "setuid") == 0 || strncmp(kind, "caps", 4) == 0 ||
+         strcmp(map, "uids") == 0;
+}
+
+/* Map only this user, as 0, in CHILD's namespace. */
+static int map_own_uid(pid_t child, unsigned uid) {
+  char path[64], line[64];
+  snprintf(path, sizeof(path), "/proc/%d/uid_map", (int)child);
+  snprintf(line, sizeof(line), "0 %u 1", uid);
+  int fd = open(path, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int rc = write_all(fd, line, strlen(line));
+  if (close(fd) != 0) rc = -1;
+  return rc;
+}
+
+int main(int argc, char **argv) {
+  if (argc < 8 || strcmp(argv[6], "--") != 0) return 2;
+  /* KIND may be KIND+uids: map the subordinate uids for it too. */
+  char kind[32];
+  snprintf(kind, sizeof(kind), "%s", argv[1]);
+  char *plus = strchr(kind, '+');
+  const char *map = "";
+  if (plus != NULL) {
+    *plus = '\0';
+    map = plus + 1;
+  }
+  int sub_uids = needs_sub_uids(kind, map);
+  uid_t uid = getuid();
+  gid_t gid = getgid();
+  struct passwd *pw = getpwuid(uid);
+  const char *name = pw != NULL ? pw->pw_name : "";
+  unsigned long subu = 0, subg = 0;
+  if ((sub_uids && sub_range("/etc/subuid", name, (unsigned)uid, &subu) != 0) ||
+      sub_range("/etc/subgid", name, (unsigned)gid, &subg) != 0) {
+    fprintf(stderr, "secure-ns: no subordinate %s range for this user\n",
+            sub_uids ? "uid or gid" : "gid");
+    return 77;
+  }
+  int up[2], down[2];
+  if (pipe2(up, O_CLOEXEC) != 0 || pipe2(down, O_CLOEXEC) != 0) return 120;
+  pid_t child = fork();
+  if (child < 0) return 121;
+  if (child == 0) {
+    char c = unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0 ? 'u' : 'x';
+    if (c == 'x') perror("secure-ns: unshare");
+    if (write(up[1], &c, 1) != 1 || c == 'x') _exit(77);
+    if (read(down[0], &c, 1) != 1 || c != 'm') _exit(77);
+    if (setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0) _exit(122);
+    int rc = setup(kind, argv[2], argv[3], argv[4], argv[5]);
+    if (rc != 0) {
+      fprintf(stderr, "secure-ns: setup step %d: %s\n", rc, strerror(errno));
+      _exit(rc);
+    }
+    execv(argv[7], &argv[7]);
+    perror("secure-ns: execv");
+    _exit(123);
+  }
+  char c = 0;
+  if (read(up[0], &c, 1) != 1 || c != 'u') {
+    waitpid(child, NULL, 0);
+    return 77;
+  }
+  int mapped = (sub_uids ? run_map("newuidmap", child, (unsigned)uid, subu)
+                         : map_own_uid(child, (unsigned)uid)) == 0 &&
+               run_map("newgidmap", child, (unsigned)gid, subg) == 0;
+  c = mapped ? 'm' : 'f';
+  if (write(down[1], &c, 1) != 1) return 124;
+  int status = 0;
+  if (waitpid(child, &status, 0) != child) return 125;
+  if (!mapped) return 77;
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 126;
 }
 """
 
@@ -605,15 +1070,18 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
 
   var captureIndex = 0
   proc runCapture(argv: seq[string]; extraPath: string;
-                  wrapper: seq[string] = @[]; exempt: seq[string] = @[]):
+                  wrapper: seq[string] = @[];
+                  extraEnv: seq[(string, string)] = @[];
+                  exempt: seq[string] = @[]):
       tuple[dep: MonitorDepFile; code: int; ok: bool] =
-    ## `wrapper` (shell-swap and its shell) runs the capture, `io-mon run`
-    ## included, in the namespace it makes. `exempt` is what the launcher
-    ## lists beyond its defaults (`--exempt-image`).
+    ## `wrapper` (shell-swap and its shell, or secure-ns) runs the capture,
+    ## `io-mon run` included, in the namespace it makes. `exempt` is what the
+    ## launcher lists beyond its defaults (`--exempt-image`).
     inc captureIndex
     let depfile = work / ("capture-" & $captureIndex & ".iomon")
     let env = newStringTable(modeCaseSensitive)
     for k, v in spawnEnv.pairs: env[k] = v
+    for (k, v) in extraEnv: env[k] = v
     if extraPath.len > 0:
       env["PATH"] = extraPath & ":" & spawnEnv.getOrDefault("PATH")
     checkpoint("argv: " & argv.join(" "))
@@ -1235,4 +1703,242 @@ suite "io-mon Linux: entry into an image the shim cannot enter":
     setFilePermissions(text, {fpUserRead, fpUserWrite, fpUserExec})
     checkComplete(capture(@[host, "fail-then-execve", text, helper, input]))
 
+  # --- images the kernel runs in secure-execution mode --------------------
+  #
+  # A set-id image, an image with file capabilities, or any image exec'd by
+  # a caller whose effective id is not its real one runs with AT_SECURE, and
+  # the loader then drops the shim from LD_PRELOAD. Each image below gives up
+  # what it gained and execs the monitored helper in the same pid, so the
+  # helper's process-start balances the exec the caller recorded: without a
+  # loss at the entry the capture grades complete. Every image is a copy the
+  # test plants in a tmpfs of its own namespace; no set-id or capability
+  # program of the host is ever run as a fixture.
+  #
+  # The cases need a user namespace with more ids than this user's own (an
+  # exec changes ids only to an id other than the caller's), which secure-ns
+  # maps from the user's subordinate ranges with newuidmap and newgidmap.
+  # The set-gid cases and every control except caps-none need only a
+  # subordinate gid range; they skip where there is none, or fail when
+  # IO_MON_TEST_REQUIRE_USERNS=1. The set-uid, capability and elevated cases
+  # need subordinate uids as well; they skip with the reason logged unless
+  # IO_MON_TEST_REQUIRE_SUBORDINATE_UIDS=1, which the gate host that provides
+  # them sets, and which makes them fail instead.
+  #
+  # Each case checks its premise as well as its verdict: no process-start
+  # names the image (the shim really was dropped), and each control's does.
+
+  let secureNs = compile("secure-ns", secureNsSource)
+  let dropExec = compile("secure-img-source", dropExecSource)
+  # Under /tmp, which every id in the namespace can reach; the namespace
+  # mounts its tmpfs here, so the host directory stays empty.
+  let secureMnt = "/tmp/io-mon-secure-exec-" & $getCurrentProcessId()
+  removeDir(secureMnt)
+  createDir(secureMnt)
+  let secureImg = secureMnt / "secure-img"
+  let secureShim = secureMnt / "shim.so"
+  let secureHelper = secureMnt / "helper"
+  let secureInput = secureMnt / "in.txt"
+  const RequireSubUidsEnv = "IO_MON_TEST_REQUIRE_SUBORDINATE_UIDS"
+
+  proc needsSubUids(kind: string): bool =
+    kind in ["setuid", "caps", "caps-none", "plain+uids"]
+
+  template secureNsAvailable(kind: string): bool =
+    ## True when secure-ns can make the namespace `kind` needs; the probe
+    ## runs the helper in it, so a pass also proves the copies are in place.
+    let probeKind = if needsSubUids(kind): "plain+uids" else: "plain"
+    let probe = run(secureNs, @[probeKind, secureMnt, dropExec, shimLib,
+      helper, "--", secureHelper, secureInput])
+    checkpoint("secure-ns probe (" & probeKind & "): " & $probe.code & " " &
+      probe.output)
+    if probe.code == SecureNsRefused:
+      let why = "a user namespace with subordinate ids is unavailable: " &
+        probe.output.strip()
+      if not needsSubUids(kind):
+        skipOrRequireUserns(why)
+      elif getEnv(RequireSubUidsEnv) == "1":
+        checkpoint(RequireSubUidsEnv & "=1: " & why)
+        fail()
+      else:
+        checkpoint("skipped: " & why & " (" & RequireSubUidsEnv &
+          " is not 1)")
+        skip()
+      false
+    else:
+      require probe.code == 0
+      true
+
+  template secureCapture(kind: string; argv: seq[string]): MonitorDepFile =
+    ## TMPDIR is the namespace's MNT/tmp, which every id can reach: the
+    ## consumer keeps the scratch the tree writes into under it.
+    let captured = runCapture(argv, "", @[secureNs, kind, secureMnt,
+      dropExec, shimLib, helper, "--"], @[("REPRO_MONITOR_SHIM_LIB",
+      secureShim), ("TMPDIR", secureMnt / "tmp")])
+    check captured.code == 0
+    require captured.ok
+    captured.dep
+
+  proc secureHelperRan(dep: MonitorDepFile): bool =
+    dep.records.anyIt(it.kind == mrFileOpen and it.path == secureInput)
+
+  proc secureImageStarted(dep: MonitorDepFile): bool =
+    dep.records.anyIt(it.kind == mrProcessStart and
+      it.path.endsWith("/secure-img"))
+
+  template checkSecure(depExpr: MonitorDepFile; reason: string) =
+    let dep = depExpr
+    check secureHelperRan(dep)
+    check not secureImageStarted(dep)
+    check dep.completeness == mcIncomplete
+    let why = "a set-id or capability image runs without the monitor (" &
+      reason & ")"
+    checkpoint("expected a loss: " & why & " image=" & secureImg)
+    check lossDetails(dep).anyIt("uninjectable image" in it and why in it and
+      ("image=" & secureImg) in it)
+
+  template checkSecureControl(depExpr: MonitorDepFile) =
+    let dep = depExpr
+    check secureHelperRan(dep)
+    check secureImageStarted(dep)
+    check lossDetails(dep).len == 0
+    check dep.completeness == mcComplete
+
+  proc secureArgv(route: string): seq[string] =
+    if route == "root": @[secureImg, secureShim, secureHelper, secureInput]
+    else: @[host, "preload:" & route, secureImg, secureHelper, secureInput]
+
+  for (kind, reason) in [("setuid", "setuid"), ("setgid", "setgid"),
+                         ("caps", "file capabilities")]:
+    for route in ["root", "execve", "posix_spawn", "vfork-execve"]:
+      test "secure execution via " & route & ": a " & kind & " image":
+        if secureNsAvailable(kind):
+          checkSecure(secureCapture(kind, secureArgv(route)), reason)
+
+  test "secure execution: a caller whose effective uid is not its real one":
+    # A plain image, exec'd after setresuid(r, 1, r): the kernel keeps the
+    # caller's effective uid, which is not its real one.
+    if secureNsAvailable("plain+uids"):
+      checkSecure(secureCapture("plain+uids", secureArgv("elevate:execve")),
+        "effective uid is not the real uid")
+
+  for kind in ["plain", "own", "nosuid", "nnp", "caps-none"]:
+    test "control: secure-ns " & kind & " image runs monitored":
+      # plain: no bits; own: a set-uid image of the caller's own id changes
+      # nothing; nosuid and nnp: the kernel ignores the set-gid bit;
+      # caps-none: the second id with no capability.
+      if secureNsAvailable(kind):
+        checkSecureControl(secureCapture(kind, secureArgv("execve")))
+        checkSecureControl(secureCapture(kind, secureArgv("root")))
+
+  # --- seccomp: the check's calls never pass an exec silently --------------
+
+  test "a seccomp filter that kills prctl: an ordinary exec runs monitored":
+    # An ordinary image has nothing to exempt, so the check makes no prctl
+    # (nor fstatfs) call: the filter is never hit.
+    when defined(amd64):
+      let seccompExec = compile("seccomp-exec", seccompExecSource)
+      checkComplete(capture(@[seccompExec, "kill-prctl", helper, input]))
+    else:
+      checkpoint("skipped: the seccomp fixture's filter is for x86_64")
+      skip()
+
+  test "a seccomp filter that refuses fgetxattr: the exec is a loss":
+    when defined(amd64):
+      let seccompExec = compile("seccomp-exec", seccompExecSource)
+      let dep = capture(@[seccompExec, "errno-fgetxattr", helper, input])
+      check helperRanMonitored(dep)
+      check dep.completeness == mcIncomplete
+      let why = "secure execution could not be ruled out (the image's file " &
+        "capabilities could not be read)"
+      checkpoint("expected a loss: " & why & " image=" & helper)
+      check lossDetails(dep).anyIt("uninjectable image" in it and why in it and
+        ("image=" & helper) in it)
+    else:
+      checkpoint("skipped: the seccomp fixture's filter is for x86_64")
+      skip()
+
+  test "a seccomp filter that kills fgetxattr: the caller dies, a loss":
+    when defined(amd64):
+      let seccompExec = compile("seccomp-exec", seccompExecSource)
+      let captured = runCapture(@[seccompExec, "kill-fgetxattr", helper,
+        input], "")
+      check captured.code != 0
+      require captured.ok
+      check not helperRanMonitored(captured.dep)
+      check captured.dep.completeness == mcIncomplete
+      check lossDetails(captured.dep).anyIt("died by SIGSYS" in it)
+    else:
+      checkpoint("skipped: the seccomp fixture's filter is for x86_64")
+      skip()
+
+  # --- the raw provider answers what the C runtime answers, on every ABI -----
+
+  proc rawIoProbe(compiler: string; flags: seq[string]; name: string): string =
+    result = work / name
+    let source = rawIoProbeSource.multiReplace(
+      ("@CLASSIFIER@", repoRoot / "src" / "io_mon" /
+        "exec_image_injectability.h"),
+      ("@RAW_IO@", repoRoot / "src" / "io_mon" / "hooks" /
+        "linux_raw_file_io.h"))
+    writeFile(result & ".c", source)
+    let built = run(compiler, flags & @[result & ".c", "-o", result])
+    checkpoint(built.output)
+    require built.code == 0
+
+  template checkRawIo(output: string; abi64Variants: bool) =
+    checkpoint(output)
+    let want = if abi64Variants: "fstat64=1 fstatfs64=1 id32=1"
+               else: "fstat64=0 fstatfs64=0 id32=0"
+    check want in output
+    check "ids=1 nnp=1" in output
+    var files, nosuidSeen: seq[string]
+    for line in output.splitLines():
+      if line.startsWith("file="):
+        files.add line
+        check "unreadable" notin line
+        check "owner=1 regular=1 nosuid=1" in line
+        check "caps=1" in line
+        nosuidSeen.add line.split("libc-nosuid=")[1].split(' ')[0]
+    check files.len == 3
+    # Both answers occur, so the nosuid comparison is not vacuous.
+    check "1" in nosuidSeen and "0" in nosuidSeen
+
+  # A root-owned file, a file of the caller's on the work directory's mount,
+  # and a procfs file (procfs is mounted nosuid).
+  let rawIoFiles = @["/etc/passwd", input, "/proc/self/status"]
+
+  test "the raw exec provider answers what the C runtime answers":
+    let probe = rawIoProbe(cc, @["-Wall", "-Wextra", "-Werror",
+      "-Wno-unused-function"],
+      "raw-io-probe")
+    let res = run(probe, rawIoFiles)
+    check res.code == 0
+    checkRawIo(res.output, defined(arm) or defined(i386))
+
+  test "on 32-bit ARM the raw exec provider uses the 64-bit variants":
+    # Built as Debian's armhf userland is (64-bit file offsets and time), so
+    # struct stat and struct statfs are the 64-bit layouts and a call that
+    # wrote the 32-bit kernel layout would disagree with the C runtime.
+    when defined(linux) and defined(amd64):
+      let armCc = getEnv("IO_MON_TEST_ARMHF_CC",
+        findExe("io-mon-test-armhf-cc"))
+      let qemu = getEnv("IO_MON_TEST_QEMU_ARM",
+        findExe("io-mon-test-qemu-arm"))
+      checkpoint("IO_MON_TEST_ARMHF_CC=" & armCc)
+      checkpoint("IO_MON_TEST_QEMU_ARM=" & qemu)
+      require armCc.len > 0 and fileExists(armCc)
+      require qemu.len > 0 and fileExists(qemu)
+      let probe = rawIoProbe(armCc, @["-O2", "-Wall", "-Wextra", "-Werror",
+        "-march=armv7-a", "-mfpu=vfpv3-d16", "-mfloat-abi=hard",
+        "-D_FILE_OFFSET_BITS=64", "-D_TIME_BITS=64", "-Wno-unused-function"],
+        "raw-io-probe-armv7")
+      let res = run(qemu, @[probe] & rawIoFiles)
+      check res.code == 0
+      checkRawIo(res.output, true)
+    else:
+      checkpoint("skipped: the armhf cross compiler and qemu-arm are " &
+        "provisioned on x86_64-linux only")
+      skip()
+
+  removeDir(secureMnt)
   removeDir(work)

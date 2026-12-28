@@ -1100,8 +1100,12 @@ callers merging hand-built fragment dirs with no single known root.
 
 The root pid alone is not enough on **Linux**. A root image the loader will not
 inject the shim into — a 32-bit (or other-machine) ELF, whose loader prints
-`wrong ELF class: ignored` and runs it anyway, a static or static-pie binary, or
-a `#!` script whose interpreter is one of those — runs unobserved, and if it then
+`wrong ELF class: ignored` and runs it anyway, a static or static-pie binary, an
+image the kernel runs in secure-execution mode (set-user-ID or set-group-ID to
+an id other than the caller's real one, or carrying file capabilities, on a
+mount that honours them and without `no_new_privs`), where the loader ignores
+`LD_PRELOAD`, or a `#!` script whose interpreter is one of those — runs
+unobserved, and if it then
 execs a monitored image in the same pid (`i686-bash -c 'gcc …'`, a static
 `sh -c …`), that image emits the root pid's `mrProcessStart` and the guard is
 satisfied. So the spawn site classifies the root image before starting it and
@@ -1113,6 +1117,17 @@ internal call no exported hook reaches. The built-in launchers do this; a custom
 classify its root with `io_mon/exec_image_injectability.uninjectableImageDetail`
 (resolving the command with `resolveSpawnTarget` when it searches `PATH`) and
 record a non-empty answer as an event-loss for the run.
+
+The secure-execution check fails closed. An image whose owner and mode, or
+whose `security.capability` attribute, cannot be read is recorded as
+`secure execution could not be ruled out (<what could not be read>)`, and a
+failed `no_new_privs` or mount query counts as no exemption. Those two queries
+are made only for an image that has a set-id bit or a capability attribute, so
+an ordinary exec adds an `fgetxattr` and the four id calls to the `fstat` it
+already made. Under a seccomp filter that refuses one of them with an error,
+the exec is recorded as a loss; under one that kills on it, the calling process
+dies by `SIGSYS` before the exec, and its reaper records that as a fault
+death. Neither passes the exec silently.
 
 ## Inline site tables
 

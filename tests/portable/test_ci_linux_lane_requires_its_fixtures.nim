@@ -21,7 +21,13 @@
 ##       leg, before the step that runs the tests (`Run tests`);
 ##   [2] a step that runs on every Linux Nix leg runs
 ##       `scripts/ci_provide_btrfs.sh` before `Run tests`, so the required
-##       btrfs exists.
+##       btrfs exists;
+##   [3] likewise `scripts/ci_provide_subordinate_ids.sh`, so the required
+##       subordinate ids exist and can be mapped;
+##   [4] a step that runs that script with `--provide`, which changes the
+##       runner (sudo, /etc/subuid, packages), runs only on GitHub-hosted
+##       runners: its `if:` requires `runner.environment == 'github-hosted'`.
+##       There is such a step, or the check would pass on nothing.
 ## "Runs on every Linux Nix leg" means its `if:` is exactly one of
 ## `LinuxNixConditions`: a step limited to GitHub-hosted runners, to the
 ## Reprobuild flavour or to one OS other than Linux does not count.
@@ -33,8 +39,8 @@
 ## a correct one must.
 ##
 ## Limits, on purpose: a textual check of one job.  It does not prove that
-## GitHub selects a runner for the leg, or that `scripts/ci_provide_btrfs.sh`
-## succeeds there; the btrfs suite fails in that leg if it does not.
+## GitHub selects a runner for the leg, or that the two scripts succeed
+## there; the suites that need their fixtures fail in that leg if they do not.
 ##
 ## NO MOCKS: the real workflow and the real test sources of this checkout.
 ## The in-memory workflow is a control for the step reader, not a stand-in for
@@ -50,6 +56,10 @@ const
   TestJob = "test"
   RunTestsStep = "Run tests"
   BtrfsFixtureScript = "scripts/ci_provide_btrfs.sh"
+  SubIdsFixtureScript = "scripts/ci_provide_subordinate_ids.sh"
+  ProvideFlag = "--provide"
+  HostedOnly = "runner.environment == 'github-hosted'"
+    ## A step that changes the runner must carry this in its `if:`.
   LinuxNixConditions = [
     "runner.os == 'Linux'",
     "runner.os == 'Linux' && matrix.env == 'nix'",
@@ -113,6 +123,21 @@ proc runsScript(steps: seq[Step]; script: string): bool =
       for line in s.lines:
         if script in line and not line.strip().startsWith("#"): return true
 
+proc provideSteps(steps: seq[Step]; script: string): seq[Step] =
+  ## Every step of the job that runs `script` with `--provide`.
+  for s in steps:
+    for line in s.lines:
+      if script in line and ProvideFlag in line:
+        result.add s
+        break
+
+proc unguardedProvideSteps(steps: seq[Step]; script: string): seq[string] =
+  ## The names of those steps whose `if:` does not limit them to
+  ## GitHub-hosted runners.
+  for s in provideSteps(steps, script):
+    if HostedOnly notin s.cond:
+      result.add s.name
+
 proc switchesReadByTests(): seq[string] =
   let literal = re("\"(IO_MON_(TEST_)?REQUIRE_[A-Z0-9_]+)\"")
   for f in walkDirRec(repoRoot / "tests"):
@@ -174,6 +199,26 @@ jobs:
       checkpoint(name)
       check not setsSwitch(s, name)
 
+  test "control: the step reader tells a hosted-only provide step from others":
+    let synthetic = """
+jobs:
+  test:
+    steps:
+      - name: Guarded
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
+        run: bash scripts/fixture.sh --provide
+      - name: Unguarded
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/fixture.sh --provide
+      - name: Check only
+        if: runner.os == 'Linux'
+        run: bash scripts/fixture.sh
+"""
+    let s = jobSteps(synthetic, "test")
+    check provideSteps(s, "scripts/fixture.sh").len == 2
+    check unguardedProvideSteps(s, "scripts/fixture.sh") == @["Unguarded"]
+
   test "every fixture switch the tests read is set to 1 on the Linux Nix leg":
     for name in switchesReadByTests():
       # Name only the switches that are missing: a checkpoint is printed with
@@ -190,3 +235,19 @@ jobs:
       "Linux Nix leg runs " & BtrfsFixtureScript)
     check runsScript(steps, BtrfsFixtureScript)
     check fileExists(repoRoot / BtrfsFixtureScript)
+
+  test "the Linux Nix leg provides subordinate ids the tests can map":
+    checkpoint("no step before `" & RunTestsStep & "` that runs on every " &
+      "Linux Nix leg runs " & SubIdsFixtureScript)
+    check runsScript(steps, SubIdsFixtureScript)
+    check fileExists(repoRoot / SubIdsFixtureScript)
+
+  test "a step that changes the runner for subordinate ids runs only on GitHub-hosted runners":
+    let provide = provideSteps(steps, SubIdsFixtureScript)
+    checkpoint("steps that run " & SubIdsFixtureScript & " " & ProvideFlag &
+      ": " & $provide.len)
+    check provide.len > 0
+    let unguarded = unguardedProvideSteps(steps, SubIdsFixtureScript)
+    checkpoint("steps whose `if:` lacks " & HostedOnly & ": " &
+      unguarded.join(", "))
+    check unguarded.len == 0
