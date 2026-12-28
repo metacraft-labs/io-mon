@@ -102,23 +102,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Mint a GitHub App installation token via the CI Token Provider
-      # app so the reprobuild flake/sibling steps can clone the private
-      # metacraft-labs siblings and the workspace-lock manifest repo.
-      # GitHub free plan restricts org-level secrets with visibility ALL
-      # from being readable in private repos, so we mint per-run tokens
-      # from the app secrets stored at repo level
-      # (CI_TOKEN_PROVIDER_APP_ID + CI_TOKEN_PROVIDER_PRIVATE_KEY).
-      # Minted before the sibling clones so the workspace-lock manifest
-      # checkout (a private repository) can authenticate.
-      - name: Mint installation token for cross-repo sibling clones
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Setup dev env (reprobuild flavor)
         # setup-dev-env clones the siblings listed in .github/sibling-repos
         # (nim-stackable-hooks, and nim-shm-gset and nim-cli-spec at the
@@ -135,7 +118,9 @@ jobs:
           # `pins/reprobuild.json` in metacraft-labs/metacraft-github-actions,
           # built against the bootstrap libraries that pinned revision locks.
           # tests/test_ci_engine_reads_committed_lock.py refuses an override.
-          gh-token: ${{ steps.ci_token.outputs.token }}
+          # No token: everything this job fetches is public. If a fetch fails,
+          # look first at GitHub's limits for anonymous requests, which are
+          # counted per IP address.
 
       - name: Assert the pinned engine
         # setup-dev-env reports the engine it installed. It is the pin, not an
@@ -231,26 +216,12 @@ jobs:
           fi
           dev-exec python3 tests/test_ci_engine_reads_committed_lock.py --reprobuild "$source_root" --revision "${REPRO_COMMIT}"
 
-      - name: Refresh authentication before repro build
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: repro build
         # Builds the conventional `default` collection declared in
         # `repro.nim` — the standalone `io-mon` CLI. Verifies the primary
         # shipping artefact materialises through the reprobuild engine
         # identically to `just build`.
         run: dev-exec repro build --tool-provisioning=${{ matrix.os == 'windows' && 'tarball' || 'nix' }}
-
-      - name: Refresh authentication before repro test
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: Build the declared stable Linux monitor runtime
         if: matrix.os == 'linux'
@@ -341,25 +312,11 @@ jobs:
               print('Executed again:', run['id'])
           PYCODE
 
-      - name: Refresh authentication before just build (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: just build (cross-check)
         # Re-runs the legacy `just build` path inside the same env so we
         # catch silent divergences between `repro build` outputs and what
         # the dev shell + Justfile produce today.
         run: dev-exec just build
-
-      - name: Refresh authentication before just test (cross-check)
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
 
       - name: just test (cross-check)
         run: dev-exec just test
