@@ -71,7 +71,7 @@ io-mon inspect build.iomon --format json
 
 ## 4. Consume in Nim
 
-If you are developing a build tool or pipeline runner in Nim, use the `io_mon` library:
+If you are developing a build tool or pipeline runner in Nim, use the `io_mon` library. [Using the Nim Library](/getting_started/installation#using-the-nim-library) says how to get it:
 
 ```nim
 import std/logging

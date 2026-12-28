@@ -504,5 +504,6 @@ external datagrams cannot hide its sender.
 `io-mon` is structured as a relocated standalone package extracted from `reprobuild`.
 
 - It maintains zero dependency on `reprobuild`.
-- It depends solely on `nim-stackable-hooks`.
+- Its own source dependencies are `nim-stackable-hooks` and `nim-shm-gset`, and
+  `nim-cli-spec` for the command line.
 - The binary depfile format (`IOMN` version 3; see `IomonVersion` for when it is bumped) is io-mon's own; the shim ABI names (`repro_monitor_shim_*`) are kept byte-identical so the observation stack remains a drop-in replacement across the suite.

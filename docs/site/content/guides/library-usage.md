@@ -13,7 +13,7 @@ The `io_mon` package provides a high-level, idiomatic Nim library for driving mo
 import io_mon
 ```
 
-Importing `io_mon` re-exports the full public API across `types`, `reader`, `writer`, `render`, and `fs_snoop`.
+[Using the Nim Library](/getting_started/installation#using-the-nim-library) says how to get it. Importing `io_mon` re-exports the full public API across `types`, `reader`, `writer`, `render`, and `fs_snoop`.
 
 ---
 

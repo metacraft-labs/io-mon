@@ -170,3 +170,36 @@ just build
 To build without Nix, install the tools and the Nim source trees listed in [Prerequisites & Sibling Layouts](https://github.com/metacraft-labs/io-mon/blob/dev/docs/contributors/building-and-testing.md#1-prerequisites--sibling-layouts), then run `just build`.
 
 The resulting binaries will be placed in `build/bin/io-mon` and `build/lib/`.
+
+---
+
+## Using the Nim Library
+
+The packages above install the command. A Nim program that imports `io_mon` compiles against the source trees of the same release, because the library reads the files that the command writes. There is no Nimble package for it.
+
+Take `io-mon` at the tag of the version you run, and `nim-stackable-hooks` and `nim-shm-gset` at the revisions which that tag's `flake.lock` names. The commands below use `jq`:
+
+```bash
+# The version of the io-mon that you run
+VERSION=0.2.0
+git clone --branch "v$VERSION" https://github.com/metacraft-labs/io-mon.git
+
+for pair in stackable-hooks-src:nim-stackable-hooks shm-gset-src:nim-shm-gset; do
+  input=${pair%%:*} repo=${pair#*:}
+  rev=$(jq -r --arg i "$input" '.nodes[.nodes.root.inputs[$i] // "none"].locked.rev // empty' io-mon/flake.lock)
+  # A release that does not use this library names no revision
+  [ -n "$rev" ] || continue
+  git clone "https://github.com/metacraft-labs/$repo.git"
+  # The revision need not be on a branch
+  git -C "$repo" fetch origin "$rev"
+  git -C "$repo" checkout "$rev"
+done
+```
+
+Then pass the three trees to the compiler:
+
+```bash
+nim c --path:io-mon/src --path:nim-stackable-hooks/src --path:nim-shm-gset/src app.nim
+```
+
+Version 0.2.0 does not use `nim-shm-gset`; a path to a missing directory does no harm. The library examples in this documentation follow the newest source, and most of them, including the quickstart's, do not compile against version 0.2.0.
