@@ -71,10 +71,12 @@ jobs:
         run: python3 tests/test_docs_site_flake_is_locked.py --build
 
       - name: Run the site's tests
-        # docs/site's `just test`: the retired-async-API gate, then the static
-        # build, in the site's flake shell. Every test recipe runs in some
-        # workflow (docs/contributors/building-and-testing.md); this step runs
-        # the site's `test` and, through it, `test-no-legacy-apis`.
+        # docs/site's `just test`: the retired-async-API gate, the static
+        # build, then the built client in headless Chromium, in the site's
+        # flake shell. Every test recipe runs in some workflow
+        # (docs/contributors/building-and-testing.md); this step runs the
+        # site's `test` and, through it, `test-no-legacy-apis` and
+        # `test-built-client`.
         run: |
           nix develop ./docs/site --no-update-lock-file --command just --justfile docs/site/Justfile --working-directory docs/site test
 
