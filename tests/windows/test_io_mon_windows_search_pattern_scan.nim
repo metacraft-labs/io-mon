@@ -20,7 +20,8 @@
 ##      accepts every name the search returned, checked against the names
 ##      the search really returned.
 ##   4. FALLBACK: `<dir>\*.nim` can match a short (8.3) name such as
-##      `NOTES~1.NIM` for `notes.nimble`, so it is a full listing.
+##      `NOTES~1.NIM` for `notes.nimble`, so it is a full listing. It runs
+##      in a directory of its own, where no other search can stand in for it.
 ##   5. NO DIRECTORY PART: a search Win32 resolves against the process's
 ##      current directories is recorded against the directory it listed:
 ##      `*.nimble` and `<drive>:*.nimble` (the current directory, here on the
@@ -87,6 +88,7 @@ proc runSearchProbe(dir, outFile: string): int =
   var lines: seq[string]
   for spec in ["*.nimble", "*", "*.n?mble", "*.nim"]:
     lines.add spec & "\t" & search(dir & "\\" & spec).join("|")
+  discard search(dir & "-short\\*.nim")
   writeFile(outFile, lines.join("\n"))
   0
 
@@ -148,6 +150,8 @@ when isMainModule:
       for name in ["pkg.nimble", "OTHER.NIMBLE", "notes.txt", "notes.nimble",
                    "mod.nim"]:
         writeFile(dir / name, "x")
+      createDir(work / "pkg-short")
+      writeFile(work / "pkg-short" / "notes.nimble", "x")
       let names = work / "names.tsv"
       putEnv("REPRO_MONITOR_SHIM_LIB", BuiltShim)
       let monitored = runMonitored(FsSnoopRequest(
@@ -218,6 +222,17 @@ when isMainModule:
         # names; either way the record must not narrow.
         for r in enumerations():
           check globScanPattern(r.detail) notin ["*.???", "*.nim"]
+        var alone: seq[string]
+        for r in monitored.records:
+          if r.kind == mrDirectoryEnumerate and
+              r.path.toLowerAscii.endsWith("\\pkg-short"):
+            alone.add r.detail
+        checkpoint $alone
+        # Exactly the one search of this directory, and it is unscoped.
+        check alone.len == 1
+        for detail in alone:
+          check detail.startsWith("FindFirstFileW")
+          check globScanPattern(detail).len == 0
 
       test "5. a search with no directory part names the directory listed":
         let relNames = work / "relative-names.tsv"

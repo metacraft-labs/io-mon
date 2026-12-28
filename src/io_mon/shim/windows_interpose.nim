@@ -3611,6 +3611,7 @@ type
     ## bytes of `id`. Two identities of different forms never compare equal.
 
 const FileIdInfoClass = 18'i32 # FILE_INFO_BY_HANDLE_CLASS::FileIdInfo
+const ERROR_INSUFFICIENT_BUFFER_IMAGE = 122'u32 # ERROR_INSUFFICIENT_BUFFER
 
 proc GetFileInformationByHandleExRaw(hFile: HANDLE; infoClass: int32;
     info: pointer; size: DWORD): BOOL
@@ -3618,16 +3619,23 @@ proc GetFileInformationByHandleExRaw(hFile: HANDLE; infoClass: int32;
 
 proc processImageWide(hProcess: HANDLE): seq[uint16] {.raises: [].} =
   ## The image of `hProcess` as the kernel names it (Win32 form), UTF-16
-  ## without a terminator, or empty.
-  var buf: array[32768, uint16]
-  var size = DWORD(buf.len)
-  if QueryFullProcessImageNameW(hProcess, 0'u32,
-      cast[LPWSTR](addr buf[0]), addr size) == 0 or size == 0 or
-      size >= DWORD(buf.len):
-    return @[]
-  result = newSeq[uint16](int(size))
-  for i in 0 ..< int(size):
-    result[i] = buf[i]
+  ## without a terminator, or empty. The buffer is on the heap: this runs
+  ## in every `CreateProcessW`, on a stack the caller sized
+  ## (docs/contributors/shim-build-policy.md, rule 6).
+  var units = 512
+  while units <= 32768:
+    var buf = newSeq[uint16](units)
+    var size = DWORD(units)
+    if QueryFullProcessImageNameW(hProcess, 0'u32,
+        cast[LPWSTR](addr buf[0]), addr size) != 0:
+      if size == 0 or size >= DWORD(units):
+        return @[]
+      buf.setLen(int(size))
+      return buf
+    if GetLastError() != ERROR_INSUFFICIENT_BUFFER_IMAGE:
+      return @[]
+    units = units * 2
+  @[]
 
 proc lastSeparator(image: seq[uint16]): int {.raises: [].} =
   result = -1
@@ -3688,7 +3696,9 @@ proc telemetryCollectorChild(hProcess: HANDLE): string {.raises: [].} =
   ## The child's image when this process is `link.exe` and the child it just
   ## created is `vctip.exe` in the same directory, else "". Every fact is the
   ## kernel's: both images from `QueryFullProcessImageNameW`, and the two
-  ## directories compared by file identity, not by spelling.
+  ## directories compared by file identity, not by spelling. The two NAMES
+  ## are all that says which programs they are: any program named `link.exe`
+  ## that starts a `vctip.exe` beside it answers the same.
   var found = ""
   withShimMuted:
     let selfImage = processImageWide(GetCurrentProcess())
@@ -3904,8 +3914,10 @@ proc snoopCreateProcessW(ctx: var hr.HookContext) {.raises: [].} =
 
 proc snoopCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
   # Byte-for-byte the same resume-ownership contract as
-  # snoopCreateProcessW -- see the note there. Only the string width and
-  # the record/inject ordering differ.
+  # snoopCreateProcessW -- see the note there. The string width and the
+  # record/inject ordering differ, and the telemetry-collector exemption
+  # (`telemetryCollectorChild`) is not applied here: a collector started
+  # through this call is injected like any child.
   let savedFlagsA = DWORD(ctx.args[5])
   let callerAskedForSuspendedA =
     (savedFlagsA and CREATE_SUSPENDED) != 0
@@ -4448,9 +4460,11 @@ proc splitSearchPath(searchPath: string): tuple[dir, component: string] =
   (head, searchPath[lastSep + 1 .. ^1])
 
 proc isFullyQualifiedDirectory(dir: string): bool =
-  ## `X:\...` or `\\...` (UNC, `\\?\`, `\\.\`): Win32 searches the
-  ## directory as spelled, whatever the current directories are.
+  ## `X:\...`, `\\...` (UNC, `\\?\`, `\\.\`) or the NT form `\??\...`: the
+  ## directory is taken as spelled, whatever the current directories are.
+  ## `GetFullPathNameW` would read `\??\` as a directory of the current drive.
   (dir.len >= 2 and isSearchSeparator(dir[0]) and isSearchSeparator(dir[1])) or
+    dir.startsWith("\\??\\") or
     (dir.len >= 3 and dir[0] in {'A' .. 'Z', 'a' .. 'z'} and dir[1] == ':' and
      isSearchSeparator(dir[2]))
 
@@ -4473,13 +4487,21 @@ proc searchedDirectory(dir: string): string {.raises: [].} =
   if units <= 0:
     return ""
   spelled[int(units)] = 0'u16
-  var buf: array[32768, uint16]
-  let n = GetFullPathNameWRaw(cast[LPCWSTR](addr spelled[0]), DWORD(buf.len),
-    cast[LPWSTR](addr buf[0]), nil)
-  if n == 0 or n >= DWORD(buf.len):
-    return ""
-  buf[int(n)] = 0'u16
-  widePtrToString(cast[LPCWSTR](addr buf[0]))
+  # On the heap, not the caller's stack (shim-build-policy.md, rule 6). A
+  # buffer that is too small answers the size needed, terminator included; it
+  # can grow again when another thread changes the current directory.
+  var room = 512
+  while room <= 32768:
+    var buf = newSeq[uint16](room)
+    let n = int(GetFullPathNameWRaw(cast[LPCWSTR](addr spelled[0]),
+      DWORD(room), cast[LPWSTR](addr buf[0]), nil))
+    if n == 0:
+      return ""
+    if n < room:
+      buf[n] = 0'u16
+      return widePtrToString(cast[LPCWSTR](addr buf[0]))
+    room = max(n + 1, room * 2)
+  ""
 
 proc searchedDirectoryBefore(searchPath: string): string {.raises: [].} =
   ## The directory a search with a wildcard is about to list, read BEFORE the

@@ -1018,8 +1018,8 @@ const
 
   TelemetryCollectorInjectOutcome* = "telemetry-collector"
     ## The `inject=` value a Windows `mrProcessSpawn` carries when the shim
-    ## deliberately did not inject the child because it is the Visual C++
-    ## telemetry collector that MSVC `link.exe` starts: the child's image, as
+    ## deliberately did not inject the child because it is named as the Visual
+    ## C++ telemetry collector that MSVC `link.exe` starts: the child's image, as
     ## the kernel names it, is `vctip.exe` in the very directory of the
     ## spawning process's own `link.exe` image (compared by the directory's
     ## file identity), and the spawning process's image is `link.exe`. The
@@ -1031,7 +1031,12 @@ const
     ## The spawn still has no `mrProcessStart`, so the merge still reports it
     ## as an unmonitored child (`unmonitoredSubtreeLossDetails`): whether the
     ## collector may be trusted to contribute nothing is the consumer's
-    ## decision, and the token only says why the child was not injected.
+    ## decision, and the token only says why the child was not injected. It
+    ## rests on two file names and their shared directory: any program named
+    ## `link.exe` can start another named `vctip.exe` beside it and get the
+    ## token, so a consumer that forgives it trusts those names. A collector
+    ## still running when the monitored root exits can add a second loss, the
+    ## surviving-child one. Only `CreateProcessW` applies the exemption.
 
   NamedPipeAccessToken* = "access"
     ## The detail token a Windows named-pipe `mrIpcConnect` carries: the
@@ -1050,8 +1055,10 @@ const
     ## listing.
     ##
     ## The component holds only literal characters, `*` (any run, including
-    ## empty) and `?` (any one character), and never a `/` or whitespace, so
-    ## it stays one whitespace-separated `key=value` token: the writer appends
+    ## empty) and `?` (any one character, which is one or more bytes of the
+    ## name: a consumer that compares bytes must let `?` take one or more,
+    ## or it rejects names the search returned), and never a `/` or
+    ## whitespace, so it stays one whitespace-separated `key=value` token: the writer appends
     ## further tokens (`run=<id>`) to every detail. A backend that cannot name
     ## the component with that certainty records a full enumeration instead.
     ## glob's rule that a leading `.` must be matched explicitly is
