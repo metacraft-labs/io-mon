@@ -523,6 +523,13 @@ package io_mon:
         # arm64), while the same programs pass directly at 83eb364.
         "test_io_mon_windows_ipc_connect.nim",
         "test_io_mon_windows_process_start_image.nim",
+        # Grades the pattern a search records, which only the CURRENT shim
+        # writes; under an enclosing monitor the capture would inject the
+        # engine's io-mon instead (see the two above).
+        "test_io_mon_windows_search_pattern_scan.nim",
+        # Grades the `inject=telemetry-collector` mark only the CURRENT shim
+        # writes, and copies this checkout's test binary as the spawner.
+        "test_io_mon_windows_telemetry_collector_spawn.nim",
         # Its nested case injects THIS checkout's shim (`build/lib`, set
         # explicitly) into a root it spawns, then parks that root's main
         # thread to call `repro_runtime_init`. Under `repro test` the spawning
