@@ -501,8 +501,10 @@ What each leg runs:
   CI's provisioning to own.
 
 Logs and the reprobuild build report go to `build/downstream/<consumer>/`
-(`IO_MON_DOWNSTREAM_LOG_DIR` overrides it). CI runs both legs on Linux x64 on
-every pull request and on pushes to `dev` (`.github/workflows/downstream.yml`).
+(`IO_MON_DOWNSTREAM_LOG_DIR` overrides it). CI runs them on Linux x64 on
+every pull request and on pushes to `dev` (`.github/workflows/downstream.yml`);
+the codetracer leg runs there only where the repository variable
+`IO_MON_DOWNSTREAM_CODETRACER` is `on`, and not in the merge queue.
 A red lane means the io-mon commit, with the dependencies it pins, breaks that
 consumer's `dev`: the consumer has to move with io-mon, or the change has to be
 reworked.

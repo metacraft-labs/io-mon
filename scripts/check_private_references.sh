@@ -61,6 +61,9 @@
 #               checkout beside it, the names are read through the GitHub
 #               API from the organisation's private planning repositories
 #               when the private-repo rule (below) can list them.
+#               IO_MON_PLANNING_NAMES=off turns this rule off, and the line
+#               says that it was not checked: public CI sets it, because its
+#               token may list repositories but not read them.
 #   section     a section reference (`§`) outside a Markdown document that
 #               does not say which document it means: within three lines of
 #               it there must be the name or path of one of this repository's
@@ -76,8 +79,9 @@
 #               the login stored on the machine, and a lint run must not do
 #               that unasked, so it is run only when IO_MON_PRIVATE_RULES is
 #               `github` (look the names up; a lookup that fails skips the
-#               rule) or `required` (CI sets it: a skip of this rule or of
-#               the name rule is a failure). Unset, `gh` is never run. Only names with a hyphen, dot or
+#               rule) or `required` (CI sets it: a skip of this rule is a
+#               failure, and so is a skip of the name rule unless
+#               IO_MON_PLANNING_NAMES=off). Unset, `gh` is never run. Only names with a hyphen, dot or
 #               underscore count: a one-word name (`infra`, `website`) is an
 #               ordinary word. A name matches in any case, as GitHub treats
 #               it, and only whole: a character that can continue a
@@ -558,6 +562,54 @@ api_plan_paths() {
   done <<<"$private_list"
 }
 
+# planning_names_on: whether the name rule is on. IO_MON_PLANNING_NAMES=off
+# turns it off; any other value but the empty one is refused, so a misspelt
+# `off` cannot read as either setting.
+planning_names_on() {
+  case ${IO_MON_PLANNING_NAMES:-} in
+  '') return 0 ;;
+  off) return 1 ;;
+  *)
+    echo "check_private_references: IO_MON_PLANNING_NAMES must be unset or 'off'" >&2
+    exit 1
+    ;;
+  esac
+}
+
+# required_skip: with IO_MON_PRIVATE_RULES=required, prints why a rule that
+# needs private data was skipped (from `private_list`, `repo_skip` and
+# `name_skip`); prints nothing when none was, or when nothing is required.
+# The name rule counts only while it is on.
+required_skip() {
+  [[ ${IO_MON_PRIVATE_RULES:-} == required ]] || return 0
+  if [[ -z $private_list ]]; then
+    printf '%s\n' "$repo_skip"
+  elif planning_names_on && [[ -n $name_skip ]]; then
+    printf '%s\n' "$name_skip"
+  fi
+}
+
+# `required` refuses a skipped name rule while that rule is on, and a skipped
+# private-repo rule whatever the name rule's setting is.
+control=$(
+  IO_MON_PRIVATE_RULES=required
+  repo_skip=no-repos name_skip=no-names
+  for IO_MON_PLANNING_NAMES in '' off; do
+    for names in acme-site ''; do
+      printf '%s/%s:%s\n' "${IO_MON_PLANNING_NAMES:-on}" "${names:-none}" "$(private_list=$names required_skip)"
+    done
+  done
+)
+if [[ $control != $'on/acme-site:no-names\non/none:no-repos\noff/acme-site:\noff/none:no-repos' ]]; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: the required rules reported:" >&2
+  printf '%s\n' "${control:-<nothing>}" >&2
+  exit 1
+fi
+if (IO_MON_PLANNING_NAMES=no planning_names_on) 2>/dev/null; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: an unknown IO_MON_PLANNING_NAMES was accepted" >&2
+  exit 1
+fi
+
 # repo_exempt <path:line:text>: the text with the exempt phrases removed: a
 # web domain (`<name>.com` after a dot or `//`, and not running on into a
 # longer word such as `.compile`) and the WinLibs toolchain directory.
@@ -592,7 +644,9 @@ repo_hits() {
   # NUL bytes of binary files are dropped here, not by the command
   # substitution, which would warn about each one.
   hits=$(
-    git grep --no-color -a -n -i -E -e "$regex" "$@" | tr -d '\0'
+    # git quotes a pattern it cannot use in its error message, and this pattern
+    # is the list of private names: only the exit status is reported.
+    git grep --no-color -a -n -i -E -e "$regex" "$@" 2>/dev/null | tr -d '\0'
     exit "${PIPESTATUS[0]}"
   ) || status=$?
   if ((status > 1)); then
@@ -631,6 +685,17 @@ if [[ $(grep -c -F "$(printf 'private-repo\tcites.txt:')" <<<"$control") != 7 ]]
   grep -q -F 'clean.txt:' <<<"$control"; then
   echo "check_private_references: NEGATIVE CONTROL FAILED: the private-repo rule reported:" >&2
   printf '%s\n' "${control:-<nothing>}" >&2
+  exit 1
+fi
+
+# A list too long to search for is a failure, and the message git (or the
+# kernel, for an argument this long) gives for it, which can quote the whole
+# list, is not passed on.
+control_status=0
+control=$(cd "$scratch/repo" &&
+  repo_hits "$(seq -f 'acme-site-%.0f' 20000)" --no-index -- . 2>&1) || control_status=$?
+if [[ $control_status != 2 || $control != "check_private_references: git grep failed "* || $control == *acme-site* ]]; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: a search that cannot run ended with $control_status and ${#control} characters of output" >&2
   exit 1
 fi
 
@@ -678,9 +743,16 @@ fi
 # Names come from both sources when both answer: the API covers every
 # private planning repository of the organisation, a checkout beside this
 # one may hold work its remote does not have yet.
-names=$(private_names .. "$(git ls-files)")
+names=""
 names_from="planning checkouts beside this one"
-if [[ -n $private_list ]]; then
+if ! planning_names_on; then
+  name_skip="IO_MON_PLANNING_NAMES=off: spec and plan names were NOT checked here"
+else
+  names=$(private_names .. "$(git ls-files)")
+fi
+if ! planning_names_on; then
+  :
+elif [[ -n $private_list ]]; then
   # Not a command substitution: api_plan_paths sets name_skip.
   api_plan_paths "$org" >"$scratch/plan-paths"
   if [[ -z $name_skip ]]; then
@@ -712,10 +784,11 @@ if [[ -n $names ]]; then
 else
   echo "check_private_references: $name_skip; the name rule is skipped."
 fi
-# CI sets IO_MON_PRIVATE_RULES=required and supplies credentials, so the two
-# rules that need private data run there and a skip is a failure, not a pass.
-if [[ ${IO_MON_PRIVATE_RULES:-} == required && (-n $name_skip || -z $private_list) ]]; then
-  echo "check_private_references: IO_MON_PRIVATE_RULES=required, but a rule that needs private data was skipped (${name_skip:-$repo_skip})" >&2
+# With IO_MON_PRIVATE_RULES=required a rule that is on and needs private data
+# must run: a skip is a failure, not a pass.
+skipped=$(required_skip)
+if [[ -n $skipped ]]; then
+  echo "check_private_references: IO_MON_PRIVATE_RULES=required, but a rule that needs private data was skipped ($skipped)" >&2
   exit 1
 fi
 if [[ -n $private_list ]]; then

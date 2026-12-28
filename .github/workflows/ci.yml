@@ -9,13 +9,7 @@ on:
   pull_request:
     branches: [main, dev, stable]
 
-# No MANIFESTS_REF pin: setup-dev-env defaults to `latest`, which is where the
-# workspace-lock publishing tooling (`repro workspace lock` / the pre-push hook)
-# actually writes. The previous `io-mon-fixes` pin pointed at a branch of the
-# workspace-lock repository that is now 591 commits behind `latest` and carries no
-# non-lock content of its own, so every io-mon commit failed `Setup Dev
-# Environment` with "No workspace lock for io-mon" — the lock existed, just not
-# on the pinned branch. `ci-reprobuild.yml` was never pinned and resolves fine.
+# setup-dev-env takes the sibling revisions from this commit's `repro.lock`.
 
 # Cancel superseded PR runs only: a new push to a PR makes its previous run
 # moot, and stale runs otherwise hold scarce self-hosted runners. Every other
@@ -24,6 +18,9 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
 
 jobs:
   choose-macos:
@@ -43,11 +40,19 @@ jobs:
       preferred: ubuntu-24.04
       fallback: '["self-hosted","linux","x64"]'
 
+  choose-lint:
+    # Lint holds an App token, so its self-hosted fallback names only machines
+    # that are discarded after one job.
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: ubuntu-24.04
+      fallback: '["self-hosted","linux","x64","ephemeral","incus"]'
+
   lint:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: choose-linux
+    needs: choose-lint
     name: Lint
-    runs-on: ${{ fromJSON(needs.choose-linux.outputs.runs_on) }}
+    runs-on: ${{ fromJSON(needs.choose-lint.outputs.runs_on) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -57,15 +62,17 @@ jobs:
         with:
           env-flavor: nix
 
-      # For the next step only: its private-reference check lists the
-      # organisation's private repositories, so the token names none.
-      - name: Generate CI token
+      # Only `Run lint` receives this token. Its private-reference check lists
+      # the names of the organisation's private repositories, so the token
+      # names no repository; it can read metadata and no repository's contents.
+      - name: Generate the private-reference check's token
         id: app-token
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
+          permission-metadata: read
 
       - name: Run lint
         # `shell: bash` is load-bearing, not style. The default `run` shell is
@@ -74,11 +81,14 @@ jobs:
         # selects `bash --noprofile --norc -eo pipefail`.
         shell: bash
         # The private-reference check needs to list the organisation's
-        # private repositories and planning documents. The app token lets it,
-        # and `required` makes a skipped rule fail the job instead of passing.
+        # private repositories. The app token lets it, and `required` makes a
+        # skipped rule fail the job instead of passing. The rule about spec
+        # and plan names needs to read those repositories, which this token
+        # cannot, so it is off here and the log says so.
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           IO_MON_PRIVATE_RULES: required
+          IO_MON_PLANNING_NAMES: "off"
         run: dev-exec just lint 2>&1 | tee lint.log
 
       - name: Upload logs
@@ -89,7 +99,9 @@ jobs:
           path: lint.log
           retention-days: 1
       - name: Mirror logs to S3 (non-blocking)
-        if: always()
+        # Not for a pull request, and not from GitHub's hosted Macs, which
+        # cannot reach the store.
+        if: always() && github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted')
         continue-on-error: true
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@648b34cb917967a71048b7486f5f1ed0a2726dd6
         with:
@@ -98,8 +110,8 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
   build:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -140,7 +152,9 @@ jobs:
           path: build.log
           retention-days: 1
       - name: Mirror logs to S3 (non-blocking)
-        if: always()
+        # Not for a pull request, and not from GitHub's hosted Macs, which
+        # cannot reach the store.
+        if: always() && github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted')
         continue-on-error: true
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@648b34cb917967a71048b7486f5f1ed0a2726dd6
         with:
@@ -149,8 +163,8 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
   test:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -321,7 +335,9 @@ jobs:
           path: test.log
           retention-days: 1
       - name: Mirror logs to S3 (non-blocking)
-        if: always()
+        # Not for a pull request, and not from GitHub's hosted Macs, which
+        # cannot reach the store.
+        if: always() && github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted')
         continue-on-error: true
         uses: metacraft-labs/metacraft-github-actions/mirror-artifacts-s3@648b34cb917967a71048b7486f5f1ed0a2726dd6
         with:
@@ -330,8 +346,8 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
 
   windows-injection:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

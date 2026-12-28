@@ -108,6 +108,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 jobs:
   choose-linux:
     # The shared CI_RUNNER_MODE policy selects free hosted runners for public
@@ -138,6 +141,7 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
+          # Everything this job reads is public, so it gets no token.
 
       - name: Run the portable tests under ASan + UBSan
         # NO `| tee`. Every other run step in this repo pipes to `tee` and

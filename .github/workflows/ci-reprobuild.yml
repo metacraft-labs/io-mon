@@ -366,7 +366,8 @@ jobs:
       # The S3 key is given to this step on push only. On any other event the
       # upload is skipped, and the next step says so in the log.
       - name: Mirror logs to S3 (non-blocking)
-        if: failure() && github.event_name == 'push'
+        # GitHub's hosted Macs cannot reach the store.
+        if: failure() && github.event_name == 'push' && !(runner.os == 'macOS' && runner.environment == 'github-hosted')
         continue-on-error: true
         # Bounded: on run 41065157413 this step retried failing uploads of
         # build/nimcache for five hours and held the macOS runner until the
@@ -379,8 +380,8 @@ jobs:
           endpoint: ${{ vars.MCL_S3_ARTIFACTS_ENDPOINT }}
           bucket: ${{ vars.MCL_S3_ARTIFACTS_BUCKET }}
           region: ${{ vars.MCL_S3_ARTIFACTS_REGION }}
-          access-key-id: ${{ secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID }}
-          secret-access-key: ${{ secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY }}
+          access-key-id: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_ACCESS_KEY_ID || '' }}
+          secret-access-key: ${{ github.event_name != 'pull_request' && !(runner.os == 'macOS' && runner.environment == 'github-hosted') && secrets.MCL_S3_ARTIFACTS_SECRET_ACCESS_KEY || '' }}
       - name: Say that the S3 mirror is skipped
         if: failure() && github.event_name != 'push'
         shell: bash
