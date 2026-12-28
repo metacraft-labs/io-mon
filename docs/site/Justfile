@@ -5,12 +5,18 @@
 # The retired-async-API gate only reads source files, so it runs before the
 # build. It needs an IsoNim that ships isonim/testing/legacy_api_gate (the
 # sibling checkout, or the flake shell's locked IsoNim).
-# Run the site's tests: the retired-async-API gate, then the static build.
-test: test-no-legacy-apis build
+# Run the site's tests: the retired-async-API gate, the static build, then
+# the built client in headless Chromium (search prefix, phone menu, copy).
+test: test-no-legacy-apis build test-built-client
 
 # Fail on IsoNim's retired resource/suspense/transition API or hand-written async state.
 test-no-legacy-apis:
     nim c -r --hints:off -o:build/test_no_legacy_apis tests/test_no_legacy_apis.nim
+
+# Drive the hashed client bundle the static build wrote, under the /io-mon
+# prefix, in headless Chromium. Needs `public/` from `build`.
+test-built-client:
+    node tests/test_built_client.mjs
 
 # Static build into ./public/ (what the GitHub Pages workflow deploys).
 build:
