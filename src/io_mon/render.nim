@@ -63,10 +63,10 @@ proc itemKindName(kind: FsSnoopStreamItemKind): string =
 
 proc summaryJson(summary: MonitorSummary): JsonNode =
   result = newJObject()
-  result["recordCount"] = %int(summary.recordCount)
-  result["processCount"] = %int(summary.processCount)
-  result["observationCount"] = %int(summary.observationCount)
-  result["eventLossCount"] = %int(summary.eventLossCount)
+  result["recordCount"] = %summary.recordCount
+  result["processCount"] = %summary.processCount
+  result["observationCount"] = %summary.observationCount
+  result["eventLossCount"] = %summary.eventLossCount
 
 proc capabilitySetJson(capabilities: set[MonitorCapability]): JsonNode =
   result = newJArray()
@@ -107,16 +107,18 @@ proc backendProfileJson(profile: MonitorBackendProfile): JsonNode =
   result["diagnostics"] = diagnostics
 
 proc recordJson*(record: MonitorRecord): JsonNode =
+  ## Numbers keep the width they have in the file. A damaged file can hold any
+  ## value there, and converting one that does not fit `int` is a Defect.
   result = newJObject()
-  result["seq"] = %int(record.seq)
+  result["seq"] = %record.seq
   result["recordKind"] = %recordKindName(record)
   result["observationKind"] = %observationKindName(record)
-  result["osPid"] = %int(record.osPid)
-  result["parentOsPid"] = %int(record.parentOsPid)
-  result["threadId"] = %int(record.threadId)
-  result["childOsPid"] = %int(record.childOsPid)
-  result["result"] = %int(record.result)
-  result["flags"] = %int(record.flags)
+  result["osPid"] = %record.osPid
+  result["parentOsPid"] = %record.parentOsPid
+  result["threadId"] = %record.threadId
+  result["childOsPid"] = %record.childOsPid
+  result["result"] = %record.result
+  result["flags"] = %uint64(record.flags)
   result["probeResult"] = %($record.probeResult)
   result["path"] = %record.path
   result["detail"] = %record.detail
