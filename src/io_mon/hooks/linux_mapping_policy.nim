@@ -155,9 +155,9 @@ proc isLibraryImageMapping*(mapping: LinuxExecutableMapping;
                             executable: LinuxExecutableMapping): bool
     {.raises: [].} =
   ## Whether `mapping` is of a file-backed image other than the executable: a
-  ## shared object, whose initializers the loader runs before the shim can
-  ## scan its code (every startup object is initialised before the shim,
-  ## every `dlopen`'d one before its hook returns). The executable is the
+  ## shared object, whose initializers the loader can run before the shim
+  ## scans its code (a startup object's when the shim was not initialised
+  ## first, a `dlopen`'d one's before its hook returns). The executable is the
   ## file of `executable`, the mapping that holds AT_PHDR in the same
   ## verified view, by its device and inode: never a path, since another file
   ## can be mounted at the executable's (SEC-747).

@@ -19,4 +19,6 @@ proc zigCcFlags*(work, zig, target: string): seq[string] =
     "\nexec " & quoteShell(zig) & " cc -target " & quoteShell(target) &
     " \"$@\"\n")
   inclFilePermissions(driver, {fpUserExec})
-  @["--cc:clang", "--clang.exe:" & driver, "--clang.linkerexe:" & driver]
+  # zig's linker refuses the shim's `-z initfirst` (linux_preload.nim.cfg).
+  @["--cc:clang", "--clang.exe:" & driver, "--clang.linkerexe:" & driver,
+    "-d:ioMonLinkerLacksInitFirst"]

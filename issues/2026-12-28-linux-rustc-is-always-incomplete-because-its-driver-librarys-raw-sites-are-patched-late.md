@@ -2,14 +2,15 @@
 
 |             |                                                                                                                                                         |
 | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Status      | open                                                                                                                                                    |
+| Status      | fixed, see "Resolution"                                                                                                                                 |
 | Recorded    | 2026-12-28                                                                                                                                              |
 | Severity    | high: a build engine that reuses only complete captures never reuses a rustc action                                                                     |
 | Observed in | io-mon `agents` `1248b9e7bfe0` and `0bc2eb046223`, x86-64 Linux, glibc 2.42, nixpkgs' rustc 1.94.1. Not at `b6b4b79f9ea5` (see "Why the old one passed") |
 | Area        | `src/io_mon/shim/linux_preload.nim`, `src/io_mon/hooks/linux_preload_runtime.nim`, `src/io_mon/hooks/linux_library_initializers.nim`                    |
 
 **Before you move a consumer's io-mon pin past `b6b4b79f9ea5`:** if the consumer
-builds Rust on Linux, wait until this issue is closed.
+builds Rust on Linux, move it to a revision that contains the fix, not to one in
+between.
 
 ## Observed
 
@@ -53,20 +54,34 @@ complete with the same calls unrecorded.
 - An initializer that does reach an unpatched site still makes the capture
   incomplete.
 
-## Proposed
+## Resolution
 
-Run the shim before the other libraries' initializers instead of after them, so
-that no site is live while one runs. The loader does this for a preload linked
-`-z initfirst` (`DF_1_INITFIRST`): with that flag set on the built shim, glibc
-2.42 initialised it ahead of every library. To settle first:
+The shim is linked `-z initfirst`, so glibc initialises it before every other
+start-up object and it patches the libraries' sites before any of their
+initializers runs (docs/contributors/architecture.md, Linux, "Library
+initializers", "The shim first"). It checks that it really was first, and keeps
+the old rule when it was not: beside another object that asks for the first
+place, when it is loaded late, or when it was linked by `zig cc`, which has no
+such flag (`-d:ioMonLinkerLacksInitFirst`).
 
-- The shim's constructor then also runs before the C runtime's own, so what it
-  takes from libc (the environment, for one) must be shown to be ready.
-- The loader honours one such object. When another preload also asks for it, the
-  shim must notice that it did not run first and keep today's rule.
-- IFUNC resolvers run during relocation, earlier still, and stay weighed as
-  they are. None of rustc's libraries outside the C runtime has one.
+It also gives up the first place when the executable or another library stands
+in for a libc function it calls, such as a hook library or a sanitizer: that
+object is not set up yet, and would crash. The shim then waits for the
+libraries' initializers and grades as before.
 
-Test: a real rustc under the shim, asserting `mcComplete`.
-`tests/linux/test_io_mon_linux_rustc_crates_under_shim.nim` runs one today but
-only prints the grade, which is why this was not caught.
+Running before the C runtime's own initializer had one trap. A `dlopen` of a
+named object from there, even with `RTLD_NOLOAD`, makes glibc initialise libc
+without an argument vector, once and for all: rustc captured complete, but
+`program_invocation_name` stayed empty and libraries loaded later got a null
+`argv` in their constructors. The shim makes no such call before the C runtime
+is initialised.
+
+Tests: `tests/linux/test_io_mon_linux_rustc_crates_under_shim.nim` now requires
+`mcComplete`; `tests/linux/test_io_mon_first_initializer.nim` compares what a
+program sees with and without the monitor;
+`tests/linux/test_io_mon_library_initializer_reads.nim` holds both orders of
+initialisation, the displaced shim included.
+
+A program on a C runtime the launcher did not list still captures incomplete.
+That is a separate rule with its own loss text ("C runtime object not on the
+launcher's image list"), and this change does not affect it.

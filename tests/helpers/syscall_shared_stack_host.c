@@ -10,8 +10,9 @@
  * <where> is `main` (the call is made from main, after every constructor
  * ran, so the shim's syscall(2) patch is installed) or `preinit` (the call is
  * made from this program's .preinit_array, which the dynamic loader runs
- * before any shared object's constructor, so the shim has patched nothing
- * yet and the call reaches its `syscall` interposer as compiled).
+ * before any shared object's constructor but that of a shim initialised
+ * first: a shim that is not has patched nothing yet, and the call reaches its
+ * `syscall` interposer as compiled).
  *
  * Modes:
  *   vfork   syscall(SYS_vfork)

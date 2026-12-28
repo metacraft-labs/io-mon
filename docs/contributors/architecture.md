@@ -269,12 +269,65 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   constructors, `DT_INIT`, `DT_INIT_ARRAY`) itself, and they are the program's
   code, so what they read is an input like any other. Each one is either
   recorded, or the capture is `mcIncomplete` with an event loss naming the
-  window. It is never `mcComplete` without it. There are three windows:
+  window. It is never `mcComplete` without it. The loader initialises the
+  shim before every other start-up object (_The shim first_, below), so a
+  start-up library's initializer finds the hooks armed and its raw sites
+  patched. What follows about start-up holds for a shim that did not come
+  first.
+  - _The shim first_: the shim is linked `-z initfirst` (`DF_1_INITFIRST`,
+    `src/io_mon/shim/linux_preload.nim.cfg`), and glibc initialises the one
+    start-up object it takes for such ahead of all others, the C runtime
+    included. When several ask, it takes the one mapped last. The shim never
+    assumes that it was first. It takes itself for the first only when the C
+    runtime is not initialised yet (`__environ` and `program_invocation_name`
+    both unset), and it then reads the flag in every start-up object's file: another
+    object that has it may have run before, so its late sites are still a
+    loss. An IFUNC resolver runs during relocation, before any initializer,
+    so it is weighed in either case. A shim that was not first grades by the
+    start-up rules below, and the loss for late raw sites ends with the
+    reason: the loader did not initialise it first (another object took the
+    place, or a second io-mon shim did), it waited (below), or it was linked
+    without the flag.
+    Coming first is only safe when the shim's own calls reach the C runtime
+    directly. When the executable or another library defines a function the
+    shim imports, or a library defines one the shim interposes and forwards (a
+    hook library, a sanitizer), the shim would call it before that object is
+    set up. The same goes for a library that defines `malloc`, which libc calls
+    for the shim (the executable's own allocator is ready before any
+    initializer, since every library may use it). It looks for such a definition in every start-up object's symbol
+    table before it calls anything, and when there is one it waits for the
+    libraries' initializers and initialises when the program's start code
+    calls `__libc_start_main`. It then grades by the start-up rules below. A
+    program with such an object whose start code never calls
+    `__libc_start_main` is not recorded, and its capture is incomplete (the
+    loss file described under _Start-up_ is created when the shim starts to
+    wait).
+    A shim that comes first also registers its `pthread_atfork` handlers
+    first, so a library's prepare handler runs before the shim's, as one the
+    program registers from `main` always did.
+    `zig cc` refuses the flag, so a shim linked with it is built with
+    `-d:ioMonLinkerLacksInitFirst` and never claims to be first.
+    Because the C runtime is not initialised yet, the shim takes the
+    environment from its constructor's arguments, and it makes no `dlopen`
+    of a named object, not even with `RTLD_NOLOAD`: glibc would run libc's
+    initializer there and then, with no argument vector, and never again, so
+    `program_invocation_name` would stay empty and the constructors of
+    libraries the program loads later would get a null `argv`. The C runtime
+    on the launcher's list is therefore located from the listed file itself,
+    where it is mapped. Test: `tests/linux/test_io_mon_first_initializer.nim`
+    (the program sees the same start-up state as unmonitored, and the shim
+    waits beside a hook library or ThreadSanitizer) and
+    `tests/linux/test_io_mon_linux_rustc_crates_under_shim.nim` (rustc, whose
+    start-up closure has raw sites and initializers of its own, captures
+    complete).
+
+  There are three windows:
   - _`dlopen`/`dlmopen`_: the shim forwards the real loader call at the
     program's hook depth (zero), not its own, so the constructors' calls pass
     through the hooks and are recorded like any other program call. Nothing of
     the shim's is held across that call.
-  - _Start-up_: the loader initialises dependencies first, and the preloaded
+  - _Start-up_, for a shim that was not first: the loader initialises
+    dependencies first, and the preloaded
     shim depends on the C runtime only, so every `DT_NEEDED` library of the
     program is initialised before the shim registers its hooks (glibc 2.42
     calls each of the program's own libraries' initializers ahead of the
@@ -304,14 +357,16 @@ three nesting levels, inner loss, interruption and real filesystem failures.
     merge reads it as an event loss ("calls made before the shim's hooks
     were armed were not recorded"). Python 3.13's allocator (mimalloc)
     reads `/proc/sys/vm/overcommit_memory` and draws `getrandom` through
-    `syscall(2)` from its constructor, before arming; both are kept, so a
-    python capture stays complete with that read in it
+    `syscall(2)` from its constructor, before a late shim is armed; both are
+    kept, so a python capture stays complete with that read in it
     (`tests/linux/test_io_mon_library_initializer_reads.nim`).
   - _Raw `syscall` instructions_ (x86-64, 32-bit ARM): a library's sites are
     patched by the scan at shim start-up or after the `dlopen` that loaded it,
-    and in both cases its initializers have already run, so until the scan
+    and its initializers have already run after a `dlopen`, and at start-up
+    when the shim was not first, so until the scan
     those sites ran untrapped. A scan that patches a site in a shared object
-    (not the executable, whose initializers run after the shim's) reports an
+    (the executable's initializers run after the shim's; its resolvers and
+    pre-initializers are below) reports an
     event loss ("library raw syscall sites patched after the library's
     initializers ran") when an initializer that ran in the scan's window
     could have reached a site: one the toolchain did not supply, or an IFUNC
@@ -340,7 +395,7 @@ three nesting levels, inner loss, interruption and real filesystem failures.
     reaching a site even when it does not: a cache miss, never a false
     complete grade. Any object in the window counts, whether or not it has
     sites itself, because one library's constructor can call another
-    library's raw syscall. An IFUNC resolver is weighed the same way: the loader runs one while it relocates an object, before the scan (for every `IRELATIVE` relocation, the object's own local ifuncs, and for every eager binding, `GLOB_DAT` or a `JUMP_SLOT` under `BIND_NOW`, to a symbol defined `STT_GNU_IFUNC`), and no resolver is the toolchain's (GCC's `target_clones` and `ifunc` attribute generate one per function, in the program's code). So an object in the window may reach a site when the mapped object has an `IRELATIVE` relocation, or defines an `STT_GNU_IFUNC` symbol, whether or not that symbol was bound eagerly. What to examine is taken from the mapped object itself, never from its file's section headers: its dynamic section, located by the loader's program headers, names the relocation tables (`DT_RELA`, `DT_REL`, and `DT_JMPREL` with `DT_PLTREL`) and the dynamic symbol table (`DT_SYMTAB`, its length from `DT_HASH` or `DT_GNU_HASH`), each pointer read as glibc leaves it (absolute on most machines, link-time on a few; one both readings would place in the object is ambiguous), and every entry of them is judged. An object whose tables cannot be read or parsed, or whose machine's `IRELATIVE` type is unknown, may reach one too. Objects without initializers are in the window for this, located by their first executable segment; code in no file mapping (the kernel's vDSO) has no file to hold a resolver. The executable's resolvers run while the loader relocates it, before the start-up scan, so at start-up an executable that has one may reach a site, and that scan counts its own sites as late, as a shared object's. The mapped object is read with `process_vm_readv` on the process itself, so a range that is not mapped fails and never faults. Its file is a cross-check only: the file must be the one the mapping came from, by its inode and, except where `/proc/self/maps` shows another device than `stat` does (btrfs, bcachefs, an overlay), by its device, and every byte the check judges (the ELF header, the relocation tables, the hash table and the dynamic symbols, which are loaded and which the loader never rewrites) must equal the file's byte at the offset its segment maps it from. That catches tables rewritten in memory after a resolver ran, and a file that is not the mapped one on any file system (inode numbers repeat across btrfs subvolumes, and `/proc/self/map_files`, which would name the mapped file exactly, cannot be opened without `CAP_CHECKPOINT_RESTORE`); a mismatch may reach a site. The launcher-vouched runtime is left out, decided by identity (`MappingExemption`, SEC-747): the loader and the C runtime, the monitor shims the launcher marks, and the objects it lists (whose sites are patched only to keep the trap signal safe, and are not counted as late). The launcher lists glibc's own `libm.so.6` and `libmvec.so.1`, the only common objects outside the C runtime that define IFUNCs, as part of the C runtime it trusts, and only when each is in the same directory as a `libc.so.6` it lists (symlinks resolved; on Nix, the same store path, so the same glibc package), names itself with its own `DT_SONAME` and is root-owned all the way up; a look-alike anywhere else, or one replaced since it was listed, is weighed like any other object. Every other object's initializers are weighed, whatever its file name or directory, so a library planted under a system prefix is weighed like any other. Which mapping is the executable is decided the same way, by the identity of the mapping that holds `AT_PHDR` in the same verified view: a library mounted at the executable's own path is a library. No file name, directory or path exempts anything, anywhere in this.
+    library's raw syscall. An IFUNC resolver is weighed the same way: the loader runs one while it relocates an object, before the scan (for every `IRELATIVE` relocation, the object's own local ifuncs, and for every eager binding, `GLOB_DAT` or a `JUMP_SLOT` under `BIND_NOW`, to a symbol defined `STT_GNU_IFUNC`), and no resolver is the toolchain's (GCC's `target_clones` and `ifunc` attribute generate one per function, in the program's code). So an object in the window may reach a site when the mapped object has an `IRELATIVE` relocation, or defines an `STT_GNU_IFUNC` symbol, whether or not that symbol was bound eagerly. What to examine is taken from the mapped object itself, never from its file's section headers: its dynamic section, located by the loader's program headers, names the relocation tables (`DT_RELA`, `DT_REL`, and `DT_JMPREL` with `DT_PLTREL`) and the dynamic symbol table (`DT_SYMTAB`, its length from `DT_HASH` or `DT_GNU_HASH`), each pointer read as glibc leaves it (absolute on most machines, link-time on a few; one both readings would place in the object is ambiguous), and every entry of them is judged. An object whose tables cannot be read or parsed, or whose machine's `IRELATIVE` type is unknown, may reach one too. Objects without initializers are in the window for this, located by their first executable segment; code in no file mapping (the kernel's vDSO) has no file to hold a resolver. The executable's resolvers run while the loader relocates it, before the start-up scan, so at start-up an executable that has one may reach a site, and that scan counts its own sites as late, as a shared object's. So does one with a `DT_PREINIT_ARRAY` that is not empty, unless the shim was first: the loader runs those functions before every other initializer, and the toolchain supplies none. The mapped object is read with `process_vm_readv` on the process itself, so a range that is not mapped fails and never faults. Its file is a cross-check only: the file must be the one the mapping came from, by its inode and, except where `/proc/self/maps` shows another device than `stat` does (btrfs, bcachefs, an overlay), by its device, and every byte the check judges (the ELF header, the relocation tables, the hash table and the dynamic symbols, which are loaded and which the loader never rewrites) must equal the file's byte at the offset its segment maps it from. That catches tables rewritten in memory after a resolver ran, and a file that is not the mapped one on any file system (inode numbers repeat across btrfs subvolumes, and `/proc/self/map_files`, which would name the mapped file exactly, cannot be opened without `CAP_CHECKPOINT_RESTORE`); a mismatch may reach a site. The launcher-vouched runtime is left out, decided by identity (`MappingExemption`, SEC-747): the loader and the C runtime, the monitor shims the launcher marks, and the objects it lists (whose sites are patched only to keep the trap signal safe, and are not counted as late). The launcher lists glibc's own `libm.so.6` and `libmvec.so.1`, the only common objects outside the C runtime that define IFUNCs, as part of the C runtime it trusts, and only when each is in the same directory as a `libc.so.6` it lists (symlinks resolved; on Nix, the same store path, so the same glibc package), names itself with its own `DT_SONAME` and is root-owned all the way up; a look-alike anywhere else, or one replaced since it was listed, is weighed like any other object. Every other object's initializers are weighed, whatever its file name or directory, so a library planted under a system prefix is weighed like any other. Which mapping is the executable is decided the same way, by the identity of the mapping that holds `AT_PHDR` in the same verified view: a library mounted at the executable's own path is a library. No file name, directory or path exempts anything, anywhere in this.
     Each interposed loader call inspects the link map just before it
     forwards the call, again before its scan, and once more after it; a
     window inspected before the scan is weighed only against that scan's

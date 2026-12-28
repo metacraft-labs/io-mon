@@ -29,9 +29,11 @@
 ##
 ## WHAT IS GRADED, for both rewrites (`vfork-to-fork`: CLONE_VM |
 ## CLONE_VFORK rewritten to 0; `fork-to-vfork`: the reverse) and three
-## routes (`main`: the shim's patched syscall(2) replacement; `preinit`:
-## its `syscall` interposer, before its constructors ran; `inline`: a
-## `syscall` instruction of the host's own, which the shim traps):
+## routes (`main`: the shim's patched syscall(2) replacement; `preinit`: the
+## host's .preinit_array, which finds that replacement in place, or, under a
+## shim initialised late, its `syscall` interposer before its constructors
+## ran; `inline`: a `syscall` instruction of the host's own, which the shim
+## traps):
 ##   * bare (the control that the fixture races at all): the kernel makes
 ##     the REWRITTEN class, and the supervisor rewrote exactly one call;
 ##   * under `io-mon run`: the kernel makes the class the program FIRST
@@ -39,8 +41,8 @@
 ##     exits 7 and the parent waits for it, and the capture carries no
 ##     event loss but the one for the host's own seccomp(2) call, which the
 ##     shim does not classify;
-##   * the shim's record of the child, where the shim records (`main` and
-##     `inline`; through `preinit` it has not initialised yet), is the
+##   * the shim's record of the child, where the shim records (everywhere but
+##     `preinit` under a late shim, which has not initialised yet), is the
 ##     child the kernel made: one `mrProcessSpawn` from the parent naming
 ##     the child, marked `vfork=1` exactly when the kernel made a vfork
 ##     child, and a fork-like child's own process-start.
@@ -61,7 +63,8 @@ import std/[os, osproc, sequtils, streams, strutils, tempfiles, unittest]
 
 when defined(linux) and defined(amd64):
   import io_mon
-  from build_test_shim import buildPrivateLinuxShim
+  from build_test_shim import buildPrivateLinuxShim,
+    buildPrivateLinuxShimWithFlags
   import unmonitored_env
 
 const
@@ -85,6 +88,12 @@ suite "a clone3 makes the child the shim classified, however the " &
     "program races its arguments":
   when defined(linux) and defined(amd64):
     let shim = buildPrivateLinuxShim(repoRoot)
+    # The production shim is initialised before the host's .preinit_array
+    # runs; this one after it (linux_preload.nim, "THE FIRST INITIALIZER").
+    let lateShim = buildPrivateLinuxShimWithFlags(repoRoot,
+      ["-d:ioMonLinkerLacksInitFirst"])
+    const routes = [("main", false), ("preinit", false), ("preinit", true),
+                    ("inline", false)]
     let work = createTempDir("io-mon-clone3-raced-", "")
     let host = work / "host"
     let built = execCmdEx(quoteShell(getEnv("CC", "cc")) & " -O1 -Wall " &
@@ -102,13 +111,13 @@ suite "a clone3 makes the child the shim classified, however the " &
       checkpoint("bare " & mode & " " & route & ": exit " & $result.code &
         ": " & result.output)
 
-    proc monitored(mode, route: string): tuple[output: string;
+    proc monitored(mode, route: string; late: bool): tuple[output: string;
         res: MonitorResult] =
       ## On the file transport, which keeps the pid of every record.
-      let tag = mode & "-" & route
+      let tag = mode & "-" & route & (if late: "-late" else: "")
       let report = work / (tag & ".out")
       let previousShim = getEnv("REPRO_MONITOR_SHIM_LIB")
-      putEnv("REPRO_MONITOR_SHIM_LIB", shim)
+      putEnv("REPRO_MONITOR_SHIM_LIB", if late: lateShim else: shim)
       try:
         result.res = runMonitored(FsSnoopRequest(
           command: @[host, mode, route, report],
@@ -122,37 +131,44 @@ suite "a clone3 makes the child the shim classified, however the " &
         ": " & result.output)
       showRecords(result.res.depFile)
 
-    # Through `preinit` the host makes its calls before the shim's hooks are
-    # armed. A call the shim cannot keep there (the clone3, the seccomp
+    # Through `preinit` the host makes its calls before a late shim's hooks
+    # are armed (the production shim's already are). A call the shim cannot keep there (the clone3, the seccomp
     # setup, a refused clone3) is forwarded and reported as the event loss
     # "library initializer ran before the shim's hooks were armed", and a
     # child that ends before its own shim initialises leaves "calls made
     # before the shim's hooks were armed were not recorded"
     # (docs/contributors/architecture.md, Linux, "Library initializers",
-    # the start-up window). Those are the contract, so on that route they
-    # are required, and no other loss is allowed.
+    # the start-up window). The host's own raw sites were live then as well,
+    # which is a loss of its own. Those are the contract, so on that route
+    # they are required, and no other loss is allowed.
     const prearmLoss = "before the shim's hooks were armed"
+    const preinitLoss = "the executable: it has functions in DT_PREINIT_ARRAY"
 
-    proc otherLosses(dep: MonitorDepFile; route: string): seq[MonitorRecord] =
+    proc otherLosses(dep: MonitorDepFile; late: bool): seq[MonitorRecord] =
       dep.records.filterIt(it.kind == mrEventLoss and
         "unsupported nr=317 " notin it.detail & " " and
-        not (route == "preinit" and prearmLoss in it.detail))
+        not (late and (prearmLoss in it.detail or preinitLoss in it.detail)))
 
-    proc checkPrearmLoss(dep: MonitorDepFile; route: string) =
+    proc checkPrearmLoss(dep: MonitorDepFile; late: bool) =
       let prearm = dep.records.countIt(it.kind == mrEventLoss and
         prearmLoss in it.detail)
-      if route == "preinit":
+      let preinit = dep.records.countIt(it.kind == mrEventLoss and
+        preinitLoss in it.detail)
+      if late:
         check prearm >= 1
+        check preinit >= 1
       else:
         check prearm == 0
+        check preinit == 0
 
     # mode, the class asked for, the class it is rewritten to
     const modes = [("vfork-to-fork", "vfork", "fork"),
                    ("fork-to-vfork", "fork", "vfork")]
 
-    for route in ["main", "preinit", "inline"]:
+    for (route, late) in routes:
       for (mode, asked, rewritten) in modes:
-        test mode & " through " & route & ": the kernel makes the class " &
+        test mode & " through " & route &
+            (if late: " (a late shim)" else: "") & ": the kernel makes the class " &
             "the shim classified":
           let control = bare(mode, route)
           require control.code == 0
@@ -161,7 +177,7 @@ suite "a clone3 makes the child the shim classified, however the " &
           check field(control.output, "rewrites") == "1"
           check field(control.output, "status") == "7"
 
-          let (output, res) = monitored(mode, route)
+          let (output, res) = monitored(mode, route, late)
           check res.exitCode == 0
           check field(output, "rewrites") == "1"
           check field(output, "status") == "7"
@@ -171,9 +187,9 @@ suite "a clone3 makes the child the shim classified, however the " &
           # The host's own seccomp(2) setup call is one the shim does not
           # classify (`... unsupported nr=317`); no other loss is allowed but
           # the pre-arming ones on `preinit` (`otherLosses`).
-          check otherLosses(dep, route).len == 0
-          checkPrearmLoss(dep, route)
-          if route != "preinit" and field(output, "child").len > 0:
+          check otherLosses(dep, late).len == 0
+          checkPrearmLoss(dep, late)
+          if not late and field(output, "child").len > 0:
             let parent = uint64(parseBiggestUInt(field(output, "parent")))
             let child = uint64(parseBiggestUInt(field(output, "child")))
             let spawns = dep.records.filterIt(it.kind == mrProcessSpawn and
@@ -193,20 +209,21 @@ suite "a clone3 makes the child the shim classified, however the " &
     # kernel knows that comes before an unmapped page, EFAULT when only
     # zeros come before it (the copy holds 128 bytes; these bytes lie past
     # it). No child, no loss.
-    for route in ["main", "preinit", "inline"]:
+    for (route, late) in routes:
       for (mode, wanted) in [("tail-nonzero-then-fault", "errno=7"),
                              ("tail-zero-then-fault", "errno=14")]:
-        test mode & " through " & route & ": refused as the kernel " &
+        test mode & " through " & route &
+            (if late: " (a late shim)" else: "") & ": refused as the kernel " &
             "refuses it unmonitored":
           let control = bare(mode, route)
           require control.code == 0
           check field(control.output, "result") == "-1"
           check field(control.output, "errno") == wanted.split('=')[1]
-          let (output, res) = monitored(mode, route)
+          let (output, res) = monitored(mode, route, late)
           check res.exitCode == 0
           check output == control.output
-          check otherLosses(res.depFile, route).len == 0
-          checkPrearmLoss(res.depFile, route)
+          check otherLosses(res.depFile, late).len == 0
+          checkPrearmLoss(res.depFile, late)
 
     removeDir(work)
   else:

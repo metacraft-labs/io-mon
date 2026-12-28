@@ -1636,8 +1636,9 @@ int repro_linux_monitor_shim_is_active(void) {
 /* HOOKS ARMED. The hooks are registered by this image's Nim module
  * initialisation, a constructor of this image. The loader runs the
  * initializers of the startup objects, dependencies first, and an LD_PRELOAD
- * object depends only on the C runtime, so every other DT_NEEDED object of
- * the program (and every later preload) is initialised BEFORE this image
+ * object depends only on the C runtime. So unless this image is the one
+ * initialised first ("THE FIRST INITIALIZER", below), every other DT_NEEDED
+ * object of the program (and every later preload) is initialised BEFORE it
  * (measured with glibc 2.42: LD_DEBUG=files lists each "calling init" of the
  * program's own libraries ahead of the shim's). Their constructors already
  * reach this image's interposers, which forward unrecorded until the hooks
@@ -1676,9 +1677,322 @@ typedef struct {
 static repro_linux_deferred_call repro_linux_deferred[REPRO_LINUX_DEFERRED_CAP];
 static unsigned long repro_linux_deferred_reserved = 0;
 
+/* THE FIRST INITIALIZER. This image is linked `-z initfirst`
+ * (linux_preload.nim.cfg), and glibc runs the one start-up object it takes
+ * for DF_1_INITFIRST before every other, the C runtime included (elf/dl-init.c,
+ * `_dl_init`; when several ask, the one mapped last, elf/dl-load.c). Then no
+ * initializer of the program's has run when this image patches the start-up
+ * closure, and none runs before the hooks are armed.
+ *
+ * It can also not come first: the linker lacked the flag, the C runtime is not
+ * glibc, another object asked too, or this image was loaded by `dlopen`. So
+ * whether it did is observed, never assumed. glibc's own initializer sets
+ * `__environ` and `program_invocation_name` (csu/init-first.c,
+ * misc/init-misc.c), so both still being unset says that the C runtime, and
+ * with it every library that depends on it, is not initialised yet.
+ * `__environ` alone would not: a library initializer that calls clearenv(3)
+ * leaves it NULL too, and an image that ran late would then take itself for
+ * the first. Without an argv[0] the name is never set, so the C runtime may be
+ * uninitialised but this image does not claim to be first. It is read as
+ * `__environ`, libc's own name: a program can define an `environ` of its own.
+ * What may still have run is another object with DF_1_INITFIRST; the start-up
+ * scan looks for the flag in each object's file (`judgeInitFirst`). A build
+ * without the flag never claims to be first.
+ *
+ * The C runtime sets `__environ` from the same vector afterwards, so giving it
+ * the value now, which this image's own initialisation reads, changes nothing
+ * the program sees. glibc passes (argc, argv, envp) to every initializer;
+ * other C runtimes need not, so the arguments are read under glibc only.
+ *
+ * Until the C runtime is initialised, this image must not ask the loader for
+ * a named object (linux_preload_runtime.nim, "NO LOADER CALL THAT NAMES A
+ * FILE BEFORE THE C RUNTIME IS INITIALISED").
+ *
+ * With two io-mon shims preloaded, the last is initialised first and the
+ * first owns the program ("ONE ACTIVE SHIM PER PROCESS"), so the active one
+ * runs late and grades as it would without the flag. */
+/* WAITING FOR THE OTHER LIBRARIES. An initialisation that comes first may
+ * use no library that is not ready: when another object stands in for a libc
+ * function this image calls, it is reached before its own initializer ran. A
+ * hook library that looks up the next `open` in its constructor then calls
+ * through NULL, and so do ThreadSanitizer's interceptors, which the
+ * executable's .preinit_array sets up. So before anything else this image
+ * looks for such an object (`repro_linux_foreign_interposer`), and when there
+ * is one it initialises where it otherwise would have, after the libraries:
+ * when the program's start code calls `__libc_start_main`, which this image
+ * interposes for that only. It then grades as a late shim. A program with
+ * such an object whose start code never calls `__libc_start_main` is not
+ * recorded: the loss file it leaves ("THE PRE-ARMING LOSS FILE") makes the
+ * capture incomplete. */
+#if defined(__GLIBC__) && !defined(IO_MON_LINKER_LACKS_INIT_FIRST) && \
+    !__GLIBC_PREREQ(2, 32)
+/* Before 2.32 the C runtime's own initializer also sets up the thread's
+ * <ctype.h> tables; since then the loader does it before any initializer
+ * (__libc_early_init). A shim built against an older one could run on it. */
+#error "build with -d:ioMonLinkerLacksInitFirst against a glibc before 2.32"
+#endif
+static int repro_linux_initialized_first = 0;
+static int repro_linux_c_runtime_pending = 0;
+static int repro_linux_start_waits = 0;
+
+#if defined(__GLIBC__) && !defined(IO_MON_LINKER_LACKS_INIT_FIRST)
+#include <link.h>
+extern char **__environ;
+
+/* The dynamic symbol table of a loaded object. No libc call here or in the
+ * functions below: strcmp itself may be another object's. */
+typedef struct {
+  const ElfW(Sym) *symbols;
+  const char *names;
+  const uint32_t *gnu;    /* DT_GNU_HASH */
+  const uint32_t *sysv;   /* DT_HASH */
+  const char *soname;
+} repro_linux_symbols;
+
+static int repro_linux_same_text(const char *a, const char *b) {
+  while (*a != 0 && *a == *b) { ++a; ++b; }
+  return *a == *b;
+}
+
+static void repro_linux_symbols_of(const struct link_map *object,
+                                   repro_linux_symbols *out) {
+  ElfW(Addr) symbols = 0, names = 0, gnu = 0, sysv = 0, soname = 0;
+  int has_soname = 0;
+  for (const ElfW(Dyn) *d = object->l_ld; d->d_tag != DT_NULL; ++d) {
+    if (d->d_tag == DT_SYMTAB) symbols = d->d_un.d_ptr;
+    else if (d->d_tag == DT_STRTAB) names = d->d_un.d_ptr;
+    else if (d->d_tag == DT_GNU_HASH) gnu = d->d_un.d_ptr;
+    else if (d->d_tag == DT_HASH) sysv = d->d_un.d_ptr;
+    else if (d->d_tag == DT_SONAME) { soname = d->d_un.d_val; has_soname = 1; }
+  }
+  /* glibc rewrites these to addresses, except in a read-only dynamic section
+   * (the vDSO's), where they are still offsets. */
+#define REPRO_AT(p) ((p) == 0 ? 0 : (p) < object->l_addr ? \
+                     (p) + object->l_addr : (p))
+  out->symbols = (const ElfW(Sym) *)REPRO_AT(symbols);
+  out->names = (const char *)REPRO_AT(names);
+  out->gnu = (const uint32_t *)REPRO_AT(gnu);
+  out->sysv = (const uint32_t *)REPRO_AT(sysv);
+#undef REPRO_AT
+  out->soname = has_soname && out->names != NULL ? out->names + soname : "";
+}
+
+static int repro_linux_is_function(const ElfW(Sym) *sym) {
+  int type = sym->st_info & 0xf;
+  return type == STT_FUNC || type == STT_GNU_IFUNC || type == STT_NOTYPE;
+}
+
+/* Whether the object defines `name` as a function. */
+static int repro_linux_defines(const repro_linux_symbols *in,
+                               const char *name) {
+  if (in->gnu != NULL) {
+    /* https://flapenguin.me/elf-dt-gnu-hash; binutils, bfd/elflink.c */
+    uint32_t h = 5381;
+    for (const unsigned char *c = (const unsigned char *)name; *c; ++c)
+      h = h * 33 + *c;
+    const uint32_t buckets = in->gnu[0], first = in->gnu[1],
+                   words = in->gnu[2], shift = in->gnu[3];
+    if (buckets == 0 || words == 0) return 0;
+    const ElfW(Addr) *bloom = (const ElfW(Addr) *)(in->gnu + 4);
+    const unsigned bits = sizeof(ElfW(Addr)) * 8;
+    const ElfW(Addr) word = bloom[(h / bits) % words];
+    if (((word >> (h % bits)) & (word >> ((h >> shift) % bits)) & 1) == 0)
+      return 0;
+    const uint32_t *bucket = (const uint32_t *)(bloom + words);
+    const uint32_t *chain = bucket + buckets;
+    uint32_t i = bucket[h % buckets];
+    if (i < first) return 0;
+    for (;; ++i) {
+      const uint32_t c = chain[i - first];
+      if ((c | 1) == (h | 1) && in->symbols[i].st_shndx != SHN_UNDEF &&
+          repro_linux_is_function(&in->symbols[i]) &&
+          repro_linux_same_text(in->names + in->symbols[i].st_name, name))
+        return 1;
+      if (c & 1) return 0;
+    }
+  }
+  /* https://refspecs.linuxfoundation.org/elf/gabi4+/ch5.dynamic.html#hash */
+  uint32_t h = 0;
+  for (const unsigned char *c = (const unsigned char *)name; *c; ++c) {
+    h = (h << 4) + *c;
+    const uint32_t high = h & 0xf0000000u;
+    if (high != 0) h ^= high >> 24;
+    h &= ~high;
+  }
+  const uint32_t buckets = in->sysv[0], entries = in->sysv[1];
+  if (buckets == 0) return 0;
+  for (uint32_t i = in->sysv[2 + h % buckets], seen = 0;
+       i != 0 && i < entries && seen < entries;
+       i = in->sysv[2 + buckets + i], ++seen)
+    if (in->symbols[i].st_shndx != SHN_UNDEF &&
+        repro_linux_is_function(&in->symbols[i]) &&
+        repro_linux_same_text(in->names + in->symbols[i].st_name, name))
+      return 1;
+  return 0;
+}
+
+/* The number of entries of this image's own symbol table. */
+static uint32_t repro_linux_symbol_count(const repro_linux_symbols *in) {
+  if (in->sysv != NULL) return in->sysv[1];
+  const uint32_t buckets = in->gnu[0], first = in->gnu[1];
+  const uint32_t *bucket =
+    (const uint32_t *)((const ElfW(Addr) *)(in->gnu + 4) + in->gnu[2]);
+  const uint32_t *chain = bucket + buckets;
+  uint32_t last = 0;
+  for (uint32_t b = 0; b < buckets; ++b)
+    if (bucket[b] > last) last = bucket[b];
+  if (last < first) return first;
+  while ((chain[last - first] & 1) == 0) ++last;
+  return last + 1;
+}
+
+/* The C runtime's own objects, by SONAME: they define what this image calls,
+ * and need no initializer for it. */
+static int repro_linux_c_runtime_soname(const char *soname) {
+  static const char names[][24] = {
+    "libc.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1", "libm.so.6",
+    "ld-linux-x86-64.so.2", "ld-linux-armhf.so.3", "ld-linux-aarch64.so.1",
+    "ld-linux.so.2", "ld-linux.so.3", "linux-vdso.so.1", "linux-gate.so.1"};
+  for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+    if (repro_linux_same_text(soname, names[i])) return 1;
+  return 0;
+}
+
+/* Whether this image is a start-up object of the program: on the loader's
+ * list for the base namespace (the first `_r_debug`), before any code of the
+ * program ran that could have changed it. */
+static const struct link_map *repro_linux_own_start_entry(void) {
+  for (const struct link_map *m = _r_debug.r_map; m != NULL; m = m->l_next)
+    if (m->l_ld == _DYNAMIC) return m;
+  return NULL;
+}
+
+/* Whether an object other than the C runtime defines a function this image
+ * reaches: one it imports (the executable's definition wins too), or one it
+ * interposes and forwards to the next definition. An object whose symbols
+ * cannot be looked up counts as one.
+ *
+ * The allocator is none of those names (this image has its own,
+ * linux_private_heap.c), but libc allocates for this image's calls, a stream's
+ * buffer or a failed dlsym's message, through the program's definition. A
+ * library's counts. The executable's does not: the loader initialises the
+ * executable last, so its allocator already has to serve every library's
+ * initializer before its own runs (rustc's official build links jemalloc in
+ * that way). */
+static int repro_linux_foreign_interposer(const struct link_map *self) {
+  repro_linux_symbols own;
+  repro_linux_symbols_of(self, &own);
+  if (own.symbols == NULL || own.names == NULL ||
+      (own.gnu == NULL && own.sysv == NULL))
+    return 1;
+  const uint32_t count = repro_linux_symbol_count(&own);
+  for (const struct link_map *m = _r_debug.r_map; m != NULL; m = m->l_next) {
+    if (m == self || m->l_ld == NULL) continue;
+    repro_linux_symbols other;
+    repro_linux_symbols_of(m, &other);
+    if (repro_linux_c_runtime_soname(other.soname)) continue;
+    const int executable = m == _r_debug.r_map;
+    if (other.symbols == NULL || other.names == NULL ||
+        (other.gnu == NULL && other.sysv == NULL)) {
+      if (executable) continue;   /* it exports nothing */
+      return 1;
+    }
+    static const char allocator[][20] = {
+      "malloc", "free", "calloc", "realloc", "memalign", "aligned_alloc",
+      "posix_memalign", "malloc_usable_size"};
+    for (unsigned i = 0;
+         !executable && i < sizeof(allocator) / sizeof(allocator[0]); ++i)
+      if (repro_linux_defines(&other, allocator[i])) return 1;
+    for (uint32_t i = 1; i < count; ++i) {
+      const ElfW(Sym) *sym = &own.symbols[i];
+      if (!repro_linux_is_function(sym) ||
+          (executable && sym->st_shndx != SHN_UNDEF))
+        continue;
+      if (repro_linux_defines(&other, own.names + sym->st_name)) return 1;
+    }
+  }
+  return 0;
+}
+
+/* `ct_linux_preload_image_active`'s answer, from the loader's list, which is
+ * the global scope's order at start-up. A waiting image decides it here: a
+ * library's constructor can reach an interposer of this image before the
+ * object whose `dlopen` that lookup would call is set up. */
+static void repro_linux_decide_image_from_list(const struct link_map *self) {
+  const struct link_map *m = _r_debug.r_map;
+  for (; m != NULL && m != self; m = m->l_next) {
+    repro_linux_symbols other;
+    if (m->l_ld == NULL) continue;
+    repro_linux_symbols_of(m, &other);
+    if (other.symbols != NULL && other.names != NULL &&
+        (other.gnu != NULL || other.sysv != NULL) &&
+        repro_linux_defines(&other, "repro_linux_monitor_shim_image_marker"))
+      break;
+  }
+  __atomic_store_n(&repro_linux_image_state, m == self
+      ? REPRO_LINUX_IMAGE_ACTIVE : REPRO_LINUX_IMAGE_STANDING_DOWN,
+    __ATOMIC_RELEASE);
+}
+#endif
+
+static void repro_linux_prearm_mark(void);
+
 __attribute__((constructor(101)))
-static void repro_linux_mark_own_init_thread(void) {
+static void repro_linux_mark_own_init_thread(int argc, char **argv,
+                                             char **envp) {
+  (void)argc; (void)argv; (void)envp;
+#if defined(__GLIBC__) && !defined(IO_MON_LINKER_LACKS_INIT_FIRST)
+  extern char *program_invocation_name;
+  const int named = argv != NULL && argv[0] != NULL;
+  if (__environ == NULL && envp != NULL &&
+      (program_invocation_name == NULL || program_invocation_name[0] == 0)) {
+    const struct link_map *self = repro_linux_own_start_entry();
+    if (self != NULL && repro_linux_foreign_interposer(self)) {
+      repro_linux_start_waits = 1;
+      repro_linux_decide_image_from_list(self);
+      /* Until it initialises, the process is unrecorded: say so on disk now,
+       * for an image that ends first or whose start code never gets here. */
+      if (__atomic_load_n(&repro_linux_image_state, __ATOMIC_ACQUIRE) ==
+          REPRO_LINUX_IMAGE_ACTIVE)
+        repro_linux_prearm_mark();
+      return;
+    }
+    __environ = envp;
+    repro_linux_c_runtime_pending = 1;
+    /* An image that dlmopen loaded finds a new C runtime uninitialised, but
+     * the program ran before it. */
+    repro_linux_initialized_first = self != NULL && named;
+  }
+#endif
   repro_linux_own_init_thread = 1;
+}
+
+/* Whether this image was initialised before every other start-up object
+ * (above), as far as the C runtime shows it. */
+__attribute__((visibility("hidden")))
+int repro_linux_ran_first(void) { return repro_linux_initialized_first; }
+
+/* Whether the C runtime was not initialised yet when this image's
+ * initialisation began. */
+__attribute__((visibility("hidden")))
+int repro_linux_c_runtime_uninitialized(void) {
+  return repro_linux_c_runtime_pending;
+}
+
+/* Why it was not, for the start-up loss's detail; "" when it was. */
+__attribute__((visibility("hidden")))
+const char *repro_linux_not_first_reason(void) {
+#ifdef IO_MON_LINKER_LACKS_INIT_FIRST
+  return "; this shim was linked without -z initfirst, so the program's "
+         "libraries are initialised before it";
+#else
+  if (repro_linux_start_waits)
+    return "; another library or the executable defines a libc function this "
+           "shim calls, so the shim waited for the libraries' initializers";
+  return repro_linux_initialized_first ? ""
+    : "; the loader did not initialise this shim before the program's "
+      "libraries";
+#endif
 }
 
 __attribute__((visibility("hidden")))
@@ -2641,15 +2955,21 @@ extern void ct_linux_preload_prepare_real_connect(void);
 extern void ct_linux_preload_prime_real_functions(void);
 extern void repro_linux_prepare_thread_exit_key(void);
 
-__attribute__((constructor))
-static void repro_linux_monitor_constructor(void) {
+/* Nim's own initialisation, of the runtime and of every module here. It is
+ * not a constructor of its own (`--noMain`, linux_preload.nim.cfg), so that
+ * it, too, can wait ("WAITING FOR THE OTHER LIBRARIES"). */
+extern void NimMain(void);
+extern void repro_linux_private_heap_register_fork_handlers(void);
+
+static void repro_linux_initialize_image(void) {
+  repro_linux_private_heap_register_fork_handlers();
   /* Resolve every "next" libc entry point the hooks forward to BEFORE any
    * host code runs. Resolving lazily means calling dlsym inside a hook, and
    * dlsym frees/allocates through the HOST's allocator, which the host may be
    * holding the lock of at that moment (PartitionAlloc's syscall(SYS_mprotect)
    * under its lock). See ct_linux_preload_prime_real_functions. The private
    * heap (linux_private_heap.c) needs no resolution: it is the shim's own
-   * mmap-backed allocator, set up by its priority-101 constructor. */
+   * mmap-backed allocator, in need of no set-up. */
   ct_linux_preload_prime_real_functions();
   repro_linux_resolve_libc_syscall();
   repro_linux_prepare_thread_exit_key();
@@ -2658,7 +2978,41 @@ static void repro_linux_monitor_constructor(void) {
    * standing-down image needs. */
   if (ct_linux_preload_image_active()) repro_monitor_shim_init(NULL);
   ct_linux_preload_prepare_real_connect();
+  /* Last: the end of this module's own initialisation arms the hooks, and a
+   * library's thread can be calling them by now. */
+  NimMain();
 }
+
+__attribute__((constructor))
+static void repro_linux_monitor_constructor(void) {
+  if (!repro_linux_start_waits) repro_linux_initialize_image();
+}
+
+#if defined(__GLIBC__) && !defined(IO_MON_LINKER_LACKS_INIT_FIRST)
+/* The program's start code calls this after the loader ran every library's
+ * initializer and before the executable's own (csu/libc-start.c). An image
+ * that waits initialises here. The call is the program's and is forwarded
+ * unchanged. */
+typedef int (*repro_linux_start_main_fn)(int (*)(int, char **, char **), int,
+                                         char **, void (*)(void),
+                                         void (*)(void), void (*)(void),
+                                         void *);
+__attribute__((visibility("default")))
+int __libc_start_main(int (*program_main)(int, char **, char **), int argc,
+                      char **argv, void (*init)(void), void (*fini)(void),
+                      void (*rtld_fini)(void), void *stack_end) {
+  static int entered = 0;
+  if (repro_linux_start_waits && !entered) {
+    entered = 1;
+    repro_linux_own_init_thread = 1;
+    repro_linux_initialize_image();
+  }
+  repro_linux_start_main_fn next =
+    (repro_linux_start_main_fn)dlsym(RTLD_NEXT, "__libc_start_main");
+  if (next == NULL) _exit(127);   /* no C runtime could start the program */
+  return next(program_main, argc, argv, init, fini, rtld_fini, stack_end);
+}
+#endif
 
 extern void ct_linux_note_final_inline_drain(void);
 extern int ct_linux_unseen_fork_hands_off(int skip_reset_child);
@@ -4246,6 +4600,10 @@ proc reportImageExemptions() {.raises: [].} =
       (if found.len > 0: "; they lead to " & found else: "") &
       "): no raw-syscall site of this process is trapped")
 
+proc c_repro_linux_not_first_reason(): cstring
+  {.importc: "repro_linux_not_first_reason", nodecl, raises: [].}
+  ## Why it did not, for a loss detail; "" when it did.
+
 proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## Raw-syscall sites in a shared object that a scan patched only after the
   ## loader had run the initializers of the objects in its window
@@ -4253,8 +4611,9 @@ proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
   ## instructions ran untrapped. That is an event loss when one of those
   ## initializers could have reached them, one the toolchain did not supply
   ## (`inspectLibraryInitializerWindow`, run before and after the scan).
-  ## Startup objects are all initialised before the shim; a `dlopen`'d one
-  ## before its hook returns. `weighLateLibrarySites` says which sites are
+  ## A start-up object was initialised before the shim only when the shim did
+  ## not come first (the C note "THE FIRST INITIALIZER"; the loss then says
+  ## why); a `dlopen`'d one is before its hook returns. `weighLateLibrarySites` says which sites are
   ## weighed against which initializers.
   let verdict = weighLateLibrarySites(
     atomicLoadN(addr loaderCallsOverlapped, ATOMIC_SEQ_CST))
@@ -4264,7 +4623,8 @@ proc reportLibrarySitesPatchedLate(source: string) {.raises: [].} =
     "initializers ran: " & $verdict.sites & " site(s) were live unrecorded " &
     "while " & $verdict.initializers & " object(s) ran an initializer the " &
     "toolchain did not supply or an IFUNC resolver; first: " &
-    verdict.detail & " (" & source & ")")
+    verdict.detail & " (" & source & ")" &
+    (if source == "startup": $c_repro_linux_not_first_reason() else: ""))
 
 var trapGuardRefusalsReported = 0
   ## `trapGuardRefusals` as of the last loss record emitted.
@@ -4374,6 +4734,15 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
 proc ct_linux_preload_image_active(): cint {.importc, cdecl, raises: [].}
   ## Whether this image is the process's one active io-mon shim (the C note
   ## "ONE ACTIVE SHIM PER PROCESS" above the constructor).
+
+proc c_repro_linux_c_runtime_uninitialized(): cint
+  {.importc: "repro_linux_c_runtime_uninitialized", nodecl, raises: [].}
+  ## Whether libc's own initializer was still to run when the shim's began.
+
+proc c_repro_linux_ran_first(): cint
+  {.importc: "repro_linux_ran_first", nodecl, raises: [].}
+  ## Whether the loader initialised this image before every other start-up
+  ## object (the C note "THE FIRST INITIALIZER").
 
 proc ensureInitialized() {.raises: [].} =
   if not initialized:
@@ -5235,11 +5604,14 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   loadListedImages()
   # Before the first scan, under the initialization lock only: these are
   # loader calls (the order is this lock, then the loader's).
-  locateListedCRuntime()
+  # Not when the C runtime is still uninitialised: they would initialise it.
+  if c_repro_linux_c_runtime_uninitialized() != 0: locateListedCRuntimeFromFiles()
+  else: locateListedCRuntime()
   when defined(ioMonListedAnswerTest):
     overwriteListedAnswersForTest()
   enterLoaderCall()
-  inspectLibraryInitializerWindow()
+  inspectLibraryInitializerWindow(
+    startupUninitialized = c_repro_linux_ran_first() != 0)
   let rawStatus = installRawSyscallWrapperPatch()
   recordRawSyscallCoverage(rawStatus)
   let inlineStatus = installInlineSyscallPatches()

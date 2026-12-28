@@ -2672,7 +2672,8 @@ suite "the trap signal stays the shim's for the life of the image":
 
     test "a handler installed before the shim's constructor loses SIGTRAP from its sa_mask":
       # A library the host links against installs, from its constructor
-      # (which the loader runs before the preloaded shim's), a SIGUSR1
+      # (which the loader runs before that of a shim that is not initialised
+      # first, the one used here), a SIGUSR1
       # handler whose sa_mask is full. The handler opens through the
       # patched site; reading the action back still shows SIGTRAP.
       let lib = work / "libprehost.so"
@@ -2692,8 +2693,11 @@ suite "the trap signal stays the shim's for the life of the image":
       checkpoint("unmonitored prehost: exit " & $control.code & ": " &
                  control.output)
       let depfile = work / "prehost.iomon"
+      let lateEnv = unmonitoredEnv()
+      lateEnv["REPRO_MONITOR_SHIM_LIB"] = buildPrivateLinuxShimWithFlags(
+        repoRoot, ["-d:ioMonLinkerLacksInitFirst"])
       let r = run(snoopBin, @["run", "--depfile", depfile, "--", prehost,
-                              tree], monitoredEnv)
+                              tree], lateEnv)
       checkpoint("monitored prehost: exit " & $r.code & ": " & r.output)
       check control.code == 0
       check r.code == control.code

@@ -1426,10 +1426,10 @@ int main(int argc, char **argv) {
     check hasRawDependency(dep, marker)
     check not dep.records.anyIt(it.kind == mrEventLoss and
       "inline raw syscall unsupported" in it.detail)
-    # The library was initialised before the shim (every DT_NEEDED object
-    # is), so its sites were live, untrapped, while its initializers ran. But
-    # its only initializers are the toolchain's (`_init`, `frame_dummy`), so
-    # none of them reached a site: the capture is complete
+    # The shim is initialised before the library and patches its sites first.
+    # Even under a shim that comes later the capture is complete: the
+    # library's only initializers are the toolchain's (`_init`,
+    # `frame_dummy`), so none of them reached a site
     # (docs/contributors/architecture.md, Linux, "Library initializers").
     let losses = dep.records.filterIt(it.kind == mrEventLoss)
     for loss in losses: checkpoint("loss: " & loss.detail)

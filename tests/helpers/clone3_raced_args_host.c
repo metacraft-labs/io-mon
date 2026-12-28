@@ -23,8 +23,9 @@
  *
  *   main     syscall(SYS_clone3, ...) from main, after the shim's syscall(2)
  *            patch is in place (its replacement and assembly front)
- *   preinit  the same from this program's .preinit_array, before any
- *            constructor of the shim ran (its `syscall` interposer)
+ *   preinit  the same from this program's .preinit_array: after a shim that
+ *            is initialised first, before any constructor of a late one ran
+ *            (its `syscall` interposer)
  *   inline   from a `syscall` instruction of this program's own
  *            (inline_clone3), which the shim patches to trap
  *

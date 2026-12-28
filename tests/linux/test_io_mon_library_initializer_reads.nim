@@ -14,6 +14,14 @@
 ## checks the initializer really read the file (it prints what it read), so
 ## an assertion about the monitored run cannot pass on a constructor that
 ## did nothing.
+##
+## TWO SHIMS. The loader initialises the production shim before every other
+## start-up object (`-z initfirst`; linux_preload.nim, "THE FIRST
+## INITIALIZER"), so what a start-up library's initializer does is recorded
+## like the program's own calls. A shim whose linker lacks that flag, or that
+## another object displaced, runs after them and keeps or counts what they
+## did. The cases named "a late shim: ..." hold a shim built that way
+## (`-d:ioMonLinkerLacksInitFirst`) to the second behaviour.
 import foreign_preload_isolation
 
 import std/[os, osproc, sequtils, strutils, unittest]
@@ -396,6 +404,52 @@ when defined(amd64):
   compile("-O1", work / "startup_cross.c", "-o", startupCross,
     "-L" & work / "crossdir", "-lcross", "-Wl,-rpath," & work / "crossdir",
     "-Wl,-rpath," & work / "plaindir")
+# Start-up libraries whose own constructor reads through raw syscalls: as they
+# are (`rawdir`); asking the loader to be initialised first, in the shim's
+# place (`rivaldir`); and beside one whose constructor first clears the
+# environment (`cleardir`), which leaves `environ` NULL as it is before the C
+# runtime is initialised.
+writeFile(work / "clearenv.c", """
+#define _GNU_SOURCE
+#include <stdlib.h>
+__attribute__((constructor)) static void clear(void) { clearenv(); }
+int cleared(void) { return 1; }
+""")
+writeFile(work / "startup_clear.c", """
+#include <stdio.h>
+extern char **environ;
+int cleared(void);
+const char *initializer_data(void);
+int main(void) {
+  printf("cleared=%d environ=%s initializer-read=%s", cleared(),
+         environ == NULL ? "null" : "set", initializer_data());
+  return 0;
+}
+""")
+let startupRaw = work / "startup-raw"
+let startupRival = work / "startup-rival"
+let startupClear = work / "startup-clear"
+when defined(amd64):
+  for dir in ["rawdir", "rivaldir", "cleardir"]: createDir(work / dir)
+  compile("-shared", "-fPIC", "-O1", work / "raw_reader.c", "-o",
+    work / "rawdir" / "librawplain.so")
+  # A libc-free constructor could run before the C runtime; this one reads
+  # `$IO_MON_TEST_INITIALIZER_INPUT`, so built to go first it finds no
+  # environment and reads nothing: what matters is that it displaced the shim.
+  compile("-shared", "-fPIC", "-O1", "-Wl,-z,initfirst",
+    work / "raw_reader.c", "-o", work / "rivaldir" / "librawplain.so")
+  # Its constructor runs after the raw reader's, on which it depends, so the
+  # reader still finds its input.
+  compile("-shared", "-fPIC", "-O1", work / "clearenv.c", "-o",
+    work / "cleardir" / "libclear.so", "-Wl,--no-as-needed",
+    "-L" & work / "rawdir", "-lrawplain", "-Wl,-rpath," & work / "rawdir")
+  compile("-O1", work / "startup.c", "-o", startupRaw, "-L" & work / "rawdir",
+    "-lrawplain", "-Wl,-rpath," & work / "rawdir")
+  compile("-O1", work / "startup.c", "-o", startupRival,
+    "-L" & work / "rivaldir", "-lrawplain", "-Wl,-rpath," & work / "rivaldir")
+  compile("-O1", work / "startup_clear.c", "-o", startupClear,
+    "-L" & work / "cleardir", "-lclear", "-L" & work / "rawdir", "-lrawplain",
+    "-Wl,-rpath," & work / "cleardir", "-Wl,-rpath," & work / "rawdir")
 # IFUNC resolvers that read the input with raw syscalls while the loader
 # relocates their object, before the shim's first scan (SEC-835). The
 # resolver keeps what it read; `resolver_data` hands it to `main`.
@@ -636,6 +690,10 @@ type Run = object
   completeness: MonitorCompleteness
   records: seq[MonitorRecord]
 
+let lateShim = buildPrivateLinuxShimWithFlags(captureRepoRoot,
+  ["-d:ioMonLinkerLacksInitFirst"])
+  ## A shim the loader initialises after the program's libraries.
+
 var runs = 0
 proc monitored(command: seq[string]; env: seq[(string, string)];
                exempt: seq[string] = @[]): Run =
@@ -655,6 +713,12 @@ proc monitored(command: seq[string]; env: seq[(string, string)];
   for record in result.records:
     if record.kind == mrEventLoss:
       checkpoint("  loss: " & record.detail)
+
+proc monitoredLate(command: seq[string]; env: seq[(string, string)]): Run =
+  ## `monitored` with the shim the loader initialises last.
+  putEnv("REPRO_MONITOR_SHIM_LIB", lateShim)
+  defer: putEnv("REPRO_MONITOR_SHIM_LIB", shim)
+  monitored(command, env)
 
 proc realLibmPath(): string =
   ## glibc's own libm: the one beside this program's C runtime.
@@ -718,22 +782,22 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.mentions(input)
     check run.completeness == mcComplete
 
-  test "a start-up library's constructor read makes the capture incomplete":
+  test "a late shim: a start-up library's constructor read makes the capture incomplete":
     # Initialised before the shim: not recordable, so it must be a loss.
     let env = @[(InputEnv, input)]
     check "initializer-read=initializer input" in unmonitored(@[startup], env)
-    let run = monitored(@[startup], env)
+    let run = monitoredLate(@[startup], env)
     check run.exitCode == 0
     check run.mentions(input) or run.completeness == mcIncomplete
     check run.completeness == mcIncomplete
     check run.losses(ArmLoss) == 1
 
-  test "a start-up library's constructor reading through syscall(2): kept and recorded":
+  test "a late shim: a start-up library's constructor reading through syscall(2): kept and recorded":
     # A read made through syscall(2) before the hooks are armed is kept with
     # its path and recorded once they are, marked as made before arming.
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1")]
     check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
-    let run = monitored(@[startupKept], env)
+    let run = monitoredLate(@[startupKept], env)
     check run.exitCode == 0
     check run.records.anyIt(it.kind == mrFileOpen and it.path == input and
       PrearmDetailToken & "=1" in it.detail)
@@ -741,13 +805,13 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.losses(EndedLoss) == 0
     check run.completeness == mcComplete
 
-  test "a descriptor a start-up constructor opened keeps its path after arming":
+  test "a late shim: a descriptor a start-up constructor opened keeps its path after arming":
     # The constructor opens through syscall(2) and leaves the descriptor
     # open; `main` reads it after the shim armed. The read is attributed to
     # the path the kept open named, and is not marked pre-arming.
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (KeepOpenEnv, "1")]
     check "main-read=initializer input" in unmonitored(@[startupFd], env)
-    let run = monitored(@[startupFd], env)
+    let run = monitoredLate(@[startupFd], env)
     check run.exitCode == 0
     check run.records.anyIt(it.kind == mrFileOpen and it.path == input and
       PrearmDetailToken & "=1" in it.detail)
@@ -756,50 +820,50 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.losses(ArmLoss) == 0
     check run.completeness == mcComplete
 
-  test "a start-up constructor's getrandom through syscall(2) is recorded":
+  test "a late shim: a start-up constructor's getrandom through syscall(2) is recorded":
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (RandomEnv, "1")]
     check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
-    let run = monitored(@[startupKept], env)
+    let run = monitoredLate(@[startupKept], env)
     check run.exitCode == 0
     check run.records.anyIt(it.kind == mrNonDeterministic and
       PrearmDetailToken & "=1" in it.detail)
     check run.losses(ArmLoss) == 0
     check run.completeness == mcComplete
 
-  test "a start-up constructor's open of an unreadable path pointer: counted, no fault":
+  test "a late shim: a start-up constructor's open of an unreadable path pointer: counted, no fault":
     # The shim reads a kept call's path without faulting; one it cannot
     # read is counted like any call it cannot keep.
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (BadPathEnv, "1")]
     check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
-    let run = monitored(@[startupKept], env)
+    let run = monitoredLate(@[startupKept], env)
     check run.exitCode == 0
     check run.records.anyIt(it.kind == mrFileOpen and it.path == input and
       PrearmDetailToken & "=1" in it.detail)
     check run.losses(ArmLoss) == 1
     check run.completeness == mcIncomplete
 
-  test "a start-up constructor's write through syscall(2) stays a loss":
+  test "a late shim: a start-up constructor's write through syscall(2) stays a loss":
     # Only reads and stats are kept: an open that writes is counted.
     let output = work / "initializer-output.txt"
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (WriteEnv, output)]
     check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
-    let run = monitored(@[startupKept], env)
+    let run = monitoredLate(@[startupKept], env)
     check run.exitCode == 0
     check run.losses(ArmLoss) == 1
     check run.completeness == mcIncomplete
 
-  test "kept reads of a start-up constructor that exits first are a loss":
+  test "a late shim: kept reads of a start-up constructor that exits first are a loss":
     # The image ends before the shim records what it kept: the pre-arming
     # loss file stands for the table.
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (ExecEnv, "exit"),
                 (TargetEnv, loader)]
     discard unmonitored(@[startupExec], env)
-    let run = monitored(@[startupExec], env)
+    let run = monitoredLate(@[startupExec], env)
     check run.exitCode == 0
     check run.losses(EndedLoss) == 1
     check run.completeness == mcIncomplete
 
-  test "python: its allocator's start-up reads are kept, and the capture is complete":
+  test "a late shim: python: its allocator's start-up reads are kept, and the capture is complete":
     # CPython 3.13+ links mimalloc, whose constructor reads
     # /proc/sys/vm/overcommit_memory and draws getrandom through syscall(2)
     # before the shim arms. The overcommit read is the positive control that
@@ -809,7 +873,7 @@ suite "a library initializer's reads are recorded or graded incomplete":
     let version = execCmdEx(quoteShell(python) &
       " -c 'import sys; print(sys.version_info >= (3, 13))'")
     require version.output.strip == "True"
-    let run = monitored(@[python, "-c", "open(" & escape(input) & ").read()"],
+    let run = monitoredLate(@[python, "-c", "open(" & escape(input) & ").read()"],
                         @[])
     check run.exitCode == 0
     check run.records.anyIt(it.path == "/proc/sys/vm/overcommit_memory" and
@@ -821,7 +885,7 @@ suite "a library initializer's reads are recorded or graded incomplete":
   for mode in ["execve", "syscall", "raw", "exit"]:
     when not defined(amd64):
       if mode == "raw": continue
-    test "a start-up library's constructor that ends the image first (" &
+    test "a late shim: a start-up library's constructor that ends the image first (" &
         mode & ") makes the capture incomplete":
       # The image ends before its shim initialises; what it forwarded was
       # written down before that and is read as a loss, whatever the next
@@ -829,22 +893,207 @@ suite "a library initializer's reads are recorded or graded incomplete":
       let env = @[(InputEnv, input), (ExecEnv, mode), (TargetEnv, loader)]
       let expected = if mode == "exit": "" else: "main-read=initializer input"
       check expected in unmonitored(@[startupExec], env)
-      let run = monitored(@[startupExec], env)
+      let run = monitoredLate(@[startupExec], env)
       check run.exitCode == 0
       check run.completeness == mcIncomplete
       check run.losses(EndedLoss) == 1
 
-  test "a start-up library's constructor lookup is recorded, not lost":
+  test "a late shim: a start-up library's constructor lookup is recorded, not lost":
     # Its evidence is the name alone: kept before the hooks are armed and
     # recorded after, so nothing is missing and nothing is lost.
     let env = @[(LookupName, "1")]
     check "initializer-read=set" in unmonitored(@[startupLookup], env)
-    let run = monitored(@[startupLookup], env)
+    let run = monitoredLate(@[startupLookup], env)
     check run.exitCode == 0
     check run.records.anyIt(it.kind == mrEnvRead and it.path == LookupName)
     check run.losses(ArmLoss) == 0
     check run.losses(EndedLoss) == 0
     check run.completeness == mcComplete
+
+  # THE SHIM INITIALISED FIRST: a start-up library's initializer runs with the
+  # hooks armed and its raw sites patched.
+  test "a start-up library's constructor read is recorded, and complete":
+    let env = @[(InputEnv, input)]
+    check "initializer-read=initializer input" in unmonitored(@[startup], env)
+    let run = monitored(@[startup], env)
+    check run.exitCode == 0
+    check run.records.anyIt(it.kind == mrFileRead and it.path == input)
+    check run.losses(ArmLoss) == 0
+    check run.completeness == mcComplete
+
+  test "a start-up constructor's calls through syscall(2) are recorded as they happen":
+    # The write and the unreadable path pointer are the calls a late shim
+    # can only count.
+    let output = work / "initializer-output-first.txt"
+    let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (WriteEnv, output),
+                (BadPathEnv, "1"), (RandomEnv, "1")]
+    check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
+    let run = monitored(@[startupKept], env)
+    check run.exitCode == 0
+    check run.mentions(input)
+    check run.records.anyIt(it.kind == mrFileWrite and it.path == output)
+    check run.records.anyIt(it.kind == mrNonDeterministic)
+    check not run.records.anyIt(PrearmDetailToken & "=1" in it.detail)
+    check run.losses(ArmLoss) == 0
+    check run.completeness == mcComplete
+
+  let idle = work / "idle"
+    ## Ignores its arguments and exits 0.
+  writeFile(work / "idle.c", "int main(void) { return 0; }\n")
+  compile(work / "idle.c", "-o", idle)
+  for mode in ["execve", "syscall", "raw", "exit"]:
+    when not defined(amd64):
+      if mode == "raw": continue
+    test "a start-up library's constructor that ends the image first (" &
+        mode & "): what it read is recorded":
+      # The next image reads nothing of the constructor's: the record can
+      # only come from the image that ended.
+      let env = @[(InputEnv, input), (ExecEnv, mode),
+                  (TargetEnv, idle)]
+      discard unmonitored(@[startupExec], env)
+      let run = monitored(@[startupExec], env)
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(EndedLoss) == 0
+      check run.losses(ArmLoss) == 0
+
+    test "a waiting shim: a constructor that ends the image first (" & mode &
+        ") makes the capture incomplete":
+      # Beside a library that defines a function the shim forwards, the shim
+      # waits for the libraries' initializers; the image ends before that.
+      let hook = work / "waits.so"
+      writeFile(work / "waits.c", "#include <unistd.h>\n" &
+        "int access(const char *p, int m) { return faccessat(-100, p, m, 0); }\n")
+      compile("-shared", "-fPIC", work / "waits.c", "-o", hook)
+      let run = monitored(@[startupExec], @[(InputEnv, input), (ExecEnv, mode),
+        (TargetEnv, idle), ("LD_PRELOAD", hook)])
+      check run.exitCode == 0
+      check run.losses(EndedLoss) == 1
+      check run.completeness == mcIncomplete
+
+  test "python: its allocator's start-up reads are recorded, and complete":
+    let python = findExe("python3")
+    require python.len > 0
+    let run = monitored(@[python, "-c", "open(" & escape(input) & ").read()"],
+                        @[])
+    check run.exitCode == 0
+    check run.records.anyIt(it.path == "/proc/sys/vm/overcommit_memory" and
+      PrearmDetailToken notin it.detail)
+    check run.mentions(input)
+    check run.completeness == mcComplete
+
+  when defined(amd64):
+    test "a start-up library's constructor reading through raw syscalls: recorded, complete":
+      let env = @[(InputEnv, input)]
+      check "initializer-read=initializer input" in unmonitored(@[startupRaw], env)
+      let run = monitored(@[startupRaw], env)
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 0
+      check run.completeness == mcComplete
+
+    test "a late shim: the same constructor is a loss":
+      # The polarity control of the case above.
+      let run = monitoredLate(@[startupRaw], @[(InputEnv, input)])
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.losses("linked without -z initfirst") == 1
+      check run.completeness == mcIncomplete
+
+    test "start-up libraries idle, stripped or reached by another's constructor: complete":
+      for exe in [startupIdle, startupStripped]:
+        let run = monitored(@[exe, input], @[])
+        check run.exitCode == 0
+        check run.mentions(input)
+        check run.losses(LateSitesLoss) == 0
+        check run.completeness == mcComplete
+      let env = @[(InputEnv, input)]
+      check "initializer-read=initializer input" in
+        unmonitored(@[startupCross], env)
+      let run = monitored(@[startupCross], env)
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 0
+      check run.completeness == mcComplete
+
+    test "a start-up library that takes the first place from the shim: incomplete":
+      # The loader honours one such object, the one mapped last. The shim
+      # must see that it was not first.
+      let run = monitored(@[startupRival], @[(InputEnv, input)])
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.losses("did not initialise this shim before") == 1
+      check run.completeness == mcIncomplete
+
+    test "a constructor that clears the environment does not make a late shim the first":
+      # clearenv(3) leaves `environ` NULL, as before the C runtime is
+      # initialised. The production shim, displaced by the rival, must not
+      # take itself for the first then: it would put the environment back
+      # and pass the reader's raw calls as covered.
+      let env = @[(InputEnv, input)]
+      let bare = unmonitored(@[startupClear], env)
+      check "environ=null" in bare
+      check "initializer-read=initializer input" in bare
+      let rival = work / "rivaldir" / "librawplain.so"
+      let direct = execCmdEx("env " & InputEnv & "=" & quoteShell(input) &
+        " LD_PRELOAD=" & quoteShell(shim & ":" & rival) & " " &
+        quoteShell(startupClear))
+      checkpoint("displaced: " & direct.output)
+      check direct.exitCode == 0
+      check "environ=null" in direct.output
+      let displaced = monitored(@[startupClear], env & @[("LD_PRELOAD", rival)])
+      check displaced.exitCode == 0
+      check displaced.completeness == mcIncomplete
+
+    test "the shim first, beside a library that asked for the first place too: incomplete":
+      # The rival is mapped before the shim, so the loader passes it over;
+      # the shim cannot tell from its file that it did not run.
+      let run = monitored(@["env", "LD_PRELOAD=" & work / "rivaldir" /
+        "librawplain.so" & ":" & shim, loader, "dlopen", readerLib],
+        @[(InputEnv, input)])
+      check run.exitCode == 0
+      check run.losses(LateSitesLoss) == 1
+      check run.losses("DF_1_INITFIRST") == 1
+      check run.losses("did not initialise this shim before") == 0
+      check run.completeness == mcIncomplete
+
+    test "a start-up library with more initializers than the shim inspects: complete":
+      var source = readFile(work / "raw_reader.c")
+      for i in 0 ..< 300:
+        source.add "__attribute__((constructor)) static void many" & $i &
+          "(void) { __asm__ volatile(\"\"); }\n"
+      let dir = work / "manydir"
+      createDir(dir)
+      writeFile(work / "many.c", source)
+      compile("-shared", "-fPIC", "-O1", work / "many.c", "-o",
+        dir / "librawplain.so")
+      let exe = work / "startup-many"
+      compile("-O1", work / "startup.c", "-o", exe, "-L" & dir, "-lrawplain",
+        "-Wl,-rpath," & dir)
+      let env = @[(InputEnv, input)]
+      let run = monitored(@[exe], env)
+      check run.exitCode == 0
+      check run.mentions(input)
+      check run.losses(LateSitesLoss) == 0
+      check run.completeness == mcComplete
+      check monitoredLate(@[exe], env).losses(LateSitesLoss) == 1
+
+    test "judgeInitFirst reads the flag from the object's file":
+      proc judged(path: string): InitializerJudgement =
+        var st: posix.Stat
+        doAssert posix.stat(cstring(path), st) == 0
+        let dev = uint64(st.st_dev)
+        let major = ((dev shr 8) and 0xfff) or ((dev shr 32) and not 0xfff'u64)
+        let minor = (dev and 0xff) or ((dev shr 12) and not 0xff'u64)
+        judgeInitFirst(path, uint64(st.st_ino),
+          toHex(major, 2) & ":" & toHex(minor, 2))
+      check judged(work / "rawdir" / "librawplain.so").toolchainOnly
+      let rival = judged(work / "rivaldir" / "librawplain.so")
+      check not rival.toolchainOnly
+      check "DF_1_INITFIRST" in rival.detail
+      check not judged(work / "reader.c").toolchainOnly
+      check not judged(shim).toolchainOnly
+      check judged(lateShim).toolchainOnly
 
   when defined(amd64):
     test "a dlopen'd constructor's raw syscalls make the capture incomplete":
@@ -976,10 +1225,10 @@ suite "a library initializer's reads are recorded or graded incomplete":
       check run.losses(LateSitesLoss) == 0
       check run.completeness == mcComplete
 
-    test "a start-up library with its own constructor: incomplete, though idle":
+    test "a late shim: a start-up library with its own constructor: incomplete, though idle":
       # The shim does not trace what a constructor calls: any initializer
       # the toolchain did not supply may have reached the sites.
-      let run = monitored(@[startupIdle, input], @[])
+      let run = monitoredLate(@[startupIdle, input], @[])
       check run.exitCode == 0
       check run.mentions(input)
       check run.losses(LateSitesLoss) == 1
@@ -988,9 +1237,9 @@ suite "a library initializer's reads are recorded or graded incomplete":
         "(startup)" in it.detail)
       check run.completeness == mcIncomplete
 
-    test "a start-up library stripped of its symbol table: incomplete":
+    test "a late shim: a start-up library stripped of its symbol table: incomplete":
       # Its initializers cannot be named, so they may reach its sites.
-      let run = monitored(@[startupStripped, input], @[])
+      let run = monitoredLate(@[startupStripped, input], @[])
       check run.exitCode == 0
       check run.mentions(input)
       check run.records.anyIt(it.kind == mrEventLoss and
@@ -1161,13 +1410,13 @@ suite "a library initializer's reads are recorded or graded incomplete":
         check run.losses(LateSitesLoss) == 0
         check run.completeness == mcComplete
 
-    test "another library's constructor reaching a start-up library's raw sites: incomplete":
+    test "a late shim: another library's constructor reaching a start-up library's raw sites: incomplete":
       # The library with the sites has only the toolchain's initializers; the
       # constructor that ran them is another library's, which has no site.
       let env = @[(InputEnv, input)]
       check "initializer-read=initializer input" in
         unmonitored(@[startupCross], env)
-      let run = monitored(@[startupCross], env)
+      let run = monitoredLate(@[startupCross], env)
       check run.exitCode == 0
       check run.losses(LateSitesLoss) == 1
       check run.records.anyIt(it.kind == mrEventLoss and

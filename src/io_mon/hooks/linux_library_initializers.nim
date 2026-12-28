@@ -704,26 +704,31 @@ proc sameMappedFile(fd: cint; st: Stat; mapsDevice: string;
   magic == 0x9123683E'u64 or magic == 0xca451a4e'u64 or
     magic == 0x794c7630'u64
 
-proc judgeMappedResolvers*(path, mapsDevice: string; inode: uint64;
-                           bias: uint; layout: MappedImageLayout):
-    InitializerJudgement {.raises: [].} =
-  ## `judgeMappedResolversFrom` over the object mapped at `bias` (read with
-  ## process_vm_readv on this process: an unmapped or unreadable range fails,
-  ## never faults), cross-checked against the file at `path`, which must be
-  ## the mapped one (`sameMappedFile`: the mapping's inode and device).
+proc openMappedFile(path, mapsDevice: string; inode: uint64;
+                    problem: var string): cint {.raises: [].} =
+  ## The file at `path`, opened, when it is the one a mapping names
+  ## (`sameMappedFile`); else -1 with `problem` saying why. The caller closes
+  ## it.
+  result = -1
   if path.len == 0 or path[0] != '/':
-    return mayReach("the object has no file path")
+    problem = "the object has no file path"
+    return
   let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
   if fd < 0:
-    return mayReach("cannot open " & path)
-  defer: discard posix.close(fd)
+    problem = "cannot open " & path
+    return
   var st: Stat
   if fstat(fd, st) != 0:
-    return mayReach("cannot stat " & path)
-  if not sameMappedFile(fd, st, mapsDevice, inode):
-    return mayReach(path & " was replaced since it was mapped")
-  let reader: LinuxImageReader = proc(offset: uint64; dest: pointer;
-                                      len: int): bool
+    problem = "cannot stat " & path
+  elif not sameMappedFile(fd, st, mapsDevice, inode):
+    problem = path & " was replaced since it was mapped"
+  else:
+    return fd
+  discard posix.close(fd)
+
+proc fileReader(fd: cint): LinuxImageReader {.raises: [].} =
+  ## A reader of the whole of the open file `fd`.
+  result = proc(offset: uint64; dest: pointer; len: int): bool
       {.closure, raises: [].} =
     var done = 0
     while done < len:
@@ -733,6 +738,20 @@ proc judgeMappedResolvers*(path, mapsDevice: string; inode: uint64;
         return false
       done += int(got)
     true
+
+proc judgeMappedResolvers*(path, mapsDevice: string; inode: uint64;
+                           bias: uint; layout: MappedImageLayout):
+    InitializerJudgement {.raises: [].} =
+  ## `judgeMappedResolversFrom` over the object mapped at `bias` (read with
+  ## process_vm_readv on this process: an unmapped or unreadable range fails,
+  ## never faults), cross-checked against the file at `path`, which must be
+  ## the mapped one (`sameMappedFile`: the mapping's inode and device).
+  var problem = ""
+  let fd = openMappedFile(path, mapsDevice, inode, problem)
+  if fd < 0:
+    return mayReach(problem)
+  defer: discard posix.close(fd)
+  let reader = fileReader(fd)
   let pid = rawSyscall6(int(SYS_getpid_li), 0, 0, 0, 0, 0, 0)
   let mapped: LinuxImageReader = proc(offset: uint64; dest: pointer;
                                       len: int): bool
@@ -757,29 +776,86 @@ proc judgeInitializers*(path: string; inode: uint64;
   ## hooks), through the same calls.
   if entries.len == 0:
     return InitializerJudgement(toolchainOnly: true)
-  if path.len == 0 or path[0] != '/':
-    return mayReach("the object has no file path")
-  let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+  var problem = ""
+  let fd = openMappedFile(path, mapsDevice, inode, problem)
   if fd < 0:
-    return mayReach("cannot open " & path)
+    return mayReach(problem)
   defer: discard posix.close(fd)
-  var st: Stat
-  if fstat(fd, st) != 0:
-    return mayReach("cannot stat " & path)
-  if not sameMappedFile(fd, st, mapsDevice, inode):
-    return mayReach(path & " was replaced since it was mapped")
-  let reader: LinuxImageReader = proc(offset: uint64; dest: pointer;
-                                      len: int): bool
-      {.closure, raises: [].} =
-    var done = 0
-    while done < len:
-      let got = pread(fd, cast[pointer](cast[uint](dest) + uint(done)),
-                      len - done, Off(offset + uint64(done)))
-      if got <= 0:
-        return false
-      done += int(got)
-    true
+  let reader = fileReader(fd)
   result = judgeInitializersFromReader(entries, reader)
+  if not result.toolchainOnly:
+    result.detail = result.detail & " (" & path & ")"
+
+proc judgeInitFirstFromReader*(read: LinuxImageReader): InitializerJudgement
+    {.raises: [].} =
+  ## Whether an object's file asks the loader to initialise it first:
+  ## `toolchainOnly` when its dynamic section, located by its program headers,
+  ## has no DF_1_INITFIRST in `DT_FLAGS_1`
+  ## (https://docs.oracle.com/cd/E19683-01/816-1386/chapter6-42444/index.html).
+  ## Anything this cannot establish answers "may reach". Read from the file, not
+  ## from memory: an initializer that did run first could have cleared its own
+  ## flag there.
+  const
+    ptDynamic = 2'u32
+    dtFlags1 = 0x6ffffffb'u64
+    dfInitFirst = 0x20'u64
+    maxPhnum = 512
+    maxDynBytes = 1'u64 shl 20
+  var ehdr: array[64, byte]
+  if not read(0, addr ehdr[0], 52):
+    return mayReach("ELF header unreadable")
+  if ehdr[0] != 0x7f or ehdr[1] != byte('E') or ehdr[2] != byte('L') or
+      ehdr[3] != byte('F') or ehdr[5] != 1:
+    return mayReach("not a little-endian ELF file")
+  let elf64 = ehdr[4] == 2
+  if not elf64 and ehdr[4] != 1:
+    return mayReach("unknown ELF class")
+  if elf64 and not read(0, addr ehdr[0], 64):
+    return mayReach("ELF header unreadable")
+  let phoff = if elf64: readU64(ehdr, 0x20) else: uint64(readU32(ehdr, 0x1c))
+  let phentsize = int(readU16(ehdr, if elf64: 0x36 else: 0x2a))
+  let phnum = int(readU16(ehdr, if elf64: 0x38 else: 0x2c))
+  if phentsize != (if elf64: 56 else: 32) or phnum == 0 or phnum > maxPhnum:
+    return mayReach("malformed program header table")
+  var phdrs = newSeq[byte](phnum * phentsize)
+  if not read(phoff, addr phdrs[0], phdrs.len):
+    return mayReach("program header table unreadable")
+  for i in 0 ..< phnum:
+    let at = i * phentsize
+    if readU32(phdrs, at) != ptDynamic:
+      continue
+    let offset = if elf64: readU64(phdrs, at + 8)
+                 else: uint64(readU32(phdrs, at + 4))
+    let size = if elf64: readU64(phdrs, at + 32)
+               else: uint64(readU32(phdrs, at + 16))
+    let entry = if elf64: 16 else: 8
+    if size == 0 or size > maxDynBytes or size mod uint64(entry) != 0:
+      return mayReach("malformed dynamic section")
+    var dyn = newSeq[byte](int(size))
+    if not read(offset, addr dyn[0], dyn.len):
+      return mayReach("dynamic section unreadable")
+    for k in 0 ..< dyn.len div entry:
+      let e = k * entry
+      let tag = if elf64: readU64(dyn, e) else: uint64(readU32(dyn, e))
+      if tag == 0:
+        break
+      let value = if elf64: readU64(dyn, e + 8)
+                  else: uint64(readU32(dyn, e + 4))
+      if tag == dtFlags1 and (value and dfInitFirst) != 0:
+        return mayReach("it asks to be initialised first " &
+          "(DF_1_INITFIRST), so its initializers may have run before the shim")
+  InitializerJudgement(toolchainOnly: true)
+
+proc judgeInitFirst*(path: string; inode: uint64; mapsDevice: string):
+    InitializerJudgement {.raises: [].} =
+  ## `judgeInitFirstFromReader` over the file at `path`, which must be the
+  ## mapped one (`openMappedFile`).
+  var problem = ""
+  let fd = openMappedFile(path, mapsDevice, inode, problem)
+  if fd < 0:
+    return mayReach(problem)
+  defer: discard posix.close(fd)
+  result = judgeInitFirstFromReader(fileReader(fd))
   if not result.toolchainOnly:
     result.detail = result.detail & " (" & path & ")"
 
@@ -838,6 +914,8 @@ typedef struct {
   int name_off;
   int flags;
   int has_init;
+  int has_preinit;           /* functions the loader runs before every
+                                initializer (executables only) */
   unsigned long init_vaddr;
   int entry_off;
   int entry_count;
@@ -901,6 +979,8 @@ static void ct_li_read_initializers(const struct dl_phdr_info *info,
       array = dyn[i].d_un.d_ptr;
     } else if (dyn[i].d_tag == DT_INIT_ARRAYSZ) {
       array_size = dyn[i].d_un.d_val;
+    } else if (dyn[i].d_tag == DT_PREINIT_ARRAYSZ) {
+      o->has_preinit = dyn[i].d_un.d_val != 0;
     }
   }
   if (o->has_init && !ct_li_in_segment(info, o->init_vaddr, 1, PF_X))
@@ -1011,6 +1091,7 @@ static unsigned long ct_li_addr(int i) { return ct_li_cur[i].addr; }
 static const char *ct_li_name(int i) { return ct_li_cur_names + ct_li_cur[i].name_off; }
 static int ct_li_flags(int i) { return ct_li_cur[i].flags; }
 static int ct_li_has_init(int i) { return ct_li_cur[i].has_init; }
+static int ct_li_has_preinit(int i) { return ct_li_cur[i].has_preinit; }
 static unsigned long ct_li_init_vaddr(int i) { return ct_li_cur[i].init_vaddr; }
 static int ct_li_entry_count(int i) { return ct_li_cur[i].entry_count; }
 static int ct_li_has_code(int i) { return ct_li_cur[i].has_code; }
@@ -1042,6 +1123,8 @@ proc cLiAddr(i: cint): culong {.importc: "ct_li_addr", nodecl, raises: [].}
 proc cLiName(i: cint): cstring {.importc: "ct_li_name", nodecl, raises: [].}
 proc cLiFlags(i: cint): cint {.importc: "ct_li_flags", nodecl, raises: [].}
 proc cLiHasInit(i: cint): cint {.importc: "ct_li_has_init", nodecl, raises: [].}
+proc cLiHasPreinit(i: cint): cint
+  {.importc: "ct_li_has_preinit", nodecl, raises: [].}
 proc cLiInitVaddr(i: cint): culong
   {.importc: "ct_li_init_vaddr", nodecl, raises: [].}
 proc cLiEntryCount(i: cint): cint
@@ -1078,6 +1161,10 @@ type
       ## (its IFUNC resolvers are weighed too); 0 with `hasCode` false when
       ## it has none.
     hasCode*: bool
+    hasPreinit*: bool
+      ## It has a `DT_PREINIT_ARRAY` that is not empty. The loader runs an
+      ## executable's before the initializers of every library but the one it
+      ## initialises first, and ignores a library's.
     image*: MappedImageLayout
       ## Where its dynamic section and loadable segments are, from the
       ## loader's program headers: the IFUNC check reads the mapped object's
@@ -1089,6 +1176,10 @@ type
     objects*: seq[WindowObject]
       ## The objects new since the previous snapshot that have code, at
       ## least one initializer, or initializers that could not be read.
+
+const initializersNotListed* = 4
+  ## `WindowObject.flags` of an object with more initializers than the tables
+  ## hold and nothing else wrong (`CT_LI_TOO_MANY`).
 
 proc flagsText*(flags: int): string =
   ## Why an object's initializers cannot be named, for a loss detail.
@@ -1137,6 +1228,7 @@ proc takeLibraryInitializerWindow*(): LibraryInitializerWindow
       continue
     var o = WindowObject(name: $cLiName(i), bias: uint(cLiAddr(i)),
                          flags: flags, hasCode: hasCode,
+                         hasPreinit: cLiHasPreinit(i) != 0,
                          codeVaddr: uint64(cLiCodeVaddr(i)))
     o.image.hasDynamic = cLiHasDynamic(i) != 0
     o.image.dynVaddr = uint64(cLiDynVaddr(i))

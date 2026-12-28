@@ -140,6 +140,15 @@ uses `-static-libgcc`: Clang links the shared libgcc as
 compatibility only down to the shim's actual imported glibc symbol floor; it
 does not promise arbitrary old-glibc or cross-libc injection compatibility.
 
+Linux also links `-z initfirst`, in the same file, so that glibc initialises
+the shim before the program's own libraries (architecture.md, "Library
+initializers"). `zig cc` refuses the flag: a build that links with zig must
+pass `-d:ioMonLinkerLacksInitFirst`, and so must one against a glibc before
+2.32 (the compile stops with an error that says so). Such a shim is
+initialised last and grades a program incomplete when one of its start-up
+libraries has raw `syscall` sites beside initializers of its own, as rustc's
+do. The loss's text names the missing flag.
+
 Linux also uses `-Bsymbolic`: references to definitions owned by the shim bind
 to that same image. Public function exports remain available, including the libc
 interposition entry points; the shim has no public data definitions. Undefined

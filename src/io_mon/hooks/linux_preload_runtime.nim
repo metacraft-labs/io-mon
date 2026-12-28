@@ -7325,8 +7325,37 @@ static void ct_raw_subscribers_unlock(void) {
                         FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
 }
 
+/* NO LOADER CALL THAT NAMES A FILE BEFORE THE C RUNTIME IS INITIALISED. When
+ * the loader initialises the shim first (shim/linux_preload.nim, "THE FIRST
+ * INITIALIZER"), the C runtime is initialised after it. A dlopen of a named
+ * object, RTLD_NOLOAD included, makes glibc run the initializers still due
+ * for that object and its dependencies (elf/dl-open.c, `dl_open_worker`),
+ * and passes them the argument vector libc keeps, which is not set yet. The C
+ * runtime would then be initialised with argc 0 and argv NULL, and never
+ * again: `program_invocation_name` stays empty, and every library the
+ * program loads later gets a NULL argv in its constructor (measured with
+ * glibc 2.38, 2.42 and 2.44; test_io_mon_first_initializer). So the shim's
+ * own initialisation makes no such call when this is 1. dlopen(NULL) and
+ * dlsym run no initializer. Weak: a hook library that builds this runtime
+ * without the shim has no such constructor. */
+extern int repro_linux_c_runtime_uninitialized(void) __attribute__((weak));
+static int ct_c_runtime_uninitialized_at_start(void) {
+  return repro_linux_c_runtime_uninitialized != NULL &&
+         repro_linux_c_runtime_uninitialized();
+}
+
 int ct_linux_preload_raw_owner_prepare(void) {
   if (__atomic_load_n(&ct_raw_self_handle, __ATOMIC_ACQUIRE) != NULL) return 1;
+  /* The handle only keeps this image from being unloaded. A shim that can be
+   * initialised first is linked `-z nodelete` as well (linux_preload.nim.cfg),
+   * so it needs none (and may not ask for one, above). */
+  if (ct_c_runtime_uninitialized_at_start()) {
+    if (pthread_atfork(NULL, NULL, ct_raw_owner_after_fork_child) != 0)
+      return 0;
+    __atomic_store_n(&ct_raw_self_handle, (void *)&ct_raw_self_handle,
+                     __ATOMIC_RELEASE);
+    return 1;
+  }
   Dl_info self;
   if (!dladdr((void *)ct_linux_preload_syscall_replacement, &self)) return 0;
   ct_dlopen_real_fn open_fn = (ct_dlopen_real_fn)ct_resolve("dlopen");
@@ -14206,7 +14235,12 @@ int ct_linux_mapped_file_identity(char *path, unsigned int maps_major,
  * dlsym live in libc and a preload can interpose them, and the program can
  * overwrite the stored answers. Each is re-validated at the scan against the
  * listed file itself (`noteCRuntimeImages`), so a forged answer can only be
- * refused, never accepted. Unlike the relocation fallback, this path weighs
+ * refused, never accepted. When the C runtime is not initialised yet, that
+ * dlopen is not made ("NO LOADER CALL THAT NAMES A FILE BEFORE THE C RUNTIME
+ * IS INITIALISED"): the candidates are then read from the listed file's own
+ * .dynsym where it is mapped (`locateListedCRuntimeFromFiles`), before any
+ * code of the program ran that could have mapped it a second time. Unlike the
+ * relocation fallback, this path weighs
  * only LISTED images against each other: an accepted answer lies in one
  * mapping that is the listed file by identity and equals that file's own
  * .dynsym definition, so an unlisted image (a preload, even one that
@@ -14581,20 +14615,22 @@ unsigned long ct_linux_auxv_value(unsigned long type) {
   return getauxval(type);
 }
 
-/* 1 when the file mapped at [start, stop) from `offset` (proven THE mapped
- * file, as above) is an ELF object whose dynamic symbol table defines `name`
- * as a function at exactly `address` in this process. */
-int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
-                                unsigned int maps_minor,
-                                unsigned long long maps_ino,
-                                unsigned long start, unsigned long stop,
-                                unsigned long offset, char *name,
-                                unsigned long address) {
+/* The address in this process of the function `name` that the file mapped at
+ * [start, stop) from `offset` (proven THE mapped file, as above) defines in
+ * its dynamic symbol table; 0 when it is not an ELF object or defines none.
+ * With `address` not 0, only a definition at exactly that address counts. */
+unsigned long ct_linux_mapped_elf_function(char *path, unsigned int maps_major,
+                                           unsigned int maps_minor,
+                                           unsigned long long maps_ino,
+                                           unsigned long start,
+                                           unsigned long stop,
+                                           unsigned long offset, char *name,
+                                           unsigned long address) {
   struct ct_file_stat st;
   long fd = ct_open_mapped_file(path, maps_major, maps_minor, maps_ino, start,
                                 stop, offset, &st);
   if (fd < 0) return 0;
-  int found = 0;
+  unsigned long found = 0;
   enum { symscap = 128 * sizeof(ElfW(Sym)) };
   ElfW(Sym) *syms = NULL;
   ElfW(Ehdr) eh;
@@ -14663,7 +14699,7 @@ int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
         if (ct_raw_pread64(fd, text, len, strsh.sh_offset + sym->st_name) ==
                 (long)len &&
             memcmp(text, name, want) == 0 && text[want] == '\0')
-          found = 1;
+          found = bias + sym->st_value;
       }
       k += batch;
     }
@@ -14672,6 +14708,18 @@ done:
   ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
   ct_proc_scratch_unmap((char *)syms, symscap);
   return found;
+}
+
+/* 1 when that file defines `name` at exactly `address`, or anywhere when
+ * `address` is 0. */
+int ct_linux_mapped_elf_defines(char *path, unsigned int maps_major,
+                                unsigned int maps_minor,
+                                unsigned long long maps_ino,
+                                unsigned long start, unsigned long stop,
+                                unsigned long offset, char *name,
+                                unsigned long address) {
+  return ct_linux_mapped_elf_function(path, maps_major, maps_minor, maps_ino,
+                                      start, stop, offset, name, address) != 0;
 }
 """.}
 
@@ -14706,6 +14754,10 @@ proc linuxViewNonceDrop(address: culong)
   {.importc: "ct_linux_view_nonce_drop", cdecl, raises: [].}
 proc linuxListedCRuntimeCandidates(path: cstring; output: ptr culong): cint
   {.importc: "ct_linux_listed_c_runtime_candidates", cdecl, raises: [].}
+proc linuxMappedElfFunction(path: cstring; mapsMajor, mapsMinor: cuint;
+                            mapsIno: culonglong; start, stop, offset: culong;
+                            name: cstring; address: culong): culong
+  {.importc: "ct_linux_mapped_elf_function", cdecl, raises: [].}
 proc linuxMappedElfDefines(path: cstring; mapsMajor, mapsMinor: cuint;
                            mapsIno: culonglong; start, stop, offset: culong;
                            name: cstring; address: culong): cint
@@ -15724,9 +15776,10 @@ var
     ## The loader runs a shared object's initializers before any scan can
     ## reach its code, so each such site was live, unpatched, while they ran
     ## (`librarySitesPatchedCount`). At start-up the executable's sites count
-    ## too when it ran an IFUNC resolver (`executableSitesLate`).
+    ## too when code of its own ran before the scan (`executableSitesLate`).
   executableSitesLate = false
-    ## The executable ran an IFUNC resolver while the loader relocated it,
+    ## The executable ran an IFUNC resolver while the loader relocated it, or
+    ## a pre-initializer before the shim came, so
     ## before the first scan (`inspectLibraryInitializerWindow`): the next
     ## scan counts its sites as late, as a shared object's, and clears this.
   inlineScanEpoch = 0
@@ -15965,6 +16018,42 @@ proc scanExcludedImage(mapping: LinuxExecutableMapping;
     excludedScannedFirstSite[index] = first
     if index == excludedScannedCount:
       inc excludedScannedCount
+
+proc locateListedCRuntimeFromFiles*() {.raises: [].} =
+  ## `locateListedCRuntime` without the loader, for a shim that runs before
+  ## the C runtime is initialised (C note "NO LOADER CALL THAT NAMES A FILE
+  ## BEFORE THE C RUNTIME IS INITIALISED"): for each plain listed entry, the
+  ## functions its own file defines for `CRuntimeAnchorSymbols`, at the
+  ## executable mapping of that file. As there, only candidates.
+  for i in 0 ..< listedImageCount:
+    listedCandidatesKnown[i] = false
+  if not procViewHolds():
+    return
+  let mappings = verifiedExecutableMappings()
+  if procViewDistrustedNow() or mappings.diagnostic != lrsOk:
+    return
+  for mapping in mappings.mappings:
+    var m: MapsIdentity
+    var id, listed: ImageIdentity
+    if not mapsIdentity(mapping, m) or m.inode == 0 or
+        not mappedFileIdentity(mapping, m, id) or
+        not listedMatch(m, id, cstring(mapping.path), listed) or
+        listed.monitorShim:
+      continue
+    let i = int(listed.listedIndex)
+    if i < 0 or i >= listedImageCount or listedCandidatesKnown[i]:
+      continue
+    var all = true
+    for which, name in CRuntimeAnchorSymbols:
+      let address = linuxMappedElfFunction(cstring(mapping.path),
+        cuint(m.major), cuint(m.minor), culonglong(m.inode),
+        culong(mapping.start), culong(mapping.stop), culong(mapping.offset),
+        cstring(name), 0)
+      if uint(address) < mapping.start or uint(address) >= mapping.stop:
+        all = false
+        break
+      listedCandidates[i][which] = address
+    listedCandidatesKnown[i] = all
 
 proc scanExcludedImages(status: var InlineSyscallPatchStatus) {.raises: [].} =
   ## Patch the raw syscalls of every excluded image mapped now and not
@@ -16468,7 +16557,8 @@ proc noteInitializerMayReach(afterScan: bool; detail: string) {.raises: [].} =
       libraryInitializerDetail[i] = detail[i]
     libraryInitializerDetailLen = n
 
-proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
+proc inspectLibraryInitializerWindow*(afterScan = false;
+    startupUninitialized = false) {.raises: [].} =
   ## Inspect the initializers of every object that joined the link map since
   ## the previous call: the start-up closure on the first call, then what each
   ## `dlopen` or `dlmopen` added. The shim calls it just before forwarding a
@@ -16476,6 +16566,13 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
   ## of the call that reloaded it; before each scan that can patch those
   ## objects; and after it (`afterScan`), for an object that joined while the
   ## scan ran (see PAIRING above).
+  ##
+  ## `startupUninitialized`: the shim was initialised before the start-up
+  ## closure's other objects (linux_preload.nim, "THE FIRST INITIALIZER"), so
+  ## the initializers of the objects in this window have not run and are not
+  ## weighed. Their IFUNC resolvers ran while the loader relocated them, and
+  ## an object that itself asks to be initialised first may have run before
+  ## the shim, so both still are.
   ##
   ## The verdict on every object the snapshot took is recorded before the
   ## window's mutex is released: another thread's inspection, which then
@@ -16502,7 +16599,11 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
   let own = runtimeOwnImageOf(mappings.mappings)
   for o in window.objects:
     let main = o.name.len == 0
-    if o.flags != 0 and not main:
+    # More initializers than the tables hold says nothing against an object
+    # none of whose initializers has run: only its identity, its resolvers and
+    # its own request to run first are weighed then, and none needs the list.
+    let uncounted = startupUninitialized and o.flags == initializersNotListed
+    if o.flags != 0 and not main and not uncounted:
       # Its entries could not be read, or one lies outside its own code, so
       # no mapping of it can be trusted to say which file it is; no name
       # exempts it (SEC-747).
@@ -16544,6 +16645,8 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
     # never by path. Its initializers run after the shim's own, but its IFUNC
     # resolvers ran while the loader relocated it, before the first scan, so
     # at start-up its own sites then count as late (`executableSitesLate`).
+    # So do its pre-initializers', unless the shim came before them: the
+    # toolchain supplies none, so each is the program's.
     if not isLibraryImageMapping(mapping, executableMapping):
       if main and not afterScan:
         let resolvers = judgeMappedResolvers(mapping.path, mapping.device,
@@ -16552,9 +16655,17 @@ proc inspectLibraryInitializerWindow*(afterScan = false) {.raises: [].} =
           noteInitializerMayReach(afterScan, "the executable: " &
                                   resolvers.detail)
           executableSitesLate = true
+        elif o.hasPreinit and not startupUninitialized:
+          noteInitializerMayReach(afterScan, "the executable: it has " &
+            "functions in DT_PREINIT_ARRAY, which ran before the shim")
+          executableSitesLate = true
       continue
-    let judged = judgeInitializers(mapping.path, mapping.inode, o.entries,
-                                   mapping.device)
+    let judged =
+      if startupUninitialized:
+        judgeInitFirst(mapping.path, mapping.inode, mapping.device)
+      else:
+        judgeInitializers(mapping.path, mapping.inode, o.entries,
+                          mapping.device)
     if not judged.toolchainOnly:
       noteInitializerMayReach(afterScan, judged.detail)
       continue

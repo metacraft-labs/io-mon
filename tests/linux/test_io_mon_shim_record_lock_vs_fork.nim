@@ -82,7 +82,7 @@
 ##      separate host. Its forking thread waits, inside fork(), in an
 ##      application's prepare handler that runs after the shim's (a library
 ##      the host links registers it from its constructor, which the loader
-##      runs before the preloaded shim's), for a lock the main thread holds:
+##      runs before a shim that is not initialised first), for a lock the main thread holds:
 ##      so it holds the record lock all that time. The main thread then
 ##      forks. Its own prepare handler used to wait on that hold for ever;
 ##      without the shim (the control) the host finishes, because the main
@@ -297,7 +297,7 @@ const appLockLibSource = """
 
 /* An application lock a fork handler takes. The handler is registered by
  * this library's constructor, which the dynamic loader runs before the
- * constructor of a library preloaded beside it (the shim's), so it is
+ * constructor of a shim that is not initialised first, so it is
  * registered first and its prepare step runs after the shim's. */
 pthread_mutex_t app_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 atomic_int app_forker_tid, app_forker_in_prepare;
@@ -437,6 +437,13 @@ suite "io-mon Linux shim: a hooked call under a lock fork() takes":
   releaseEnv["IO_MON_BUILD_MODE"] = "release"
   let shims = [("debug", buildPrivateLinuxShim(repoRoot)),
                ("release", buildPrivateLinuxShimInEnv(repoRoot, releaseEnv))]
+  # Cases 6 and 7 need a library whose constructor registers its fork handlers
+  # before the shim does. The production shim is initialised before every
+  # library (linux_preload.nim, "THE FIRST INITIALIZER") and registers first;
+  # one that comes late, as it does beside a library that interposes libc,
+  # still registers after them.
+  let lateShims = [("late", buildPrivateLinuxShimWithFlags(repoRoot,
+    ["-d:ioMonLinkerLacksInitFirst"]))]
   let host = work / "cookie-fork-host"
   writeFile(host & ".c", hostSource)
   let hostCc = run(getEnv("CC", "cc"),
@@ -590,7 +597,7 @@ suite "io-mon Linux shim: a hooked call under a lock fork() takes":
     check bare.code == 0
     checkReachedTheWindow(bare.output)
     check secondForkChild(bare.output).exit == 0
-    for (mode, shimLib) in shims:
+    for (mode, shimLib) in lateShims:
       var env = unmonitoredEnv()
       env["LD_PRELOAD"] = shimLib
       let r = runKilledAfterTimeout(@[appHost, input], env)
@@ -638,7 +645,7 @@ suite "io-mon Linux shim: a hooked call under a lock fork() takes":
     check "fork-pending-at-open=0" in bare.output
     check "done" in bare.output
     check secondForkChild(bare.output).exit == 0
-    for (mode, shimLib) in shims:
+    for (mode, shimLib) in lateShims:
       let m = runMonitored("second-fork-after-first-" & mode, shimLib,
         @["release"], program = appHost)
       check m.code == 0

@@ -33,30 +33,32 @@
 ##     call returned -1 with EINVAL;
 ##   * through both routes: `main` makes the call after the shim installed
 ##     its syscall(2) patch (the host reports `patched=1`, so the
-##     replacement's front ran), `preinit` makes it from the host's
-##     .preinit_array, before any constructor of the shim ran (`patched=0`,
-##     so the interposer's front ran). There is no knob that leaves the patch
+##     replacement's front ran), and so does `preinit`, from the host's
+##     .preinit_array: the loader initialises the production shim before it.
+##     Under a shim initialised late, `preinit` comes before any constructor
+##     of the shim (`patched=0`, so the interposer's front ran). There is no knob that leaves the patch
 ##     out, and this is the route the interposer takes where none is
 ##     installed (AArch64, or a patch that failed);
-##   * through the patched replacement (`main`), and through the interposer
+##   * through the patched replacement, and through the interposer
 ##     for a call that made no child, every capture is complete and carries
 ##     no event loss. A child created through syscall(2) is a child-process
 ##     relationship the shim records, not a call it cannot classify: through 8decbfc and df61531 every such
 ##     call was the event-loss `libc raw syscall unsupported nr=<n>` (nr=58
 ##     for vfork), which graded the capture incomplete although nothing was
 ##     missing;
-##   * through the patched replacement (`main`), the parent records the
+##   * through the patched replacement, the parent records the
 ##     child: one `mrProcessSpawn` from the parent naming the child's pid.
 ##     A child that shares the parent's memory until it execs or exits
 ##     (vfork, and the CLONE_VM | CLONE_VFORK clones) is marked `vfork=1`,
 ##     because it records a process-start only if it execs; the fork-like
 ##     clone's child records its own process-start, as a libc fork child
 ##     does. A failed call made no child and records nothing. Through the
-##     interposer (`preinit`) the shim has not initialised yet, so a child
+##     interposer (`preinit`, a late shim) the shim has not initialised yet, so a child
 ##     made there is a process it recorded nothing of: the capture is
 ##     incomplete, with the losses of calls made before the shim's hooks were
-##     armed (docs/contributors/architecture.md, Linux, "Library
-##     initializers") and nothing else;
+##     armed and of the host's raw sites live while its pre-initializer ran
+##     (docs/contributors/architecture.md, Linux, "Library initializers")
+##     and nothing else;
 ##   * the `exec` capture (on the file transport, which keeps every record's
 ##     pid): the parent's reads before and after the vfork, the parent's
 ##     spawn record naming the child, and the child's new image (its
@@ -74,7 +76,8 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, tempfiles,
 
 when defined(linux) and defined(amd64):
   import io_mon
-  from build_test_shim import buildPrivateLinuxShim
+  from build_test_shim import buildPrivateLinuxShim,
+    buildPrivateLinuxShimWithFlags
   import unmonitored_env
 
 const
@@ -103,6 +106,10 @@ when defined(linux) and defined(amd64):
 suite "a syscall(2) child that shares the caller's stack runs no shim C":
   when defined(linux) and defined(amd64):
     let shim = buildPrivateLinuxShim(repoRoot)
+    # The production shim is initialised before the host's .preinit_array
+    # runs; this one after it (linux_preload.nim, "THE FIRST INITIALIZER").
+    let lateShim = buildPrivateLinuxShimWithFlags(repoRoot,
+      ["-d:ioMonLinkerLacksInitFirst"])
     let work = createTempDir("io-mon-syscall-vfork-", "")
     let host = work / "host"
     let built = execCmdEx(quoteShell(getEnv("CC", "cc")) & " -O1 -Wall " &
@@ -122,15 +129,15 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
       checkpoint("bare " & mode & " " & where & ": exit " & $result.code &
         ": " & result.output)
 
-    proc monitored(mode, where: string): tuple[output: string;
+    proc monitored(mode, where: string; late: bool): tuple[output: string;
         res: MonitorResult] =
       ## The host under the monitor host, with this checkout's shim, on the
       ## file transport (`REPRO_MONITOR_DEP_SHM_DISABLE=1`), which keeps the
       ## pid of every record.
-      let tag = mode & "-" & where
+      let tag = mode & "-" & where & (if late: "-late" else: "")
       let report = work / (tag & ".out")
       let previousShim = getEnv("REPRO_MONITOR_SHIM_LIB")
-      putEnv("REPRO_MONITOR_SHIM_LIB", shim)
+      putEnv("REPRO_MONITOR_SHIM_LIB", if late: lateShim else: shim)
       try:
         result.res = runMonitored(FsSnoopRequest(
           command: @[host, mode, where, work, report],
@@ -155,11 +162,12 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
         ("fork", "waited=1 child-ran=0 status=9 errno-kept=1"),
         ("exec", "waited=1 child-ran=1 status=0 errno-kept=1")]
 
-    for (where, patched) in [("main", "1"), ("preinit", "0")]:
+    for (where, late) in [("main", false), ("preinit", false),
+                          ("preinit", true)]:
       for (mode, wanted) in expected:
         test mode & " through syscall(2) from " & where & " (" &
-            (if where == "main": "the patched replacement" else:
-             "the interposer") & ") runs as it does bare":
+            (if late: "the interposer, a late shim" else:
+             "the patched replacement") & ") runs as it does bare":
           let control = bare(mode, where)
           require control.code == 0
           check field(control.output, "patched") == "0"
@@ -177,20 +185,25 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
               "mode=" & mode & " " & sharedChild,
               "mode=" & mode & " result=-1 errno=38",
               "mode=" & mode & " result=-1 errno=22"]
-          let (output, res) = monitored(mode, where)
+          let (output, res) = monitored(mode, where, late)
           check res.exitCode == 0
           check comparable(output) == comparable(control.output)
-          # The route the case claims: the shim's patch was (main) or was
-          # not yet (preinit) in place when the call was made.
-          check field(output, "patched") == patched
+          # The route the case claims: the shim's patch was, or for a late
+          # shim was not yet, in place when the call was made.
+          check field(output, "patched") == (if late: "0" else: "1")
           # A child made through syscall(2) is no loss, except before the
           # shim's hooks are armed (see the header).
           let dep = res.depFile
           let losses = dep.records.filterIt(it.kind == mrEventLoss)
-          if where == "preinit" and field(output, "child").len > 0:
-            check losses.len >= 1
-            check losses.allIt("hooks were armed" in it.detail or
+          if late:
+            # The host's own raw sites were live while its pre-initializer ran.
+            const preinit = "the executable: it has functions in DT_PREINIT_ARRAY"
+            check losses.anyIt(preinit in it.detail)
+            check losses.allIt(preinit in it.detail or
+              "hooks were armed" in it.detail or
               "the image ended before its shim initialised" in it.detail)
+            if field(output, "child").len > 0:
+              check losses.anyIt(preinit notin it.detail)
             check res.completeness == mcIncomplete
           else:
             check losses.len == 0
@@ -199,7 +212,7 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
           let spawns = dep.records.filterIt(it.kind == mrProcessSpawn and
             it.osPid != 0)
           let childText = field(output, "child")
-          if where == "main" and childText.len > 0:
+          if not late and childText.len > 0:
             # The kernel made a child: the parent records it once, naming
             # its pid, before syscall(2) returns to the program.
             let parent = uint64(parseBiggestUInt(field(output, "parent")))
@@ -229,7 +242,7 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
       let control = bare("settls", "main")
       require control.code == 0
       check comparable(control.output) == "mode=settls " & sharedChild
-      let (output, res) = monitored("settls", "main")
+      let (output, res) = monitored("settls", "main", late = false)
       check res.exitCode == 0
       check comparable(output) == comparable(control.output)
       check field(output, "patched") == "1"
@@ -246,7 +259,7 @@ suite "a syscall(2) child that shares the caller's stack runs no shim C":
 
     test "a vfork through syscall(2) whose child execs is recorded once, " &
         "by the parent, with the child's new image, and is no loss":
-      let (output, res) = monitored("exec", "main")
+      let (output, res) = monitored("exec", "main", late = false)
       require res.exitCode == 0
       require field(output, "waited") == "1"
       let parent = uint64(parseBiggestUInt(field(output, "parent")))

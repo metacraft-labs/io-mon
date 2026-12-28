@@ -2,8 +2,7 @@
 ##
 ## WHY. `librepro_monitor_shim.so` installs its hooks from an ELF constructor
 ## (`repro_linux_monitor_constructor`). Nim initialises a module's globals in
-## `NimMainInit` (`<module>_Init000`), which the generated C file runs AFTER
-## that constructor. A global whose type is plain old data gets a static C
+## `NimMain` (`<module>_Init000`), which that initialisation calls LAST. A global whose type is plain old data gets a static C
 ## initializer (`= {…}`) and is in place before any constructor runs; a global
 ## with a GC-managed field (`string`, `seq`, `ref`) cannot, and Nim assigns it
 ## at runtime in `Init000` -- wiping whatever the constructor stored.

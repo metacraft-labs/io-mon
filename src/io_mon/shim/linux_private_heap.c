@@ -144,7 +144,21 @@ void repro_linux_private_heap_after_raw_fork_child(void) {
   ph_reclaim_orphaned_locks();
 }
 
+/* Called by the shim's own initialisation, which may have to wait for other
+ * libraries before it calls libc (linux_preload.nim, "WAITING FOR THE OTHER
+ * LIBRARIES"). */
+__attribute__((visibility("hidden")))
+void repro_linux_private_heap_register_fork_handlers(void) {
+  static int registered = 0;
+  if (registered) return;
+  registered = 1;
+  pthread_atfork(ph_atfork_prepare, ph_atfork_parent, ph_atfork_child);
+}
+
+/* A program that links this heap without the shim registers them itself. */
+extern void repro_linux_monitor_shim_image_marker(void) __attribute__((weak));
 __attribute__((constructor(101)))
 static void repro_linux_private_heap_init(void) {
-  pthread_atfork(ph_atfork_prepare, ph_atfork_parent, ph_atfork_child);
+  if (repro_linux_monitor_shim_image_marker == NULL)
+    repro_linux_private_heap_register_fork_handlers();
 }

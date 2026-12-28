@@ -24,11 +24,14 @@
 ## Which one ran, and whether it is decisive or a control, is printed on
 ## stderr so a passing run says what it proved.
 ##
+## THE GRADE. Both captures must be `mcComplete`: a build engine reuses only
+## complete captures, so an always-incomplete rustc is never reused.
+##
 ## Mocks: none. Real rustc, real shim, real crates.
 
 import foreign_preload_isolation
 
-import std/[os, osproc, streams, strtabs, strutils, unittest]
+import std/[os, osproc, sequtils, streams, strtabs, strutils, unittest]
 
 import io_mon
 import build_test_shim
@@ -109,6 +112,20 @@ proc describeRustc(f: Fixture) =
   stderr.writeLine("rustc crate pair: rustc=" & f.rustc & " resolved=" &
     resolved & verdict)
 
+proc checkComplete(f: Fixture; depfile: string) =
+  ## The capture is complete, with the crate in it. rustc's start-up closure
+  ## is the hard case for the late-sites rule (architecture.md, "Library
+  ## initializers"): its driver library has raw `syscall` sites, and libLLVM
+  ## and libstdc++ bring initializers of their own. A shim that patches those
+  ## sites only after the initializers ran grades every rustc incomplete.
+  let dep = readMonitorDepFile(depfile)
+  for record in dep.records:
+    if record.kind == mrEventLoss:
+      checkpoint("loss: " & record.detail)
+  check dep.completeness == mcComplete
+  check dep.records.anyIt(it.kind == mrFileOpen and
+    it.path.startsWith(f.work) and it.path.endsWith(".rs"))
+
 suite "io-mon Linux: rustc crate pair under the shim":
   when defined(linux) and defined(amd64):
     let rustcPath = hostRustc()
@@ -133,8 +150,7 @@ suite "io-mon Linux: rustc crate pair under the shim":
       check r.code == 0
       check "SIGILL" notin r.output
       check fileExists(f.work / "mac.rmeta")
-      let dep = readMonitorDepFile(depfile)
-      checkpoint("completeness=" & $dep.completeness)
+      f.checkComplete(depfile)
 
     test "trivial crate compiles under the shim":
       let depfile = f.work / "x.iomon"
@@ -144,6 +160,7 @@ suite "io-mon Linux: rustc crate pair under the shim":
       check r.code == 0
       check "SIGILL" notin r.output
       check fileExists(f.work / "x.rmeta")
+      f.checkComplete(depfile)
   else:
     test "rustc crate pair under the shim (x86_64 INT3 backend only)":
       skip()
