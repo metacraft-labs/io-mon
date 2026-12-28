@@ -20,7 +20,10 @@ import ./exec_image_header
 
 {.emit: """
 #include <errno.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 /* A 32-bit glibc's plain calls refuse a file of 2 GiB or more, which the
@@ -87,9 +90,56 @@ static void iomon_exec_libc_close(int fd) {
   close(fd);
   errno = saved;
 }
+static long iomon_exec_libc_owner(int fd, unsigned *mode, unsigned *uid,
+                                  unsigned *gid) {
+  int saved = errno;
+  struct stat st;
+  long rc = fstat(fd, &st) == 0 ? 0 : -(long)errno;
+  if (rc == 0) {
+    *mode = (unsigned)st.st_mode;
+    *uid = (unsigned)st.st_uid;
+    *gid = (unsigned)st.st_gid;
+  }
+  errno = saved;
+  return rc;
+}
+static long iomon_exec_libc_nosuid(int fd) {
+  int saved = errno;
+  struct statvfs sv;
+  long rc = fstatvfs(fd, &sv) == 0 ? ((sv.f_flag & ST_NOSUID) ? 1 : 0)
+                                   : -(long)errno;
+  errno = saved;
+  return rc;
+}
+static long iomon_exec_libc_file_caps(int fd) {
+  int saved = errno;
+  ssize_t n = fgetxattr(fd, "security.capability", NULL, 0);
+  long rc = n > 0 ? 1
+          : (n == 0 || errno == ENODATA || errno == ENOTSUP ||
+             errno == EOPNOTSUPP) ? 0 : -(long)errno;
+  errno = saved;
+  return rc;
+}
+static void iomon_exec_libc_cred(struct iomon_exec_cred *cred) {
+  int saved = errno;
+  cred->ruid = (unsigned)getuid();
+  cred->euid = (unsigned)geteuid();
+  cred->rgid = (unsigned)getgid();
+  cred->egid = (unsigned)getegid();
+  errno = saved;
+}
+static long iomon_exec_libc_no_new_privs(void) {
+  int saved = errno;
+  int n = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+  long rc = n < 0 ? -(long)errno : n;
+  errno = saved;
+  return rc;
+}
 static const iomon_exec_io iomon_exec_libc_io = {
   iomon_exec_libc_openat, iomon_exec_libc_pread, iomon_exec_libc_is_regular,
-  iomon_exec_libc_access_x, iomon_exec_libc_close
+  iomon_exec_libc_access_x, iomon_exec_libc_close, iomon_exec_libc_owner,
+  iomon_exec_libc_nosuid, iomon_exec_libc_file_caps, iomon_exec_libc_cred,
+  iomon_exec_libc_no_new_privs
 };
 
 static int iomon_exec_libc_classify(const char *path, char *detail,

@@ -31,6 +31,9 @@
  *     DT_SONAME is the dynamic loader run directly (`ld-linux*.so.2 prog`),
  *     which does honour LD_PRELOAD (measured: the shim records a
  *     process-start for it), so it is NOT flagged;
+ *   - an image the kernel runs in secure-execution mode, where the loader
+ *     drops every LD_PRELOAD entry containing a slash (see SECURE-EXECUTION
+ *     IMAGES below);
  *   - a `#!` script whose interpreter (resolved as the kernel does, through
  *     at most IOMON_EXEC_MAX_IMAGES images) is any of the above.
  * Never flagged: a file that is neither ELF nor `#!` (a shell retries
@@ -48,6 +51,39 @@
  * safe direction (a re-run, never a false skip). A caller with
  * CAP_DAC_OVERRIDE (root) reads the header anyway and gets the ordinary
  * verdict.
+ *
+ * SECURE-EXECUTION IMAGES. An exec that changes the effective user or group
+ * id, or raises capabilities from the image's file capabilities, sets
+ * AT_SECURE, and glibc's loader then ignores a preload path containing a
+ * slash, which the shim's always does. The image is the final one the kernel
+ * loads (the interpreter of a `#!` chain: Linux ignores set-id bits on the
+ * script itself). Judged on the descriptor this file read, the kernel's own
+ * predicate (commoncap) decides:
+ *   new euid = the image's owner if it is S_ISUID, else the caller's euid;
+ *   new egid = the image's group if it is S_ISGID with S_IXGRP (without
+ *              group execute the bit means mandatory locking), else the
+ *              caller's egid;
+ * and the exec is secure when the new euid is not the caller's real uid or
+ * the new egid not its real gid. So a caller that already runs with an
+ * effective id other than its real one is caught exec'ing a plain image too.
+ * An image with a `security.capability` attribute is flagged whatever the
+ * capability sets hold. On an ST_NOSUID mount, or for a caller with
+ * no_new_privs, the kernel ignores the IMAGE's set-id bits and capabilities,
+ * so they do not count there; the caller's own ids still do. Anything else
+ * the kernel ignores the bits for (an id unmapped in the caller's user
+ * namespace, a mount from another user namespace, a tracer without the
+ * capability) is still flagged: the safe direction. The check fails closed:
+ * an image whose owner and mode, or whose capability attribute, cannot be
+ * read is flagged as one where secure execution could not be ruled out, and
+ * a failed no_new_privs or mount query is taken as no exemption. Those two
+ * queries are made only for an image with a set-id bit or a capability
+ * attribute, so an ordinary exec adds one fgetxattr and the four id calls to
+ * the fstat it already made. Under a seccomp filter that refuses one of them
+ * with an error the exec is flagged; one that kills on it kills the caller
+ * by SIGSYS before the exec, which its reaper grades as a fault death. No
+ * filter makes the check pass silently. Secure mode set by a
+ * security module's domain transition, with no set-id bit or capability on
+ * the image, is not seen here.
  *
  * RESIDUAL. The verdict is made before the exec; an exec that then fails
  * leaves a loss for an image that never ran. Checking X_OK and the file type
@@ -75,6 +111,12 @@
 #include <link.h>
 #include <stddef.h>
 #include <string.h>
+#include <sys/stat.h>
+
+/* The caller's ids, as the secure-execution check needs them. */
+struct iomon_exec_cred {
+  unsigned ruid, euid, rgid, egid;
+};
 
 /* File access the classifier needs, supplied by the caller. Each returns
  * what the system call does: a value >= 0 on success, -errno on failure. */
@@ -86,6 +128,17 @@ typedef struct iomon_exec_io {
   /* faccessat(dirfd, path, X_OK, 0). */
   long (*access_x)(int dirfd, const char *path);
   void (*close)(int fd);
+  /* fstat: the mode, owner and group, 0 or -errno. */
+  long (*owner)(int fd, unsigned *mode, unsigned *uid, unsigned *gid);
+  /* 1 when `fd` is on an ST_NOSUID mount, 0 when not, -errno on failure. */
+  long (*nosuid)(int fd);
+  /* 1 when `fd` carries a security.capability attribute, 0 when not, -errno
+   * on failure. */
+  long (*file_caps)(int fd);
+  /* The caller's real and effective ids. */
+  void (*cred)(struct iomon_exec_cred *cred);
+  /* 1 when the caller has no_new_privs, 0 when not, -errno on failure. */
+  long (*no_new_privs)(void);
 } iomon_exec_io;
 
 enum {
@@ -93,7 +146,8 @@ enum {
   IOMON_EXEC_OTHER_ELF = 1,
   IOMON_EXEC_STATIC = 2,
   IOMON_EXEC_STATIC_PIE = 3,
-  IOMON_EXEC_UNREADABLE = 4
+  IOMON_EXEC_UNREADABLE = 4,
+  IOMON_EXEC_SECURE = 5
 };
 
 /* What `iomon_exec_open_image` reports instead of a readable descriptor. */
@@ -291,6 +345,43 @@ static int iomon_exec_elf_verdict(const iomon_exec_io *io, int fd,
   return IOMON_EXEC_STATIC_PIE;
 }
 
+/* Does the exec of the image open on `fd` run in secure-execution mode? See
+ * SECURE-EXECUTION IMAGES above. Returns the reason, or NULL. A failed
+ * query is not a claim; only a mode that was read can make one. */
+/* The reason an exec of the image on `fd` runs in secure mode, or NULL.
+ * `*unknown` is set when the reason is that it could not be ruled out. */
+static const char *iomon_exec_secure_reason(const iomon_exec_io *io, int fd,
+                                            int *unknown) {
+  unsigned mode = 0, uid = 0, gid = 0;
+  struct iomon_exec_cred cred;
+  memset(&cred, 0, sizeof(cred));
+  *unknown = 1;
+  if (io->owner(fd, &mode, &uid, &gid) != 0)
+    return "the image's owner and mode could not be read";
+  long caps_rc = io->file_caps(fd);
+  if (caps_rc < 0) return "the image's file capabilities could not be read";
+  *unknown = 0;
+  io->cred(&cred);
+  int setuid = (mode & S_ISUID) != 0;
+  int setgid = (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP);
+  int caps = caps_rc == 1;
+  /* The image's bits count only where the kernel honours them. The two
+   * queries are made only when there is something to exempt, and a failed
+   * one is taken as no exemption. */
+  if ((setuid || setgid || caps) &&
+      (io->no_new_privs() == 1 || io->nosuid(fd) == 1)) {
+    setuid = setgid = caps = 0;
+  }
+  unsigned new_euid = setuid ? uid : cred.euid;
+  unsigned new_egid = setgid ? gid : cred.egid;
+  if (new_euid != cred.ruid)
+    return setuid ? "setuid" : "effective uid is not the real uid";
+  if (new_egid != cred.rgid)
+    return setgid ? "setgid" : "effective gid is not the real gid";
+  if (caps) return "file capabilities";
+  return NULL;
+}
+
 /* Open the image an exec of `name` (relative to `dirfd`) would load, to read
  * its header. Returns the descriptor; IOMON_EXEC_OPEN_WILL_FAIL when the exec
  * fails on it (not executable for the caller, missing, not a regular file);
@@ -382,6 +473,18 @@ static int iomon_exec_image_classify(const iomon_exec_io *io, int dirfd,
     why[0] = '\0';
     int verdict = iomon_exec_elf_verdict(io, (int)fd, head, n, why,
                                           sizeof(why));
+    if (verdict == IOMON_EXEC_INJECTABLE) {
+      int unknown = 0;
+      const char *secure = iomon_exec_secure_reason(io, (int)fd, &unknown);
+      if (secure != NULL) {
+        size_t at = iomon_exec_append(why, 0, sizeof(why), unknown
+            ? "secure execution could not be ruled out ("
+            : "a set-id or capability image runs without the monitor (");
+        at = iomon_exec_append(why, at, sizeof(why), secure);
+        iomon_exec_append(why, at, sizeof(why), ")");
+        verdict = IOMON_EXEC_SECURE;
+      }
+    }
     io->close((int)fd);
     if (verdict != IOMON_EXEC_INJECTABLE) {
       size_t at = iomon_exec_append(detail, 0, detail_cap, why);

@@ -199,6 +199,26 @@ probe found no `unshare` and the cases skipped under `repro test` on any host.
 On a host that refuses unprivileged user namespaces, use `just test`, which
 keeps the skip.
 
+### Tests that need subordinate ids
+
+The secure-execution cases of `test_io_mon_uninjectable_image_entry` build a
+user namespace that maps this user and two of its subordinate ids, with
+`newuidmap` and `newgidmap` (subuid(5), subgid(5)). The cases that need only
+a subordinate gid range follow `IO_MON_TEST_REQUIRE_USERNS`. The cases that
+also need subordinate uids skip where there are none, naming the reason, and
+`IO_MON_TEST_REQUIRE_SUBORDINATE_UIDS=1` makes that a failure. On the Linux
+Nix leg of `ci.yml`, a GitHub-hosted runner first runs
+`scripts/ci_provide_subordinate_ids.sh --provide`, which adds a subordinate
+range and the `uidmap` package with sudo where they are missing. That step
+runs only on GitHub-hosted runners, which are ephemeral, and the script
+refuses `--provide` anywhere else. Every Linux Nix leg then runs the script
+without arguments, which changes nothing: it maps a namespace the way the
+tests do and fails, naming what is missing, if it cannot. The leg then sets
+the switch. A self-hosted Linux image must itself give the runner user
+subordinate ranges and set-uid `newuidmap` and `newgidmap`. On NixOS the
+set-uid copies are in `/run/wrappers/bin`, which must come before
+`/run/current-system/sw/bin` on `PATH`.
+
 ### Tests that need a btrfs the user can write
 
 The suite "a listed image on a shared-device file system (btrfs)" of
@@ -230,7 +250,9 @@ IO_MON_TEST_BTRFS_DIR=/mnt/io-mon-btrfs IO_MON_REQUIRE_BTRFS=1 just test
 `tests/portable/test_ci_linux_lane_requires_its_fixtures.nim` fails when a
 require switch that a test reads (`IO_MON_REQUIRE_*`,
 `IO_MON_TEST_REQUIRE_*`) is not set to `1` on every Linux Nix leg before the
-tests run, or when the leg stops running `scripts/ci_provide_btrfs.sh`.
+tests run, when the leg stops running `scripts/ci_provide_btrfs.sh` or
+`scripts/ci_provide_subordinate_ids.sh`, or when a step that runs the latter
+with `--provide` is not limited to GitHub-hosted runners.
 The Reprobuild flavour (`repro test`) does not forward
 `IO_MON_TEST_BTRFS_DIR`, so the suite skips there; the Nix leg is the one
 that checks it.

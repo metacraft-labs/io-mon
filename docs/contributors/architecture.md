@@ -431,7 +431,9 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   differ from its 64-bit twin in more than its number: `fstat` is `SYS_fstat64`
   filling `struct stat64`, and `pread64`'s 64-bit offset starts at an even register,
   so r3 is skipped. Both are written once, in `src/io_mon/hooks/linux_raw_file_io.h`
-  (test: `tests/linux/test_io_mon_linux_arm_raw_file_io.nim`). 8-byte atomics
+  (test: `tests/linux/test_io_mon_linux_arm_raw_file_io.nim`). ARM EABI has no
+  `mmap` system call, only `mmap2` (offset in 4096-byte units), so on ARM every
+  raw mapping the shim makes is an `SYS_mmap2` at offset 0. 8-byte atomics
   are inline only from ARMv7 on (`ldrexd`/`strexd`), so the shim and its consumers
   are built for ARMv7; an ARMv6 build turns them into libatomic calls, which nothing
   links. Do not read the baseline off the linked image: `readelf -A` on it reports
