@@ -135,6 +135,14 @@ proc loadU64Le*(bytes: openArray[byte]; off: int): uint64 {.inline.} =
     for i in 0 ..< 8:
       result = result or (uint64(bytes[off + i]) shl (8 * i))
 
+func lengthFits*(length: uint32; available: int): bool {.inline.} =
+  ## Whether a length read from a file fits in the `available` (>= 0) bytes
+  ## that follow it. Compared BEFORE the length is converted to `int`: a
+  ## damaged file can declare any length, and converting one that `int` cannot
+  ## hold (from 2^31 on a 32-bit host) is a `RangeDefect`, which ends the
+  ## reading process instead of raising an error it can catch.
+  uint64(length) <= uint64(available)
+
 proc writeString*(outp: var seq[byte]; value: string) =
   ## The string BODY is a bulk copy, not a byte loop.
   ##
@@ -179,12 +187,12 @@ proc readString*(bytes: openArray[byte]; pos: var int): string =
   ## `mrSemanticValidationFailed` instead. Without that case the whole suite
   ## stayed green with the bound off by one and only ASAN saw the read.
   ##
-  ## `pos + length > bytes.len` is kept verbatim rather than rephrased: any
-  ## rewrite of it is a change to which files io-mon accepts, which is not what
-  ## this change is.
-  let length = int(readU32Le(bytes, pos))
-  if pos + length > bytes.len:
+  ## The check runs on the length as read, before it becomes an `int`
+  ## (`lengthFits`).
+  let declared = readU32Le(bytes, pos)
+  if not lengthFits(declared, bytes.len - pos):
     raiseEnvelopeError(eeMalformed, "truncated string")
+  let length = int(declared)
   result = newString(length)
   if length > 0:
     copyMem(addr result[0], unsafeAddr bytes[pos], length)

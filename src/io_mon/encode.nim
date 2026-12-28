@@ -155,9 +155,10 @@ proc encodeFrame*(record: MonitorRecord): seq[byte] =
 proc decodeFrames*(bytes: openArray[byte]): seq[MonitorRecord] =
   var pos = 0
   while pos < bytes.len:
-    let length = int(readU32Le(bytes, pos))
-    if length <= 0 or pos + length > bytes.len:
+    let declared = readU32Le(bytes, pos)
+    if declared == 0 or not lengthFits(declared, bytes.len - pos):
       raiseEnvelopeError(eeMalformed, "truncated iomon record frame")
+    let length = int(declared)
     result.add decodeRecordPayload(bytes.toOpenArray(pos, pos + length - 1))
     pos += length
 
@@ -189,13 +190,14 @@ proc decodeFramesTolerant*(bytes: openArray[byte]; cleanEof: var bool):
       cleanEof = false
       break
     var lengthCursor = pos
-    let length = int(readU32Le(bytes, lengthCursor))
-    if length <= 0 or lengthCursor + length > bytes.len:
-      # Either a non-positive/garbage length (corruption) or a length
+    let declared = readU32Le(bytes, lengthCursor)
+    if declared == 0 or not lengthFits(declared, bytes.len - lengthCursor):
+      # Either a zero length (corruption) or a length
       # prefix promising more payload bytes than remain (truncated tail).
       # Both leave the fragment not cleanly consumed.
       cleanEof = false
       break
+    let length = int(declared)
     try:
       result.add decodeRecordPayload(
         bytes.toOpenArray(lengthCursor, lengthCursor + length - 1))

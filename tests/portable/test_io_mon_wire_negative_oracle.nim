@@ -39,8 +39,8 @@
 ##
 ## WHAT IS ASSERTED, AND WHY IT IS NOT THE MESSAGE TEXT. Each case pins two
 ## things: the `EnvelopeError.kind` raised by the frame decoder, and the
-## `MonitorDepFileReaderErrorKind` the same bytes produce through
-## `readMonitorDepFile` — i.e. what `reader.classifyEnvelopeError` maps the
+## `MonitorDepFileReaderErrorKind` the same bytes produce through both readers,
+## `readMonitorDepFile` and `streamMonitorDepFileRecords` — i.e. what `reader.classifyEnvelopeError` maps the
 ## envelope error to. The second is what consumers branch on. It is pinned
 ## SEPARATELY because the two are NOT in one-to-one correspondence and the
 ## mapping runs through a substring test on the message:
@@ -357,6 +357,14 @@ proc negativeCases(): seq[NegCase] =
       "read would see 0 and a 16-bit one a wrong small length; the full u32 " &
       "must see 16 MiB promised and refuse.",
       frameWithPrefix(p, 0x0100_0000'u32), 1, some(eeMalformed), mrTruncated),
+    c("frame_prefix_all_bits",
+      "a frame prefix of 0xFFFFFFFF, which a 32-bit int cannot hold.",
+      frameWithPrefix(p, 0xFFFF_FFFF'u32), 1, some(eeMalformed), mrTruncated),
+    c("frame_prefix_cut_short",
+      "a valid frame, then two bytes: a prefix the body does not finish. A " &
+      "reader bounded by the file instead of the body completes it from the " &
+      "trailer.",
+      frameOf(p) & @[0x01'u8, 0x00'u8], 2, some(eeMalformed), mrTruncated),
     c("second_frame_corrupt",
       "a VALID frame followed by one with an illegal kind: the reader must not " &
       "accept a file because its first record parsed.",
@@ -373,14 +381,27 @@ proc writeTemp(bytes: seq[byte]; tag: string): string =
 
 proc readerVerdict(bytes: seq[byte]; tag: string):
     tuple[raised: bool, kind: MonitorDepFileReaderErrorKind, msg: string] =
+  ## The verdict of BOTH readers: the streaming one promises the validation of
+  ## `readMonitorDepFile`, so where they differ there is no verdict to match
+  ## and every caller's `check v.raised` fails.
   let path = writeTemp(bytes, tag)
+  defer: removeFile(path)
   try:
     discard readMonitorDepFile(path)
     result = (false, mrMissingFile, "")
   except MonitorDepFileReaderError as err:
     result = (true, err.kind, err.msg)
-  finally:
-    removeFile(path)
+  var streamed: typeof(result) = (false, mrMissingFile, "")
+  try:
+    for record in streamMonitorDepFileRecords(path):
+      discard record
+  except MonitorDepFileReaderError as err:
+    streamed = (true, err.kind, err.msg)
+  except CatchableError as err:
+    streamed.msg = "not a reader error: " & $err.name & ": " & err.msg
+  if streamed != result:
+    result = (false, mrMissingFile, "the readers disagree: " & $result &
+      ", streaming " & $streamed)
 
 suite "io-mon wire-format negative oracle":
 
@@ -446,6 +467,20 @@ suite "io-mon wire-format negative oracle":
       check v.raised
       check v.kind == mrTruncated
 
+    block bodyLenIntCannotHold:
+      # Lengths whose conversion to `int` is a RangeDefect (from 2^63), two just
+      # below that overflow once the header is added, and one whose low 32 bits
+      # are right.
+      for declared in [uint64(high(int64)) - 10, uint64(high(int64)), 1'u64 shl 63,
+                       (1'u64 shl 63) + uint64(body.len), high(uint64),
+                       (1'u64 shl 32) + uint64(body.len)]:
+        checkpoint("declared body length " & $declared)
+        var e = envelope(body, 1)
+        storeU64Le(e, 16, declared)
+        let v = readerVerdict(e, "bodylenrange")
+        check v.raised
+        check v.kind == mrTruncated
+
     block countMismatch:
       # The TRAILER's record count disagrees with the header's. Distinct from
       # `frameCountDisagrees` below, where header and trailer agree with each
@@ -492,6 +527,9 @@ suite "io-mon wire-format negative oracle":
     check r.probeResult == want.probeResult
     check r.path == want.path
     check r.detail == want.detail
+    var streamed: seq[MonitorRecord]
+    for record in streamMonitorDepFileRecords(path): streamed.add record
+    check streamed == dep.records
 
   test "t_tolerant_decode_reports_a_dirty_tail_rather_than_raising":
     # `decodeFramesTolerant` is the crash-recovery path: it must recover every
@@ -509,6 +547,13 @@ suite "io-mon wire-format negative oracle":
     block shortPrefix:
       var clean = true
       let recs = decodeFramesTolerant(good & @[0x01'u8, 0x02'u8, 0x03'u8], clean)
+      check not clean
+      check recs.len == 1
+
+    block prefixIntCannotHold:
+      var clean = true
+      let recs = decodeFramesTolerant(
+        good & frameWithPrefix(legalPayload(), 0xFFFF_FFFF'u32), clean)
       check not clean
       check recs.len == 1
 

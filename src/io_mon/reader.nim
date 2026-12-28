@@ -29,60 +29,76 @@ proc validateSequenceOrder(records: openArray[MonitorRecord]) =
         "iomon record sequence is not canonical")
     inc expected
 
-proc decodeMonitorDepFile(bytes: openArray[byte];
-                          options: MonitorDepFileReaderOptions): MonitorDepFile =
+type IomonBody = object
+  ## A depfile whose envelope has been checked: `bytes[first ..< past]` holds
+  ## the record frames.
+  version: uint16
+  recordCount: uint64
+  first, past: int
+
+proc checkEnvelope(bytes: openArray[byte];
+                   options: MonitorDepFileReaderOptions): IomonBody =
+  ## Everything both readers check before the first record: magic, version,
+  ## record limit, body length, trailer and checksum.
   if bytes.len < 44:
     raiseMonitorDepFileReaderError(mrTruncated, "iomon file is too short")
   if fromBytes(bytes.toOpenArray(0, 3)) != IomonMagic:
     raiseMonitorDepFileReaderError(mrBadMagic, "unknown iomon magic")
 
   var pos = 4
-  let version = readU16Le(bytes, pos)
-  if not iomonVersionReadable(version):
+  result.version = readU16Le(bytes, pos)
+  if not iomonVersionReadable(result.version):
     raiseMonitorDepFileReaderError(mrUnsupportedVersion, "unsupported iomon version")
   discard readU16Le(bytes, pos)
-  let headerCount = readU64Le(bytes, pos)
-  let bodyLen = int(readU64Le(bytes, pos))
-  if headerCount > options.maxObservationCount:
+  result.recordCount = readU64Le(bytes, pos)
+  let declaredBodyLen = readU64Le(bytes, pos)
+  if result.recordCount > options.maxObservationCount:
     raiseMonitorDepFileReaderError(mrRecordLimitExceeded,
       "iomon record count exceeds configured limit")
-  if pos + bodyLen + 20 != bytes.len:
+  # The file is at least 44 bytes, so what is left for the body is >= 0. The
+  # declared length is compared as the unsigned value it is, never converted
+  # to `int`: from 2^63 on that is a `RangeDefect` (see `lengthFits`).
+  let available = bytes.len - pos - 20
+  if declaredBodyLen != uint64(available):
     raiseMonitorDepFileReaderError(mrTruncated,
       "iomon body length/trailer mismatch")
 
-  let bodyStart = pos
-  let bodyEnd = bodyStart + bodyLen
-  pos = bodyEnd
+  result.first = pos
+  result.past = pos + available
+  pos = result.past
   if fromBytes(bytes.toOpenArray(pos, pos + 3)) != IomonTrailerMagic:
     raiseMonitorDepFileReaderError(mrTruncated, "missing iomon trailer")
   pos += 4
   let trailerCount = readU64Le(bytes, pos)
   let trailerChecksum = readU64Le(bytes, pos)
-  if trailerCount != headerCount:
+  if trailerCount != result.recordCount:
     raiseMonitorDepFileReaderError(mrSemanticValidationFailed,
       "iomon record count mismatch")
   if options.requireTrailerChecksum:
     let bodyChecksum =
-      if bodyLen == 0: checksum(newSeq[byte]())
-      else: checksum(bytes.toOpenArray(bodyStart, bodyEnd - 1))
+      if available == 0: checksum(newSeq[byte]())
+      else: checksum(bytes.toOpenArray(result.first, result.past - 1))
     if trailerChecksum != bodyChecksum:
       raiseMonitorDepFileReaderError(mrChecksumMismatch, "iomon checksum mismatch")
 
+proc decodeMonitorDepFile(bytes: openArray[byte];
+                          options: MonitorDepFileReaderOptions): MonitorDepFile =
+  let body = checkEnvelope(bytes, options)
   var records: seq[MonitorRecord]
   try:
-    if bodyLen == 0:
+    if body.first == body.past:
       records = @[]
     else:
-      records = decodeFrames(bytes.toOpenArray(bodyStart, bodyEnd - 1))
+      records = decodeFrames(bytes.toOpenArray(body.first, body.past - 1))
   except EnvelopeError as err:
     raiseMonitorDepFileReaderError(classifyEnvelopeError(err), err.msg)
-  if uint64(records.len) != headerCount:
+  if uint64(records.len) != body.recordCount:
     raiseMonitorDepFileReaderError(mrSemanticValidationFailed,
       "iomon frame count mismatch")
   validateSequenceOrder(records)
 
   result = depFileFromOwnedRecords(move(records))
-  result.version = version
+  result.version = body.version
 
 proc readMonitorDepFile*(path: string;
                          options: MonitorDepFileReaderOptions): MonitorDepFile =
@@ -150,58 +166,30 @@ iterator streamMonitorDepFileRecords*(path: string;
   if not fileExists(extendedPath(path)):
     raiseMonitorDepFileReaderError(mrMissingFile, "iomon file does not exist: " & path)
   let bytes = readFile(extendedPath(path)).toBytes()
-  if bytes.len < 44:
-    raiseMonitorDepFileReaderError(mrTruncated, "iomon file is too short")
-  if fromBytes(bytes.toOpenArray(0, 3)) != IomonMagic:
-    raiseMonitorDepFileReaderError(mrBadMagic, "unknown iomon magic")
-  var pos = 4
-  let version = readU16Le(bytes, pos)
-  if not iomonVersionReadable(version):
-    raiseMonitorDepFileReaderError(mrUnsupportedVersion, "unsupported iomon version")
-  discard readU16Le(bytes, pos)
-  let headerCount = readU64Le(bytes, pos)
-  let bodyLen = int(readU64Le(bytes, pos))
-  if headerCount > options.maxObservationCount:
-    raiseMonitorDepFileReaderError(mrRecordLimitExceeded,
-      "iomon record count exceeds configured limit")
-  if pos + bodyLen + 20 != bytes.len:
-    raiseMonitorDepFileReaderError(mrTruncated,
-      "iomon body length/trailer mismatch")
-  let bodyStart = pos
-  let bodyEnd = bodyStart + bodyLen
-  var tpos = bodyEnd
-  if fromBytes(bytes.toOpenArray(tpos, tpos + 3)) != IomonTrailerMagic:
-    raiseMonitorDepFileReaderError(mrTruncated, "missing iomon trailer")
-  tpos += 4
-  let trailerCount = readU64Le(bytes, tpos)
-  let trailerChecksum = readU64Le(bytes, tpos)
-  if trailerCount != headerCount:
-    raiseMonitorDepFileReaderError(mrSemanticValidationFailed,
-      "iomon record count mismatch")
-  if options.requireTrailerChecksum:
-    let bodyChecksum =
-      if bodyLen == 0: checksum(newSeq[byte]())
-      else: checksum(bytes.toOpenArray(bodyStart, bodyEnd - 1))
-    if trailerChecksum != bodyChecksum:
-      raiseMonitorDepFileReaderError(mrChecksumMismatch, "iomon checksum mismatch")
-  var framePos = bodyStart
+  let body = checkEnvelope(bytes, options)
+  var framePos = body.first
   var expectedSeq = 1'u64
   var decoded = 0'u64
-  while framePos < bodyEnd:
+  while framePos < body.past:
     var payloadPos = framePos
-    let length = int(readU32Le(bytes, payloadPos))
-    if length <= 0 or payloadPos + length > bodyEnd:
-      raiseMonitorDepFileReaderError(mrTruncated, "truncated iomon record frame")
-    let record = decodeRecordPayload(
-      bytes.toOpenArray(payloadPos, payloadPos + length - 1))
+    var record: MonitorRecord
+    try:
+      # Bounded by the body, so that a cut prefix is not completed from the
+      # trailer.
+      let declared = readU32Le(bytes.toOpenArray(0, body.past - 1), payloadPos)
+      if declared == 0 or not lengthFits(declared, body.past - payloadPos):
+        raiseEnvelopeError(eeMalformed, "truncated iomon record frame")
+      framePos = payloadPos + int(declared)
+      record = decodeRecordPayload(bytes.toOpenArray(payloadPos, framePos - 1))
+    except EnvelopeError as err:
+      raiseMonitorDepFileReaderError(classifyEnvelopeError(err), err.msg)
     if record.seq != expectedSeq:
       raiseMonitorDepFileReaderError(mrRecordOrderInvalid,
         "iomon record sequence is not canonical")
     inc expectedSeq
     inc decoded
     yield record
-    framePos = payloadPos + length
-  if decoded != headerCount:
+  if decoded != body.recordCount:
     raiseMonitorDepFileReaderError(mrSemanticValidationFailed,
       "iomon frame count mismatch")
 
