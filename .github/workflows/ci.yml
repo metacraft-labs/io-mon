@@ -49,14 +49,6 @@ jobs:
     name: Lint
     runs-on: ${{ fromJSON(needs.choose-linux.outputs.runs_on) }}
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -64,7 +56,16 @@ jobs:
         uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
+
+      # For the next step only: its private-reference check lists the
+      # organisation's private repositories, so the token names none.
+      - name: Generate CI token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
 
       - name: Run lint
         # `shell: bash` is load-bearing, not style. The default `run` shell is
@@ -340,14 +341,6 @@ jobs:
     # by an outer monitor; both paths keep their assertions and remain gates.
     runs-on: [self-hosted, windows, x64, dev-env-ready]
     steps:
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       # io-mon resolves its siblings as ../<repo> (config.nims), so check the
       # repo and its siblings out side by side.
       - uses: actions/checkout@v4
@@ -359,7 +352,6 @@ jobs:
           # Keep in lockstep with stackable-hooks-src in flake.nix.
           ref: af4cc49aec9b72db67fbb394a4e56967834a0bce
           path: nim-stackable-hooks
-          token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/nim-shm-gset
@@ -371,7 +363,6 @@ jobs:
           # by name only as a regular file, without blocking on a FIFO).
           ref: b87e0d78fcf6682099bdb3fe03cbcfb36cddd7e1
           path: nim-shm-gset
-          token: ${{ steps.app-token.outputs.token }}
       - uses: actions/checkout@v4
         with:
           repository: metacraft-labs/nim-cli-spec
@@ -379,7 +370,6 @@ jobs:
           # the `io-mon` binary's command line is a clispec description.
           ref: 636f937563bda303983a6aa939ed63f546c7e9e7
           path: nim-cli-spec
-          token: ${{ steps.app-token.outputs.token }}
 
       - name: Build payload and run every portable and Windows test
         shell: pwsh
