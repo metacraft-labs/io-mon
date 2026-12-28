@@ -20,6 +20,9 @@ sanitizer's run-time into the executable, runs under the monitor
 (`tests/linux/test_io_mon_first_initializer.nim`). GCC's is a shared library,
 `libtsan.so`, with raw `syscall` sites of its own.
 
+The Clang case is not checked on every glibc: it skips where `clang` is not on
+`PATH`, as it did in the runs on glibc 2.34 and 2.44 at `99c61715`.
+
 ## Expected
 
 The program runs as it does unmonitored. If the sanitizer cannot be monitored,

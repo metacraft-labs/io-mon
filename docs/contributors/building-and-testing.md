@@ -235,6 +235,66 @@ The Reprobuild flavour (`repro test`) does not forward
 `IO_MON_TEST_BTRFS_DIR`, so the suite skips there; the Nix leg is the one
 that checks it.
 
+### Linux tests against another glibc
+
+The initializer tests depend on the C library's start-up code, so run them on
+an old and a new glibc after a change to when the shim initialises:
+`tests/linux/test_io_mon_first_initializer.nim` and
+`tests/linux/test_io_mon_library_initializer_reads.nim`. They were last run on
+2.34 and 2.44 (2026-12-28, at `99c61715`).
+
+Put a GCC wrapper for that glibc first on `PATH` and in `CC`. The test
+program, its fixtures and the shim are then all built for it. The shim's build
+also needs `readelf` on `PATH`. For 2.34:
+
+```sh
+GCC=$(nix build --no-link --print-out-paths github:NixOS/nixpkgs/nixos-22.05#gcc | grep -v -- '-man\|-info' | head -1)
+export PATH=$GCC/bin:$PATH CC=$GCC/bin/gcc
+nim c -r --path:tests/helpers tests/linux/test_io_mon_library_initializer_reads.nim
+```
+
+For another version, take a wrapper whose `nix-support/orig-libc` names it.
+
+Two cases of the second file run `python3` from `PATH`, and the Python must
+fit:
+
+- It must use the **same glibc** as the test program. With another one the
+  launcher does not list its C runtime, and the capture is rightly incomplete.
+- It must be 3.13 or later and load its core from a **shared** `libpython`. In
+  a static build the allocator starts after a late shim is armed. Its reads
+  are recorded, but without the mark for reads made before arming, which the
+  late-shim case looks for.
+
+Build one with the wrapper above and GNU make on `PATH`. `$PY` is a new, empty
+directory:
+
+```sh
+SRC=$(nix build --no-link --print-out-paths github:NixOS/nixpkgs/nixos-25.05#python313.src)
+mkdir -p "$PY/src" && tar xf "$SRC" -C "$PY/src" --strip-components=1 && cd "$PY/src"
+./configure --prefix="$PY/py-2.34" --enable-shared --without-ensurepip LDFLAGS="-Wl,-rpath,$PY/py-2.34/lib"
+make -j2 install
+```
+
+A newer glibc can run a copy of that build. `$GLIBC` is the newer one's store
+path:
+
+```sh
+cp -r "$PY/py-2.34" "$PY/py-2.44"
+patchelf --set-interpreter "$GLIBC/lib/ld-linux-x86-64.so.2" --force-rpath \
+  --set-rpath "$GLIBC/lib:$PY/py-2.44/lib" "$PY/py-2.44/bin/python3.13"
+```
+
+Put its `bin` first on `PATH`, and check which libraries it loads before the
+run:
+
+```sh
+python3 -c 'print({l.split()[-1] for l in open("/proc/self/maps") if "libc.so" in l or "libpython" in l})'
+```
+
+To run single cases, pass their names to the test program. A filter takes one
+`*` at most. One that matches nothing exits 0 having run no case, so count the
+`[OK]` lines.
+
 ### Tests run without agent-harbor's command-trace shim
 
 In an agent-harbor session every process carries agent-harbor's

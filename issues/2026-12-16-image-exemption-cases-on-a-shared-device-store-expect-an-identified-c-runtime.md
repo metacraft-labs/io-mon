@@ -28,6 +28,12 @@ C runtime under another path. Each capture is graded incomplete and carries
 launcher's image list", and exempts nothing. On ZFS, where `/proc/self/maps`
 and `stat` name the same device, all five pass.
 
+Measured again on 2026-12-28 on a host with `/nix/store` on btrfs, before
+the change that initialises the shim first (`1248b9e`) and with it: the first
+three cases fail in both, with every capture graded incomplete. On ZFS, at
+`99c61715`, the file runs 24 OK and none fails; the six cases of the btrfs
+suite skip there.
+
 ## Why
 
 btrfs shows another device in `/proc/self/maps` than `stat` does, and inode
