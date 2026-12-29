@@ -448,6 +448,9 @@ package io_mon:
           "test_io_mon_hook_library_beside_shim.nim",
           "test_io_mon_hook_library_calls_recorded.nim",
           "test_io_mon_hook_library_lookup_routes.nim",
+          # Compares a bare control with the same program under a private
+          # shim; an outer shim would scan in the control's fork child too.
+          "test_io_mon_fork_child_loader_lock.nim",
           # Starts a child without the shim in its environment and asks
           # whether the private shim followed it. An outer shim re-injects
           # itself across exec, and it is one more hook library in the lookup

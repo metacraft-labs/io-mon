@@ -2272,9 +2272,15 @@ static int repro_linux_runtime_definition(const char *name, void **address) {
  * those are never unloaded, so finding it needs no lock.
  *
  * glibc's fork() does not reset this lock in the child. One that another
- * thread held at the fork is held there for ever. A fork child of one thread
- * has nobody to exclude and reads the list without it. */
-extern int ct_linux_preload_fork_child_memory(void)
+ * thread held at the fork is held there for ever, and the list cannot change
+ * any more: it is read without the lock. When that is not known, a fork child
+ * of one thread, which has nobody to exclude, does the same.
+ *
+ * Two limits. A fork in the middle of another thread's dlclose leaves the
+ * child a half-changed list, and reading it can crash. And a lookup from a
+ * hook library waits for a thread that stands in a callback of
+ * dl_iterate_phdr, which the loader's own lookup does not. */
+extern int ct_linux_loader_lock_orphaned(void)
     __attribute__((visibility("hidden")));
 
 static int repro_linux_one_thread(void) {
@@ -2336,8 +2342,9 @@ static int repro_linux_ask_list(repro_linux_list_query *q) {
   if (real == NULL &&
       repro_linux_runtime_definition("dl_iterate_phdr", &real) == 1)
     __atomic_store_n(&iterate, real, __ATOMIC_RELEASE);
-  if (real != NULL &&
-      !(ct_linux_preload_fork_child_memory() && repro_linux_one_thread()))
+  const int orphaned = ct_linux_loader_lock_orphaned();
+  if (real != NULL && orphaned != 1 &&
+      !(orphaned != 0 && repro_linux_one_thread()))
     ((iterate_fn)real)(repro_linux_answer_from_list, q);
   if (!q->asked) repro_linux_answer_from_list(NULL, 0, q);
   return q->answer;
@@ -4977,6 +4984,12 @@ proc scanLoadedLibraries(reason: cstring) {.raises: [].} =
                                addr performed, addr removed, addr newlyActive,
                                addr newlySeen, addr countersValid, addr overflow)
   let why = if reason == nil: "" else: $reason
+  if count == -2:
+    # The walk would wait for ever. What the child loaded and unloaded itself
+    # stays unknown, so this is a loss.
+    emitEventLoss("library-load scan not made: another thread held the " &
+      "loader's lock when this process was forked, or may have (" & why & ")")
+    return
   if count < 0:
     emitEventLoss("library-load scan failed (" & why & ")")
     return
@@ -6421,7 +6434,9 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   # on the link map and are enumerated here. That is why "loaded before the shim
   # was initialised" is a covered case and not a hole: this design reads loader
   # STATE, and state includes everything that happened before it looked.
-  scanLoadedLibraries("startup-closure")
+  # The test's process forks before its first scan.
+  when not defined(ioMonNoStartupLibraryScanTest):
+    scanLoadedLibraries("startup-closure")
   registerCooperativeLibraryScan(observerLibraryScan)
   # The list first: the start-up window's initializers are weighed by the
   # images' identity, the listed ones included (`mappingExemption`).

@@ -3888,6 +3888,7 @@ static int ct_unseen_fork_page_wipes(unsigned long page) {
 
 void ct_linux_unseen_fork_arm(int force_fallback)
     __attribute__((visibility("hidden")));
+static int ct_fork_memory_pid = 0;   /* the fallback's: who armed it */
 void ct_linux_unseen_fork_arm(int force_fallback) {
   if (__atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE) != NULL ||
       __atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE) != 0)
@@ -3910,6 +3911,9 @@ void ct_linux_unseen_fork_arm(int force_fallback) {
   __atomic_store_n(&ct_unseen_fork_state_pid,
                    (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
                    __ATOMIC_RELAXED);
+  __atomic_store_n(&ct_fork_memory_pid,
+                   (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0),
+                   __ATOMIC_RELEASE);
   __atomic_store_n(&ct_unseen_fork_fallback, 1, __ATOMIC_RELEASE);
   errno = saved_errno;
 }
@@ -3922,15 +3926,102 @@ void ct_linux_unseen_fork_arm(int force_fallback) {
 int ct_linux_preload_fork_child_memory(void)
     __attribute__((visibility("hidden")));
 int ct_linux_preload_fork_child_memory(void) {
-  static int fallback_pid = 0;
   int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
   if (m != NULL) return ((volatile int *)m)[1] == 0;
   if (!__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) return 0;
-  int none = 0;
+  return (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0) !=
+         __atomic_load_n(&ct_fork_memory_pid, __ATOMIC_ACQUIRE);
+}
+
+/* A LOADER LOCK THAT NOBODY WILL RELEASE. glibc's fork() sets the loader's
+ * other locks free in the child, but not the one that dl_iterate_phdr(3) takes
+ * (dl_load_write_lock). When another thread held it at the fork, the child
+ * waits for ever at its first dl_iterate_phdr. So in memory that is a fork's
+ * copy, ask here first.
+ *
+ * The lock has no public name. ct_loader_lock_find looks for it once, at
+ * start-up, in the loader's own data (_rtld_global): inside a callback of
+ * dl_iterate_phdr it is the one mutex that this thread holds once, and that is
+ * free again after the call. A glibc mutex starts with three ints: the lock
+ * word, the count and the owner's thread id. */
+static volatile int *ct_loader_lock = NULL;
+typedef struct {
+  volatile int *words;
+  size_t count;
+  int tid, found;
+  size_t at[16];
+} ct_loader_lock_search;
+
+static int ct_loader_lock_visit(struct dl_phdr_info *info, size_t size,
+                                void *data) {
+  (void)info; (void)size;
+  ct_loader_lock_search *s = (ct_loader_lock_search *)data;
+  for (size_t i = 0; i + 2 < s->count; i += 2) {
+    if (s->words[i] == 0 || s->words[i + 1] != 1 || s->words[i + 2] != s->tid)
+      continue;
+    if (s->found < (int)(sizeof(s->at) / sizeof(s->at[0])))
+      s->at[s->found] = i;
+    s->found++;
+  }
+  return 1;
+}
+
+static ct_dlsym_real_fn ct_real_dlsym_fn(void);
+static void ct_loader_lock_find(void) {
+  static int asked = 0;
+  /* Never in a fork's copy: the search itself takes the lock. */
+  if (asked || ct_linux_preload_fork_child_memory()) return;
+  asked = 1;
+  ct_dlsym_real_fn lookup = ct_real_dlsym_fn();
+  void *data = lookup != NULL ? lookup(RTLD_DEFAULT, "_rtld_global") : NULL;
+  Dl_info info;
+  const ElfW(Sym) *symbol = NULL;
+  if (data == NULL ||
+      dladdr1(data, &info, (void **)&symbol, RTLD_DL_SYMENT) == 0 ||
+      symbol == NULL || (ElfW(Addr))info.dli_fbase != _r_debug.r_ldbase)
+    return;
+  ct_loader_lock_search s;
+  memset(&s, 0, sizeof(s));
+  s.words = (volatile int *)data;
+  s.count = symbol->st_size / sizeof(int);
+  s.tid = (int)ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+  dl_iterate_phdr(ct_loader_lock_visit, &s);
+  if (s.found > (int)(sizeof(s.at) / sizeof(s.at[0]))) return;
+  volatile int *lock = NULL;
+  int left = 0;
+  for (int i = 0; i < s.found; ++i) {
+    volatile int *at = s.words + s.at[i];
+    if (at[0] == 0 && at[1] == 0 && at[2] == 0) { lock = at; ++left; }
+  }
+  if (left == 1) __atomic_store_n(&ct_loader_lock, lock, __ATOMIC_RELEASE);
+}
+
+/* 0: dl_iterate_phdr returns. 1: this memory is a fork's copy and the lock's
+ * owner is not in this process, so it never does; nor can any thread here
+ * change the loader's list. 2: a fork's copy, and the lock was not found.
+ * 3: a fork's copy, and the lock is held but no owner was seen: the fork came
+ * between the two writes, or a thread of this process was paused there.
+ *
+ * Limits. Thread ids belong to a PID namespace: in a child in a new one, a
+ * thread can by chance have the old owner's id, and the child then waits. And a
+ * fork made before this image was initialised, from a program's
+ * DT_PREINIT_ARRAY, is not seen as one: that child waits too. */
+int ct_linux_loader_lock_orphaned(void) __attribute__((visibility("hidden")));
+int ct_linux_loader_lock_orphaned(void) {
+  if (!ct_linux_preload_fork_child_memory()) return 0;
+  volatile int *lock = __atomic_load_n(&ct_loader_lock, __ATOMIC_ACQUIRE);
+  if (lock == NULL) return 2;
   const int pid = (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
-  return !__atomic_compare_exchange_n(&fallback_pid, &none, pid, 0,
-                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
-         none != pid;
+  /* The owner is written just after the lock word. A fork between the two
+   * leaves none, for good; a thread of this process fills it in. */
+  for (int tries = 0; tries < 1000; ++tries) {
+    if (lock[0] == 0) return 0;
+    const int owner = lock[2];
+    if (owner != 0)
+      return ct_raw_syscall6(SYS_tgkill, pid, owner, 0, 0, 0, 0) == -ESRCH;
+    (void)ct_raw_syscall6(SYS_sched_yield, 0, 0, 0, 0, 0, 0);
+  }
+  return 3;
 }
 
 static void ct_unseen_fork_note_reset(void) {
@@ -9222,6 +9313,10 @@ static int ct_dlopen_loaded_visit(struct dl_phdr_info *info, size_t size,
 }
 
 static int ct_dlopen_loaded(const char *name) {
+  /* 1: only a loaded object can be opened then; glibc adds a new one under the
+   * same lock. 2 and 3: not known, so the search decides. */
+  const int orphaned = ct_linux_loader_lock_orphaned();
+  if (orphaned != 0) return orphaned == 1;
   struct ct_dlopen_loaded_query query = {name, 0};
   stackable_linux_preload_enter_hook();
   dl_iterate_phdr(ct_dlopen_loaded_visit, &query);
@@ -9449,13 +9544,17 @@ static void ct_ll_replace_active_snapshot(void) {
   }
 }
 
-/* Callers serialise scans with a lock on the Nim side, so no locking here. */
+/* Callers serialise scans with a lock on the Nim side, so no locking here.
+   -2: not made, because no thread of this process may hold the loader's lock
+   (ct_linux_loader_lock_orphaned). */
 int ct_linux_library_scan(ct_ll_sink_fn sink, char *reason,
                           unsigned long long *performed,
                           unsigned long long *removed, int *newly_active,
                           int *newly_seen,
                           int *counters_valid, int *overflow) {
   int i, active_new = 0, seen_new = 0;
+  ct_loader_lock_find();
+  if (ct_linux_loader_lock_orphaned()) return -2;
   ct_ll_snap.count = 0;
   ct_ll_snap.name_used = 0;
   ct_ll_snap.overflow = 0;

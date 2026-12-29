@@ -34,6 +34,10 @@
 #define CT_FS_HIDDEN __attribute__((visibility("hidden")))
 
 /* DWARF exception-header pointer encodings (LSB Core, 10.5.1). */
+/* linux_preload_runtime.nim: non-zero when dl_iterate_phdr would wait for ever
+ * for a lock held by no thread of this process. */
+extern int ct_linux_loader_lock_orphaned(void) CT_FS_HIDDEN;
+
 #define CT_DW_EH_PE_omit 0xff
 #define CT_DW_EH_PE_udata4 0x03
 #define CT_DW_EH_PE_sdata4 0x0b
@@ -80,7 +84,7 @@ static int32_t ct_fs_sdata4(uintptr_t at) {
  * when the image lists none there or has no table this reads. */
 CT_FS_HIDDEN unsigned long
 ct_linux_function_start(unsigned long address, unsigned long floor) {
-  if (address < floor) return floor;
+  if (address < floor || ct_linux_loader_lock_orphaned()) return floor;
   struct ct_fs_query q;
   memset(&q, 0, sizeof(q));
   q.address = (uintptr_t)address;

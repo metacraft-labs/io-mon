@@ -1055,11 +1055,14 @@ static int ct_li_collect(struct dl_phdr_info *info, size_t size, void *data) {
    Returns the number of objects, or -1 when the tables overflowed (nothing
    is then known about the window; the previous snapshot is kept). Called
    with ct_li_mutex held. */
+extern int ct_linux_loader_lock_orphaned(void)
+    __attribute__((visibility("hidden")));   /* linux_preload_runtime.nim */
 static int ct_li_snapshot(void) {
   ct_li_cur_count = 0;
   ct_li_cur_used = 0;
   ct_li_entries_used = 0;
   ct_li_overflow = 0;
+  if (ct_linux_loader_lock_orphaned()) return -1;
   dl_iterate_phdr(ct_li_collect, NULL);
   if (ct_li_overflow) return -1;
   for (int i = 0; i < ct_li_cur_count; i++) {
