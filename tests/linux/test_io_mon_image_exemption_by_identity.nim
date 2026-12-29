@@ -104,7 +104,9 @@ void repro_linux_monitor_shim_image_marker(void) {}
   # `loader <lib> <file>`: dlopen the library by path and read the file
   # through it. `loader <lib> <file> forge <list-file> <line>`: first replace
   # the launcher's list with `<line>`, then re-execute itself so the new
-  # image's shim reads it. `loader <lib> <file> call <symbol>`: after the read,
+  # image's shim reads it. `loader <lib> <file> edit <list-file> <old> <new>`:
+  # the same, but the new list is the launcher's own with `<old>` replaced by
+  # `<new>`, once. `loader <lib> <file> call <symbol>`: after the read,
   # call the library's `<symbol>` (a function that makes a raw syscall).
   writeFile(work / "loader.c", """
 #include <dlfcn.h>
@@ -112,7 +114,31 @@ void repro_linux_monitor_shim_image_marker(void) {}
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+static char list[1 << 20];
 int main(int argc, char **argv) {
+  if (argc == 7 && strcmp(argv[3], "edit") == 0) {
+    int fd = open(argv[4], O_RDONLY);
+    if (fd < 0) return 10;
+    size_t size = 0;
+    ssize_t n;
+    while ((n = read(fd, list + size, sizeof list - 1 - size)) > 0) size += n;
+    close(fd);
+    if (n < 0 || size == sizeof list - 1) return 11;
+    char *at = strstr(list, argv[5]);
+    if (at == NULL || strstr(at + 1, argv[5]) != NULL) return 12;
+    const char *rest = at + strlen(argv[5]);
+    unlink(argv[4]);
+    fd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL, 0400);
+    if (fd < 0) return 7;
+    if (write(fd, list, at - list) != at - list ||
+        write(fd, argv[6], strlen(argv[6])) != (ssize_t)strlen(argv[6]) ||
+        write(fd, rest, strlen(rest)) != (ssize_t)strlen(rest))
+      return 8;
+    close(fd);
+    char *again[] = {argv[0], argv[1], argv[2], NULL};
+    execv(argv[0], again);
+    return 9;
+  }
   if (argc == 6 && strcmp(argv[3], "forge") == 0) {
     unlink(argv[4]);
     int fd = open(argv[4], O_WRONLY | O_CREAT | O_EXCL, 0400);
@@ -591,40 +617,60 @@ int main(int argc, char **argv) {
       check run.losses("launcher did not list") >= 1
       check run.completeness == mcIncomplete
 
-    for (name, forge) in [
-        ("another mount namespace", proc (): string =
-          listText(listed, ownMountNamespace() + 1)),
-        ("another path for the file", proc (): string =
-          let lines = listText(listed).split('\n')
-          var fields = lines[1].split(' ', 8)
-          fields[8] = "/forged" & fields[8]
-          lines[0] & "\n" & fields.join(" "))]:
-      test "a list naming the launcher's file under " & name & " is a loss":
-        # The file is the one the launcher listed, with its identity; only
-        # what the shim relies on where a maps device and inode do not name
-        # one file differs. The exemption the shim reports carries it, so the
-        # merge's token comparison sees it.
-        let script = work / "forge-other.sh"
-        writeFile(script, "#!" & controlShell() & "\nexec " & quoteShell(loader) & " " &
-          quoteShell(listed) & " " & quoteShell(input) &
-          " forge \"$REPRO_MONITOR_FRAGMENT_DIR/" & ListedImagesFileName &
-          "\" " & quoteShell(forge()) & "\n")
-        setFilePermissions(script, {fpUserRead, fpUserWrite, fpUserExec})
-        let run = monitored(@[script], @[listed])
-        check run.exitCode == 0
-        if run.exemptionsOf(listed) > 0:
-          # Where the shim does not check the namespace and path (a file
-          # system whose maps device and inode name one file), it exempts,
-          # and the merge must flag the exemption.
-          check run.losses("launcher did not list") >= 1
-          check run.completeness == mcIncomplete
-        else:
-          # On btrfs the shim itself refuses the entry. The forged list names
-          # no C runtime, so the shim may trap nothing in the process; then
-          # it says so and the capture is not complete.
-          check run.readRecorded or
-            (run.losses("C runtime could not be identified") >= 1 and
-             run.completeness == mcIncomplete)
+    proc listedFields(): seq[string] =
+      ## The launcher's line for `listed`: the stat device's two numbers, the
+      ## inode, size, two times, the maps device, the digest and the path.
+      listText(listed).split('\n')[1].split(' ', 8)
+
+    proc namesOneFile(): bool =
+      ## Whether a maps device and inode name one file where `listed` lies.
+      ## They do not on btrfs, which shows another device in stat.
+      let fields = listedFields()
+      fields[0] & ":" & fields[1] == fields[6]
+
+    proc edited(old, new: string): Run =
+      ## `listed`, read in a process whose list is the launcher's own but for
+      ## one place. The C runtime's lines stay as they are.
+      let script = work / "edit-list.sh"
+      writeFile(script, "#!" & controlShell() & "\nexec " & quoteShell(loader) &
+        " " & quoteShell(listed) & " " & quoteShell(input) &
+        " edit \"$REPRO_MONITOR_FRAGMENT_DIR/" & ListedImagesFileName & "\" " &
+        quoteShell(old) & " " & quoteShell(new) & "\n")
+      setFilePermissions(script, {fpUserRead, fpUserWrite, fpUserExec})
+      monitored(@[script], @[listed])
+
+    # Only what the shim relies on where a maps device and inode do not name
+    # one file differs. Elsewhere the shim exempts the file, its report carries
+    # the change, and the merge's token comparison sees it.
+    test "a list naming the launcher's file under another path for the file is a loss":
+      let shown = listedFields()[8]
+      let run = edited(" " & shown & "\n", " /forged" & shown & "\n")
+      check run.exitCode == 0
+      if namesOneFile():
+        check run.exemptionsOf(listed) == 1
+        check run.losses("launcher did not list") >= 1
+        check run.completeness == mcIncomplete
+      else:
+        # The shim itself refuses the entry and follows the library.
+        check run.exemptionsOf(listed) == 0
+        check run.readRecorded
+
+    test "a list naming the launcher's file under another mount namespace is a loss":
+      let run = edited("mnt-namespace " & $ownMountNamespace() & "\n",
+        "mnt-namespace " & $(ownMountNamespace() + 1) & "\n")
+      check run.exitCode == 0
+      if namesOneFile():
+        check run.exemptionsOf(listed) == 1
+        check run.losses("launcher did not list") >= 1
+        check run.completeness == mcIncomplete
+      else:
+        # The line holds for every entry. When the C runtime lies on such a file
+        # system too, the shim refuses its entry as well, may patch nothing,
+        # and says so.
+        check run.exemptionsOf(listed) == 0
+        check run.readRecorded or
+          (run.losses("C runtime could not be identified") >= 1 and
+           run.completeness == mcIncomplete)
 
     test "a list re-marking a listed image as a monitor shim is a loss":
       # The launcher listed the file as a plain listed image; the program
