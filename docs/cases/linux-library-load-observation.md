@@ -82,13 +82,19 @@ declared gap".
 The link map says which objects loaded, not what their lookup depended on. Under
 `full` evidence a library lookup also depends on every candidate the loader tried
 before the one that loaded, and a lookup that loaded nothing (an absent optional
-plugin, a failed `dlopen`) depends on all of them. The shim records each such
-candidate as an `mrPathProbe` with `probeResult == prAbsent`: the candidates the
-`dlopen` wrapper checks itself ([dlopen-runpath-transparency.md](dlopen-runpath-transparency.md)),
+plugin, a failed `dlopen`) depends on all of them.
+
+**Not built yet.** Today the shim records none of these candidates, so a capture
+does not show that a library which appears earlier in the search path would load
+instead. The rule to build: the shim records each such candidate that is absent as
+an `mrPathProbe` with `probeResult == prAbsent`: the candidates the `dlopen` wrapper
+checks itself ([dlopen-runpath-transparency.md](dlopen-runpath-transparency.md)),
 and those glibc's own search tries, including for `DT_NEEDED` entries. A library
 added earlier in the search path, or a plugin that appears later, therefore
-invalidates the capture. `reads-only` drops these probes like any failed lookup
-([evidence-scope.md](../contributors/evidence-scope.md) §3).
+invalidates the capture. A candidate can also exist and be passed over: a file of
+another ELF class or for another processor. Its content decides the result, so it is
+recorded as a file that was read. `reads-only` drops these probes like any failed
+lookup ([evidence-scope.md](../contributors/evidence-scope.md) §3).
 
 ## Alternatives considered
 

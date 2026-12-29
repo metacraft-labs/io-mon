@@ -9175,7 +9175,8 @@ enum { CT_DLOPEN_END_LIST = -1, CT_DLOPEN_NEXT_DIR = 0, CT_DLOPEN_HIT = 1 };
 static int ct_dlopen_candidate(const char *dir, const char *path) {
   /* As glibc's open_path and open_verify (elf/dl-load.c) decide it for `path`
      in `dir`. A file that is absent or may not be read, a directory that
-     cannot be reached, and a different ELF class are passed over. Any other
+     cannot be reached, a different ELF class and another machine's file are
+     passed over. Any other
      failure to open ends this search list, and the loader goes on to the
      next one. A short file and bad magic are real errors, so the search stops
      there. An existence-only probe changes a search into an absolute dlopen of (for
@@ -9199,10 +9200,25 @@ static int ct_dlopen_candidate(const char *dir, const char *path) {
     used += (size_t)n;
   }
   ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
-  int other = used == sizeof(header) &&
-      memcmp(header.e_ident, ELFMAG, SELFMAG) == 0 &&
-      header.e_ident[EI_CLASS] != (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32);
-  return other ? CT_DLOPEN_NEXT_DIR : CT_DLOPEN_HIT;
+  if (used != sizeof(header) || memcmp(header.e_ident, ELFMAG, SELFMAG) != 0)
+    return CT_DLOPEN_HIT;
+  if (header.e_ident[EI_CLASS] !=
+      (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32))
+    return CT_DLOPEN_NEXT_DIR;
+  /* This image's own header names the machine. glibc asks for it after the
+     byte order, the versions, the OS ABI with its version and the padding,
+     whose mismatch is an error. The highest version of the GNU ABI that it
+     takes differs per release, so here any one passes. */
+  const unsigned char *id = header.e_ident;
+  int as_expected = (id[EI_OSABI] == ELFOSABI_SYSV && id[EI_ABIVERSION] == 0) ||
+                    id[EI_OSABI] == ELFOSABI_GNU;
+  for (int i = EI_PAD; i < EI_NIDENT; ++i) as_expected &= id[i] == 0;
+  ElfW(Ehdr) own;
+  memcpy(&own, __ehdr_start, sizeof(own));
+  return as_expected && id[EI_DATA] == own.e_ident[EI_DATA] &&
+         id[EI_VERSION] == EV_CURRENT &&
+         header.e_version == EV_CURRENT && header.e_machine != own.e_machine
+      ? CT_DLOPEN_NEXT_DIR : CT_DLOPEN_HIT;
 }
 
 static int ct_dlopen_try_dir(const char *dir, size_t dirlen,
@@ -9286,13 +9302,43 @@ static void ct_dlopen_scratch_free(ct_dlopen_scratch *s) {
   errno = saved_errno;
 }
 
-/* Whether the loader knows the bare name `data->name` as a loaded object: it is
-   the object's DT_SONAME, or a name that a loaded object needed. */
-struct ct_dlopen_loaded_query { const char *name; int found; };
+/* The bare names that this image's search resolved. The loader was given the
+   path the search found, so unlike without the monitor it does not know the
+   object by the name the program used. Changed and read only inside a callback
+   of dl_iterate_phdr, whose lock also keeps the objects loaded. An object
+   unloaded and loaded again at the same address, from the same path, between
+   two uses of this list keeps its old names. */
+typedef struct ct_dlopen_opened {
+  struct ct_dlopen_opened *next;
+  unsigned long addr;
+  int loaded;               /* seen by the walk that is under way */
+  size_t path_at;           /* the loader's name for it, after name */
+  char name[];
+} ct_dlopen_opened;
+static ct_dlopen_opened *ct_dlopen_opened_names = NULL;
+
+/* Whether the loader knows a bare name as a loaded object: 1 when it is the
+   object's DT_SONAME, or a name that a loaded object needed; 2 when this image
+   opened the object by that name, with the loader's path for it. */
+struct ct_dlopen_loaded_query {
+  const char *name;
+  char *path;
+  size_t cap;
+  int found;
+};
 static int ct_dlopen_loaded_visit(struct dl_phdr_info *info, size_t size,
                                   void *data) {
   (void)size;
   struct ct_dlopen_loaded_query *query = (struct ct_dlopen_loaded_query *)data;
+  const char *own = info->dlpi_name != NULL ? info->dlpi_name : "";
+  for (ct_dlopen_opened *o = ct_dlopen_opened_names; o != NULL; o = o->next)
+    if (o->addr == (unsigned long)info->dlpi_addr &&
+        strcmp(o->name, query->name) == 0 &&
+        strcmp(o->name + o->path_at, own) == 0 && strlen(own) < query->cap) {
+      memcpy(query->path, own, strlen(own) + 1);
+      query->found = 2;
+      return 1;
+    }
   for (int i = 0; i < info->dlpi_phnum; ++i) {
     if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
     const ElfW(Dyn) *dynamic = (const ElfW(Dyn) *)(info->dlpi_addr +
@@ -9312,16 +9358,86 @@ static int ct_dlopen_loaded_visit(struct dl_phdr_info *info, size_t size,
   return 0;
 }
 
-static int ct_dlopen_loaded(const char *name) {
+static int ct_dlopen_loaded(const char *name, ct_dlopen_scratch *s) {
   /* 1: only a loaded object can be opened then; glibc adds a new one under the
    * same lock. 2 and 3: not known, so the search decides. */
   const int orphaned = ct_linux_loader_lock_orphaned();
   if (orphaned != 0) return orphaned == 1;
-  struct ct_dlopen_loaded_query query = {name, 0};
+  struct ct_dlopen_loaded_query query = {name, s->resolved,
+                                         sizeof(s->resolved), 0};
   stackable_linux_preload_enter_hook();
   dl_iterate_phdr(ct_dlopen_loaded_visit, &query);
   stackable_linux_preload_exit_hook();
   return query.found;
+}
+
+/* Put the fresh entry first on the list, and take out every entry whose object
+   is not loaded. */
+struct ct_dlopen_opened_update { ct_dlopen_opened *fresh, *gone; int started; };
+static int ct_dlopen_opened_visit(struct dl_phdr_info *info, size_t size,
+                                  void *data) {
+  (void)size;
+  struct ct_dlopen_opened_update *u = (struct ct_dlopen_opened_update *)data;
+  if (!u->started) {
+    u->started = 1;
+    u->fresh->next = ct_dlopen_opened_names;
+    ct_dlopen_opened_names = u->fresh;
+    for (ct_dlopen_opened *o = ct_dlopen_opened_names; o != NULL; o = o->next)
+      o->loaded = 0;
+  }
+  const char *own = info->dlpi_name != NULL ? info->dlpi_name : "";
+  for (ct_dlopen_opened *o = ct_dlopen_opened_names; o != NULL; o = o->next)
+    if (o->addr == (unsigned long)info->dlpi_addr &&
+        strcmp(o->name + o->path_at, own) == 0)
+      o->loaded = 1;
+  return 0;
+}
+static int ct_dlopen_opened_sweep(struct dl_phdr_info *info, size_t size,
+                                  void *data) {
+  /* The whole walk runs inside one call of the outer callback's lock: glibc's
+     lock is recursive, so the list cannot change between the two. */
+  (void)info; (void)size;
+  struct ct_dlopen_opened_update *u = (struct ct_dlopen_opened_update *)data;
+  dl_iterate_phdr(ct_dlopen_opened_visit, u);
+  ct_dlopen_opened **at = &ct_dlopen_opened_names;
+  while (*at != NULL) {
+    ct_dlopen_opened *o = *at;
+    if (o->loaded) { at = &o->next; continue; }
+    *at = o->next;
+    o->next = u->gone;
+    u->gone = o;
+  }
+  return 1;
+}
+
+/* Remember the bare name that the loader's object was opened by. The list is
+   read and changed only when dl_iterate_phdr is known to return. */
+static void ct_dlopen_note_opened(const char *name, void *handle) {
+  if (ct_linux_loader_lock_orphaned()) return;
+  int saved_errno = errno;
+  const struct link_map *map = (const struct link_map *)handle;
+  const char *path = map->l_name != NULL ? map->l_name : "";
+  size_t name_size = strlen(name) + 1, path_size = strlen(path) + 1;
+  ct_dlopen_opened *entry = strchr(path, '/') == NULL ? NULL :
+      (ct_dlopen_opened *)malloc(sizeof(*entry) + name_size + path_size);
+  if (entry != NULL) {
+    entry->next = NULL;
+    entry->addr = (unsigned long)map->l_addr;
+    entry->loaded = 0;
+    entry->path_at = name_size;
+    memcpy(entry->name, name, name_size);
+    memcpy(entry->name + name_size, path, path_size);
+    struct ct_dlopen_opened_update update = {entry, NULL, 0};
+    stackable_linux_preload_enter_hook();
+    dl_iterate_phdr(ct_dlopen_opened_sweep, &update);
+    stackable_linux_preload_exit_hook();
+    while (update.gone != NULL) {
+      ct_dlopen_opened *next = update.gone->next;
+      free(update.gone);
+      update.gone = next;
+    }
+  }
+  errno = saved_errno;
 }
 
 /* Returns `path` itself, or `s->resolved` holding the caller-relative
@@ -10991,12 +11107,17 @@ void *dlopen(const char *path, int flags) {
      RPATH/RUNPATH (not the shim's) before the real dlopen. See
      ct_linux_preload_resolve_dlopen_caller_path. */
   ct_dlopen_scratch *scratch = ct_dlopen_scratch_new(path);
-  if (scratch != NULL && ct_dlopen_loaded(path)) {
+  const int known = scratch != NULL ? ct_dlopen_loaded(path, scratch) : 0;
+  const char *rp = NULL;
+  if (known == 1) {
     ct_dlopen_scratch_free(scratch);
     scratch = NULL;
+  } else if (known == 2) {
+    rp = scratch->resolved;
   }
-  const char *rp = ct_linux_preload_resolve_dlopen_caller_path(
-      path, __builtin_return_address(0), scratch);
+  if (rp == NULL)
+    rp = ct_linux_preload_resolve_dlopen_caller_path(
+        path, __builtin_return_address(0), scratch);
   void *handle;
   if ((flags & RTLD_NOLOAD) != 0 && ct_unarmed_call_to_keep())
     /* It loads nothing: before the hooks are registered there is nothing to
@@ -11006,6 +11127,8 @@ void *dlopen(const char *path, int flags) {
     handle = ct_linux_preload_real_dlopen((char *)rp, flags);
   else
     handle = CT_CALL_HOOK(ct_dlopen_hook((char *)rp, flags));
+  if (handle != NULL && scratch != NULL && known == 0)
+    ct_dlopen_note_opened(path, handle);
   ct_dlopen_scratch_free(scratch);
   return handle;
 }
@@ -11015,12 +11138,18 @@ void *dlmopen(Lmid_t namespace_id, const char *path, int flags)
 void *dlmopen(Lmid_t namespace_id, const char *path, int flags) {
   ct_dlopen_scratch *scratch = ct_dlopen_scratch_new(path);
   /* Another namespace has loaded objects of its own. */
-  if (scratch != NULL && namespace_id == LM_ID_BASE && ct_dlopen_loaded(path)) {
+  const int known = scratch != NULL && namespace_id == LM_ID_BASE ?
+      ct_dlopen_loaded(path, scratch) : 0;
+  const char *rp = NULL;
+  if (known == 1) {
     ct_dlopen_scratch_free(scratch);
     scratch = NULL;
+  } else if (known == 2) {
+    rp = scratch->resolved;
   }
-  const char *rp = ct_linux_preload_resolve_dlopen_caller_path(
-      path, __builtin_return_address(0), scratch);
+  if (rp == NULL)
+    rp = ct_linux_preload_resolve_dlopen_caller_path(
+        path, __builtin_return_address(0), scratch);
   void *handle;
   if (CT_BYPASS() || ct_dlmopen_hook == NULL)
     handle = ct_linux_preload_real_dlmopen((long)namespace_id, (char *)rp,
@@ -11028,6 +11157,9 @@ void *dlmopen(Lmid_t namespace_id, const char *path, int flags) {
   else
     handle = CT_CALL_HOOK(ct_dlmopen_hook((long)namespace_id, (char *)rp,
                                           flags));
+  if (handle != NULL && scratch != NULL && known == 0 &&
+      namespace_id == LM_ID_BASE)
+    ct_dlopen_note_opened(path, handle);
   ct_dlopen_scratch_free(scratch);
   return handle;
 }

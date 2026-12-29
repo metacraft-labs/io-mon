@@ -247,6 +247,50 @@ int main(void) {
     check monitored.code == bare.code
     check monitored.output.strip() == bare.output.strip()
 
+  test "a library for another processor is passed over, as natively":
+    # Only e_machine differs (bytes 18 and 19): the same class and byte order.
+    # With another byte of e_ident changed as well the loader reports an error.
+    createDir(work / "othermachine")
+    var other = readFile(work / "privlib" / "libplug.so")
+    require other.len >= 64
+    let machine = ord(other[18]) or (ord(other[19]) shl 8)
+    let foreign = if machine == 183: 62 else: 183  # EM_X86_64, EM_AARCH64
+    other[18] = chr(foreign and 255)
+    other[19] = chr(foreign shr 8)
+    writeFile(work / "othermachine" / "libplug.so", other)
+    for (name, tag) in [("machine_runpath", "--enable-new-dtags"),
+                        ("machine_rpath", "--disable-new-dtags")]:
+      let app = buildApp(name, tag, "$ORIGIN/othermachine:$ORIGIN/privlib")
+      let bare = run(app, @[])
+      checkpoint(name & " native: " & bare.output)
+      require bare.code == 0
+      require "plug_answer=42" in bare.output
+      let monitored = captureRun(app, work / (name & ".iomon"))
+      checkpoint(name & " monitored: " & monitored.output)
+      check monitored.code == bare.code
+      check monitored.output.strip() == bare.output.strip()
+    # The GNU ABI, version 1: passed over like the plain one.
+    var gnu = other
+    gnu[7] = '\x03'
+    gnu[8] = '\x01'
+    # The byte order, the OS ABI (FreeBSD), the ABI's version, the padding.
+    for (name, bytes, code) in [("gnu", gnu, 0),
+        ("order", other[0 .. 4] & (if other[5] == '\x01': '\x02' else: '\x01') &
+          other[6 .. ^1], 1),
+        ("osabi", other[0 .. 6] & '\x09' & other[8 .. ^1], 1),
+        ("abiversion", other[0 .. 6] & "\x00\x01" & other[9 .. ^1], 1),
+        ("padding", other[0 .. 14] & '\x01' & other[16 .. ^1], 1)]:
+      createDir(work / "ident-" & name)
+      writeFile(work / "ident-" & name / "libplug.so", bytes)
+      let app = buildApp("ident_" & name, "--enable-new-dtags",
+        "$ORIGIN/ident-" & name & ":$ORIGIN/privlib")
+      let bare = run(app, @[])
+      checkpoint(name & " native: " & bare.output)
+      require bare.code == code
+      let monitored = captureRun(app, work / (name & "-ident.iomon"))
+      checkpoint(name & " monitored: " & monitored.output)
+      check monitored.code == bare.code
+
   test "a malformed candidate remains fatal even before a working library":
     createDir(work / "malformed")
     # Enough bytes to distinguish invalid magic from an accidentally short file.
@@ -387,6 +431,61 @@ int main(int argc, char **argv) {
     require bare.output.strip() == "noload=1 again=1 base=1 own=42"
     let monitored = run(snoopBin, @["run", "--depfile", work / "loaded.iomon",
       "--", loaded, first], childEnvWith([("REPRO_MONITOR_SHIM_LIB", shimLib)]))
+    checkpoint("monitored: " & monitored.output)
+    check monitored.code == bare.code
+    check monitored.output.strip() == bare.output.strip()
+
+  test "the name a library was opened by is the loaded library everywhere":
+    # The program opens libopened.so through its own search list. Its soname is
+    # another name. A library without a search list then asks for that name:
+    # the loader knows it while the library is loaded, and not afterwards.
+    writeFile(work / "opened.c", "int opened_answer(void) { return 5; }\n")
+    writeFile(work / "asker.c", """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+void *ask(int flags) {
+  void *volatile found = dlopen("libopened.so", RTLD_NOW | flags);
+  return found;
+}
+void *ask_base(void) {
+  void *volatile found = dlmopen(LM_ID_BASE, "libopened.so", RTLD_NOW);
+  return found;
+}
+""")
+    writeFile(work / "opener.c", """
+#include <dlfcn.h>
+#include <stdio.h>
+void *ask(int flags);
+void *ask_base(void);
+int main(void) {
+  int before = ask(RTLD_NOLOAD) != NULL;
+  void *first = dlopen("libopened.so", RTLD_NOW);
+  if (!first) return 3;
+  void *noload = ask(RTLD_NOLOAD), *again = ask(0), *base = ask_base();
+  printf("before=%d noload=%d again=%d base=%d", before, noload == first,
+         again == first, base == first);
+  if (noload) dlclose(noload);
+  if (again) dlclose(again);
+  if (base) dlclose(base);
+  dlclose(first);
+  printf(" after=%d\n", ask(0) != NULL);
+  return 0;
+}
+""")
+    for args in [@["-shared", "-fPIC", work / "opened.c",
+          "-Wl,-soname,libopened.so.1", "-o", work / "privlib" / "libopened.so"],
+        @["-shared", "-fPIC", work / "asker.c", "-ldl", "-o",
+          work / "libasker.so"],
+        @[work / "opener.c", work / "libasker.so", "-ldl", "-o",
+          work / "opener", "-Wl,--enable-new-dtags",
+          "-Wl,-rpath,$ORIGIN/privlib:$ORIGIN"]]:
+      let built = run(cc, args)
+      checkpoint(built.output)
+      require built.code == 0
+    let bare = run(work / "opener", @[])
+    checkpoint("unmonitored: " & bare.output)
+    require bare.output.strip() == "before=0 noload=1 again=1 base=1 after=0"
+    let monitored = captureRun(work / "opener", work / "opener.iomon")
     checkpoint("monitored: " & monitored.output)
     check monitored.code == bare.code
     check monitored.output.strip() == bare.output.strip()
