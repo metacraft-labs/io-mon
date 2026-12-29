@@ -782,15 +782,16 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.mentions(input)
     check run.completeness == mcComplete
 
-  test "a late shim: a start-up library's constructor read makes the capture incomplete":
-    # Initialised before the shim: not recordable, so it must be a loss.
+  test "a late shim: a start-up library's constructor read is kept and recorded":
+    # The library calls the shim's public functions before the hooks are armed.
     let env = @[(InputEnv, input)]
     check "initializer-read=initializer input" in unmonitored(@[startup], env)
     let run = monitoredLate(@[startup], env)
     check run.exitCode == 0
-    check run.mentions(input) or run.completeness == mcIncomplete
-    check run.completeness == mcIncomplete
-    check run.losses(ArmLoss) == 1
+    check run.records.anyIt(it.kind == mrFileOpen and it.path == input and
+      PrearmDetailToken & "=1" in it.detail)
+    check run.losses(ArmLoss) == 0
+    check run.completeness == mcComplete
 
   test "a late shim: a start-up library's constructor reading through syscall(2): kept and recorded":
     # A read made through syscall(2) before the hooks are armed is kept with
@@ -842,15 +843,16 @@ suite "a library initializer's reads are recorded or graded incomplete":
     check run.losses(ArmLoss) == 1
     check run.completeness == mcIncomplete
 
-  test "a late shim: a start-up constructor's write through syscall(2) stays a loss":
-    # Only reads and stats are kept: an open that writes is counted.
+  test "a late shim: a start-up constructor's write through syscall(2) is kept":
     let output = work / "initializer-output.txt"
     let env = @[(InputEnv, input), (ViaSyscallEnv, "1"), (WriteEnv, output)]
     check "initializer-read=initializer input" in unmonitored(@[startupKept], env)
     let run = monitoredLate(@[startupKept], env)
     check run.exitCode == 0
-    check run.losses(ArmLoss) == 1
-    check run.completeness == mcIncomplete
+    check run.records.anyIt(it.kind == mrFileWrite and it.path == output and
+      PrearmDetailToken & "=1" in it.detail)
+    check run.losses(ArmLoss) == 0
+    check run.completeness == mcComplete
 
   test "a late shim: kept reads of a start-up constructor that exits first are a loss":
     # The image ends before the shim records what it kept: the pre-arming

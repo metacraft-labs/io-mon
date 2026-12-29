@@ -1749,6 +1749,9 @@ typedef struct {
   const uint32_t *gnu;    /* DT_GNU_HASH */
   const uint32_t *sysv;   /* DT_HASH */
   const char *soname;
+  const ElfW(Half) *versions;           /* each symbol's version, or NULL */
+  const ElfW(Verdef) *defined_versions; /* the versions it defines, or NULL */
+  unsigned long defined_version_count;
 } repro_linux_symbols;
 
 static int repro_linux_same_text(const char *a, const char *b) {
@@ -1759,6 +1762,8 @@ static int repro_linux_same_text(const char *a, const char *b) {
 static void repro_linux_symbols_of(const struct link_map *object,
                                    repro_linux_symbols *out) {
   ElfW(Addr) symbols = 0, names = 0, gnu = 0, sysv = 0, soname = 0;
+  ElfW(Addr) versions = 0, defined = 0;
+  unsigned long defined_count = 0;
   int has_soname = 0;
   for (const ElfW(Dyn) *d = object->l_ld; d->d_tag != DT_NULL; ++d) {
     if (d->d_tag == DT_SYMTAB) symbols = d->d_un.d_ptr;
@@ -1766,6 +1771,9 @@ static void repro_linux_symbols_of(const struct link_map *object,
     else if (d->d_tag == DT_GNU_HASH) gnu = d->d_un.d_ptr;
     else if (d->d_tag == DT_HASH) sysv = d->d_un.d_ptr;
     else if (d->d_tag == DT_SONAME) { soname = d->d_un.d_val; has_soname = 1; }
+    else if (d->d_tag == DT_VERSYM) versions = d->d_un.d_ptr;
+    else if (d->d_tag == DT_VERDEF) defined = d->d_un.d_ptr;
+    else if (d->d_tag == DT_VERDEFNUM) defined_count = d->d_un.d_val;
   }
   /* glibc rewrites these to addresses, except in a read-only dynamic section
    * (the vDSO's), where they are still offsets. */
@@ -1775,6 +1783,9 @@ static void repro_linux_symbols_of(const struct link_map *object,
   out->names = (const char *)REPRO_AT(names);
   out->gnu = (const uint32_t *)REPRO_AT(gnu);
   out->sysv = (const uint32_t *)REPRO_AT(sysv);
+  out->versions = (const ElfW(Half) *)REPRO_AT(versions);
+  out->defined_versions = (const ElfW(Verdef) *)REPRO_AT(defined);
+  out->defined_version_count = defined_count;
 #undef REPRO_AT
   out->soname = has_soname && out->names != NULL ? out->names + soname : "";
 }
@@ -1784,9 +1795,30 @@ static int repro_linux_is_function(const ElfW(Sym) *sym) {
   return type == STT_FUNC || type == STT_GNU_IFUNC || type == STT_NOTYPE;
 }
 
-/* Whether the object defines `name` as a function. */
-static int repro_linux_defines(const repro_linux_symbols *in,
-                               const char *name) {
+/* Whether symbol `index` has the version asked for: NULL any, "" the one that
+ * a lookup without a version finds, else the one of that name.
+ * https://refspecs.linuxfoundation.org/LSB_5.0.0/LSB-Core-generic/LSB-Core-generic/symversion.html */
+static int repro_linux_version_fits(const repro_linux_symbols *in,
+                                    uint32_t index, const char *version) {
+  if (version == NULL || in->versions == NULL) return 1;
+  if (version[0] == '\0') return (in->versions[index] & 0x8000) == 0;
+  const char *at = (const char *)in->defined_versions;
+  for (unsigned long v = 0; at != NULL && v < in->defined_version_count; ++v) {
+    const ElfW(Verdef) *defined = (const ElfW(Verdef) *)at;
+    if (defined->vd_ndx == (in->versions[index] & 0x7fff))
+      return repro_linux_same_text(
+          in->names + ((const ElfW(Verdaux) *)(at + defined->vd_aux))->vda_name,
+          version);
+    if (defined->vd_next == 0) break;
+    at += defined->vd_next;
+  }
+  return 0;
+}
+
+/* The object's definition of `name` as a function in that version, or NULL. */
+static const ElfW(Sym) *repro_linux_definition(const repro_linux_symbols *in,
+                                               const char *name,
+                                               const char *version) {
   if (in->gnu != NULL) {
     /* https://flapenguin.me/elf-dt-gnu-hash; binutils, bfd/elflink.c */
     uint32_t h = 5381;
@@ -1794,23 +1826,24 @@ static int repro_linux_defines(const repro_linux_symbols *in,
       h = h * 33 + *c;
     const uint32_t buckets = in->gnu[0], first = in->gnu[1],
                    words = in->gnu[2], shift = in->gnu[3];
-    if (buckets == 0 || words == 0) return 0;
+    if (buckets == 0 || words == 0) return NULL;
     const ElfW(Addr) *bloom = (const ElfW(Addr) *)(in->gnu + 4);
     const unsigned bits = sizeof(ElfW(Addr)) * 8;
     const ElfW(Addr) word = bloom[(h / bits) % words];
     if (((word >> (h % bits)) & (word >> ((h >> shift) % bits)) & 1) == 0)
-      return 0;
+      return NULL;
     const uint32_t *bucket = (const uint32_t *)(bloom + words);
     const uint32_t *chain = bucket + buckets;
     uint32_t i = bucket[h % buckets];
-    if (i < first) return 0;
+    if (i < first) return NULL;
     for (;; ++i) {
       const uint32_t c = chain[i - first];
-      if ((c | 1) == (h | 1) && in->symbols[i].st_shndx != SHN_UNDEF &&
+      if ((c | 1) == (h | 1) && in->symbols[i].st_shndx != SHN_UNDEF && 
+          repro_linux_version_fits(in, i, version) &&
           repro_linux_is_function(&in->symbols[i]) &&
           repro_linux_same_text(in->names + in->symbols[i].st_name, name))
-        return 1;
-      if (c & 1) return 0;
+        return &in->symbols[i];
+      if (c & 1) return NULL;
     }
   }
   /* https://refspecs.linuxfoundation.org/elf/gabi4+/ch5.dynamic.html#hash */
@@ -1822,15 +1855,22 @@ static int repro_linux_defines(const repro_linux_symbols *in,
     h &= ~high;
   }
   const uint32_t buckets = in->sysv[0], entries = in->sysv[1];
-  if (buckets == 0) return 0;
+  if (buckets == 0) return NULL;
   for (uint32_t i = in->sysv[2 + h % buckets], seen = 0;
        i != 0 && i < entries && seen < entries;
        i = in->sysv[2 + buckets + i], ++seen)
-    if (in->symbols[i].st_shndx != SHN_UNDEF &&
+    if (in->symbols[i].st_shndx != SHN_UNDEF && 
+          repro_linux_version_fits(in, i, version) &&
         repro_linux_is_function(&in->symbols[i]) &&
         repro_linux_same_text(in->names + in->symbols[i].st_name, name))
-      return 1;
-  return 0;
+      return &in->symbols[i];
+  return NULL;
+}
+
+/* Whether the object defines `name` as a function. */
+static int repro_linux_defines(const repro_linux_symbols *in,
+                               const char *name) {
+  return repro_linux_definition(in, name, NULL) != NULL;
 }
 
 /* The number of entries of this image's own symbol table. */
@@ -1848,15 +1888,33 @@ static uint32_t repro_linux_symbol_count(const repro_linux_symbols *in) {
   return last + 1;
 }
 
-/* The C runtime's own objects, by SONAME: they define what this image calls,
- * and need no initializer for it. */
-static int repro_linux_c_runtime_soname(const char *soname) {
+/* The C runtime's own objects: they define what this image calls, and need no
+ * initializer for it. By SONAME, and by a version named GLIBC_ that they
+ * define, which a library that only took the name does not have. */
+static int repro_linux_c_runtime(const repro_linux_symbols *object) {
+  const char *soname = object->soname;
   static const char names[][24] = {
     "libc.so.6", "libpthread.so.0", "libdl.so.2", "librt.so.1", "libm.so.6",
     "ld-linux-x86-64.so.2", "ld-linux-armhf.so.3", "ld-linux-aarch64.so.1",
     "ld-linux.so.2", "ld-linux.so.3", "linux-vdso.so.1", "linux-gate.so.1"};
   for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
-    if (repro_linux_same_text(soname, names[i])) return 1;
+    if (repro_linux_same_text(soname, names[i])) {
+      if (soname[0] == 'l' && soname[5] == '-') return 1;  /* the vDSO */
+      const char *at = (const char *)object->defined_versions;
+      for (unsigned long v = 0; at != NULL && v < object->defined_version_count;
+           ++v) {
+        const ElfW(Verdef) *version = (const ElfW(Verdef) *)at;
+        const ElfW(Verdaux) *aux =
+            (const ElfW(Verdaux) *)(at + version->vd_aux);
+        const char *name = object->names + aux->vda_name;
+        if (name[0] == 'G' && name[1] == 'L' && name[2] == 'I' &&
+            name[3] == 'B' && name[4] == 'C' && name[5] == '_')
+          return 1;
+        if (version->vd_next == 0) break;
+        at += version->vd_next;
+      }
+      return 0;
+    }
   return 0;
 }
 
@@ -1892,7 +1950,7 @@ static int repro_linux_foreign_interposer(const struct link_map *self) {
     if (m == self || m->l_ld == NULL) continue;
     repro_linux_symbols other;
     repro_linux_symbols_of(m, &other);
-    if (repro_linux_c_runtime_soname(other.soname)) continue;
+    if (repro_linux_c_runtime(&other)) continue;
     const int executable = m == _r_debug.r_map;
     if (other.symbols == NULL || other.names == NULL ||
         (other.gnu == NULL && other.sysv == NULL)) {
@@ -1917,10 +1975,11 @@ static int repro_linux_foreign_interposer(const struct link_map *self) {
 }
 
 /* HOOK LIBRARIES BEHIND THIS IMAGE. A start-up object behind this image that
- * defines a function this image hooks is reported as an event loss. The
- * functions are all that this image exports, less those that record nothing
- * and those such a library does not forward; the exceptions are named, and
- * the list is checked against the exports, by
+ * defines a function this image hooks is followed by the hook runtime, or, for
+ * a function it does not follow, reported as an event loss. The functions are
+ * all that this image exports, less those that record nothing and those such a
+ * library does not forward; the exceptions are named, and the list is checked
+ * against the exports, by
  * tests/linux/test_io_mon_hook_library_beside_shim.nim. */
 static const char repro_linux_evidence_functions[][24] = {
   "open", "open64", "openat", "openat64", "creat", "creat64", "__open_2",
@@ -1940,7 +1999,7 @@ static const char repro_linux_evidence_functions[][24] = {
   "sendfile", "sendfile64", "copy_file_range", "splice", "connect", "pipe",
   "pipe2", "socketpair", "eventfd", "signalfd", "timerfd_create", "mmap",
   "mmap64", "mremap", "munmap", "mprotect", "pkey_mprotect", "dlopen",
-  "dlmopen", "dlsym", "getenv", "uname", "sysconf", "clock_gettime",
+  "dlmopen", "dlsym", "dlvsym", "getenv", "uname", "sysconf", "clock_gettime",
   "__clock_gettime64", "gettimeofday", "time", "__time64", "getrandom",
   "getentropy", "syscall", "fork", "_Fork", "clone", "execve", "execv",
   "execvp", "execvpe", "execl", "execle", "execlp", "fexecve", "execveat",
@@ -1948,9 +2007,78 @@ static const char repro_linux_evidence_functions[][24] = {
   "popen", "pclose", "wordexp", "wait", "waitpid", "wait3", "wait4",
   "waitid", "_exit", "_Exit"};
 
-/* The `index`th start-up object of that kind: 1 with its path and the first
- * such function it defines, 0 when there is none. Reads the loader's list
- * and symbol tables only. */
+/* Which of them the hook runtime follows through such a library
+ * (linux_preload_runtime.nim, "Hook libraries beside the shim"): the program's
+ * call is recorded once, and the library's own calls too. */
+extern int ct_linux_preload_next_handles(const char *name)
+    __attribute__((visibility("hidden")));
+
+static const int repro_linux_evidence_count =
+  sizeof(repro_linux_evidence_functions) /
+  sizeof(repro_linux_evidence_functions[0]);
+
+__attribute__((visibility("hidden")))
+int ct_linux_preload_evidence_function(const char *name) {
+  for (int i = 0; i < repro_linux_evidence_count; ++i)
+    if (repro_linux_same_text(repro_linux_evidence_functions[i], name))
+      return 1;
+  return 0;
+}
+
+static int repro_linux_searchable(const repro_linux_symbols *object) {
+  return object->symbols != NULL && object->names != NULL &&
+         (object->gnu != NULL || object->sysv != NULL);
+}
+
+/* The first such function the object defines, NULL when there is none. With
+ * `unfollowed`, the first the hook runtime does not follow. */
+static const char *repro_linux_hooks(const repro_linux_symbols *object,
+                                     int unfollowed) {
+  for (int i = 0; i < repro_linux_evidence_count; ++i) {
+    const char *name = repro_linux_evidence_functions[i];
+    if (repro_linux_defines(object, name) &&
+        !(unfollowed && ct_linux_preload_next_handles(name)))
+      return name;
+  }
+  return NULL;
+}
+
+static int repro_linux_is_shim(const repro_linux_symbols *object) {
+  return repro_linux_defines(object, "repro_linux_monitor_shim_image_marker");
+}
+
+/* The last start-up object on the loader's list, taken when this image is
+ * initialised: what `dlopen` loads later is appended after it. */
+static const struct link_map *repro_linux_last_start_object = NULL;
+
+static void repro_linux_note_start_objects(void) {
+  const struct link_map *last = _r_debug.r_map;
+  while (last != NULL && last->l_next != NULL) last = last->l_next;
+  const struct link_map *none = NULL;
+  __atomic_compare_exchange_n(&repro_linux_last_start_object, &none, last, 0,
+                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+
+/* 1: a start-up object behind this image; 2: one loaded later; 0: neither. */
+static int repro_linux_place(const struct link_map *object) {
+  if (__atomic_load_n(&repro_linux_last_start_object, __ATOMIC_ACQUIRE) == NULL)
+    repro_linux_note_start_objects();
+  const struct link_map *last =
+      __atomic_load_n(&repro_linux_last_start_object, __ATOMIC_ACQUIRE);
+  const struct link_map *self = repro_linux_own_start_entry();
+  if (self == NULL) return 0;
+  int place = 1, behind = 0;
+  for (const struct link_map *m = _r_debug.r_map; m != NULL; m = m->l_next) {
+    if (m == object) return place == 2 ? 2 : behind;
+    if (m == self) behind = 1;
+    if (m == last) place = 2;
+  }
+  return 0;
+}
+
+/* Every start-up object behind this image that the hook runtime cannot follow
+ * in full, by index: 1 with its path and the function that is the reason, 0
+ * when there is none. Reads the loader's list and symbol tables only. */
 __attribute__((visibility("hidden")))
 int repro_linux_hook_library_behind(int index, char **path, char **function) {
   const struct link_map *self = repro_linux_own_start_entry();
@@ -1959,19 +2087,11 @@ int repro_linux_hook_library_behind(int index, char **path, char **function) {
     if (m->l_ld == NULL) continue;
     repro_linux_symbols other;
     repro_linux_symbols_of(m, &other);
-    if (repro_linux_c_runtime_soname(other.soname)) continue;
-    const char *found = NULL;
-    if (other.symbols == NULL || other.names == NULL ||
-        (other.gnu == NULL && other.sysv == NULL)) {
-      found = "unknown";          /* its symbols cannot be looked up */
-    } else {
-      if (repro_linux_defines(&other, "repro_linux_monitor_shim_image_marker"))
-        continue;                 /* another copy of this image, standing down */
-      for (unsigned i = 0; found == NULL &&
-             i < sizeof(repro_linux_evidence_functions) /
-                 sizeof(repro_linux_evidence_functions[0]); ++i)
-        if (repro_linux_defines(&other, repro_linux_evidence_functions[i]))
-          found = repro_linux_evidence_functions[i];
+    const char *found = "unknown";        /* its symbols cannot be looked up */
+    if (repro_linux_searchable(&other)) {
+      if (repro_linux_c_runtime(&other) || repro_linux_is_shim(&other))
+        continue;           /* another copy of this image is standing down */
+      found = repro_linux_hooks(&other, 1);
     }
     if (found == NULL || index-- > 0) continue;
     *path = m->l_name != NULL ? m->l_name : (char *)"";
@@ -1980,6 +2100,362 @@ int repro_linux_hook_library_behind(int index, char **path, char **function) {
   }
   return 0;
 }
+
+/* For the hook runtime: whether a start-up library behind this image defines
+ * a function this image hooks. */
+__attribute__((visibility("hidden")))
+int ct_linux_preload_hook_library_present(void) {
+  const struct link_map *self = repro_linux_own_start_entry();
+  if (self == NULL) return 0;
+  for (const struct link_map *m = self->l_next; m != NULL; m = m->l_next) {
+    repro_linux_symbols other;
+    if (m->l_ld == NULL) continue;
+    repro_linux_symbols_of(m, &other);
+    if (repro_linux_searchable(&other) && !repro_linux_c_runtime(&other) &&
+        !repro_linux_is_shim(&other) && repro_linux_hooks(&other, 0) != NULL)
+      return 1;
+  }
+  return 0;
+}
+
+/* The hook library that holds `address`, when its next lookups pass this
+ * image by: it is behind this image, or was loaded later. */
+__attribute__((visibility("hidden")))
+const void *ct_linux_preload_hook_library_of(const void *address) {
+  Dl_info info;
+  struct link_map *map = NULL;
+  if (!dladdr1(address, &info, (void **)&map, RTLD_DL_LINKMAP) || map == NULL ||
+      map->l_ld == NULL || repro_linux_place(map) == 0)
+    return NULL;
+  repro_linux_symbols object;
+  repro_linux_symbols_of(map, &object);
+  if (!repro_linux_searchable(&object) || repro_linux_c_runtime(&object) ||
+      repro_linux_is_shim(&object) || repro_linux_hooks(&object, 0) == NULL)
+    return NULL;
+  return map;
+}
+
+/* For a hook library loaded later, why it cannot be followed in full, or
+ * NULL. A start-up one is reported when this image initialises. */
+__attribute__((visibility("hidden")))
+const char *ct_linux_preload_late_hook_gap(const void *library) {
+  const struct link_map *map = (const struct link_map *)library;
+  if (repro_linux_place(map) != 2) return NULL;
+  repro_linux_symbols object;
+  repro_linux_symbols_of(map, &object);
+  return repro_linux_hooks(&object, 1);
+}
+
+/* 0 when the object has no such function, else the answer of
+ * `ct_linux_preload_next_definition`. */
+static int repro_linux_defined_at(const struct link_map *object,
+                                  const char *name, const char *version,
+                                  void **address) {
+  repro_linux_symbols in;
+  if (object->l_ld == NULL) return 0;
+  repro_linux_symbols_of(object, &in);
+  if (!repro_linux_searchable(&in)) return 0;
+  const ElfW(Sym) *found = repro_linux_definition(&in, name, version);
+  if (found == NULL) return 0;
+  if ((found->st_info & 0xf) == STT_GNU_IFUNC) return -1;
+  *address = (void *)(object->l_addr + found->st_value);
+  /* Another copy of this image only passes calls on. */
+  return repro_linux_c_runtime(&in) || repro_linux_is_shim(&in) ? 1 : 2;
+}
+
+static const struct link_map *repro_linux_loaded_as(const char *needed) {
+  for (const struct link_map *m = _r_debug.r_map; m != NULL; m = m->l_next) {
+    repro_linux_symbols object;
+    if (m->l_ld == NULL) continue;
+    repro_linux_symbols_of(m, &object);
+    if (repro_linux_same_text(object.soname, needed)) return m;
+    const char *base = m->l_name != NULL ? m->l_name : "";
+    for (const char *c = base; *c != '\0'; ++c)
+      if (*c == '/') base = c + 1;
+    if (repro_linux_same_text(base, needed) ||
+        (m->l_name != NULL && repro_linux_same_text(m->l_name, needed)))
+      return m;
+  }
+  return NULL;
+}
+
+/* The first definition on the loader's list from `from` to the last start-up
+ * object. */
+static int repro_linux_defined_from(const struct link_map *from,
+                                    const char *name, const char *version,
+                                    void **address) {
+  const struct link_map *last =
+      __atomic_load_n(&repro_linux_last_start_object, __ATOMIC_ACQUIRE);
+  for (const struct link_map *m = from; m != NULL; m = m->l_next) {
+    const int found = repro_linux_defined_at(m, name, version, address);
+    if (found != 0) return found;
+    if (m == last) break;
+  }
+  return 0;
+}
+
+/* The first definition among the objects `from` needs, breadth first
+ * (dlopen(3), "dependency order"). */
+static int repro_linux_defined_below(const struct link_map *from,
+                                     const char *name, const char *version,
+                                     void **address) {
+  const struct link_map *queue[64];
+  int count = 1;
+  queue[0] = from;
+  for (int at = 0; at < count; ++at) {
+    if (at > 0) {
+      const int found =
+          repro_linux_defined_at(queue[at], name, version, address);
+      if (found != 0) return found;
+    }
+    repro_linux_symbols object;
+    if (queue[at]->l_ld == NULL) continue;
+    repro_linux_symbols_of(queue[at], &object);
+    if (object.names == NULL) continue;
+    for (const ElfW(Dyn) *d = queue[at]->l_ld; d->d_tag != DT_NULL; ++d) {
+      if (d->d_tag != DT_NEEDED) continue;
+      const struct link_map *needed =
+          repro_linux_loaded_as(object.names + d->d_un.d_val);
+      int seen = needed == NULL;
+      for (int i = 0; i < count && !seen; ++i) seen = queue[i] == needed;
+      if (seen) continue;
+      if (count == (int)(sizeof(queue) / sizeof(queue[0]))) return -1;
+      queue[count++] = needed;
+    }
+  }
+  return 0;
+}
+
+/* What the loader answers the object `map` (NULL: this image) for a lookup on
+ * RTLD_NEXT (`next`) or RTLD_DEFAULT; see the declaration in
+ * linux_preload_runtime.nim. A start-up object searches the start-up objects,
+ * for the next one those after it. One loaded later searches them for the
+ * default one, then itself and what it needs; for the next one, only what it
+ * needs. */
+__attribute__((visibility("hidden")))
+int ct_linux_preload_definition_for(const void *map, int next, const char *name,
+                                    const char *version, void **address) {
+  const struct link_map *from = map != NULL ? (const struct link_map *)map
+                                            : repro_linux_own_start_entry();
+  if (from == NULL) return 0;
+  const int place = repro_linux_place(from);
+  if (place != 2 && next)
+    return from == __atomic_load_n(&repro_linux_last_start_object,
+                                   __ATOMIC_ACQUIRE) ? 0
+        : repro_linux_defined_from(from->l_next, name, version, address);
+  if (!next) {
+    int found = repro_linux_defined_from(_r_debug.r_map, name, version, address);
+    if (found == 0 && place == 2)
+      found = repro_linux_defined_at(from, name, version, address);
+    if (found != 0 || place != 2) return found;
+  }
+  return repro_linux_defined_below(from, name, version, address);
+}
+
+/* The C runtime's definition: 1 with its address, -1 an IFUNC, 0 none. */
+static int repro_linux_runtime_definition(const char *name, void **address) {
+  int answer = 0;
+  for (const struct link_map *m = _r_debug.r_map; m != NULL; m = m->l_next) {
+    repro_linux_symbols object;
+    if (m->l_ld == NULL) continue;
+    repro_linux_symbols_of(m, &object);
+    if (!repro_linux_searchable(&object) || !repro_linux_c_runtime(&object))
+      continue;
+    const int found = repro_linux_defined_at(m, name, "", address);
+    if (found == 1) return 1;
+    if (found != 0) answer = -1;
+  }
+  return answer;
+}
+
+__attribute__((visibility("hidden")))
+void *ct_linux_preload_runtime_definition(const char *name) {
+  void *address = NULL;
+  return repro_linux_runtime_definition(name, &address) == 1 ? address : NULL;
+}
+
+__attribute__((visibility("hidden")))
+int ct_linux_preload_runtime_defines(const char *name) {
+  void *address = NULL;
+  return repro_linux_runtime_definition(name, &address) != 0;
+}
+
+/* The function of the list above whose code is at `address` in the C runtime,
+ * or NULL: the C runtime gives many of them a second name (`__open`). */
+__attribute__((visibility("hidden")))
+const char *ct_linux_preload_evidence_at(const void *address) {
+  static void *at[sizeof(repro_linux_evidence_functions) /
+                  sizeof(repro_linux_evidence_functions[0])];
+  static int known = 0;
+  if (address == NULL) return NULL;
+  if (!__atomic_load_n(&known, __ATOMIC_ACQUIRE)) {
+    for (int i = 0; i < repro_linux_evidence_count; ++i)
+      __atomic_store_n(&at[i], ct_linux_preload_runtime_definition(
+                                 repro_linux_evidence_functions[i]),
+                       __ATOMIC_RELAXED);
+    __atomic_store_n(&known, 1, __ATOMIC_RELEASE);
+  }
+  for (int i = 0; i < repro_linux_evidence_count; ++i)
+    if (__atomic_load_n(&at[i], __ATOMIC_RELAXED) == address)
+      return repro_linux_evidence_functions[i];
+  return NULL;
+}
+
+/* THE VERSIONED LOOKUP. dlvsym(3) answers a pseudo-handle relative to its
+ * caller, as dlsym does, so this image's definition is an entry stub that ends
+ * in a jump to the C runtime's (linux_preload_runtime.nim, "RTLD_NEXT and
+ * RTLD_DEFAULT are answered relative to the caller"). Only a hook library's
+ * lookup of a function this image hooks is answered here. This image itself
+ * calls the C runtime's through `ct_linux_preload_runtime_dlvsym`. */
+extern void *ct_linux_preload_versioned_answer(void *handle, const char *name,
+                                               const char *version,
+                                               const void *caller,
+                                               void *real_dlvsym)
+    __attribute__((visibility("hidden")));
+__attribute__((visibility("hidden"), used))
+void *ct_linux_preload_dlvsym_entry_real = NULL;
+
+__attribute__((visibility("hidden")))
+void *ct_linux_preload_runtime_dlvsym(void) {
+  void *real =
+      __atomic_load_n(&ct_linux_preload_dlvsym_entry_real, __ATOMIC_ACQUIRE);
+  if (real == NULL) {
+    real = ct_linux_preload_runtime_definition("dlvsym");
+    __atomic_store_n(&ct_linux_preload_dlvsym_entry_real, real,
+                     __ATOMIC_RELEASE);
+  }
+  return real;
+}
+
+__attribute__((visibility("hidden"), used))
+void *ct_linux_preload_versioned_lookup(void *handle, const char *name,
+                                        const char *version,
+                                        const void *caller) {
+  int saved_errno = errno;
+  void *answer = ct_linux_preload_versioned_answer(
+      handle, name, version, caller, ct_linux_preload_runtime_dlvsym());
+  errno = saved_errno;
+  return answer;
+}
+
+#if defined(__x86_64__)
+__asm__(
+  ".pushsection .text\n"
+  ".globl ct_linux_preload_public_dlvsym\n"
+  ".type ct_linux_preload_public_dlvsym, @function\n"
+  "ct_linux_preload_public_dlvsym:\n"
+  "  .cfi_startproc\n"
+  "  endbr64\n"
+  "  pushq %rdi\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  pushq %rsi\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  pushq %rdx\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  movq 24(%rsp), %rcx\n"
+  "  call ct_linux_preload_versioned_lookup\n"
+  "  popq %rdx\n"
+  "  .cfi_adjust_cfa_offset -8\n"
+  "  popq %rsi\n"
+  "  .cfi_adjust_cfa_offset -8\n"
+  "  popq %rdi\n"
+  "  .cfi_adjust_cfa_offset -8\n"
+  "  testq %rax, %rax\n"
+  "  jnz 1f\n"
+  "  movq ct_linux_preload_dlvsym_entry_real(%rip), %rax\n"
+  "  testq %rax, %rax\n"
+  "  jz 1f\n"
+  "  jmp *%rax\n"
+  "1:\n"
+  "  ret\n"
+  "  .cfi_endproc\n"
+  ".size ct_linux_preload_public_dlvsym, .-ct_linux_preload_public_dlvsym\n"
+  ".popsection\n");
+#elif defined(__aarch64__)
+__asm__(
+  ".pushsection .text\n"
+  ".globl ct_linux_preload_public_dlvsym\n"
+  ".type ct_linux_preload_public_dlvsym, %function\n"
+  ".p2align 2\n"
+  "ct_linux_preload_public_dlvsym:\n"
+  "  .cfi_startproc\n"
+  "  hint #34\n"
+  "  stp x29, x30, [sp, #-48]!\n"
+  "  .cfi_def_cfa_offset 48\n"
+  "  .cfi_offset 29, -48\n"
+  "  .cfi_offset 30, -40\n"
+  "  mov x29, sp\n"
+  "  stp x0, x1, [sp, #16]\n"
+  "  str x2, [sp, #32]\n"
+  "  mov x3, x30\n"
+  "  bl ct_linux_preload_versioned_lookup\n"
+  "  mov x17, x0\n"
+  "  ldp x0, x1, [sp, #16]\n"
+  "  ldr x2, [sp, #32]\n"
+  "  ldp x29, x30, [sp], #48\n"
+  "  .cfi_def_cfa_offset 0\n"
+  "  .cfi_restore 29\n"
+  "  .cfi_restore 30\n"
+  "  cbnz x17, 1f\n"
+  "  adrp x16, ct_linux_preload_dlvsym_entry_real\n"
+  "  ldr x16, [x16, #:lo12:ct_linux_preload_dlvsym_entry_real]\n"
+  "  cbz x16, 1f\n"
+  "  br x16\n"
+  "1:\n"
+  "  mov x0, x17\n"
+  "  ret\n"
+  "  .cfi_endproc\n"
+  ".size ct_linux_preload_public_dlvsym, .-ct_linux_preload_public_dlvsym\n"
+  ".popsection\n");
+#elif defined(__arm__) && defined(__ARM_EABI__)
+__asm__(
+  ".pushsection .text\n"
+  ".arm\n"
+  ".globl ct_linux_preload_public_dlvsym\n"
+  ".type ct_linux_preload_public_dlvsym, %function\n"
+  ".p2align 2\n"
+  "ct_linux_preload_public_dlvsym:\n"
+  "  push {r0, r1, r2, lr}\n"
+  "  mov r3, lr\n"
+  "  bl ct_linux_preload_versioned_lookup\n"
+  "  mov r12, r0\n"
+  "  pop {r0, r1, r2, lr}\n"
+  "  cmp r12, #0\n"
+  "  bne 1f\n"
+  "  ldr r12, 3f\n"
+  "0:\n"
+  "  add r12, pc, r12\n"
+  "  ldr r12, [r12]\n"
+  "  cmp r12, #0\n"
+  "  bxne r12\n"
+  "1:\n"
+  "  mov r0, r12\n"
+  "  bx lr\n"
+  "  .p2align 2\n"
+  "3:\n"
+  "  .word ct_linux_preload_dlvsym_entry_real - (0b + 8)\n"
+  ".size ct_linux_preload_public_dlvsym, .-ct_linux_preload_public_dlvsym\n"
+  ".popsection\n");
+#endif
+#if defined(__aarch64__)
+#define REPRO_DLVSYM_BASE "GLIBC_2.17"
+#elif defined(__arm__)
+#define REPRO_DLVSYM_BASE "GLIBC_2.4"
+#else
+#define REPRO_DLVSYM_BASE "GLIBC_2.2.5"
+#endif
+#if defined(__x86_64__) || defined(__aarch64__) || \
+    (defined(__arm__) && defined(__ARM_EABI__))
+__asm__(
+  ".globl ct_linux_preload_public_dlvsym_base\n"
+  ".type ct_linux_preload_public_dlvsym_base, %function\n"
+  ".set ct_linux_preload_public_dlvsym_base, ct_linux_preload_public_dlvsym\n"
+  ".globl ct_linux_preload_public_dlvsym_2_34\n"
+  ".type ct_linux_preload_public_dlvsym_2_34, %function\n"
+  ".set ct_linux_preload_public_dlvsym_2_34, ct_linux_preload_public_dlvsym\n"
+  ".symver ct_linux_preload_public_dlvsym_base,dlvsym@" REPRO_DLVSYM_BASE "\n"
+  ".symver ct_linux_preload_public_dlvsym_2_34,dlvsym@@GLIBC_2.34\n");
+#endif
 
 /* `ct_linux_preload_image_active`'s answer, from the loader's list, which is
  * the global scope's order at start-up. A waiting image decides it here: a
@@ -2011,6 +2487,7 @@ static void repro_linux_mark_own_init_thread(int argc, char **argv,
 #if defined(__GLIBC__) && !defined(IO_MON_LINKER_LACKS_INIT_FIRST)
   extern char *program_invocation_name;
   const int named = argv != NULL && argv[0] != NULL;
+  repro_linux_note_start_objects();
   if (__environ == NULL && envp != NULL &&
       (program_invocation_name == NULL || program_invocation_name[0] == 0)) {
     const struct link_map *self = repro_linux_own_start_entry();
@@ -2250,21 +2727,22 @@ void ct_linux_preload_defer_unarmed_key(int kind, const char *name,
 
 #include <sys/uio.h>
 
-/* READS BEFORE ARMING. A read or a stat a library initialised before this
+/* CALLS BEFORE ARMING. A read, a write or a stat a library initialised before this
  * image makes through syscall(2) (python's mimalloc reads
  * /proc/sys/vm/overcommit_memory and draws getrandom that way, to stay off
  * its own allocator) is forwarded at once and KEPT here: the call, its
  * result, the absolute path it named (made absolute against the directory it
  * was relative to, as the kernel resolved it then) and the path a descriptor
  * it read named. Once the shim records, each is classified exactly as an
- * armed call (`replayPrearmRawCalls`), marked as made before arming, so the
- * read is in the capture. Only reads and stats are kept: an open that can
- * write or create, and every call not listed in `repro_linux_prearm_kind`,
- * stays a counted loss; so does a call whose path or descriptor cannot be
+ * armed call (`replayPrearmRawCalls`), marked as made before arming, so it is
+ * in the capture. The same calls made through this image's public functions
+ * are kept too (`ct_linux_preload_keep_unarmed_call`), and a connect with its
+ * peer. Every call not listed in `repro_linux_prearm_kind` stays a counted
+ * loss; so does a call whose path or descriptor cannot be
  * read back, and one the fixed-size table or arena cannot hold. The pre-
  * arming loss file (THE PRE-ARMING LOSS FILE) stands for the table until the
  * replay, so an image that ends before arming still reports it. */
-#define REPRO_LINUX_PREARM_RAW_CAP 64
+#define REPRO_LINUX_PREARM_RAW_CAP 256
 #define REPRO_LINUX_PREARM_ARENA (64 * 1024)
 typedef struct {
   int ready;
@@ -2285,8 +2763,8 @@ static unsigned long repro_linux_prearm_arena_used = 0;
 
 enum {
   REPRO_PREARM_NONE = 0,   /* not kept: counted */
-  REPRO_PREARM_PATH,       /* a path argument (open read-only, stat family) */
-  REPRO_PREARM_FD,         /* reads a descriptor */
+  REPRO_PREARM_PATH,       /* a path argument (open, stat family) */
+  REPRO_PREARM_FD,         /* reads or writes a descriptor */
   REPRO_PREARM_CLOSE,
   REPRO_PREARM_PLAIN       /* nothing to capture (getrandom, fstat) */
 };
@@ -2349,6 +2827,9 @@ static int repro_linux_prearm_kind(long number, const long args[6],
 #ifdef SYS_read
   case SYS_read:
 #endif
+#ifdef SYS_write
+  case SYS_write:
+#endif
     return REPRO_PREARM_FD;
 #ifdef SYS_close
   case SYS_close:
@@ -2364,14 +2845,10 @@ static int repro_linux_prearm_kind(long number, const long args[6],
   default:
     return REPRO_PREARM_NONE;
   }
-  /* An open: kept only when it can neither write nor create. */
-  if ((flags & O_ACCMODE) != O_RDONLY ||
-      (flags & (O_CREAT | O_TRUNC
+  /* An open. The file O_TMPFILE makes has no name to keep. */
 #ifdef O_TMPFILE
-                | O_TMPFILE
+  if ((flags & O_TMPFILE) == O_TMPFILE) return REPRO_PREARM_NONE;
 #endif
-                )) != 0)
-    return REPRO_PREARM_NONE;
   return REPRO_PREARM_PATH;
 }
 
@@ -2476,6 +2953,34 @@ static long repro_linux_prearm_abs_path(long dirfd, const char *program_path) {
   return off;
 }
 
+/* Enter a kept call in the table; counted when it is full. */
+static void repro_linux_prearm_publish(long number, const long args[6],
+                                       long result, long path_off, int path_arg,
+                                       int dirfd_arg, int fd, long fd_off) {
+  unsigned long slot =
+      __atomic_load_n(&repro_linux_prearm_raw_reserved, __ATOMIC_RELAXED);
+  while (slot != ~0UL &&
+         !__atomic_compare_exchange_n(&repro_linux_prearm_raw_reserved, &slot,
+                                      slot + 1, 1, __ATOMIC_RELAXED,
+                                      __ATOMIC_RELAXED)) {
+  }
+  if (slot >= REPRO_LINUX_PREARM_RAW_CAP) {
+    ct_linux_preload_note_unarmed_call();
+    return;
+  }
+  repro_linux_prearm_raw *call = &repro_linux_prearm_raws[slot];
+  call->number = number;
+  for (int i = 0; i < 6; ++i) call->args[i] = args[i];
+  call->result = result;
+  call->path_off = path_off;
+  call->path_arg = path_arg;
+  call->dirfd_arg = dirfd_arg;
+  call->fd = fd;
+  call->fd_off = fd_off;
+  call->closed = 0;
+  __atomic_store_n(&call->ready, 1, __ATOMIC_RELEASE);
+}
+
 /* Decided BEFORE a pre-arming syscall(2) call: 1 when it is kept (and
  * `repro_linux_prearm_keep` is called with its result), 0 when it is not. */
 static int repro_linux_prearm_keepable(long number, const long args[6]) {
@@ -2487,6 +2992,26 @@ static int repro_linux_prearm_keepable(long number, const long args[6]) {
 /* Keep a pre-arming syscall(2) call that `repro_linux_prearm_keepable`
  * accepted, with its kernel-style result (a negative errno on failure). A
  * call that cannot be kept is counted. */
+#define REPRO_PREARM_CONNECT_NUMBER (-1000L)
+
+/* Whether the descriptor is a socket whose connect is kept in the table. */
+static int repro_linux_prearm_connected(int fd) {
+  uint64_t device = 0, inode = 0;
+  int kind = 0;
+  if (!repro_linux_fd_identity_kind(fd, &device, &inode, &kind)) return 0;
+  unsigned long count =
+      __atomic_load_n(&repro_linux_prearm_raw_reserved, __ATOMIC_ACQUIRE);
+  if (count > REPRO_LINUX_PREARM_RAW_CAP) count = REPRO_LINUX_PREARM_RAW_CAP;
+  for (unsigned long i = 0; i < count; ++i) {
+    const repro_linux_prearm_raw *call = &repro_linux_prearm_raws[i];
+    if (__atomic_load_n(&call->ready, __ATOMIC_ACQUIRE) &&
+        call->number == REPRO_PREARM_CONNECT_NUMBER &&
+        call->args[4] == (long)device && call->args[5] == (long)inode)
+      return 1;
+  }
+  return 0;
+}
+
 static void repro_linux_prearm_keep(long number, const long args[6],
                                     long result) {
   int path_arg, dirfd_arg;
@@ -2531,6 +3056,10 @@ static void repro_linux_prearm_keep(long number, const long args[6],
         ct_linux_preload_note_unarmed_call();
         return;
       }
+      /* The answer of a peer whose connection is kept: that is its record. */
+      if (number == SYS_read && repro_linux_prearm_arena[fd_off] == '\0' &&
+          repro_linux_prearm_connected(fd))
+        return;
     }
   } else if (kind == REPRO_PREARM_CLOSE) {
     fd = (int)args[0];
@@ -2548,28 +3077,106 @@ static void repro_linux_prearm_keep(long number, const long args[6],
       }
     }
   }
-  unsigned long slot =
-      __atomic_load_n(&repro_linux_prearm_raw_reserved, __ATOMIC_RELAXED);
-  while (slot != ~0UL &&
-         !__atomic_compare_exchange_n(&repro_linux_prearm_raw_reserved, &slot,
-                                      slot + 1, 1, __ATOMIC_RELAXED,
-                                      __ATOMIC_RELAXED)) {
+  repro_linux_prearm_publish(number, args, result, path_off, path_arg,
+                             dirfd_arg, fd, fd_off);
+}
+
+/* A call through this image's public function. */
+__attribute__((visibility("hidden")))
+void ct_linux_preload_keep_unarmed_call(long number, long a0, long a1, long a2,
+                                        long a3, long result) {
+  const long args[6] = {a0, a1, a2, a3, 0, 0};
+  repro_linux_prearm_keep(number, args, result);
+}
+
+/* What a hook library did before arming that cannot be followed. `what` is a
+ * literal; the name is kept as the entry of the list of recorded functions. */
+static struct { const char *what, *name; int ready; }
+  repro_linux_prearm_losses[32];
+static int repro_linux_prearm_losses_reserved = 0;
+
+__attribute__((visibility("hidden")))
+int ct_linux_preload_keep_unarmed_loss(const char *what, const char *name) {
+  const int cap = (int)(sizeof(repro_linux_prearm_losses) /
+                        sizeof(repro_linux_prearm_losses[0]));
+  const char *kept = NULL;
+  for (int i = 0; i < repro_linux_evidence_count && kept == NULL; ++i)
+    if (repro_linux_same_text(repro_linux_evidence_functions[i], name))
+      kept = repro_linux_evidence_functions[i];
+  if (kept == NULL) return 0;
+  for (int i = 0; i < cap; ++i)
+    if (__atomic_load_n(&repro_linux_prearm_losses[i].ready,
+                        __ATOMIC_ACQUIRE) &&
+        repro_linux_prearm_losses[i].name == kept &&
+        repro_linux_prearm_losses[i].what == what)
+      return 1;
+  if (__atomic_load_n(&repro_linux_prearm_losses_reserved,
+                      __ATOMIC_RELAXED) >= cap)
+    return 0;
+  const int at = __atomic_fetch_add(&repro_linux_prearm_losses_reserved, 1,
+                                    __ATOMIC_RELAXED);
+  if (at >= cap) return 0;
+  repro_linux_prearm_mark();
+  repro_linux_prearm_losses[at].what = what;
+  repro_linux_prearm_losses[at].name = kept;
+  __atomic_store_n(&repro_linux_prearm_losses[at].ready, 1, __ATOMIC_RELEASE);
+  return 1;
+}
+
+/* The `index`th of them; 0 when there is none. */
+__attribute__((visibility("hidden")))
+int repro_linux_prearm_loss(int index, char **what, char **name) {
+  if (index >= (int)(sizeof(repro_linux_prearm_losses) /
+                     sizeof(repro_linux_prearm_losses[0])) ||
+      !__atomic_load_n(&repro_linux_prearm_losses[index].ready,
+                       __ATOMIC_ACQUIRE))
+    return 0;
+  *what = (char *)repro_linux_prearm_losses[index].what;
+  *name = (char *)repro_linux_prearm_losses[index].name;
+  return 1;
+}
+
+/* A connect before arming: the peer is asked for now, while the socket is
+ * there. `error` is its errno, 0 when it connected. Kept under a number no
+ * system call has, as the socket, the peer's pid and user, the address family
+ * and the socket's identity, with the endpoint for a path. */
+__attribute__((visibility("hidden")))
+void ct_linux_preload_keep_unarmed_connect(int fd, void *address,
+                                           unsigned int length, int error) {
+  if (error != 0 && !repro_linux_errno_is_connect_in_progress(error)) {
+    /* Nobody was reached. An address that was never read is not read here, and
+     * what a refused one named is counted. */
+    if (error != EFAULT && error != EINVAL && error != EBADF)
+      ct_linux_preload_note_unarmed_call();
+    return;
   }
-  if (slot >= REPRO_LINUX_PREARM_RAW_CAP) {
+  const int family = repro_linux_sockaddr_family(address, length);
+  if (family == 0) return;            /* it dissolves the socket's peer */
+  repro_linux_prearm_mark();
+  char endpoint[256];
+  int size = 0;
+  if (family == AF_UNIX)
+    size = repro_linux_sockaddr_un_path(address, length, endpoint,
+                                        (int)sizeof(endpoint));
+  else if (family == AF_INET || family == AF_INET6)
+    size = repro_linux_sockaddr_inet_dest(address, length, endpoint,
+                                          (int)sizeof(endpoint));
+  if (size < 0) size = 0;
+  const long at = repro_linux_prearm_reserve((unsigned long)size + 1);
+  uint64_t device = 0, inode = 0;
+  int kind = 0;
+  if (at < 0 || !repro_linux_fd_identity_kind(fd, &device, &inode, &kind)) {
     ct_linux_preload_note_unarmed_call();
     return;
   }
-  repro_linux_prearm_raw *call = &repro_linux_prearm_raws[slot];
-  call->number = number;
-  for (int i = 0; i < 6; ++i) call->args[i] = args[i];
-  call->result = result;
-  call->path_off = path_off;
-  call->path_arg = path_arg;
-  call->dirfd_arg = dirfd_arg;
-  call->fd = fd;
-  call->fd_off = fd_off;
-  call->closed = 0;
-  __atomic_store_n(&call->ready, 1, __ATOMIC_RELEASE);
+  memcpy(repro_linux_prearm_arena + at, endpoint, (size_t)size);
+  repro_linux_prearm_arena[at + size] = '\0';
+  const long args[6] = {
+    fd, family == AF_UNIX ? repro_linux_socket_peer_pid(fd) : 0,
+    family == AF_UNIX ? repro_linux_socket_peer_uid(fd) : -1, family,
+    (long)device, (long)inode};
+  repro_linux_prearm_publish(REPRO_PREARM_CONNECT_NUMBER, args, 0, at, -1, -1,
+                             fd, -1);
 }
 
 /* 1 when descriptor `fd` still names `expected` (a kept open's kernel
@@ -4430,18 +5037,33 @@ proc replayDeferredCalls() {.raises: [].} =
 
 proc replayPrearmRawCalls() {.raises: [].}
 
+const PrearmConnectNumber = clong(-1000)
+  ## `REPRO_PREARM_CONNECT_NUMBER`: a connect kept before arming.
+proc emitIpcConnect(fd, family: cint; endpoint: string; peerPid: uint64;
+                    peerUid: clong) {.raises: [].}
+
 proc reproLinuxHookLibraryBehind(index: cint; path, function: ptr cstring): cint
   {.importc: "repro_linux_hook_library_behind", cdecl, raises: [].}
 
+proc reproLinuxPrearmLoss(index: cint; what, name: ptr cstring): cint
+  {.importc: "repro_linux_prearm_loss", cdecl, raises: [].}
+
 proc reportHookLibrariesBehind() {.raises: [].} =
-  ## One event loss for each start-up library behind the shim that defines a
-  ## function the shim hooks (the C note "HOOK LIBRARIES BEHIND THIS IMAGE").
+  ## One event loss for each start-up library behind the shim that hooks
+  ## something the shim cannot follow it through (the C note "HOOK LIBRARIES
+  ## BEHIND THIS IMAGE").
   ## Asked once, at start-up; no call of the program pays for it.
   var index = 0.cint
   var path, function: cstring
   while reproLinuxHookLibraryBehind(index, addr path, addr function) != 0:
     emitEventLoss("hook library behind the shim: " & $path &
       " defines " & $function & " (startup)")
+    inc index
+  # What one did before the hooks were armed.
+  index = 0
+  while reproLinuxPrearmLoss(index, addr path, addr function) != 0:
+    emitEventLoss("hook library beside the shim: " & $path & " " & $function &
+      " (startup)")
     inc index
 
 proc reportCallsBeforeArming(source: string) {.raises: [].} =
@@ -6659,7 +7281,7 @@ var prearmRawReplayed: culong
 
 proc replayPrearmRawCalls() {.raises: [].} =
   ## Classify the syscall(2) calls kept before the hooks were armed (the C
-  ## note "READS BEFORE ARMING") exactly as the armed calls are, from what
+  ## note "CALLS BEFORE ARMING") exactly as the armed calls are, from what
   ## was captured when each ran: its absolute path in place of the path
   ## argument (AT_FDCWD in place of its directory), and what a descriptor it
   ## read named. Each record carries ` prearm=1`. A kept open whose
@@ -6678,6 +7300,15 @@ proc replayPrearmRawCalls() {.raises: [].} =
         addr callResult, addr path, addr pathArg, addr dirfdArg, addr fd,
         addr fdPath, addr closed) == 0:
       reproLinuxNoteUnarmedCall()
+      continue
+    if number == PrearmConnectNumber:
+      gPrearmReplay = true
+      emitIpcConnect(cint(args[0]), cint(args[3]), $path,
+        uint64(max(args[1], 0)), args[2])
+      recordExternalContent("localfd", "create", localFdChannelKey(
+        cint(args[0]), uint64(args[4]), uint64(args[5]), fkSocket),
+        cint(args[0]))
+      gPrearmReplay = false
       continue
     var a = args
     if path != nil and pathArg >= 0 and pathArg < 6:
@@ -7229,10 +7860,8 @@ proc recordIpcConnect(fd: cint; address: pointer;
   var peerPid: uint64 = 0
   var peerUid: clong = -1
   var endpoint = ""
-  var familyName = "af_other"
   case family
   of 1: # AF_UNIX
-    familyName = "af_unix"
     let pid = c_socket_peer_pid(fd)
     if pid > 0:
       peerPid = uint64(pid)
@@ -7249,7 +7878,6 @@ proc recordIpcConnect(fd: cint; address: pointer;
       endpoint = newString(n)
       copyMem(addr endpoint[0], addr buf[0], n)
   of 2, 10: # AF_INET / AF_INET6
-    familyName = "af_inet"
     # The destination ("a.b.c.d:port" / "[v6]:port"), as the macOS and Windows
     # shims record it. The peer of an INET socket has no pid to name, so the
     # address is the only thing that says WHERE the client went: a consumer
@@ -7263,7 +7891,17 @@ proc recordIpcConnect(fd: cint; address: pointer;
       copyMem(addr endpoint[0], addr buf[0], n)
   else:
     discard
+  emitIpcConnect(fd, family, endpoint, peerPid, peerUid)
+  true
 
+proc emitIpcConnect(fd, family: cint; endpoint: string; peerPid: uint64;
+                    peerUid: clong) {.raises: [].} =
+  ## The record of one connection, from what `recordIpcConnect` or the call kept
+  ## before arming learned of its peer.
+  let familyName = case family
+    of 1: "af_unix"
+    of 2, 10: "af_inet"
+    else: "af_other"
   var record = baseRecord(mrIpcConnect, moIpcConnect)
   record.childOsPid = peerPid
   record.result = int64(fd)
@@ -7274,7 +7912,6 @@ proc recordIpcConnect(fd: cint; address: pointer;
   if family == 1:
     record.detail.add blessedConnectToken(endpoint, peerUid)
   emitRecord(record)
-  true
 
 proc recordConnectAttempt(address: pointer; addrLen: uint32;
                           callResult: cint; err: cint) {.raises: [].} =
@@ -8099,6 +8736,51 @@ when defined(ioMonShimForkLockTest):
     ## calling thread's hold without releasing the lock (14).
     recordLockTest(addr recordLock, op, arg)
 
+proc forkBegins(parentSingle: cint)
+  {.importc: "ct_linux_preload_fork_begins", cdecl, raises: [].}
+proc forkChildTake(): cint
+  {.importc: "ct_linux_preload_fork_child_take", cdecl, raises: [].}
+
+proc resumeForkChild(parentSingle: cint) {.cdecl, raises: [].} =
+  ## What the child of a libc fork does before it may record. Run once, by the
+  ## fork hook, or before it as soon as the real fork returns when a hook library
+  ## forwards the fork and its own code comes first (C note "THE CHILD OF A FORK
+  ## THAT A HOOK LIBRARY FORWARDS").
+  let parentSingleThreaded = parentSingle != 0
+  let locksFree = forkChildLocksFree
+  forkChildLocksFree = false
+  # `inForkChild` is already set when the atfork child handler found a lock
+  # held, even by the forking thread itself in a single-threaded parent.
+  if (parentSingleThreaded or locksFree) and not inForkChild:
+    # Single-threaded parent ⇒ no sibling thread could hold a Nim lock across
+    # the fork, so the child can safely keep recording. A multi-threaded
+    # parent's child can too when no thread held a shim lock at the fork
+    # instant (sampled by the atfork child handler): libc fork ran every
+    # atfork handler, so glibc's and the private heap's own state is
+    # consistent, and every shim table is as a complete update left it.
+    # Reset the inherited
+    # (copy-on-write) fragment slot so the child writes its OWN fragment, then
+    # emit the child's process-start. This stops a fork-WITHOUT-exec child
+    # (e.g. a nix cc/clang-wrapper command-substitution subshell) from being
+    # flagged as an un-monitored subtree, and captures its I/O too. It only
+    # ADDS evidence — a later exec re-runs the constructor (a second
+    # process-start is expected and harmless; see t0-completeness).
+    withShimMuted:
+      discardFragmentSlotAfterFork()
+      # Re-attach the dep queue fresh in the child so its records
+      # publish through the child's own fd, not the parent's inherited mapping.
+      try: discardDepQueueAfterFork(depShmPath)
+      except CatchableError: discard
+    sampleKillDiag("fork-child-single")
+    recordProcessStart()
+  else:
+    # Multi-threaded parent and another thread held a shim lock at the fork:
+    # the child must avoid monitor bookkeeping until exec loads a fresh
+    # image and re-runs the preload constructor. A hook that would have
+    # produced evidence meanwhile reports the loss (`bypassEvidence`).
+    inForkChild = true
+    sampleKillDiag("fork-child-multi")
+
 proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
   # SEC-818: first, before the diagnostic below allocates
   # (`unseenForkCheck`).
@@ -8123,8 +8805,11 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
     try: flushFragmentBatch()
     except CatchableError: discard
   forkChildLocksFree = false
+  forkBegins(cint(parentSingleThreaded))
   callNext(ctx)
   let savedErrno = c_get_errno()
+  if ctx.result != 0:
+    discard forkChildTake()
   if ctx.result > 0:
     markChildInTreeLedger(int(ctx.result))
     var record = baseRecord(mrProcessSpawn, moExecute)
@@ -8133,39 +8818,8 @@ proc repro_hook_fork*(ctx: var ForkContext) {.raises: [].} =
     record.detail = "fork"
     emitRecord(record)
   elif ctx.result == 0:
-    let locksFree = forkChildLocksFree
-    forkChildLocksFree = false
-    # `inForkChild` is already set when the atfork child handler found a lock
-    # held, even by the forking thread itself in a single-threaded parent.
-    if (parentSingleThreaded or locksFree) and not inForkChild:
-      # Single-threaded parent ⇒ no sibling thread could hold a Nim lock across
-      # the fork, so the child can safely keep recording. A multi-threaded
-      # parent's child can too when no thread held a shim lock at the fork
-      # instant (sampled by the atfork child handler): libc fork ran every
-      # atfork handler, so glibc's and the private heap's own state is
-      # consistent, and every shim table is as a complete update left it.
-      # Reset the inherited
-      # (copy-on-write) fragment slot so the child writes its OWN fragment, then
-      # emit the child's process-start. This stops a fork-WITHOUT-exec child
-      # (e.g. a nix cc/clang-wrapper command-substitution subshell) from being
-      # flagged as an un-monitored subtree, and captures its I/O too. It only
-      # ADDS evidence — a later exec re-runs the constructor (a second
-      # process-start is expected and harmless; see t0-completeness).
-      withShimMuted:
-        discardFragmentSlotAfterFork()
-        # Re-attach the dep queue fresh in the child so its records
-        # publish through the child's own fd, not the parent's inherited mapping.
-        try: discardDepQueueAfterFork(depShmPath)
-        except CatchableError: discard
-      sampleKillDiag("fork-child-single")
-      recordProcessStart()
-    else:
-      # Multi-threaded parent and another thread held a shim lock at the fork:
-      # the child must avoid monitor bookkeeping until exec loads a fresh
-      # image and re-runs the preload constructor. A hook that would have
-      # produced evidence meanwhile reports the loss (`bypassEvidence`).
-      inForkChild = true
-      sampleKillDiag("fork-child-multi")
+    if forkChildTake() != 0:
+      resumeForkChild(cint(parentSingleThreaded))
   c_set_errno(savedErrno)
 
 proc repro_linux_raw_fork_sample(): cint {.cdecl, raises: [].} =
@@ -9046,6 +9700,32 @@ registerWordexpHook(repro_hook_wordexp)
 registerExitHook(repro_hook_exit)
 registerRawSyscallHook(repro_hook_raw_syscall)
 registerInlineRawSyscallDrain(repro_linux_drain_inline_events)
+proc ct_linux_preload_register_fork_child_ready(fn: pointer)
+  {.importc: "ct_linux_preload_register_fork_child_ready", raises: [].}
+proc ct_linux_preload_register_before_exec(fn: pointer)
+  {.importc: "ct_linux_preload_register_before_exec", raises: [].}
+proc ct_linux_preload_register_next_loss(fn: pointer)
+  {.importc: "ct_linux_preload_register_next_loss", raises: [].}
+
+proc repro_linux_before_forwarded_exec() {.cdecl, raises: [].} =
+  ## A hook library passes the program's exec on: write out what its function
+  ## recorded after the exec hook flushed, before the image is gone.
+  if shouldBypass():
+    return
+  drainInlineRawSyscallEvents()
+  reportShimSiteLosses()
+  discard repro_monitor_shim_flush()
+
+proc repro_linux_hook_library_loss(what, name: cstring) {.cdecl, raises: [].} =
+  if shouldBypass():
+    return
+  ensureInitializedPreservingErrno()
+  emitEventLoss("hook library beside the shim: " & $what & " " & $name)
+
+ct_linux_preload_register_fork_child_ready(cast[pointer](resumeForkChild))
+ct_linux_preload_register_before_exec(
+  cast[pointer](repro_linux_before_forwarded_exec))
+ct_linux_preload_register_next_loss(cast[pointer](repro_linux_hook_library_loss))
 registerUninjectableExecRecorder(repro_linux_record_uninjectable_exec)
 # Last: every hook above is registered, so from here on a program call is
 # recorded (the C note "HOOKS ARMED"). The calls that came earlier are

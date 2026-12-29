@@ -85,8 +85,9 @@ miss it passes the soname through unchanged, so glibc's caller-independent
 `ld.so.cache` + default paths still apply. glibc still attributes that call to the
 shim, so it also searches the shim's own `DT_RPATH`/`DT_RUNPATH`: the miss path
 matches unmonitored behaviour only while the shim carries no search path (see
-"Residual risks"). Runs under the shim's reentrancy guard so its own
-`getenv`/`access` don't recurse or record spurious deps. Only the path string
+"Residual risks"). The search opens files with raw system calls and reads
+`LD_LIBRARY_PATH` from `environ`, so it does not run another preloaded library's hooks
+of `open`, `access`, `readlink` or `getenv`, and records no spurious deps. Only the path string
 handed to the real `dlopen` changes; hook bodies, dlmopen namespace handling, vdso
 handling and all recording are untouched.
 

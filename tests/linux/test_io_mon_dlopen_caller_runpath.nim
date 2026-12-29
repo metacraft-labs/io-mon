@@ -261,3 +261,188 @@ int main(void) {
     checkpoint("malformed monitored: " & monitored.output)
     check monitored.code == bare.code
     check monitored.output.strip() == bare.output.strip()
+
+  test "the search runs no getenv or access hook of another library":
+    # The loader's search runs no hook, so neither may the shim's. A hook that
+    # calls `dlopen` itself, as these do, otherwise starts the next search,
+    # until the stack overflows. The program counts the hooks that run while
+    # its `dlopen` is under way, and once outside it to prove they are in place.
+    # `open` and `readlink` are not counted: after the load, outside the search,
+    # the shim uses them to inspect the library.
+    let hookLib = work / "libloads.so"
+    writeFile(work / "loads.c", """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <unistd.h>
+#define NEXT(name) ((__typeof__(&name))dlsym(RTLD_NEXT, #name))
+int hook_calls;
+static void load(void) {
+  void *h = dlopen("libplug.so", RTLD_LAZY | RTLD_NOLOAD);
+  if (h) dlclose(h);
+}
+char *getenv(const char *name) {
+  hook_calls++; load();
+  return NEXT(getenv)(name);
+}
+int access(const char *path, int mode) {
+  hook_calls++; load();
+  return NEXT(access)(path, mode);
+}
+ssize_t readlink(const char *path, char *out, size_t size) {
+  load();
+  return NEXT(readlink)(path, out, size);
+}
+int open(const char *path, int flags, ...) {
+  int mode = 0;
+  if (flags & O_CREAT) {
+    va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap);
+  }
+  load();
+  return NEXT(open)(path, flags, mode);
+}
+""")
+    # Its own search list, so that its lookups are searched for as well.
+    let built = run(cc, @["-shared", "-fPIC", work / "loads.c", "-o", hookLib,
+      "-ldl", "-Wl,--enable-new-dtags", "-Wl,-rpath,$ORIGIN/privlib"])
+    checkpoint(built.output)
+    require built.code == 0
+    writeFile(work / "counting.c", """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+/* Volatile, or the compiler drops calls whose result is not used. */
+static char *(*volatile own_getenv)(const char *) = getenv;
+static int (*volatile own_access)(const char *, int) = access;
+int main(void) {
+  volatile int *calls = (volatile int *)dlsym(RTLD_DEFAULT, "hook_calls");
+  if (!calls) return 3;
+  *calls = 0;
+  own_getenv("HOME");
+  own_access("/", F_OK);
+  int outside = *calls;
+  *calls = 0;
+  void *h = dlopen("libplug.so", RTLD_NOW);
+  int during = *calls;
+  if (!h) return 4;
+  printf("outside=%d during=%d answer=%d\n", outside >= 2, during,
+         ((int (*)(void))dlsym(h, "plug_answer"))());
+  return 0;
+}
+""")
+    let counting = work / "counting"
+    let program = run(cc, @[work / "counting.c", "-o", counting, "-ldl",
+      "-Wl,--enable-new-dtags", "-Wl,-rpath,$ORIGIN/privlib"])
+    checkpoint(program.output)
+    require program.code == 0
+    let bare = run(counting, @[], childEnvWith([("LD_PRELOAD", hookLib)]))
+    checkpoint("unmonitored: " & bare.output)
+    require bare.output.strip() == "outside=1 during=0 answer=42"
+    let monitored = captureRun(counting, work / "loads.iomon",
+      [("LD_PRELOAD", hookLib)])
+    checkpoint("monitored: " & monitored.output)
+    check monitored.code == bare.code
+    check monitored.output.strip() == bare.output.strip()
+
+  test "a name that is loaded already is the loaded library, not a search":
+    # The loader answers the name of a loaded object with that object, also
+    # when the caller's own search list holds another file of that name.
+    for (dir, answer) in {"privlib": "42", "envlib": "7"}:
+      writeFile(work / "same.c", "int same_answer(void) { return " & answer &
+        "; }\n")
+      let built = run(cc, @["-shared", "-fPIC", work / "same.c",
+        "-Wl,-soname,libsame.so.1", "-o", work / dir / "libsame.so.1"])
+      checkpoint(built.output)
+      require built.code == 0
+    writeFile(work / "loaded.c", """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+  void *first = dlopen(argv[1], RTLD_NOW);
+  if (!first) return 3;
+  void *noload = dlopen("libsame.so.1", RTLD_NOW | RTLD_NOLOAD);
+  void *again = dlopen("libsame.so.1", RTLD_NOW);
+  void *base = dlmopen(LM_ID_BASE, "libsame.so.1", RTLD_NOW);
+  void *own = dlmopen(LM_ID_NEWLM, "libsame.so.1", RTLD_NOW);
+  if (!again || !own) return 4;
+  printf("noload=%d again=%d base=%d own=%d\n", noload == first,
+         again == first, base == first,
+         ((int (*)(void))dlsym(own, "same_answer"))());
+  return 0;
+}
+""")
+    let loaded = work / "loaded"
+    let program = run(cc, @[work / "loaded.c", "-o", loaded, "-ldl",
+      "-Wl,--enable-new-dtags", "-Wl,-rpath,$ORIGIN/privlib"])
+    checkpoint(program.output)
+    require program.code == 0
+    let first = work / "envlib" / "libsame.so.1"
+    let bare = run(loaded, @[first])
+    checkpoint("unmonitored: " & bare.output)
+    require bare.output.strip() == "noload=1 again=1 base=1 own=42"
+    let monitored = run(snoopBin, @["run", "--depfile", work / "loaded.iomon",
+      "--", loaded, first], childEnvWith([("REPRO_MONITOR_SHIM_LIB", shimLib)]))
+    checkpoint("monitored: " & monitored.output)
+    check monitored.code == bare.code
+    check monitored.output.strip() == bare.output.strip()
+
+  test "a library the program may not read is passed over, as natively":
+    createDir(work / "unreadable")
+    let unreadable = work / "unreadable" / "libplug.so"
+    copyFile(work / "privlib" / "libplug.so", unreadable)
+    setFilePermissions(unreadable, {})
+    var probe: File
+    if probe.open(unreadable):          # root reads it all the same
+      probe.close()
+      skip()
+    else:
+      let app = buildApp("unreadable_app", "--enable-new-dtags",
+        "$ORIGIN/unreadable:$ORIGIN/privlib")
+      let bare = run(app, @[])
+      checkpoint("unmonitored: " & bare.output)
+      require "plug_answer=42" in bare.output
+      let depfile = work / "unreadable.iomon"
+      let monitored = captureRun(app, depfile)
+      checkpoint("monitored: " & monitored.output)
+      check monitored.code == bare.code
+      check monitored.output.strip() == bare.output.strip()
+      check readMonitorDepFile(depfile).completeness == mcComplete
+
+  test "a file that cannot be opened ends its list, not the search":
+    # A link to itself: open fails with ELOOP, neither absent nor forbidden.
+    createDir(work / "loop")
+    createSymlink("libplug.so", work / "loop" / "libplug.so")
+    # In LD_LIBRARY_PATH: the loader goes on to the RUNPATH.
+    let env = [("LD_LIBRARY_PATH", work / "loop")]
+    let bare = run(runpathApp, @[], childEnvWith(env))
+    checkpoint("unmonitored: " & bare.output)
+    require "plug_answer=42" in bare.output
+    let monitored = captureRun(runpathApp, work / "loop.iomon", env)
+    checkpoint("monitored: " & monitored.output)
+    check monitored.code == bare.code
+    check monitored.output.strip() == bare.output.strip()
+    # Ahead of a good directory in the same list: that list is over.
+    let app = buildApp("loop_app", "--enable-new-dtags",
+      "$ORIGIN/loop:$ORIGIN/privlib")
+    let bareList = run(app, @[])
+    checkpoint("same list, unmonitored: " & bareList.output)
+    require "dlopen-failed" in bareList.output
+    let monitoredList = captureRun(app, work / "looplist.iomon")
+    checkpoint("same list, monitored: " & monitoredList.output)
+    check monitoredList.code == bareList.code
+    # A directory that cannot be reached is passed over instead.
+    createSymlink("loopdir", work / "loopdir")
+    let dirApp = buildApp("loopdir_app", "--enable-new-dtags",
+      "$ORIGIN/loopdir:$ORIGIN/privlib")
+    let bareDir = run(dirApp, @[])
+    checkpoint("directory, unmonitored: " & bareDir.output)
+    require "plug_answer=42" in bareDir.output
+    let monitoredDir = captureRun(dirApp, work / "loopdir.iomon")
+    checkpoint("directory, monitored: " & monitoredDir.output)
+    check monitoredDir.code == bareDir.code
+    check monitoredDir.output.strip() == bareDir.output.strip()

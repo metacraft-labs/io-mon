@@ -1,7 +1,7 @@
 # Linker version script for the Linux preload shim (GNU ld / lld syntax:
 # https://sourceware.org/binutils/docs/ld/VERSION.html).
 #
-# The GLIBC_* nodes version the interposed `dlsym` exactly as glibc does, so a
+# The GLIBC_* nodes version the interposed `dlsym` and `dlvsym` as glibc does, so a
 # caller bound to either glibc symbol version reaches the shim's.
 #
 # The `local:` patterns keep the Nim runtime this `--app:lib` image is built
@@ -19,6 +19,7 @@
 GLIBC_2.2.5 {
   global:
     dlsym;
+    dlvsym;
   local:
     Nim*;
     nim*;
@@ -27,14 +28,17 @@ GLIBC_2.2.5 {
 GLIBC_2.4 {
   global:
     dlsym;
+    dlvsym;
 } GLIBC_2.2.5;
 
 GLIBC_2.17 {
   global:
     dlsym;
+    dlvsym;
 } GLIBC_2.4;
 
 GLIBC_2.34 {
   global:
     dlsym;
+    dlvsym;
 } GLIBC_2.17;

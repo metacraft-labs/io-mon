@@ -619,8 +619,12 @@ int main(int argc, char **argv) {
           check run.losses("launcher did not list") >= 1
           check run.completeness == mcIncomplete
         else:
-          # On btrfs the shim itself refuses the entry.
-          check run.readRecorded
+          # On btrfs the shim itself refuses the entry. The forged list names
+          # no C runtime, so the shim may trap nothing in the process; then
+          # it says so and the capture is not complete.
+          check run.readRecorded or
+            (run.losses("C runtime could not be identified") >= 1 and
+             run.completeness == mcIncomplete)
 
     test "a list re-marking a listed image as a monitor shim is a loss":
       # The launcher listed the file as a plain listed image; the program

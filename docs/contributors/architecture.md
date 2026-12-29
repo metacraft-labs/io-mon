@@ -265,15 +265,37 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   run's trusted state (SEC-748). A consumer that needs the capture to hold
   against the monitored code itself runs that code as a user that cannot
   write the run directory.
-- **Hook libraries beside the shim**: a start-up library behind the shim that
-  defines a function the shim hooks (`open`, `connect`, `execve`, ...) is
-  reported as one event loss, naming it ("hook library behind the shim"), so
-  the capture is `mcIncomplete`. The shim reads the loader's list and the
-  libraries' symbol tables once per process image; no call of the program
-  pays for it. The C runtime and a second copy of the shim are not hook
-  libraries. A new hook goes on the shim's list of these functions, or among
-  the exceptions the test names. Test:
-  `tests/linux/test_io_mon_hook_library_beside_shim.nim`.
+- **Hook libraries beside the shim**: another preloaded library may define
+  functions the shim hooks (`open`, `connect`, `execve`, ...) and pass the
+  program's calls on to the definition that follows it. Loaded after the shim,
+  it would ask the loader for the next definition and get the C runtime's, so
+  the calls it makes for itself would not be seen. The shim follows such a
+  library instead. This holds for a start-up library behind the shim and for
+  one loaded later with `dlopen`.
+  - _Lookups_: `dlsym` and `dlvsym`, on `RTLD_NEXT`, `RTLD_DEFAULT` or an
+    ordinary handle, are judged by what the loader would answer. When that is
+    the C runtime's code for a function the shim records, the library gets a
+    function of the shim's made for it. The C runtime's second names (`__open`)
+    are covered by this.
+  - _Calls_: before the shim passes the program's call on, it notes the call.
+    A library's call that equals the note is that same call and is passed on
+    without a second record. Any other call is the library's own and is recorded
+    like the program's. The shim's own work goes to the C runtime directly and
+    never enters such a library.
+  - _Losses_: a library that defines or looks up a function the shim records
+    but does not follow (`CT_NEXT_FUNCTIONS` and `CT_NEXT_ALIASES` in
+    `src/io_mon/hooks/linux_preload_runtime.nim` list the ones it follows) is
+    an event loss that names the function, so the capture is `mcIncomplete`.
+    So is a fifth such library in one process.
+  - _Cost_: without such a library, one load and one branch per forwarded call.
+    The loader's list and the symbol tables are read once per process image.
+
+  The C runtime and a second copy of the shim are not hook libraries. A new
+  hook goes on the shim's list of recorded functions, or among the exceptions
+  the first test names. Tests:
+  `tests/linux/test_io_mon_hook_library_beside_shim.nim`,
+  `tests/linux/test_io_mon_hook_library_calls_recorded.nim` and
+  `tests/linux/test_io_mon_hook_library_lookup_routes.nim`.
 - **Library initializers**: the loader runs a library's initializers (ELF
   constructors, `DT_INIT`, `DT_INIT_ARRAY`) itself, and they are the program's
   code, so what they read is an input like any other. Each one is either

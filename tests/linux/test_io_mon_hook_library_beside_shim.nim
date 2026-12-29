@@ -1,8 +1,10 @@
 ## Linux: a hook library preloaded behind the shim is reported.
 ##
 ## A start-up library behind the shim that defines a function the shim hooks
-## is reported as one event loss that names it, and the capture is incomplete.
-## The shim's list of those functions is every function it exports, less the
+## and cannot follow through such a library is reported as one event loss that
+## names it, and the capture is incomplete. One that defines only functions the
+## shim follows (test_io_mon_hook_library_calls_recorded.nim) is no loss. The
+## shim's list of those functions is every function it exports, less the
 ## exceptions named below with their reasons: a new hook has to be put in one
 ## of the two.
 ##
@@ -49,7 +51,7 @@ const forward = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <sys/socket.h>
+#include <stdio.h>
 #include <unistd.h>
 #include <stdint.h>
 #ifdef HOOK_ACCESS
@@ -57,10 +59,15 @@ int access(const char *path, int mode) {
   return ((int (*)(const char *, int))dlsym(RTLD_NEXT, "access"))(path, mode);
 }
 #endif
-#ifdef HOOK_CONNECT
-int connect(int fd, const struct sockaddr *to, socklen_t size) {
-  return ((int (*)(int, const struct sockaddr *, socklen_t))
-    dlsym(RTLD_NEXT, "connect"))(fd, to, size);
+#ifdef HOOK_RENAME
+int rename(const char *from, const char *to) {
+  return ((int (*)(const char *, const char *))dlsym(RTLD_NEXT, "rename"))(
+    from, to);
+}
+#endif
+#ifdef HOOK_UNLINK
+int unlink(const char *path) {
+  return ((int (*)(const char *))dlsym(RTLD_NEXT, "unlink"))(path);
 }
 #endif
 #ifdef HOOK_ARC4RANDOM
@@ -161,9 +168,9 @@ suite "io-mon Linux: a hook library beside the shim":
     check listed.toHashSet - expected == initHashSet[string]()
     check exceptions.toHashSet - exported == initHashSet[string]()
 
-  test "a library that defines a hooked function is one loss, naming it":
-    for (name, define, function) in [("access", "HOOK_ACCESS", "access"),
-                                     ("connect", "HOOK_CONNECT", "connect")]:
+  test "a library that hooks what the shim cannot follow is one loss, naming it":
+    for (name, define, function) in [("rename", "HOOK_RENAME", "rename"),
+                                     ("unlink", "HOOK_UNLINK", "unlink")]:
       let lib = library(name, define)
       let got = losses(lib)
       check not got.complete
@@ -171,16 +178,28 @@ suite "io-mon Linux: a hook library beside the shim":
       check got.losses.allIt(it.names(lib, function))
 
   test "a library that defines two is one loss, and two libraries are two":
-    let both = library("both", "HOOK_ACCESS", "HOOK_CONNECT")
+    let both = library("both", "HOOK_RENAME", "HOOK_UNLINK")
     check losses(both).losses.len == 1
-    let one = library("access", "HOOK_ACCESS")
+    let one = library("rename", "HOOK_RENAME")
     let got = losses(both & ":" & one)
     check got.losses.len == 2
     check got.losses.anyIt("behind the shim: " & both & " " in it)
     check got.losses.anyIt("behind the shim: " & one & " " in it)
 
-  test "control: no library, one that hooks nothing, one with arc4random":
-    for preload in ["", library("plain"),
+  test "a function it cannot follow is found behind one it can":
+    let lib = library("mixed", "HOOK_ACCESS", "HOOK_UNLINK")
+    let got = losses(lib)
+    check got.losses.len == 1
+    check got.losses.allIt(it.names(lib, "unlink"))
+
+  test "a library that only took the C runtime's name is still reported":
+    let named = work / "librt.so.1"
+    compile("-shared", "-fPIC", "-DHOOK_RENAME", "-Wl,-soname,librt.so.1",
+      work / "hook.c", "-o", named, "-ldl")
+    check losses(named).losses.anyIt(it.names(named, "rename"))
+
+  test "control: no library, one that hooks nothing, one with arc4random or access":
+    for preload in ["", library("plain"), library("access", "HOOK_ACCESS"),
                     library("arc4random", "HOOK_ARC4RANDOM")]:
       let got = losses(preload)
       check got.complete

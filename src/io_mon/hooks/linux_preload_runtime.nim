@@ -6752,6 +6752,469 @@ static int ct_preload_hooks_allowed(void) {
   _ct_exec_result; \
 })
 
+/* --- Hook libraries beside the shim -----------------------------------------
+ *
+ * A preloaded library behind this image can define functions this image hooks
+ * and forward them to the next definition. Then one call of the program passes
+ * both, and the library makes calls of its own. Both must be in the capture,
+ * the program's call once.
+ *
+ * Such a library asks dlsym for the next definition. It is given a function of
+ * this image made for that library and that name (ct_next_entries, below the
+ * public functions), which tells the two kinds of call apart:
+ *
+ *   - Before this image passes a call of the program on to such a library it
+ *     notes the call: the function's family, what the record holds of its
+ *     arguments (a path by its text), the thread and the stack position. A
+ *     call that equals the note is the program's: the note is used up, nothing
+ *     is recorded, and the call goes on to the definition that follows the
+ *     library, with a new note when that is another such library.
+ *   - Any other call is the library's own. It takes the path of a program call
+ *     through the hooks, whose real call is the definition that follows the
+ *     library (ct_next_base).
+ *
+ * The library's function runs at the program's hook depth, so its ordinary
+ * calls are recorded like the program's. A note that is not used up is dropped
+ * when the library returns. After a fork, in a vfork child, and when a jump has
+ * left the library's function, it does not match: the call may then be
+ * recorded twice.
+ *
+ * A call this image makes for its own work goes to the C runtime's definition
+ * and never enters such a library.
+ *
+ * Without such a library the cost is one load and branch per forwarded call.
+ * The loader's list is read by the monitor shim (linux_preload.nim, HOOK
+ * LIBRARIES BEHIND THIS IMAGE), through the weak functions below. */
+
+/* What the loader answers the object map (NULL: this image) for a function, on
+ * RTLD_NEXT (next) or RTLD_DEFAULT, in a version (empty: the default one): 1 in
+ * the C runtime, 2 in another object, 0 none, -1 one that cannot be called by
+ * its address (an IFUNC). */
+extern int ct_linux_preload_definition_for(const void *map, int next,
+                                           const char *name,
+                                           const char *version, void **address)
+    __attribute__((weak, visibility("hidden")));
+/* The C runtime's dlvsym: a call by name is this image's own entry. */
+extern void *ct_linux_preload_runtime_dlvsym(void)
+    __attribute__((weak, visibility("hidden")));
+/* The recorded function whose code is at the address in the C runtime. */
+extern const char *ct_linux_preload_evidence_at(const void *address)
+    __attribute__((weak, visibility("hidden")));
+/* The C runtime's own definition, or NULL. */
+extern void *ct_linux_preload_runtime_definition(const char *name)
+    __attribute__((weak, visibility("hidden")));
+/* Whether it has one, an IFUNC included. */
+extern int ct_linux_preload_runtime_defines(const char *name)
+    __attribute__((weak, visibility("hidden")));
+/* The hook library that holds an address, when a next lookup from it passes
+ * this image by; else NULL. */
+extern const void *ct_linux_preload_hook_library_of(const void *address)
+    __attribute__((weak, visibility("hidden")));
+/* Whether a start-up library behind this image is one. */
+extern int ct_linux_preload_hook_library_present(void)
+    __attribute__((weak, visibility("hidden")));
+/* Why a hook library loaded later cannot be followed in full, or NULL. */
+extern const char *ct_linux_preload_late_hook_gap(const void *map)
+    __attribute__((weak, visibility("hidden")));
+/* Whether the shim records calls of the function. */
+extern int ct_linux_preload_evidence_function(const char *name)
+    __attribute__((weak, visibility("hidden")));
+/* Keep a call made before the hooks are registered, by its system call number,
+ * arguments and kernel-style result, or count it when it cannot be kept. */
+extern void ct_linux_preload_keep_unarmed_call(long number, long a0, long a1,
+                                               long a2, long a3, long result)
+    __attribute__((weak, visibility("hidden")));
+extern void ct_linux_preload_keep_unarmed_connect(int fd, void *address,
+                                                  unsigned int length, int rc)
+    __attribute__((weak, visibility("hidden")));
+
+/* The functions a hook library can forward through this image. */
+#define CT_NEXT_FUNCTIONS(X) \
+  X(open) X(open64) X(openat) X(openat64) X(read) X(write) X(close) \
+  X(stat) X(lstat) X(access) X(connect) X(fork) X(clone) X(execve) \
+  X(execvp) X(execvpe) X(fexecve) X(execveat) X(posix_spawn) \
+  X(posix_spawnp) X(pidfd_spawn) X(pidfd_spawnp) X(system) X(popen) \
+  X(pclose) X(wordexp) X(waitpid) X(wait4) X(waitid) X(_exit) X(_Exit)
+/* More names a library can ask for, answered by one of the above. */
+#ifdef __LP64__
+#define CT_NEXT_ALIASES(X) \
+  X(stat64) X(lstat64) X(execv) X(wait) X(wait3)
+#else
+#define CT_NEXT_ALIASES(X) X(execv) X(wait) X(wait3)
+#endif
+
+#define CT_NEXT_ID(name) CT_NEXT_##name,
+enum ct_next_function {
+  CT_NEXT_FUNCTIONS(CT_NEXT_ID)
+  CT_NEXT_COUNT,
+  CT_NEXT_ALIAS_BASE = CT_NEXT_COUNT - 1,
+  CT_NEXT_ALIASES(CT_NEXT_ID)
+  CT_NEXT_NAMES
+};
+#undef CT_NEXT_ID
+#define CT_NEXT_NAME(name) #name,
+static const char *const ct_next_names[CT_NEXT_NAMES] = {
+  CT_NEXT_FUNCTIONS(CT_NEXT_NAME) CT_NEXT_ALIASES(CT_NEXT_NAME)
+};
+#undef CT_NEXT_NAME
+
+/* Whether a hook library that defines the function needs no loss for it. The
+ * three variadic ones are never forwarded here: such a library's own body runs
+ * for its own calls only, and starts the program by another one. */
+int ct_linux_preload_next_handles(const char *name)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_next_handles(const char *name) {
+  for (int i = 0; i < CT_NEXT_NAMES; ++i)
+    if (strcmp(name, ct_next_names[i]) == 0) return 1;
+  return strcmp(name, "execl") == 0 || strcmp(name, "execle") == 0 ||
+         strcmp(name, "execlp") == 0;
+}
+
+/* Families: functions a library can use one for another with the same
+ * arguments (open for openat, waitpid for wait). */
+enum ct_next_family {
+  CT_FAMILY_NONE = 0, CT_FAMILY_OPEN, CT_FAMILY_READ, CT_FAMILY_WRITE,
+  CT_FAMILY_CLOSE, CT_FAMILY_STAT, CT_FAMILY_ACCESS, CT_FAMILY_CONNECT,
+  CT_FAMILY_FORK, CT_FAMILY_CLONE, CT_FAMILY_EXEC, CT_FAMILY_SPAWN,
+  CT_FAMILY_SYSTEM, CT_FAMILY_POPEN, CT_FAMILY_PCLOSE, CT_FAMILY_WORDEXP,
+  CT_FAMILY_WAIT, CT_FAMILY_WAITID, CT_FAMILY_EXIT
+};
+
+struct ct_next_call {
+  int family;
+  long thread;
+  uintptr_t frame;
+  uint64_t text;
+  long a, b;
+};
+
+/* Entry 0 is this image; a hook library gets one of the others. */
+#define CT_NEXT_LIBRARIES 4
+struct ct_next_library {
+  const void *map;
+  void *target[CT_NEXT_COUNT];
+  unsigned char hooked[CT_NEXT_COUNT];
+};
+static struct ct_next_library ct_next_library[CT_NEXT_LIBRARIES + 1];
+static void *ct_next_runtime[CT_NEXT_COUNT];
+
+enum { CT_NEXT_UNKNOWN = 0, CT_NEXT_ABSENT, CT_NEXT_PRESENT };
+static int ct_next_state = CT_NEXT_UNKNOWN;
+
+/* The program's call being passed on, and the library whose next definition is
+ * the real call (0: this image), with the thread that set it: a vfork child
+ * shares both with its parent. */
+static __thread struct ct_next_call ct_next_program_call;
+static __thread int ct_next_base = 0;
+static __thread long ct_next_base_thread = 0;
+/* Set by a hook just before its real call, and taken by that call. A real call
+ * inside a hook without it is this image's own work. */
+static __thread int ct_next_serving = 0;
+
+static int ct_leave_hook_depth(void);
+static void ct_resume_hook_depth(int depth);
+
+static long ct_next_thread(void) {
+  return ct_raw_syscall6(SYS_gettid, 0, 0, 0, 0, 0, 0);
+}
+
+static void ct_next_fill(int index, const void *map) {
+  struct ct_next_library *library = &ct_next_library[index];
+  for (int fn = 0; fn < CT_NEXT_COUNT; ++fn) {
+    void *address = NULL;
+    int found = ct_linux_preload_definition_for(map, 1, ct_next_names[fn],
+                                                "", &address);
+    __atomic_store_n(&library->hooked[fn], found == 2, __ATOMIC_RELAXED);
+    __atomic_store_n(&library->target[fn], found > 0 ? address : NULL,
+                     __ATOMIC_RELEASE);
+    if (__atomic_load_n(&ct_next_runtime[fn], __ATOMIC_ACQUIRE) == NULL)
+      __atomic_store_n(&ct_next_runtime[fn],
+                       ct_linux_preload_runtime_definition(ct_next_names[fn]),
+                       __ATOMIC_RELEASE);
+  }
+}
+
+static int ct_next_supported(void) {
+  return ct_linux_preload_definition_for != NULL &&
+         ct_linux_preload_runtime_definition != NULL &&
+         ct_linux_preload_runtime_defines != NULL &&
+         ct_linux_preload_hook_library_of != NULL &&
+         ct_linux_preload_hook_library_present != NULL &&
+         ct_linux_preload_evidence_function != NULL &&
+         ct_linux_preload_evidence_at != NULL;
+}
+
+/* Decided at the first forwarded call, or when this image initialises. Two
+ * threads may both decide: they write the same. */
+static int ct_next_learn(void) {
+  int state = CT_NEXT_ABSENT;
+  if (ct_next_supported() && !ct_preload_image_stands_down() &&
+      ct_linux_preload_hook_library_present()) {
+    ct_next_fill(0, NULL);
+    state = CT_NEXT_PRESENT;
+  }
+  int unknown = CT_NEXT_UNKNOWN;
+  __atomic_compare_exchange_n(&ct_next_state, &unknown, state, 0,
+                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  return __atomic_load_n(&ct_next_state, __ATOMIC_ACQUIRE) == CT_NEXT_PRESENT;
+}
+
+static inline int ct_next_on(void) {
+  int state = __atomic_load_n(&ct_next_state, __ATOMIC_ACQUIRE);
+  if (__builtin_expect(state == CT_NEXT_ABSENT, 1)) return 0;
+  return state == CT_NEXT_PRESENT || ct_next_learn();
+}
+
+/* A digest of the text at the program's pointer (length < 0: a string). Read
+ * with process_vm_readv, which reports an unreadable address the kernel would
+ * answer EFAULT to; then, or where that call is refused, the pointer stands
+ * for the text. first gets the first byte. */
+static uint64_t ct_next_text(const char *text, long length, char *first) {
+  uint64_t digest = 14695981039346656037ull;    /* FNV-1a, 64 bits */
+  *first = '\0';
+  if (text == NULL) return 0;
+  long self = ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  char chunk[512];
+  long at = 0;
+  while (at < PATH_MAX && (length < 0 || at < length)) {
+    size_t want = 4096 - ((uintptr_t)(text + at) & 4095);
+    if (want > sizeof(chunk)) want = sizeof(chunk);
+    if (length >= 0 && want > (size_t)(length - at)) want = (size_t)(length - at);
+    struct iovec local = {chunk, want};
+    struct iovec remote = {(void *)(text + at), want};
+    long got = ct_raw_syscall6(SYS_process_vm_readv, self, (long)&local, 1,
+                               (long)&remote, 1, 0);
+    if (got <= 0) return (uint64_t)(uintptr_t)text;
+    if (at == 0) *first = chunk[0];
+    for (long i = 0; i < got; ++i) {
+      if (length < 0 && chunk[i] == '\0') return digest;
+      digest = (digest ^ (unsigned char)chunk[i]) * 1099511628211ull;
+    }
+    at += got;
+  }
+  return digest;
+}
+
+static void ct_next_describe(struct ct_next_call *call, int family,
+                             const char *text, long length, long a, long b) {
+  char first;
+  call->text = ct_next_text(text, length, &first);
+  /* An absolute path does not depend on the directory. */
+  if (first == '/' && (family == CT_FAMILY_OPEN || family == CT_FAMILY_EXEC))
+    a = AT_FDCWD;
+  call->a = a;
+  call->b = b;
+  call->thread = ct_next_thread();
+  call->family = family;
+}
+
+/* Whether the call is the program's call that was passed on; uses it up. */
+static __attribute__((noinline)) int ct_next_take(int family, const char *text,
+                                                  long length, long a, long b) {
+  struct ct_next_call *noted = &ct_next_program_call;
+  if (noted->family != family) return 0;
+  int saved_errno = errno;
+  struct ct_next_call call;
+  ct_next_describe(&call, family, text, length, a, b);
+  int same = noted->thread == call.thread &&
+             noted->frame > (uintptr_t)__builtin_frame_address(0) &&
+             noted->text == call.text && noted->a == call.a &&
+             noted->b == call.b;
+  if (same) noted->family = CT_FAMILY_NONE;
+  errno = saved_errno;
+  return same;
+}
+
+struct ct_onward {
+  int entered;
+  int depth;
+  int base;
+  long base_thread;
+  struct ct_next_call noted;
+};
+
+static long ct_next_missing(void) {
+  errno = ENOSYS;
+  return -1;
+}
+
+/* The function a forwarded call goes to: first for this image, else the one
+ * that follows the library the call came from. When it is a hook library's,
+ * the call is noted and this image's state is set as the program's. */
+static __attribute__((noinline)) void *ct_onward_begin(
+    struct ct_onward *onward, int fn, void *first, int family,
+    const char *text, long length, long a, long b) {
+  int saved_errno = errno;
+  int serving = ct_next_serving;
+  ct_next_serving = 0;
+  onward->entered = 0;
+  if (ct_next_base != 0 && ct_next_base_thread != ct_next_thread())
+    ct_next_base = 0;
+  int base = ct_next_base;
+  void *runtime = __atomic_load_n(&ct_next_runtime[fn], __ATOMIC_ACQUIRE);
+  void *target = base == 0 ? first :
+      __atomic_load_n(&ct_next_library[base].target[fn], __ATOMIC_ACQUIRE);
+  if (target == NULL) target = runtime;
+  if (target == NULL) target = (void *)ct_next_missing;
+  if (__atomic_load_n(&ct_next_library[base].hooked[fn], __ATOMIC_ACQUIRE)) {
+    if (!serving && stackable_linux_preload_current_depth() > 0) {
+      if (runtime != NULL) target = runtime;    /* this image's own work */
+    } else {
+      onward->entered = 1;
+      onward->noted = ct_next_program_call;
+      onward->base = base;
+      onward->base_thread = ct_next_base_thread;
+      ct_next_describe(&ct_next_program_call, family, text, length, a, b);
+      ct_next_program_call.frame = (uintptr_t)onward;
+      ct_next_base = 0;
+      onward->depth = ct_leave_hook_depth();
+    }
+  }
+  errno = saved_errno;
+  return target;
+}
+
+static void ct_onward_end(struct ct_onward *onward) {
+  if (!onward->entered) return;
+  int saved_errno = errno;
+  /* A note of a frame that a jump has left is not taken up again. */
+  if (onward->noted.frame > (uintptr_t)onward)
+    ct_next_program_call = onward->noted;
+  else
+    ct_next_program_call.family = CT_FAMILY_NONE;
+  ct_next_base = onward->base;
+  ct_next_base_thread = onward->base_thread;
+  ct_resume_hook_depth(onward->depth);
+  errno = saved_errno;
+}
+
+/* The real call of a forwarder: the slot itself, or through the above. */
+#define CT_ONWARD(fn, slot, family, text, length, a, b, ...) do { \
+    if (__builtin_expect(ct_next_on(), 0)) { \
+      struct ct_onward _onward; \
+      __typeof__(slot) _onward_fn = (__typeof__(slot))ct_onward_begin( \
+          &_onward, CT_NEXT_##fn, (void *)(slot), family, \
+          (const char *)(text), (long)(length), (long)(a), (long)(b)); \
+      __typeof__(_onward_fn(__VA_ARGS__)) _onward_result = \
+          _onward_fn(__VA_ARGS__); \
+      ct_onward_end(&_onward); \
+      return _onward_result; \
+    } \
+    return (slot)(__VA_ARGS__); \
+  } while (0)
+
+/* Said by a hook right before its real call: that call serves the program. */
+void ct_linux_preload_serve_program(void) __attribute__((visibility("hidden")));
+void ct_linux_preload_serve_program(void) {
+  if (__builtin_expect(ct_next_on(), 0)) ct_next_serving = 1;
+}
+
+/* THE CHILD OF A FORK THAT A HOOK LIBRARY FORWARDS returns through that
+ * library's code before the fork hook sees it. What the hook does for a child
+ * before it may record is therefore done as soon as the real fork returns. */
+typedef void (*ct_fork_child_ready_fn)(int parent_single);
+static ct_fork_child_ready_fn ct_fork_child_ready = NULL;
+static __thread int ct_fork_child_pending = 0;
+static __thread int ct_fork_parent_single = 0;
+
+void ct_linux_preload_register_fork_child_ready(ct_fork_child_ready_fn fn)
+    __attribute__((visibility("hidden")));
+void ct_linux_preload_register_fork_child_ready(ct_fork_child_ready_fn fn) {
+  ct_fork_child_ready = fn;
+}
+void ct_linux_preload_fork_begins(int parent_single)
+    __attribute__((visibility("hidden")));
+void ct_linux_preload_fork_begins(int parent_single) {
+  ct_fork_parent_single = parent_single;
+  ct_fork_child_pending = 1;
+}
+/* 1 when the child still has to be made ready; the caller does it. */
+int ct_linux_preload_fork_child_take(void) __attribute__((visibility("hidden")));
+int ct_linux_preload_fork_child_take(void) {
+  int pending = ct_fork_child_pending;
+  ct_fork_child_pending = 0;
+  return pending;
+}
+
+/* Called right before an exec that a hook library passes on leaves this image:
+ * what the library's function recorded is written out. */
+typedef void (*ct_before_exec_fn)(void);
+static ct_before_exec_fn ct_before_exec = NULL;
+void ct_linux_preload_register_before_exec(ct_before_exec_fn fn)
+    __attribute__((visibility("hidden")));
+void ct_linux_preload_register_before_exec(ct_before_exec_fn fn) {
+  ct_before_exec = fn;
+}
+
+/* A hook library that cannot be followed is an event loss, once per reason. */
+typedef void (*ct_next_loss_fn)(const char *what, const char *name);
+static ct_next_loss_fn ct_next_loss = NULL;
+void ct_linux_preload_register_next_loss(ct_next_loss_fn fn)
+    __attribute__((visibility("hidden")));
+void ct_linux_preload_register_next_loss(ct_next_loss_fn fn) {
+  __atomic_store_n(&ct_next_loss, fn, __ATOMIC_RELEASE);
+}
+/* Before the hooks are registered: 1 when the monitor shim keeps the loss and
+ * reports it with its name at start-up. */
+extern int ct_linux_preload_keep_unarmed_loss(const char *what,
+                                              const char *name)
+    __attribute__((weak, visibility("hidden")));
+static void ct_next_report(const char *what, const char *name) {
+  ct_next_loss_fn report = __atomic_load_n(&ct_next_loss, __ATOMIC_ACQUIRE);
+  if (report == NULL || (ct_linux_preload_unarmed_program_call != NULL &&
+                         ct_linux_preload_unarmed_program_call())) {
+    if (ct_linux_preload_keep_unarmed_loss != NULL &&
+        ct_linux_preload_keep_unarmed_loss(what, name))
+      return;
+    if (ct_linux_preload_note_unarmed_call != NULL)
+      ct_linux_preload_note_unarmed_call();
+    return;
+  }
+  CT_CALL_HOOK((report(what, name), 0));
+}
+
+/* The entry of a hook library, taken at its first lookup; 0 when all are
+ * taken. A library that was unloaded leaves its entry to one mapped at the
+ * same place, which fills it again. */
+static int ct_next_library_index(const void *map) {
+  for (int i = 1; i <= CT_NEXT_LIBRARIES; ++i) {
+    const void *seen = NULL;
+    const int fresh = __atomic_compare_exchange_n(&ct_next_library[i].map, &seen,
+        map, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    if (!fresh && seen != map) continue;
+    ct_next_fill(i, map);
+    const char *gap = fresh && ct_linux_preload_late_hook_gap != NULL ?
+        ct_linux_preload_late_hook_gap(map) : NULL;
+    if (gap != NULL) ct_next_report("loaded later, and not followed through",
+                                    gap);
+    return i;
+  }
+  return 0;
+}
+
+/* A program call made before the hooks are registered: 1 for the caller to
+ * keep (ct_linux_preload_keep_unarmed_call) once it has the result. */
+static int ct_unarmed_call_to_keep(void) {
+  return ct_linux_preload_keep_unarmed_call != NULL &&
+         ct_linux_preload_unarmed_program_call != NULL &&
+         ct_linux_preload_unarmed_program_call() &&
+         ct_preload_call_before_arming();
+}
+#define CT_KEEP_UNARMED(type, call, number, a0, a1, a2, a3) \
+  if (__builtin_expect(ct_unarmed_call_to_keep(), 0)) { \
+    type _kept = (call); \
+    int _kept_errno = errno; \
+    ct_linux_preload_keep_unarmed_call((number), (long)(a0), (long)(a1), \
+        (long)(a2), (long)(a3), _kept < 0 ? -(long)_kept_errno : (long)_kept); \
+    errno = _kept_errno; \
+    return _kept; \
+  }
+#ifdef SYS_newfstatat
+#define CT_SYS_FSTATAT SYS_newfstatat
+#else
+#define CT_SYS_FSTATAT SYS_fstatat64
+#endif
+
 static int ct_starts_with(const char *value, const char *prefix) {
   return strncmp(value, prefix, strlen(prefix)) == 0;
 }
@@ -8019,6 +8482,12 @@ static int ct_clone_child_entry(void *opaque) {
   return call.fn(call.arg);
 }
 
+static int ct_go_clone(int (*fn)(void *), void *stack, int flags, void *arg,
+                       void *parent_tid, void *tls, void *child_tid) {
+  CT_ONWARD(clone, real_clone_ptr, CT_FAMILY_CLONE, NULL, 0, fn, flags,
+            fn, stack, flags, arg, parent_tid, tls, child_tid);
+}
+
 int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...)
     __attribute__((visibility("default")));
 int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
@@ -8034,7 +8503,7 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
     /* A CLONE_SETTLS child gets its creator's virtual trap bit through the
      * clone table; only the creator returns here. */
     ct_trapsig_libc_clone_before(flags, tls);
-    int pid = real_clone_ptr(fn, stack, flags, arg, parent_tid, tls, child_tid);
+    int pid = ct_go_clone(fn, stack, flags, arg, parent_tid, tls, child_tid);
     ct_trapsig_libc_clone_after(flags, tls, pid);
     if (pid > 0 && ct_clone_flags_make_vm_process((unsigned long)flags))
       ct_note_vm_process_parent(pid);
@@ -8045,8 +8514,8 @@ int clone(int (*fn)(void *), void *stack, int flags, void *arg, ...) {
   if (!CT_BYPASS() && ct_raw_fork_sample != NULL)
     call.parent_single = CT_CALL_HOOK(ct_raw_fork_sample());
   errno = saved_errno;
-  return real_clone_ptr(ct_clone_child_entry, stack, flags, &call,
-                        parent_tid, tls, child_tid);
+  return ct_go_clone(ct_clone_child_entry, stack, flags, &call, parent_tid, tls,
+                     child_tid);
 }
 
 /* glibc 2.34's _Fork(3) is fork(2) without the atfork handlers, for code
@@ -8097,12 +8566,26 @@ static int ct_open_flags_need_mode(int flags) {
   return 0;
 }
 
+/* What of the flags and of a buffer tells two calls apart. O_LARGEFILE does
+ * not: open64 sets it for the library that uses it for open. */
+#define CT_OPEN_KEY(flags) ((long)(flags) & ~(long)O_LARGEFILE)
+#define CT_BUFFER_KEY(buf, count) ((long)(buf) * 31 + (long)(count))
+#define CT_WAITID_KEY(type, options) ((long)(type) << 24 ^ (long)(options))
+
 static int ct_real_open_common(ct_open_real_fn *slot, const char *symbol,
                                char *path, int flags, int mode) {
   if (*slot == NULL) *slot = (ct_open_real_fn)ct_resolve(symbol);
   if (*slot == NULL && strcmp(symbol, "open64") == 0)
     *slot = (ct_open_real_fn)ct_resolve("open");
   if (*slot == NULL) { errno = ENOSYS; return -1; }
+  if (__builtin_expect(ct_next_on(), 0)) {
+    if (!ct_open_flags_need_mode(flags)) mode = 0;
+    if (slot == &real_open_ptr)
+      CT_ONWARD(open, *slot, CT_FAMILY_OPEN, path, -1, AT_FDCWD,
+                CT_OPEN_KEY(flags), path, flags, mode);
+    CT_ONWARD(open64, *slot, CT_FAMILY_OPEN, path, -1, AT_FDCWD,
+              CT_OPEN_KEY(flags), path, flags, mode);
+  }
   return ct_open_flags_need_mode(flags) ? (*slot)(path, flags, mode) :
                                           (*slot)(path, flags);
 }
@@ -8121,6 +8604,14 @@ static int ct_real_openat_common(ct_openat_real_fn *slot, const char *symbol,
   if (*slot == NULL && strcmp(symbol, "openat64") == 0)
     *slot = (ct_openat_real_fn)ct_resolve("openat");
   if (*slot == NULL) { errno = ENOSYS; return -1; }
+  if (__builtin_expect(ct_next_on(), 0)) {
+    if (!ct_open_flags_need_mode(flags)) mode = 0;
+    if (slot == &real_openat_ptr)
+      CT_ONWARD(openat, *slot, CT_FAMILY_OPEN, path, -1, dirfd,
+                CT_OPEN_KEY(flags), dirfd, path, flags, mode);
+    CT_ONWARD(openat64, *slot, CT_FAMILY_OPEN, path, -1, dirfd,
+              CT_OPEN_KEY(flags), dirfd, path, flags, mode);
+  }
   return ct_open_flags_need_mode(flags) ? (*slot)(dirfd, path, flags, mode) :
                                           (*slot)(dirfd, path, flags);
 }
@@ -8140,7 +8631,8 @@ int ct_linux_preload_real_openat64(int dirfd, char *path, int flags, int mode) {
 
 ssize_like_t ct_linux_preload_real_read(int fd, void *buf, size_t count) {
   CT_REAL("read", real_read_ptr, ct_read_real_fn);
-  return (ssize_like_t)real_read_ptr(fd, buf, count);
+  CT_ONWARD(read, real_read_ptr, CT_FAMILY_READ, NULL, 0, fd,
+            CT_BUFFER_KEY(buf, count), fd, buf, count);
 }
 
 ssize_like_t ct_linux_preload_real_pread(int fd, void *buf, size_t count,
@@ -8195,12 +8687,13 @@ ssize_like_t ct_linux_preload_real_preadv64(int fd, void *iov, int iovcnt,
 
 ssize_like_t ct_linux_preload_real_write(int fd, void *buf, size_t count) {
   CT_REAL("write", real_write_ptr, ct_write_real_fn);
-  return (ssize_like_t)real_write_ptr(fd, buf, count);
+  CT_ONWARD(write, real_write_ptr, CT_FAMILY_WRITE, NULL, 0, fd,
+            CT_BUFFER_KEY(buf, count), fd, buf, count);
 }
 
 int ct_linux_preload_real_close(int fd) {
   CT_REAL("close", real_close_ptr, ct_close_real_fn);
-  return real_close_ptr(fd);
+  CT_ONWARD(close, real_close_ptr, CT_FAMILY_CLOSE, NULL, 0, fd, 0, fd);
 }
 
 /* Before glibc 2.33 the public stat/lstat entrypoints were header wrappers
@@ -8219,7 +8712,9 @@ int ct_linux_preload_real_close(int fd) {
 int ct_linux_preload_real_stat(char *path, void *buf) {
   if (real_stat_ptr == NULL)
     real_stat_ptr = (ct_stat_real_fn)ct_resolve("stat");
-  if (real_stat_ptr != NULL) return real_stat_ptr(path, (struct stat *)buf);
+  if (real_stat_ptr != NULL)
+    CT_ONWARD(stat, real_stat_ptr, CT_FAMILY_STAT, path, -1, 0, 0, path,
+              (struct stat *)buf);
 #ifdef CT_STAT_VER
   if (real_xstat_ptr == NULL)
     real_xstat_ptr = (ct_xstat_real_fn)ct_resolve("__xstat");
@@ -8233,7 +8728,9 @@ int ct_linux_preload_real_stat(char *path, void *buf) {
 int ct_linux_preload_real_lstat(char *path, void *buf) {
   if (real_lstat_ptr == NULL)
     real_lstat_ptr = (ct_stat_real_fn)ct_resolve("lstat");
-  if (real_lstat_ptr != NULL) return real_lstat_ptr(path, (struct stat *)buf);
+  if (real_lstat_ptr != NULL)
+    CT_ONWARD(lstat, real_lstat_ptr, CT_FAMILY_STAT, path, -1, 0, 1, path,
+              (struct stat *)buf);
 #ifdef CT_STAT_VER
   if (real_lxstat_ptr == NULL)
     real_lxstat_ptr = (ct_xstat_real_fn)ct_resolve("__lxstat");
@@ -8297,7 +8794,8 @@ void ct_linux_preload_prepare_real_connect(void) {
 
 int ct_linux_preload_real_connect(int fd, void *addr, unsigned int addrlen) {
   CT_REAL("connect", real_connect_ptr, ct_connect_real_fn);
-  return real_connect_ptr(fd, (const struct sockaddr *)addr, (socklen_t)addrlen);
+  CT_ONWARD(connect, real_connect_ptr, CT_FAMILY_CONNECT, addr, addrlen, fd, 0,
+            fd, (const struct sockaddr *)addr, (socklen_t)addrlen);
 }
 
 /* Genuine entries for the local-IPC-fd CREATE hooks. `pipe`/`pipe2`/
@@ -8306,19 +8804,22 @@ int ct_linux_preload_real_connect(int fd, void *addr, unsigned int addrlen) {
    re-enters its own interposed symbol. */
 pid_t ct_linux_preload_real_waitpid(pid_t pid, int *status, int options) {
   CT_REAL("waitpid", real_waitpid_ptr, ct_waitpid_real_fn);
-  return real_waitpid_ptr(pid, status, options);
+  CT_ONWARD(waitpid, real_waitpid_ptr, CT_FAMILY_WAIT, NULL, 0, pid, options,
+            pid, status, options);
 }
 
 pid_t ct_linux_preload_real_wait4(pid_t pid, int *status, int options,
                                   void *usage) {
   CT_REAL("wait4", real_wait4_ptr, ct_wait4_real_fn);
-  return real_wait4_ptr(pid, status, options, usage);
+  CT_ONWARD(wait4, real_wait4_ptr, CT_FAMILY_WAIT, NULL, 0, pid, options,
+            pid, status, options, usage);
 }
 
 int ct_linux_preload_real_waitid(int idtype, long id, siginfo_t *info,
                                  int options) {
   CT_REAL("waitid", real_waitid_ptr, ct_waitid_real_fn);
-  return real_waitid_ptr(idtype, id, info, options);
+  CT_ONWARD(waitid, real_waitid_ptr, CT_FAMILY_WAITID, NULL, 0, id,
+            CT_WAITID_KEY(idtype, options), idtype, id, info, options);
 }
 
 int ct_linux_preload_real_pipe(void *fds) {
@@ -8462,7 +8963,9 @@ void *ct_linux_preload_program_dlmopen(long namespace_id, char *path,
  *
  * Fix: before entering the real dlopen, replicate glibc's caller-scoped
  * search order for a bare soname (no '/') using the ORIGINAL caller's
- * link_map (found from the wrapper's __builtin_return_address(0)):
+ * link_map (found from the wrapper's __builtin_return_address(0)). A name that
+ * is loaded already is not searched for: glibc answers it with the loaded
+ * object, whatever file the search would find.
  *   1. caller DT_RPATH   (only when the caller has NO DT_RUNPATH)
  *   2. LD_LIBRARY_PATH
  *   3. caller DT_RUNPATH
@@ -8470,7 +8973,23 @@ void *ct_linux_preload_program_dlmopen(long namespace_id, char *path,
  * verbatim independent of any object's search list. On a miss we return the
  * soname UNCHANGED so glibc's own ld.so.cache + default-path fallback (both
  * caller-independent) still apply. Any failure falls back to unmodified
- * behavior. $ORIGIN is expanded; $LIB / $PLATFORM dirs are left to glibc. */
+ * behavior. $ORIGIN is expanded; $LIB / $PLATFORM dirs are left to glibc.
+ *
+ * The search reads files through raw system calls and LD_LIBRARY_PATH from
+ * `environ`. The public open, access, readlink and getenv would run the hooks
+ * of any other preloaded library, which the loader's own search never does,
+ * and a hook that itself calls dlopen would start the next search without
+ * end. dladdr1, which finds the calling object, is still the public one. */
+
+/* LD_LIBRARY_PATH as the process has it now; NULL when unset. */
+static const char *ct_dlopen_library_path(void) {
+  static const char name[] = "LD_LIBRARY_PATH=";
+  if (environ == NULL) return NULL;
+  for (char **entry = environ; *entry != NULL; entry++)
+    if (strncmp(*entry, name, sizeof(name) - 1) == 0)
+      return *entry + sizeof(name) - 1;
+  return NULL;
+}
 
 static const char *ct_dlopen_dyn_paths(struct link_map *lm,
                                        const char **rpath,
@@ -8523,7 +9042,8 @@ static int ct_dlopen_origin_dir(struct link_map *lm, char *out, size_t cap,
   if (lm != NULL && lm->l_name != NULL && lm->l_name[0] != '\0') {
     src = lm->l_name;
   } else {
-    ssize_t n = readlink("/proc/self/exe", path, path_cap - 1);
+    long n = ct_raw_syscall6(SYS_readlinkat, AT_FDCWD, (long)"/proc/self/exe",
+                             (long)path, (long)(path_cap - 1), 0, 0);
     if (n <= 0) return 0;
     path[n] = '\0';
     src = path;
@@ -8538,29 +9058,40 @@ static int ct_dlopen_origin_dir(struct link_map *lm, char *out, size_t cap,
   return 1;
 }
 
-static int ct_dlopen_has_other_elf_class(const char *path) {
-  /* glibc's open_verify skips a different ELF class while searching, but
-     treats short files and bad magic as real errors. An existence-only probe
-     changes a search into an absolute dlopen of (for example) a 32-bit library
-     in a 64-bit process. Inspect bytes without executing any candidate's
-     constructors. Leave every other validation decision to the real loader. */
-  int saved_errno = errno;
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) { errno = saved_errno; return 0; }
+/* What the loader's search does after looking at one candidate. */
+enum { CT_DLOPEN_END_LIST = -1, CT_DLOPEN_NEXT_DIR = 0, CT_DLOPEN_HIT = 1 };
+
+static int ct_dlopen_candidate(const char *dir, const char *path) {
+  /* As glibc's open_path and open_verify (elf/dl-load.c) decide it for `path`
+     in `dir`. A file that is absent or may not be read, a directory that
+     cannot be reached, and a different ELF class are passed over. Any other
+     failure to open ends this search list, and the loader goes on to the
+     next one. A short file and bad magic are real errors, so the search stops
+     there. An existence-only probe changes a search into an absolute dlopen of (for
+     example) a 32-bit library in a 64-bit process. Inspect bytes without
+     executing any candidate's constructors. Leave every other validation
+     decision to the real loader. */
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)path,
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd == -ENOENT || fd == -EACCES || fd == -ENOTDIR)
+    return CT_DLOPEN_NEXT_DIR;
+  if (fd < 0)
+    return ct_raw_syscall6(SYS_faccessat, AT_FDCWD, (long)dir, F_OK, 0, 0, 0)
+        == 0 ? CT_DLOPEN_END_LIST : CT_DLOPEN_NEXT_DIR;
   ElfW(Ehdr) header;
   size_t used = 0;
   while (used < sizeof(header)) {
-    ssize_t n = read(fd, (char *)&header + used, sizeof(header) - used);
-    if (n < 0 && errno == EINTR) continue;
+    long n = ct_raw_syscall6(SYS_read, fd, (long)((char *)&header + used),
+                             (long)(sizeof(header) - used), 0, 0, 0);
+    if (n == -EINTR) continue;
     if (n <= 0) break;
     used += (size_t)n;
   }
-  close(fd);
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
   int other = used == sizeof(header) &&
       memcmp(header.e_ident, ELFMAG, SELFMAG) == 0 &&
       header.e_ident[EI_CLASS] != (sizeof(void *) == 8 ? ELFCLASS64 : ELFCLASS32);
-  errno = saved_errno;
-  return other;
+  return other ? CT_DLOPEN_NEXT_DIR : CT_DLOPEN_HIT;
 }
 
 static int ct_dlopen_try_dir(const char *dir, size_t dirlen,
@@ -8568,8 +9099,8 @@ static int ct_dlopen_try_dir(const char *dir, size_t dirlen,
                              char *out, size_t cap, char *expanded,
                              size_t expanded_cap) {
   /* Expand $ORIGIN in `dir` into `expanded`; on an unsupported token
-     ($LIB/$PLATFORM/unknown) return 0 (skip). Then test "dir/soname" for
-     existence; on a hit copy the full path into `out` and return 1. */
+     ($LIB/$PLATFORM/unknown) return 0 (skip). Then write "dir/soname" into
+     `out` and return what ct_dlopen_candidate says of it. */
   size_t pos = 0, i = 0;
   while (i < dirlen) {
     if (dir[i] == '$') {
@@ -8591,10 +9122,12 @@ static int ct_dlopen_try_dir(const char *dir, size_t dirlen,
   }
   expanded[pos] = '\0';
   if (pos == 0) return 0;
-  int n = snprintf(out, cap, "%s/%s", expanded, soname);
-  if (n < 0 || (size_t)n >= cap) return 0;
-  if (access(out, F_OK) != 0) return 0;
-  return 1;
+  size_t name_len = strlen(soname);
+  if (pos + 1 + name_len >= cap) return 0;
+  memcpy(out, expanded, pos);
+  out[pos] = '/';
+  memcpy(out + pos + 1, soname, name_len + 1);
+  return ct_dlopen_candidate(expanded, out);
 }
 
 static int ct_dlopen_search_list(const char *list, const char *soname,
@@ -8606,12 +9139,12 @@ static int ct_dlopen_search_list(const char *list, const char *soname,
   while (*p) {
     const char *sep = strchr(p, ':');
     size_t len = sep ? (size_t)(sep - p) : strlen(p);
-    if (len > 0 &&
+    int found = len == 0 ? CT_DLOPEN_NEXT_DIR :
         ct_dlopen_try_dir(p, len, soname, origin, s->resolved,
                           sizeof(s->resolved), s->expanded,
-                          sizeof(s->expanded)) &&
-        !ct_dlopen_has_other_elf_class(s->resolved))
-      return 1;
+                          sizeof(s->expanded));
+    if (found == CT_DLOPEN_HIT) return 1;
+    if (found == CT_DLOPEN_END_LIST) return 0;
     if (!sep) break;
     p = sep + 1;
   }
@@ -8642,6 +9175,40 @@ static void ct_dlopen_scratch_free(ct_dlopen_scratch *s) {
   errno = saved_errno;
 }
 
+/* Whether the loader knows the bare name `data->name` as a loaded object: it is
+   the object's DT_SONAME, or a name that a loaded object needed. */
+struct ct_dlopen_loaded_query { const char *name; int found; };
+static int ct_dlopen_loaded_visit(struct dl_phdr_info *info, size_t size,
+                                  void *data) {
+  (void)size;
+  struct ct_dlopen_loaded_query *query = (struct ct_dlopen_loaded_query *)data;
+  for (int i = 0; i < info->dlpi_phnum; ++i) {
+    if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
+    const ElfW(Dyn) *dynamic = (const ElfW(Dyn) *)(info->dlpi_addr +
+                                                   info->dlpi_phdr[i].p_vaddr);
+    ElfW(Addr) names = 0;
+    for (const ElfW(Dyn) *d = dynamic; d->d_tag != DT_NULL; ++d)
+      if (d->d_tag == DT_STRTAB) names = d->d_un.d_ptr;
+    if (names == 0) continue;
+    if (names < info->dlpi_addr) names += info->dlpi_addr;  /* not relocated */
+    for (const ElfW(Dyn) *d = dynamic; d->d_tag != DT_NULL; ++d)
+      if ((d->d_tag == DT_SONAME || d->d_tag == DT_NEEDED) &&
+          strcmp((const char *)names + d->d_un.d_val, query->name) == 0) {
+        query->found = 1;
+        return 1;
+      }
+  }
+  return 0;
+}
+
+static int ct_dlopen_loaded(const char *name) {
+  struct ct_dlopen_loaded_query query = {name, 0};
+  stackable_linux_preload_enter_hook();
+  dl_iterate_phdr(ct_dlopen_loaded_visit, &query);
+  stackable_linux_preload_exit_hook();
+  return query.found;
+}
+
 /* Returns `path` itself, or `s->resolved` holding the caller-relative
    resolution. */
 const char *ct_linux_preload_resolve_dlopen_caller_path(const char *path,
@@ -8649,8 +9216,7 @@ const char *ct_linux_preload_resolve_dlopen_caller_path(const char *path,
                                                         ct_dlopen_scratch *s) {
   if (path == NULL || strchr(path, '/') != NULL || caller == NULL || s == NULL)
     return path;
-  /* Suppress our own interposed hooks (getenv/access/readlink) during
-     resolution so it neither recurses nor records spurious dependencies. */
+  /* Nothing the resolution calls is recorded as the program's. */
   stackable_linux_preload_enter_hook();
   const char *out = path;
   Dl_info info;
@@ -8667,8 +9233,7 @@ const char *ct_linux_preload_resolve_dlopen_caller_path(const char *path,
     if (runpath == NULL && rpath != NULL &&
         ct_dlopen_search_list(rpath, path, s->origin, s))
       out = s->resolved;
-    else if (ct_dlopen_search_list(getenv("LD_LIBRARY_PATH"), path, s->origin,
-                                   s))
+    else if (ct_dlopen_search_list(ct_dlopen_library_path(), path, s->origin, s))
       out = s->resolved;
     else if (runpath != NULL &&
              ct_dlopen_search_list(runpath, path, s->origin, s))
@@ -8968,7 +9533,13 @@ static ct_dlsym_real_fn ct_real_dlsym_fn(void) {
      * while the pointer is unpublished -- unbounded recursion. That is why
      * the shim refuses any libc but glibc (the glibc-only #error at the top
      * of this file). ARM64's baseline is 2.17, not x86_64's 2.2.5. */
-    real_dlsym_ptr = (ct_dlsym_real_fn)dlvsym(RTLD_NEXT, "dlsym", CT_DLSYM_GLIBC_BASE);
+    void *(*versioned)(void *, const char *, const char *) = NULL;
+    if (ct_linux_preload_runtime_dlvsym != NULL)
+      versioned = (void *(*)(void *, const char *, const char *))
+          ct_linux_preload_runtime_dlvsym();
+    real_dlsym_ptr = (ct_dlsym_real_fn)(versioned != NULL ?
+        versioned(RTLD_NEXT, "dlsym", CT_DLSYM_GLIBC_BASE) :
+        dlvsym(RTLD_NEXT, "dlsym", CT_DLSYM_GLIBC_BASE));
     if (real_dlsym_ptr != NULL)
       __atomic_store_n(&ct_linux_preload_dlsym_entry_real,
                        (void *)real_dlsym_ptr, __ATOMIC_RELEASE);
@@ -9167,7 +9738,7 @@ unsigned int ct_linux_preload_real_arc4random_uniform(unsigned int upper) {
 
 pid_t ct_linux_preload_real_fork(void) {
   CT_REAL("fork", real_fork_ptr, ct_fork_real_fn);
-  return real_fork_ptr();
+  CT_ONWARD(fork, real_fork_ptr, CT_FAMILY_FORK, NULL, 0, 0, 0);
 }
 
 /* Set while the PATH-searching exec family runs the execve hook for a file
@@ -9217,8 +9788,31 @@ int ct_linux_preload_real_execveat(int dirfd, const char *path, char **argv,
     return _ct_exec_rc; \
   } while (0)
 
+static int ct_go_execve(char *path, char **argv, char **envp) {
+  CT_ONWARD(execve, real_execve_ptr, CT_FAMILY_EXEC, path, -1, AT_FDCWD, 0,
+            path, argv, envp);
+}
+static int ct_go_execvp(char *file, char **argv) {
+  CT_ONWARD(execvp, real_execvp_ptr, CT_FAMILY_EXEC, file, -1, AT_FDCWD, 0,
+            file, argv);
+}
+static int ct_go_execvpe(char *file, char **argv, char **envp) {
+  CT_ONWARD(execvpe, real_execvpe_ptr, CT_FAMILY_EXEC, file, -1, AT_FDCWD, 0,
+            file, argv, envp);
+}
+static int ct_go_fexecve(int fd, char **argv, char **envp) {
+  CT_ONWARD(fexecve, real_fexecve_ptr, CT_FAMILY_EXEC, NULL, 0, fd, 0,
+            fd, argv, envp);
+}
+static int ct_go_execveat(int dirfd, const char *path, char **argv, char **envp,
+                          int flags) {
+  CT_ONWARD(execveat, real_execveat_ptr, CT_FAMILY_EXEC, path, -1, dirfd, 0,
+            dirfd, path, argv, envp, flags);
+}
+
 int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
   if (ct_exec_announce_only) {
+    ct_next_serving = 0;
     errno = ENOENT;
     return -1;
   }
@@ -9233,22 +9827,22 @@ int ct_linux_preload_real_execve(char *path, char **argv, char **envp) {
                                           envp, redirect.flags);
   }
   CT_REAL("execve", real_execve_ptr, ct_execve_real_fn);
-  CT_TRAPSIG_EXEC(real_execve_ptr(path, argv, envp));
+  CT_TRAPSIG_EXEC(ct_go_execve(path, argv, envp));
 }
 
 int ct_linux_preload_real_execvp(char *file, char **argv) {
   CT_REAL("execvp", real_execvp_ptr, ct_execvp_real_fn);
-  CT_TRAPSIG_EXEC(real_execvp_ptr(file, argv));
+  CT_TRAPSIG_EXEC(ct_go_execvp(file, argv));
 }
 
 int ct_linux_preload_real_execvpe(char *file, char **argv, char **envp) {
   CT_REAL("execvpe", real_execvpe_ptr, ct_execvpe_real_fn);
-  CT_TRAPSIG_EXEC(real_execvpe_ptr(file, argv, envp));
+  CT_TRAPSIG_EXEC(ct_go_execvpe(file, argv, envp));
 }
 
 int ct_linux_preload_real_fexecve(int fd, char **argv, char **envp) {
   CT_REAL("fexecve", real_fexecve_ptr, ct_fexecve_real_fn);
-  CT_TRAPSIG_EXEC(real_fexecve_ptr(fd, argv, envp));
+  CT_TRAPSIG_EXEC(ct_go_fexecve(fd, argv, envp));
 }
 
 /* glibc has an execveat wrapper only since 2.34; before that, and in a libc
@@ -9258,7 +9852,7 @@ int ct_linux_preload_real_execveat(int dirfd, const char *path, char **argv,
   if (real_execveat_ptr == NULL)
     real_execveat_ptr = (ct_execveat_real_fn)ct_resolve("execveat");
   if (real_execveat_ptr != NULL)
-    CT_TRAPSIG_EXEC(real_execveat_ptr(dirfd, path, argv, envp, flags));
+    CT_TRAPSIG_EXEC(ct_go_execveat(dirfd, path, argv, envp, flags));
 #ifdef SYS_execveat
   struct ct_trapsig_exec_state trap_exec;
   ct_trapsig_exec_prepare(&trap_exec);
@@ -9475,12 +10069,33 @@ void ct_linux_spawn_entry_unrecorded_post(const char *file, int use_path,
     ct_linux_report_uninjectable_exec_frame();
 }
 
+static int ct_go_posix_spawn(int *child, const char *file, void *actions,
+                     void *attributes, char **argv, char **envp) {
+  CT_ONWARD(posix_spawn, real_posix_spawn_ptr, CT_FAMILY_SPAWN, file, -1, 0, 0,
+            child, file, actions, attributes, argv, envp);
+}
+static int ct_go_posix_spawnp(int *child, const char *file, void *actions,
+                     void *attributes, char **argv, char **envp) {
+  CT_ONWARD(posix_spawnp, real_posix_spawnp_ptr, CT_FAMILY_SPAWN, file, -1, 0, 0,
+            child, file, actions, attributes, argv, envp);
+}
+static int ct_go_pidfd_spawn(int *child, const char *file, void *actions,
+                     void *attributes, char **argv, char **envp) {
+  CT_ONWARD(pidfd_spawn, real_pidfd_spawn_ptr, CT_FAMILY_SPAWN, file, -1, 0, 0,
+            child, file, actions, attributes, argv, envp);
+}
+static int ct_go_pidfd_spawnp(int *child, const char *file, void *actions,
+                     void *attributes, char **argv, char **envp) {
+  CT_ONWARD(pidfd_spawnp, real_pidfd_spawnp_ptr, CT_FAMILY_SPAWN, file, -1, 0, 0,
+            child, file, actions, attributes, argv, envp);
+}
+
 int ct_linux_preload_real_posix_spawn(pid_t *pid, char *path,
                                       void *file_actions, void *attrp,
                                       char **argv, char **envp) {
   CT_REAL("posix_spawn", real_posix_spawn_ptr, ct_posix_spawn_real_fn);
   posix_spawnattr_t trap_attr;
-  return real_posix_spawn_ptr(pid, path, file_actions,
+  return ct_go_posix_spawn(pid, path, file_actions,
                 (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
@@ -9489,7 +10104,7 @@ int ct_linux_preload_real_posix_spawnp(pid_t *pid, char *file,
                                        char **argv, char **envp) {
   CT_REAL("posix_spawnp", real_posix_spawnp_ptr, ct_posix_spawn_real_fn);
   posix_spawnattr_t trap_attr;
-  return real_posix_spawnp_ptr(pid, file, file_actions,
+  return ct_go_posix_spawnp(pid, file, file_actions,
                 (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
@@ -9548,7 +10163,7 @@ int ct_linux_preload_real_pidfd_spawn(int *pidfd, char *path,
                                       char **argv, char **envp) {
   CT_REAL("pidfd_spawn", real_pidfd_spawn_ptr, ct_posix_spawn_real_fn);
   posix_spawnattr_t trap_attr;
-  return real_pidfd_spawn_ptr(pidfd, path, file_actions,
+  return ct_go_pidfd_spawn(pidfd, path, file_actions,
                 (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
 }
 
@@ -9557,8 +10172,13 @@ int ct_linux_preload_real_pidfd_spawnp(int *pidfd, char *file,
                                        char **argv, char **envp) {
   CT_REAL("pidfd_spawnp", real_pidfd_spawnp_ptr, ct_posix_spawn_real_fn);
   posix_spawnattr_t trap_attr;
-  return real_pidfd_spawnp_ptr(pidfd, file, file_actions,
+  return ct_go_pidfd_spawnp(pidfd, file, file_actions,
                 (void *)ct_trapsig_spawn_attr(attrp, &trap_attr), argv, envp);
+}
+
+static int ct_go_wordexp(const char *words, void *pwordexp, int flags) {
+  CT_ONWARD(wordexp, real_wordexp_ptr, CT_FAMILY_WORDEXP, words, -1, flags, 0,
+            words, pwordexp, flags);
 }
 
 int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
@@ -9568,7 +10188,7 @@ int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
   int trap_blocked = ct_trapsig_shell_prepare();
   int result;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
-  result = real_wordexp_ptr(words, pwordexp, flags);
+  result = ct_go_wordexp(words, pwordexp, flags);
   pthread_cleanup_pop(0);
   int saved_errno = errno;
   ct_trapsig_shell_done(trap_blocked);
@@ -9596,6 +10216,7 @@ int ct_linux_preload_real_wordexp(char *words, void *pwordexp, int flags) {
 #define CT_PRIME(slot, type, name) \
   do { if ((slot) == NULL) (slot) = (type)ct_resolve(name); } while (0)
 void ct_linux_preload_prime_real_functions(void) {
+  (void)ct_next_on();
   ct_trapsig_prime();
   CT_PRIME(real_open_ptr, ct_open_real_fn, "open");
   CT_PRIME(real_open64_ptr, ct_open_real_fn, "open64");
@@ -9758,6 +10379,8 @@ void ct_linux_preload_prime_real_functions(void) {
 
 ssize_t read(int fd, void *buf, size_t count) __attribute__((visibility("default")));
 ssize_t read(int fd, void *buf, size_t count) {
+  CT_KEEP_UNARMED(ssize_t, (ssize_t)ct_linux_preload_real_read(fd, buf, count),
+                  SYS_read, fd, buf, count, 0);
   if (CT_BYPASS() || ct_read_hook == NULL)
     return (ssize_t)ct_linux_preload_real_read(fd, buf, count);
   return (ssize_t)CT_CALL_HOOK(ct_read_hook(fd, buf, count));
@@ -9816,12 +10439,17 @@ ssize_t preadv64(int fd, const struct iovec *iov, int iovcnt, off64_t offset) {
 
 ssize_t write(int fd, const void *buf, size_t count) __attribute__((visibility("default")));
 ssize_t write(int fd, const void *buf, size_t count) {
+  CT_KEEP_UNARMED(ssize_t,
+      (ssize_t)ct_linux_preload_real_write(fd, (void *)buf, count),
+      SYS_write, fd, buf, count, 0);
   if (CT_BYPASS() || ct_write_hook == NULL)
     return (ssize_t)ct_linux_preload_real_write(fd, (void *)buf, count);
   return (ssize_t)CT_CALL_HOOK(ct_write_hook(fd, (void *)buf, count));
 }
 
 static int ct_dispatch_open(const char *path, int flags, int mode) {
+  CT_KEEP_UNARMED(int, ct_linux_preload_real_open((char *)path, flags, mode),
+                  SYS_openat, AT_FDCWD, path, flags, mode);
   if (CT_BYPASS() || ct_open_hook == NULL)
     return ct_linux_preload_real_open((char *)path, flags, mode);
   return CT_CALL_HOOK(ct_open_hook((char *)path, flags, mode));
@@ -9837,6 +10465,8 @@ int open(const char *path, int flags, ...) {
 }
 
 static int ct_dispatch_open64(const char *path, int flags, int mode) {
+  CT_KEEP_UNARMED(int, ct_linux_preload_real_open64((char *)path, flags, mode),
+                  SYS_openat, AT_FDCWD, path, flags, mode);
   if (CT_BYPASS() || ct_open64_hook == NULL)
     return ct_linux_preload_real_open64((char *)path, flags, mode);
   return CT_CALL_HOOK(ct_open64_hook((char *)path, flags, mode));
@@ -9852,6 +10482,9 @@ int open64(const char *path, int flags, ...) {
 }
 
 static int ct_dispatch_openat(int dirfd, const char *path, int flags, int mode) {
+  CT_KEEP_UNARMED(int,
+      ct_linux_preload_real_openat(dirfd, (char *)path, flags, mode),
+      SYS_openat, dirfd, path, flags, mode);
   if (CT_BYPASS() || ct_openat_hook == NULL)
     return ct_linux_preload_real_openat(dirfd, (char *)path, flags, mode);
   return CT_CALL_HOOK(ct_openat_hook(dirfd, (char *)path, flags, mode));
@@ -9867,6 +10500,9 @@ int openat(int dirfd, const char *path, int flags, ...) {
 }
 
 static int ct_dispatch_openat64(int dirfd, const char *path, int flags, int mode) {
+  CT_KEEP_UNARMED(int,
+      ct_linux_preload_real_openat64(dirfd, (char *)path, flags, mode),
+      SYS_openat, dirfd, path, flags, mode);
   if (CT_BYPASS() || ct_openat64_hook == NULL)
     return ct_linux_preload_real_openat64(dirfd, (char *)path, flags, mode);
   return CT_CALL_HOOK(ct_openat64_hook(dirfd, (char *)path, flags, mode));
@@ -9883,6 +10519,7 @@ int openat64(int dirfd, const char *path, int flags, ...) {
 
 int close(int fd) __attribute__((visibility("default")));
 int close(int fd) {
+  CT_KEEP_UNARMED(int, ct_linux_preload_real_close(fd), SYS_close, fd, 0, 0, 0);
   if (CT_BYPASS() || ct_close_hook == NULL)
     return ct_linux_preload_real_close(fd);
   return CT_CALL_HOOK(ct_close_hook(fd));
@@ -9890,6 +10527,8 @@ int close(int fd) {
 
 int stat(const char *path, struct stat *buf) __attribute__((visibility("default")));
 int stat(const char *path, struct stat *buf) {
+  CT_KEEP_UNARMED(int, ct_linux_preload_real_stat((char *)path, buf),
+                  CT_SYS_FSTATAT, AT_FDCWD, path, buf, 0);
   if (CT_BYPASS() || ct_stat_hook == NULL)
     return ct_linux_preload_real_stat((char *)path, buf);
   return CT_CALL_HOOK(ct_stat_hook((char *)path, buf));
@@ -9897,6 +10536,8 @@ int stat(const char *path, struct stat *buf) {
 
 int lstat(const char *path, struct stat *buf) __attribute__((visibility("default")));
 int lstat(const char *path, struct stat *buf) {
+  CT_KEEP_UNARMED(int, ct_linux_preload_real_lstat((char *)path, buf),
+                  CT_SYS_FSTATAT, AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
   if (CT_BYPASS() || ct_lstat_hook == NULL)
     return ct_linux_preload_real_lstat((char *)path, buf);
   return CT_CALL_HOOK(ct_lstat_hook((char *)path, buf));
@@ -9975,6 +10616,16 @@ int fclose(FILE *stream) {
 int connect(int fd, const struct sockaddr *addr, socklen_t addrlen)
     __attribute__((visibility("default")));
 int connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+  if (__builtin_expect(ct_unarmed_call_to_keep(), 0) &&
+      ct_linux_preload_keep_unarmed_connect != NULL) {
+    int rc = ct_linux_preload_real_connect(fd, (void *)addr,
+                                           (unsigned int)addrlen);
+    int saved_errno = errno;
+    ct_linux_preload_keep_unarmed_connect(fd, (void *)addr,
+        (unsigned int)addrlen, rc == 0 ? 0 : saved_errno);
+    errno = saved_errno;
+    return rc;
+  }
   if (CT_BYPASS() || ct_connect_hook == NULL)
     return ct_linux_preload_real_connect(fd, (void *)addr, (unsigned int)addrlen);
   return CT_CALL_HOOK(ct_connect_hook(fd, (void *)addr, (unsigned int)addrlen));
@@ -10221,10 +10872,18 @@ void *dlopen(const char *path, int flags) {
      RPATH/RUNPATH (not the shim's) before the real dlopen. See
      ct_linux_preload_resolve_dlopen_caller_path. */
   ct_dlopen_scratch *scratch = ct_dlopen_scratch_new(path);
+  if (scratch != NULL && ct_dlopen_loaded(path)) {
+    ct_dlopen_scratch_free(scratch);
+    scratch = NULL;
+  }
   const char *rp = ct_linux_preload_resolve_dlopen_caller_path(
       path, __builtin_return_address(0), scratch);
   void *handle;
-  if (CT_BYPASS() || ct_dlopen_hook == NULL)
+  if ((flags & RTLD_NOLOAD) != 0 && ct_unarmed_call_to_keep())
+    /* It loads nothing: before the hooks are registered there is nothing to
+     * keep of it. */
+    handle = ct_linux_preload_real_dlopen((char *)rp, flags);
+  else if (CT_BYPASS() || ct_dlopen_hook == NULL)
     handle = ct_linux_preload_real_dlopen((char *)rp, flags);
   else
     handle = CT_CALL_HOOK(ct_dlopen_hook((char *)rp, flags));
@@ -10236,6 +10895,11 @@ void *dlmopen(Lmid_t namespace_id, const char *path, int flags)
     __attribute__((visibility("default")));
 void *dlmopen(Lmid_t namespace_id, const char *path, int flags) {
   ct_dlopen_scratch *scratch = ct_dlopen_scratch_new(path);
+  /* Another namespace has loaded objects of its own. */
+  if (scratch != NULL && namespace_id == LM_ID_BASE && ct_dlopen_loaded(path)) {
+    ct_dlopen_scratch_free(scratch);
+    scratch = NULL;
+  }
   const char *rp = ct_linux_preload_resolve_dlopen_caller_path(
       path, __builtin_return_address(0), scratch);
   void *handle;
@@ -10293,13 +10957,38 @@ void *dlmopen(Lmid_t namespace_id, const char *path, int flags) {
  * A tail call cannot be requested portably in C (GCC gained `musttail` only
  * in 15), hence assembly. An architecture without a stub keeps the old
  * shim-relative behaviour. */
-void *ct_linux_preload_hooked_dlsym(void *handle, const char *name)
+static void *ct_next_for_handle(void *handle, const char *name,
+                                const void *caller, void *found);
+void *ct_linux_preload_hooked_dlsym(void *handle, const char *name,
+                                    const void *caller)
     __attribute__((visibility("hidden"), used));
-void *ct_linux_preload_hooked_dlsym(void *handle, const char *name) {
+void *ct_linux_preload_hooked_dlsym(void *handle, const char *name,
+                                    const void *caller) {
+  void *found;
+  if (ct_unarmed_call_to_keep()) {
+    /* Before the hooks are registered only the names whose answer is replaced
+     * or watched matter; asking for another one is nothing to record. */
+    found = ct_linux_preload_real_dlsym(handle, (char *)name);
+    void *answer = ct_next_for_handle(handle, name, caller, found);
+    if (answer != NULL) return answer;
+    if (name == NULL || strncmp(name, "__vdso", 6) == 0 ||
+        strncmp(name, "__kernel", 8) == 0 ||
+        ct_linux_preload_evidence_function == NULL ||
+        ct_linux_preload_evidence_function(name))
+      ct_linux_preload_note_unarmed_call();
+    return found;
+  }
   if (CT_BYPASS() || ct_dlsym_hook == NULL)
-    return ct_linux_preload_real_dlsym(handle, (char *)name);
-  return CT_CALL_HOOK(ct_dlsym_hook(handle, (char *)name));
+    found = ct_linux_preload_real_dlsym(handle, (char *)name);
+  else
+    found = CT_CALL_HOOK(ct_dlsym_hook(handle, (char *)name));
+  void *answer = ct_next_for_handle(handle, name, caller, found);
+  return answer != NULL ? answer : found;
 }
+/* For the entry stub: a pseudo-handle lookup of a hook library, or NULL. */
+extern void *ct_linux_preload_next_lookup(void *handle, const char *name,
+                                          const void *caller)
+    __attribute__((visibility("hidden")));
 
 #if defined(__x86_64__)
 /* RTLD_NEXT is ((void *)-1l) and RTLD_DEFAULT is ((void *)0). At entry %rsp
@@ -10315,9 +11004,27 @@ __asm__(
   "  .cfi_startproc\n"
   "  endbr64\n"
   "  cmpq $-1, %rdi\n"
-  "  je 0f\n"
+  "  je 3f\n"
   "  testq %rdi, %rdi\n"
   "  jne 2f\n"
+  "3:\n"
+  "  pushq %rdi\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  pushq %rsi\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  subq $8, %rsp\n"
+  "  .cfi_adjust_cfa_offset 8\n"
+  "  movq 24(%rsp), %rdx\n"
+  "  call ct_linux_preload_next_lookup\n"
+  "  addq $8, %rsp\n"
+  "  .cfi_adjust_cfa_offset -8\n"
+  "  popq %rsi\n"
+  "  .cfi_adjust_cfa_offset -8\n"
+  "  popq %rdi\n"
+  "  .cfi_adjust_cfa_offset -8\n"
+  "  testq %rax, %rax\n"
+  "  jz 0f\n"
+  "  ret\n"
   "0:\n"
   "  movq ct_linux_preload_dlsym_entry_real(%rip), %rax\n"
   "  testq %rax, %rax\n"
@@ -10341,6 +11048,7 @@ __asm__(
   "  jz 2f\n"
   "  jmp *%rax\n"
   "2:\n"
+  "  movq (%rsp), %rdx\n"
   "  jmp ct_linux_preload_hooked_dlsym\n"
   "  .cfi_endproc\n"
   ".size ct_linux_preload_public_dlsym, .-ct_linux_preload_public_dlsym\n"
@@ -10359,8 +11067,26 @@ __asm__(
   "  .cfi_startproc\n"
   "  hint #34\n"
   "  cmn x0, #1\n"
-  "  b.eq 0f\n"
+  "  b.eq 3f\n"
   "  cbnz x0, 2f\n"
+  "3:\n"
+  "  stp x29, x30, [sp, #-32]!\n"
+  "  .cfi_def_cfa_offset 32\n"
+  "  .cfi_offset 29, -32\n"
+  "  .cfi_offset 30, -24\n"
+  "  mov x29, sp\n"
+  "  stp x0, x1, [sp, #16]\n"
+  "  mov x2, x30\n"
+  "  bl ct_linux_preload_next_lookup\n"
+  "  mov x16, x0\n"
+  "  ldp x0, x1, [sp, #16]\n"
+  "  ldp x29, x30, [sp], #32\n"
+  "  .cfi_def_cfa_offset 0\n"
+  "  .cfi_restore 29\n"
+  "  .cfi_restore 30\n"
+  "  cbz x16, 0f\n"
+  "  mov x0, x16\n"
+  "  ret\n"
   "0:\n"
   "  adrp x16, ct_linux_preload_dlsym_entry_real\n"
   "  ldr x16, [x16, #:lo12:ct_linux_preload_dlsym_entry_real]\n"
@@ -10383,6 +11109,7 @@ __asm__(
   "  cbz x16, 2f\n"
   "  br x16\n"
   "2:\n"
+  "  mov x2, x30\n"
   "  b ct_linux_preload_hooked_dlsym\n"
   "  .cfi_endproc\n"
   ".size ct_linux_preload_public_dlsym, .-ct_linux_preload_public_dlsym\n"
@@ -10401,9 +11128,19 @@ __asm__(
   ".p2align 2\n"
   "ct_linux_preload_public_dlsym:\n"
   "  cmn r0, #1\n"
-  "  beq 6f\n"
+  "  beq 3f\n"
   "  cmp r0, #0\n"
   "  bne 2f\n"
+  "3:\n"
+  "  push {r0, r1, r2, lr}\n"
+  "  mov r2, lr\n"
+  "  bl ct_linux_preload_next_lookup\n"
+  "  mov r12, r0\n"
+  "  pop {r0, r1, r2, lr}\n"
+  "  cmp r12, #0\n"
+  "  beq 6f\n"
+  "  mov r0, r12\n"
+  "  bx lr\n"
   "6:\n"
   "  ldr r12, 4f\n"
   "0:\n"
@@ -10420,15 +11157,16 @@ __asm__(
   "  cmp r12, #0\n"
   "  bxne r12\n"
   "2:\n"
+  "  mov r2, lr\n"
   "  ldr r12, 5f\n"
-  "3:\n"
+  "7:\n"
   "  add r12, pc, r12\n"
   "  bx r12\n"
   "  .p2align 2\n"
   "4:\n"
   "  .word ct_linux_preload_dlsym_entry_real - (0b + 8)\n"
   "5:\n"
-  "  .word ct_linux_preload_hooked_dlsym - (3b + 8)\n"
+  "  .word ct_linux_preload_hooked_dlsym - (7b + 8)\n"
   ".size ct_linux_preload_public_dlsym, .-ct_linux_preload_public_dlsym\n"
   ".popsection\n");
 #define CT_DLSYM_ENTRY_STUB 1
@@ -10451,7 +11189,12 @@ __asm__(
 void *ct_linux_preload_public_dlsym(void *handle, const char *name)
     __attribute__((visibility("default")));
 void *ct_linux_preload_public_dlsym(void *handle, const char *name) {
-  return ct_linux_preload_hooked_dlsym(handle, name);
+  const void *caller = __builtin_return_address(0);
+  if (handle == RTLD_NEXT || handle == RTLD_DEFAULT) {
+    void *answer = ct_linux_preload_next_lookup(handle, name, caller);
+    if (answer != NULL) return answer;
+  }
+  return ct_linux_preload_hooked_dlsym(handle, name, caller);
 }
 void *ct_linux_preload_public_dlsym_glibc_base(void *handle, const char *name)
     __attribute__((alias("ct_linux_preload_public_dlsym"),
@@ -10612,10 +11355,17 @@ void ct_linux_preload_register_observers(ct_probe_observer_fn probe,
   if ((slot) == NULL) { errno = ENOSYS; return fail; } \
 } while (0)
 
+static int ct_go_access(const char *path, int mode) {
+  CT_ONWARD(access, real_access_ptr, CT_FAMILY_ACCESS, path, -1, 0, 0,
+            path, mode);
+}
+
 int access(const char *path, int mode) __attribute__((visibility("default")));
 int access(const char *path, int mode) {
   CT_OBSERVED_REAL(real_access_ptr, ct_access_real_fn, "access", -1);
-  int rc = real_access_ptr(path, mode);
+  CT_KEEP_UNARMED(int, ct_go_access(path, mode), SYS_faccessat, AT_FDCWD, path,
+                  mode, 0);
+  int rc = ct_go_access(path, mode);
   CT_OBSERVE(ct_probe_observer, AT_FDCWD, path, rc);
   return rc;
 }
@@ -10624,6 +11374,8 @@ int faccessat(int dirfd, const char *path, int mode, int flags)
     __attribute__((visibility("default")));
 int faccessat(int dirfd, const char *path, int mode, int flags) {
   CT_OBSERVED_REAL(real_faccessat_ptr, ct_faccessat_real_fn, "faccessat", -1);
+  CT_KEEP_UNARMED(int, real_faccessat_ptr(dirfd, path, mode, flags),
+                  SYS_faccessat, dirfd, path, mode, flags);
   int rc = real_faccessat_ptr(dirfd, path, mode, flags);
   CT_OBSERVE(ct_probe_observer, dirfd, path, rc);
   return rc;
@@ -10633,6 +11385,8 @@ ssize_t readlink(const char *path, char *buf, size_t size)
     __attribute__((visibility("default")));
 ssize_t readlink(const char *path, char *buf, size_t size) {
   CT_OBSERVED_REAL(real_readlink_ptr, ct_readlink_real_fn, "readlink", -1);
+  CT_KEEP_UNARMED(ssize_t, real_readlink_ptr(path, buf, size), SYS_readlinkat,
+                  AT_FDCWD, path, buf, size);
   ssize_t rc = real_readlink_ptr(path, buf, size);
   CT_OBSERVE(ct_probe_observer, AT_FDCWD, path, rc < 0 ? -1 : 0);
   CT_OBSERVE(ct_resolution_observer, AT_FDCWD, path, 0);
@@ -10643,6 +11397,8 @@ ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t size)
     __attribute__((visibility("default")));
 ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t size) {
   CT_OBSERVED_REAL(real_readlinkat_ptr, ct_readlinkat_real_fn, "readlinkat", -1);
+  CT_KEEP_UNARMED(ssize_t, real_readlinkat_ptr(dirfd, path, buf, size),
+                  SYS_readlinkat, dirfd, path, buf, size);
   ssize_t rc = real_readlinkat_ptr(dirfd, path, buf, size);
   CT_OBSERVE(ct_probe_observer, dirfd, path, rc < 0 ? -1 : 0);
   CT_OBSERVE(ct_resolution_observer, dirfd, path, 0);
@@ -10696,6 +11452,8 @@ ssize_t __readlink_chk(const char *path, char *buf, size_t len, size_t buflen)
 ssize_t __readlink_chk(const char *path, char *buf, size_t len, size_t buflen) {
   CT_OBSERVED_REAL(real_readlink_chk_ptr, ct_readlink_chk_real_fn,
                    "__readlink_chk", -1);
+  CT_KEEP_UNARMED(ssize_t, real_readlink_chk_ptr(path, buf, len, buflen),
+                  SYS_readlinkat, AT_FDCWD, path, buf, len);
   ssize_t rc = real_readlink_chk_ptr(path, buf, len, buflen);
   CT_OBSERVE(ct_probe_observer, AT_FDCWD, path, rc < 0 ? -1 : 0);
   CT_OBSERVE(ct_resolution_observer, AT_FDCWD, path, 0);
@@ -10708,6 +11466,9 @@ ssize_t __readlinkat_chk(int dirfd, const char *path, char *buf, size_t len,
                          size_t buflen) {
   CT_OBSERVED_REAL(real_readlinkat_chk_ptr, ct_readlinkat_chk_real_fn,
                    "__readlinkat_chk", -1);
+  CT_KEEP_UNARMED(ssize_t,
+      real_readlinkat_chk_ptr(dirfd, path, buf, len, buflen),
+      SYS_readlinkat, dirfd, path, buf, len);
   ssize_t rc = real_readlinkat_chk_ptr(dirfd, path, buf, len, buflen);
   CT_OBSERVE(ct_probe_observer, dirfd, path, rc < 0 ? -1 : 0);
   CT_OBSERVE(ct_resolution_observer, dirfd, path, 0);
@@ -11069,6 +11830,8 @@ int statx(int dirfd, const char *path, int flags, unsigned int mask,
 int statx(int dirfd, const char *path, int flags, unsigned int mask,
           struct statx *buf) {
   CT_OBSERVED_REAL(real_statx_ptr, ct_statx_real_fn, "statx", -1);
+  CT_KEEP_UNARMED(int, real_statx_ptr(dirfd, path, flags, mask, (void *)buf),
+                  SYS_statx, dirfd, path, flags, mask);
   int rc = real_statx_ptr(dirfd, path, flags, mask, (void *)buf);
   CT_OBSERVE(ct_probe_observer, dirfd, path, rc);
   return rc;
@@ -11078,6 +11841,8 @@ int fstatat(int dirfd, const char *path, struct stat *buf, int flags)
     __attribute__((visibility("default")));
 int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {
   CT_OBSERVED_REAL(real_fstatat_ptr, ct_fstatat_real_fn, "fstatat", -1);
+  CT_KEEP_UNARMED(int, real_fstatat_ptr(dirfd, path, (void *)buf, flags),
+                  CT_SYS_FSTATAT, dirfd, path, buf, flags);
   int rc = real_fstatat_ptr(dirfd, path, (void *)buf, flags);
   CT_OBSERVE(ct_probe_observer, dirfd, path, rc);
   return rc;
@@ -11664,6 +12429,9 @@ time_t time(time_t *tloc) {
 ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
     __attribute__((visibility("default")));
 ssize_t getrandom(void *buf, size_t buflen, unsigned int flags) {
+  CT_KEEP_UNARMED(ssize_t,
+      (ssize_t)ct_linux_preload_real_getrandom(buf, buflen, flags),
+      SYS_getrandom, buf, buflen, flags, 0);
   if (CT_BYPASS() || ct_getrandom_hook == NULL)
     return (ssize_t)ct_linux_preload_real_getrandom(buf, buflen, flags);
   return (ssize_t)CT_CALL_HOOK(ct_getrandom_hook(buf, buflen, flags));
@@ -11832,8 +12600,8 @@ static int ct_linux_preload_exec_with_prepared_env(const char *file,
     stackable_linux_preload_exit_hook();
   }
   char **use = prepared != NULL ? prepared : (char **)envp;
-  int rc = CT_CALL_EXEC_HOOK(ct_linux_preload_real_execvpe((char *)file,
-                                                          (char **)argv, use));
+  int rc = CT_CALL_EXEC_HOOK((ct_linux_preload_serve_program(),
+      ct_linux_preload_real_execvpe((char *)file, (char **)argv, use)));
   int saved_errno = errno;
   if (prepared != NULL && ct_exec_env_release != NULL)
     ct_exec_env_release(prepared, envp);
@@ -12164,6 +12932,19 @@ static int ct_shell_entry_reportable(void) {
          ct_linux_preload_image_active();
 }
 
+static int ct_go_system(const char *command) {
+  CT_ONWARD(system, real_system_ptr, CT_FAMILY_SYSTEM, command, -1, 0, 0,
+            command);
+}
+static FILE *ct_go_popen(const char *command, const char *mode) {
+  CT_ONWARD(popen, real_popen_ptr, CT_FAMILY_POPEN, command, -1, 0, 0,
+            command, mode);
+}
+static int ct_go_pclose(FILE *stream) {
+  CT_ONWARD(pclose, real_pclose_ptr, CT_FAMILY_PCLOSE, NULL, 0, stream, 0,
+            stream);
+}
+
 int system(const char *command) __attribute__((visibility("default")));
 int system(const char *command) {
   /* system(NULL) asks whether a shell is available by running one. */
@@ -12174,7 +12955,7 @@ int system(const char *command) {
   int trap_blocked = ct_trapsig_shell_prepare();
   int status;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
-  status = real_system_ptr(command);
+  status = ct_go_system(command);
   pthread_cleanup_pop(0);
   int saved_errno = errno;
   ct_trapsig_shell_done(trap_blocked);
@@ -12193,7 +12974,7 @@ FILE *popen(const char *command, const char *mode) {
   int trap_blocked = ct_trapsig_shell_prepare();
   FILE *stream;
   pthread_cleanup_push(ct_trapsig_shell_cleanup, &trap_blocked);
-  stream = real_popen_ptr(command, mode);
+  stream = ct_go_popen(command, mode);
   pthread_cleanup_pop(0);
   {
     int saved_errno = errno;
@@ -12208,15 +12989,28 @@ FILE *popen(const char *command, const char *mode) {
 int pclose(FILE *stream) __attribute__((visibility("default")));
 int pclose(FILE *stream) {
   CT_REAL("pclose", real_pclose_ptr, ct_pclose_real_fn);
-  int status = real_pclose_ptr(stream);
+  int status = ct_go_pclose(stream);
   int saved_errno = errno;
   ct_note_shell_status(status);
   errno = saved_errno;
   return status;
 }
 
-void _exit(int status) __attribute__((visibility("default"), noreturn));
-void _exit(int status) {
+/* A hook library that defines the function runs first, as it does without this
+ * image. It ends the process through the function made for it, which comes back
+ * here for the definition that follows the library. */
+static void ct_exit_process(int fn, int status) __attribute__((noreturn));
+static void ct_exit_process(int fn, int status) {
+  if (__builtin_expect(ct_next_on(), 0)) {
+    struct ct_onward onward;
+    void (*next)(int) = (void (*)(int))ct_onward_begin(&onward, fn,
+        __atomic_load_n(&ct_next_library[0].target[fn], __ATOMIC_ACQUIRE),
+        CT_FAMILY_EXIT, NULL, 0, status, 0);
+    if (onward.entered) {
+      next(status);
+      ct_onward_end(&onward);
+    }
+  }
   /* Bracketed like an exec: a vfork child that leaves here (the usual end of
    * one whose exec failed) dies with the hook depth raised in the TLS it
    * shares with its parent, and under plain CT_CALL_HOOK the parent resumed
@@ -12229,9 +13023,450 @@ void _exit(int status) {
   ct_linux_preload_real_exit(status);
 }
 
+void _exit(int status) __attribute__((visibility("default"), noreturn));
+void _exit(int status) {
+  ct_exit_process(CT_NEXT__exit, status);
+}
+
 void _Exit(int status) __attribute__((visibility("default"), noreturn));
 void _Exit(int status) {
-  _exit(status);
+  ct_exit_process(CT_NEXT__Exit, status);
+}
+
+/* --- The functions given to hook libraries ----------------------------------
+ *
+ * One per hook library and function (see "Hook libraries beside the shim").
+ * Each knows its library, so the real call can go to the definition that
+ * follows it. A call that equals the noted program call is passed on; any other
+ * is the library's own and goes through the public function's path. */
+#define CT_AS_LIBRARY(library, expr) ({ \
+  int _base = ct_next_base; \
+  long _base_thread = ct_next_base_thread; \
+  ct_next_base = (library); \
+  ct_next_base_thread = ct_next_thread(); \
+  __typeof__(expr) _as_result = (expr); \
+  ct_next_base = _base; \
+  ct_next_base_thread = _base_thread; \
+  _as_result; \
+})
+
+#define CT_NEXT_DEFINE(name, ret, params, ...) \
+  static ret ct_next_1_##name params { return ct_next_do_##name(1, ##__VA_ARGS__); } \
+  static ret ct_next_2_##name params { return ct_next_do_##name(2, ##__VA_ARGS__); } \
+  static ret ct_next_3_##name params { return ct_next_do_##name(3, ##__VA_ARGS__); } \
+  static ret ct_next_4_##name params { return ct_next_do_##name(4, ##__VA_ARGS__); }
+
+/* open and clone are variadic in C. Their optional arguments are integers and
+ * pointers, passed in the same places as named ones on every architecture
+ * served here, and are only read when the flags say that they were given. */
+#define CT_NEXT_OPEN(name) \
+  static int ct_next_do_##name(int library, const char *path, int flags, \
+                               int mode) { \
+    if (ct_next_take(CT_FAMILY_OPEN, path, -1, AT_FDCWD, CT_OPEN_KEY(flags))) \
+      return CT_AS_LIBRARY(library, \
+          ct_linux_preload_real_##name((char *)path, flags, mode)); \
+    return CT_AS_LIBRARY(library, ct_dispatch_##name(path, flags, mode)); \
+  } \
+  CT_NEXT_DEFINE(name, int, (const char *path, int flags, int mode), \
+                 path, flags, mode)
+CT_NEXT_OPEN(open)
+CT_NEXT_OPEN(open64)
+#define CT_NEXT_OPENAT(name) \
+  static int ct_next_do_##name(int library, int dirfd, const char *path, \
+                               int flags, int mode) { \
+    if (ct_next_take(CT_FAMILY_OPEN, path, -1, dirfd, CT_OPEN_KEY(flags))) \
+      return CT_AS_LIBRARY(library, \
+          ct_linux_preload_real_##name(dirfd, (char *)path, flags, mode)); \
+    return CT_AS_LIBRARY(library, \
+        ct_dispatch_##name(dirfd, path, flags, mode)); \
+  } \
+  CT_NEXT_DEFINE(name, int, (int dirfd, const char *path, int flags, \
+                 int mode), dirfd, path, flags, mode)
+CT_NEXT_OPENAT(openat)
+CT_NEXT_OPENAT(openat64)
+
+static ssize_t ct_next_do_read(int library, int fd, void *buf, size_t count) {
+  if (ct_next_take(CT_FAMILY_READ, NULL, 0, fd, CT_BUFFER_KEY(buf, count)))
+    return CT_AS_LIBRARY(library,
+        (ssize_t)ct_linux_preload_real_read(fd, buf, count));
+  return CT_AS_LIBRARY(library, read(fd, buf, count));
+}
+CT_NEXT_DEFINE(read, ssize_t, (int fd, void *buf, size_t count), fd, buf, count)
+
+static ssize_t ct_next_do_write(int library, int fd, const void *buf,
+                                size_t count) {
+  if (ct_next_take(CT_FAMILY_WRITE, NULL, 0, fd, CT_BUFFER_KEY(buf, count)))
+    return CT_AS_LIBRARY(library,
+        (ssize_t)ct_linux_preload_real_write(fd, (void *)buf, count));
+  return CT_AS_LIBRARY(library, write(fd, buf, count));
+}
+CT_NEXT_DEFINE(write, ssize_t, (int fd, const void *buf, size_t count),
+               fd, buf, count)
+
+static int ct_next_do_close(int library, int fd) {
+  if (ct_next_take(CT_FAMILY_CLOSE, NULL, 0, fd, 0))
+    return CT_AS_LIBRARY(library, ct_linux_preload_real_close(fd));
+  return CT_AS_LIBRARY(library, close(fd));
+}
+CT_NEXT_DEFINE(close, int, (int fd), fd)
+
+static int ct_next_do_stat(int library, const char *path, struct stat *buf) {
+  if (ct_next_take(CT_FAMILY_STAT, path, -1, 0, 0))
+    return CT_AS_LIBRARY(library, ct_linux_preload_real_stat((char *)path, buf));
+  return CT_AS_LIBRARY(library, stat(path, buf));
+}
+CT_NEXT_DEFINE(stat, int, (const char *path, struct stat *buf), path, buf)
+static int ct_next_do_lstat(int library, const char *path, struct stat *buf) {
+  if (ct_next_take(CT_FAMILY_STAT, path, -1, 0, 1))
+    return CT_AS_LIBRARY(library,
+        ct_linux_preload_real_lstat((char *)path, buf));
+  return CT_AS_LIBRARY(library, lstat(path, buf));
+}
+CT_NEXT_DEFINE(lstat, int, (const char *path, struct stat *buf), path, buf)
+#ifdef __LP64__
+/* The same structure and the same functions there. */
+#define ct_next_1_stat64 ct_next_1_stat
+#define ct_next_2_stat64 ct_next_2_stat
+#define ct_next_3_stat64 ct_next_3_stat
+#define ct_next_4_stat64 ct_next_4_stat
+#define ct_next_1_lstat64 ct_next_1_lstat
+#define ct_next_2_lstat64 ct_next_2_lstat
+#define ct_next_3_lstat64 ct_next_3_lstat
+#define ct_next_4_lstat64 ct_next_4_lstat
+#endif
+
+static int ct_next_do_access(int library, const char *path, int mode) {
+  if (ct_next_take(CT_FAMILY_ACCESS, path, -1, 0, 0))
+    return CT_AS_LIBRARY(library, ct_go_access(path, mode));
+  return CT_AS_LIBRARY(library, access(path, mode));
+}
+CT_NEXT_DEFINE(access, int, (const char *path, int mode), path, mode)
+
+static int ct_next_do_connect(int library, int fd, const struct sockaddr *addr,
+                              socklen_t length) {
+  if (ct_next_take(CT_FAMILY_CONNECT, (const char *)addr, (long)length, fd, 0))
+    return CT_AS_LIBRARY(library,
+        ct_linux_preload_real_connect(fd, (void *)addr, (unsigned int)length));
+  return CT_AS_LIBRARY(library, connect(fd, addr, length));
+}
+CT_NEXT_DEFINE(connect, int, (int fd, const struct sockaddr *addr,
+               socklen_t length), fd, addr, length)
+
+static pid_t ct_next_do_fork(int library) {
+  if (!ct_next_take(CT_FAMILY_FORK, NULL, 0, 0, 0))
+    return CT_AS_LIBRARY(library, fork());
+  pid_t pid = CT_AS_LIBRARY(library, ct_linux_preload_real_fork());
+  if (pid == 0 && ct_fork_child_ready != NULL &&
+      ct_linux_preload_fork_child_take()) {
+    int saved_errno = errno;
+    CT_CALL_HOOK((ct_fork_child_ready(ct_fork_parent_single), 0));
+    errno = saved_errno;
+  }
+  return pid;
+}
+CT_NEXT_DEFINE(fork, pid_t, (void))
+
+static int ct_next_do_clone(int library, int (*fn)(void *), void *stack,
+                            int flags, void *arg, void *parent_tid, void *tls,
+                            void *child_tid) {
+  if (ct_next_take(CT_FAMILY_CLONE, NULL, 0, (long)fn, flags))
+    return CT_AS_LIBRARY(library, ct_go_clone(fn, stack, flags, arg, parent_tid,
+                                              tls, child_tid));
+  return CT_AS_LIBRARY(library, clone(fn, stack, flags, arg, parent_tid, tls,
+                                      child_tid));
+}
+CT_NEXT_DEFINE(clone, int, (int (*fn)(void *), void *stack, int flags,
+               void *arg, void *parent_tid, void *tls, void *child_tid),
+               fn, stack, flags, arg, parent_tid, tls, child_tid)
+
+/* The program's exec, on its way out through a hook library. The bracket is
+ * that of every exec: a vfork child leaves it raised for its parent to undo. */
+static void ct_next_leaves_image(int library, int fn) {
+  if (ct_before_exec != NULL &&
+      !__atomic_load_n(&ct_next_library[library].hooked[fn], __ATOMIC_ACQUIRE))
+    ct_before_exec();
+  ct_next_serving = 1;
+}
+#define CT_NEXT_EXEC(library, fn, call) \
+  CT_AS_LIBRARY(library, CT_CALL_EXEC_HOOK( \
+      (ct_next_leaves_image(library, CT_NEXT_##fn), call)))
+
+static int ct_next_do_execve(int library, const char *path, char *const argv[],
+                             char *const envp[]) {
+  if (ct_next_take(CT_FAMILY_EXEC, path, -1, AT_FDCWD, 0))
+    return CT_NEXT_EXEC(library, execve,
+        ct_go_execve((char *)path, (char **)argv, (char **)envp));
+  return CT_AS_LIBRARY(library, execve(path, argv, envp));
+}
+CT_NEXT_DEFINE(execve, int, (const char *path, char *const argv[],
+               char *const envp[]), path, argv, envp)
+#define ct_next_do_execv ct_next_do_execve     /* with this environment */
+#define ct_next_do_execvp ct_next_do_execvpe
+CT_NEXT_DEFINE(execv, int, (const char *path, char *const argv[]),
+               path, argv, environ)
+static int ct_next_do_execvpe(int library, const char *file, char *const argv[],
+                              char *const envp[]) {
+  if (ct_next_take(CT_FAMILY_EXEC, file, -1, AT_FDCWD, 0))
+    return CT_NEXT_EXEC(library, execvpe,
+        ct_go_execvpe((char *)file, (char **)argv, (char **)envp));
+  return CT_AS_LIBRARY(library, execvpe(file, argv, envp));
+}
+CT_NEXT_DEFINE(execvpe, int, (const char *file, char *const argv[],
+               char *const envp[]), file, argv, envp)
+CT_NEXT_DEFINE(execvp, int, (const char *file, char *const argv[]),
+               file, argv, environ)
+static int ct_next_do_fexecve(int library, int fd, char *const argv[],
+                              char *const envp[]) {
+  if (ct_next_take(CT_FAMILY_EXEC, NULL, 0, fd, 0))
+    return CT_NEXT_EXEC(library, fexecve,
+        ct_go_fexecve(fd, (char **)argv, (char **)envp));
+  return CT_AS_LIBRARY(library, fexecve(fd, argv, envp));
+}
+CT_NEXT_DEFINE(fexecve, int, (int fd, char *const argv[], char *const envp[]),
+               fd, argv, envp)
+static int ct_next_do_execveat(int library, int dirfd, const char *path,
+                               char *const argv[], char *const envp[],
+                               int flags) {
+  if (ct_next_take(CT_FAMILY_EXEC, path, -1, dirfd, 0))
+    return CT_NEXT_EXEC(library, execveat,
+        ct_go_execveat(dirfd, path, (char **)argv, (char **)envp, flags));
+  return CT_AS_LIBRARY(library, execveat(dirfd, path, argv, envp, flags));
+}
+CT_NEXT_DEFINE(execveat, int, (int dirfd, const char *path, char *const argv[],
+               char *const envp[], int flags), dirfd, path, argv, envp, flags)
+
+#define CT_NEXT_SPAWN(name) \
+  static int ct_next_do_##name(int library, int *child, const char *file, \
+      const posix_spawn_file_actions_t *actions, \
+      const posix_spawnattr_t *attributes, char *const argv[], \
+      char *const envp[]) { \
+    if (ct_next_take(CT_FAMILY_SPAWN, file, -1, 0, 0)) \
+      return CT_AS_LIBRARY(library, ct_go_##name(child, file, (void *)actions, \
+          (void *)attributes, (char **)argv, (char **)envp)); \
+    return CT_AS_LIBRARY(library, \
+        name(child, file, actions, attributes, argv, envp)); \
+  } \
+  CT_NEXT_DEFINE(name, int, (int *child, const char *file, \
+      const posix_spawn_file_actions_t *actions, \
+      const posix_spawnattr_t *attributes, char *const argv[], \
+      char *const envp[]), child, file, actions, attributes, argv, envp)
+CT_NEXT_SPAWN(posix_spawn)
+CT_NEXT_SPAWN(posix_spawnp)
+CT_NEXT_SPAWN(pidfd_spawn)
+CT_NEXT_SPAWN(pidfd_spawnp)
+
+static int ct_next_do_system(int library, const char *command) {
+  if (ct_next_take(CT_FAMILY_SYSTEM, command, -1, 0, 0))
+    return CT_AS_LIBRARY(library, ct_go_system(command));
+  return CT_AS_LIBRARY(library, system(command));
+}
+CT_NEXT_DEFINE(system, int, (const char *command), command)
+static FILE *ct_next_do_popen(int library, const char *command,
+                              const char *mode) {
+  if (ct_next_take(CT_FAMILY_POPEN, command, -1, 0, 0))
+    return CT_AS_LIBRARY(library, ct_go_popen(command, mode));
+  return CT_AS_LIBRARY(library, popen(command, mode));
+}
+CT_NEXT_DEFINE(popen, FILE *, (const char *command, const char *mode),
+               command, mode)
+static int ct_next_do_pclose(int library, FILE *stream) {
+  if (ct_next_take(CT_FAMILY_PCLOSE, NULL, 0, (long)stream, 0))
+    return CT_AS_LIBRARY(library, ct_go_pclose(stream));
+  return CT_AS_LIBRARY(library, pclose(stream));
+}
+CT_NEXT_DEFINE(pclose, int, (FILE *stream), stream)
+static int ct_next_do_wordexp(int library, const char *words, void *result,
+                              int flags) {
+  if (ct_next_take(CT_FAMILY_WORDEXP, words, -1, flags, 0))
+    return CT_AS_LIBRARY(library, ct_go_wordexp(words, result, flags));
+  return CT_AS_LIBRARY(library, wordexp(words, result, flags));
+}
+CT_NEXT_DEFINE(wordexp, int, (const char *words, void *result, int flags),
+               words, result, flags)
+
+static pid_t ct_next_do_waitpid(int library, pid_t pid, int *status,
+                                int options) {
+  if (ct_next_take(CT_FAMILY_WAIT, NULL, 0, pid, options))
+    return CT_AS_LIBRARY(library,
+        ct_linux_preload_real_waitpid(pid, status, options));
+  return CT_AS_LIBRARY(library, waitpid(pid, status, options));
+}
+CT_NEXT_DEFINE(waitpid, pid_t, (pid_t pid, int *status, int options),
+               pid, status, options)
+static pid_t ct_next_do_wait(int library, int *status) {
+  return ct_next_do_waitpid(library, -1, status, 0);
+}
+CT_NEXT_DEFINE(wait, pid_t, (int *status), status)
+static pid_t ct_next_do_wait4(int library, pid_t pid, int *status, int options,
+                              struct rusage *usage) {
+  if (ct_next_take(CT_FAMILY_WAIT, NULL, 0, pid, options))
+    return CT_AS_LIBRARY(library,
+        ct_linux_preload_real_wait4(pid, status, options, usage));
+  return CT_AS_LIBRARY(library, wait4(pid, status, options, usage));
+}
+CT_NEXT_DEFINE(wait4, pid_t, (pid_t pid, int *status, int options,
+               struct rusage *usage), pid, status, options, usage)
+static pid_t ct_next_do_wait3(int library, int *status, int options,
+                              struct rusage *usage) {
+  return ct_next_do_wait4(library, -1, status, options, usage);
+}
+CT_NEXT_DEFINE(wait3, pid_t, (int *status, int options, struct rusage *usage),
+               status, options, usage)
+static int ct_next_do_waitid(int library, idtype_t type, id_t id,
+                             siginfo_t *info, int options) {
+  if (ct_next_take(CT_FAMILY_WAITID, NULL, 0, (long)id,
+                   CT_WAITID_KEY(type, options)))
+    return CT_AS_LIBRARY(library,
+        ct_linux_preload_real_waitid((int)type, (long)id, info, options));
+  return CT_AS_LIBRARY(library, waitid(type, id, info, options));
+}
+CT_NEXT_DEFINE(waitid, int, (idtype_t type, id_t id, siginfo_t *info,
+               int options), type, id, info, options)
+
+/* The process ends here, so nothing is put back. */
+static void ct_next_exit(int library, int fn, int status)
+    __attribute__((noreturn));
+static void ct_next_exit(int library, int fn, int status) {
+  ct_next_base = library;
+  ct_next_base_thread = ct_next_thread();
+  ct_exit_process(fn, status);
+}
+#define CT_NEXT_EXIT(library) \
+  static void ct_next_##library##__exit(int status) { \
+    ct_next_exit(library, CT_NEXT__exit, status); \
+  } \
+  static void ct_next_##library##__Exit(int status) { \
+    ct_next_exit(library, CT_NEXT__Exit, status); \
+  }
+CT_NEXT_EXIT(1)
+CT_NEXT_EXIT(2)
+CT_NEXT_EXIT(3)
+CT_NEXT_EXIT(4)
+
+static void *const ct_next_entries[CT_NEXT_LIBRARIES][CT_NEXT_NAMES] = {
+#define CT_NEXT_ENTRY(name) (void *)CT_NEXT_ENTRY_NAME(name),
+#define CT_NEXT_ENTRY_NAME(name) ct_next_1_##name
+  { CT_NEXT_FUNCTIONS(CT_NEXT_ENTRY) CT_NEXT_ALIASES(CT_NEXT_ENTRY) },
+#undef CT_NEXT_ENTRY_NAME
+#define CT_NEXT_ENTRY_NAME(name) ct_next_2_##name
+  { CT_NEXT_FUNCTIONS(CT_NEXT_ENTRY) CT_NEXT_ALIASES(CT_NEXT_ENTRY) },
+#undef CT_NEXT_ENTRY_NAME
+#define CT_NEXT_ENTRY_NAME(name) ct_next_3_##name
+  { CT_NEXT_FUNCTIONS(CT_NEXT_ENTRY) CT_NEXT_ALIASES(CT_NEXT_ENTRY) },
+#undef CT_NEXT_ENTRY_NAME
+#define CT_NEXT_ENTRY_NAME(name) ct_next_4_##name
+  { CT_NEXT_FUNCTIONS(CT_NEXT_ENTRY) CT_NEXT_ALIASES(CT_NEXT_ENTRY) },
+#undef CT_NEXT_ENTRY_NAME
+#undef CT_NEXT_ENTRY
+};
+
+/* The answer to a hook library's lookup, or NULL when the loader answers it.
+ *
+ * Judged by what the loader would answer, not by the name asked for: the C
+ * runtime has several names for one function (__open is open). When that is the
+ * C runtime's code for a function this image records, the library gets the
+ * function made for it, whichever handle or name it used. When none is made
+ * for it, or the code is another version's, the lookup is an event loss that
+ * names the function. found: what the loader found on an ordinary handle. */
+static void *ct_next_answer(void *handle, const char *name, const char *version,
+                            const void *caller, void *found) {
+  if (name == NULL || !ct_next_supported() || ct_preload_image_stands_down())
+    return NULL;
+  const void *map = ct_linux_preload_hook_library_of(caller);
+  if (map == NULL) return NULL;
+  const int next = handle == RTLD_NEXT;
+  const int named = ct_linux_preload_evidence_function(name);
+  int kind = 1;
+  if (next || handle == RTLD_DEFAULT) {
+    found = NULL;
+    kind = ct_linux_preload_definition_for(map, next, name, version, &found);
+    if (kind == 0) {
+      /* None among the objects searched here. For a library loaded later the
+       * loader searches more: the objects of the library that was opened. */
+      const char *missed = ct_linux_preload_evidence_at(
+          ct_linux_preload_runtime_definition(name));
+      if (missed == NULL && named && ct_linux_preload_runtime_defines(name))
+        missed = name;                          /* an IFUNC */
+      if (missed != NULL) ct_next_report("looked up", missed);
+      return NULL;
+    }
+  } else if (found == NULL) {
+    return NULL;
+  }
+  const char *function = kind < 0 ? NULL : ct_linux_preload_evidence_at(found);
+  if (function == NULL && named) {
+    if (next && kind == 2) {
+      function = name;                          /* another hook library's */
+    } else {
+      Dl_info its, asker, own;
+      if (kind > 0 && dladdr(found, &its) && dladdr(caller, &asker) &&
+          dladdr((void *)ct_next_entries, &own) &&
+          (its.dli_fbase == asker.dli_fbase || its.dli_fbase == own.dli_fbase ||
+           (handle == RTLD_DEFAULT && kind == 2)))
+        return NULL;    /* its own, this image's, or one ahead of this image */
+      ct_next_report("looked up", name);
+      return NULL;
+    }
+  }
+  if (function == NULL) return NULL;
+  int asked = 0;
+  while (asked < CT_NEXT_NAMES && strcmp(function, ct_next_names[asked]) != 0)
+    ++asked;
+  const int library = asked < CT_NEXT_NAMES ? ct_next_library_index(map) : 0;
+  if (library == 0) {
+    ct_next_report("looked up", function);
+    return NULL;
+  }
+  /* A library loaded later can be the first one: from here on forwarded calls
+   * look at the state. */
+  if (__atomic_load_n(&ct_next_state, __ATOMIC_ACQUIRE) != CT_NEXT_PRESENT) {
+    ct_next_fill(0, NULL);
+    __atomic_store_n(&ct_next_state, CT_NEXT_PRESENT, __ATOMIC_RELEASE);
+  }
+  return ct_next_entries[library - 1][asked];
+}
+
+/* For the dlsym entry stub: a lookup on RTLD_NEXT or RTLD_DEFAULT. */
+__attribute__((visibility("hidden"), used))
+void *ct_linux_preload_next_lookup(void *handle, const char *name,
+                                   const void *caller) {
+  int saved_errno = errno;
+  void *answer = ct_next_answer(handle, name, "", caller, NULL);
+  /* The lookup succeeded: the thread's next dlerror() answers NULL. */
+  if (answer != NULL) (void)dlerror();
+  errno = saved_errno;
+  return answer;
+}
+
+/* For the dlvsym entry stub (linux_preload.nim, THE VERSIONED LOOKUP). */
+void *ct_linux_preload_versioned_answer(void *handle, const char *name,
+                                        const char *version, const void *caller,
+                                        void *real_dlvsym)
+    __attribute__((visibility("hidden")));
+void *ct_linux_preload_versioned_answer(void *handle, const char *name,
+                                        const char *version, const void *caller,
+                                        void *real_dlvsym) {
+  if (real_dlvsym == NULL || version == NULL || !ct_next_supported() ||
+      ct_linux_preload_hook_library_of(caller) == NULL)
+    return NULL;
+  void *found = NULL;
+  if (handle != RTLD_NEXT && handle != RTLD_DEFAULT) {
+    found = ((void *(*)(void *, const char *, const char *))real_dlvsym)(
+        handle, name, version);
+    if (found == NULL) return NULL;
+  }
+  void *answer = ct_next_answer(handle, name, version, caller, found);
+  if (answer != NULL) (void)dlerror();
+  return answer;
+}
+
+static void *ct_next_for_handle(void *handle, const char *name,
+                                const void *caller, void *found) {
+  int saved_errno = errno;
+  void *answer = found != NULL && caller != NULL ?
+      ct_next_answer(handle, name, "", caller, found) : NULL;
+  errno = saved_errno;
+  return answer;
 }
 
 /* glibc's <fcntl.h> and <unistd.h> expand to the __*_2 / __*_chk
@@ -12467,6 +13702,10 @@ proc realArc4randomBuf*(buf: pointer; length: csize_t)
 proc realArc4randomUniform*(upper: cuint): cuint
   {.importc: "ct_linux_preload_real_arc4random_uniform", raises: [].}
 proc realFork*(): PidT {.importc: "ct_linux_preload_real_fork", raises: [].}
+proc serveProgram() {.importc: "ct_linux_preload_serve_program", raises: [].}
+  ## The next real call serves the program, so a hook library behind the shim
+  ## is entered for it (C note "Hook libraries beside the shim"). Said in every
+  ## `callReal` of a function such a library can forward.
 proc realExecve*(path: cstring; argv, envp: cstringArray): cint
   {.importc: "ct_linux_preload_real_execve", raises: [].}
 proc realPosixSpawn*(pid: ptr PidT; path: cstring; fileActions, attrp: pointer;
@@ -16753,6 +17992,7 @@ proc inlineSyscallLastAddress*(): uint {.raises: [].} =
   uint(cInlineSyscallLastAddress())
 
 proc callReal*(ctx: var OpenContext) {.raises: [].} =
+  serveProgram()
   case ctx.symbol
   of lhsOpen64:
     ctx.result = realOpen64(ctx.path, ctx.flags, ctx.mode)
@@ -16760,6 +18000,7 @@ proc callReal*(ctx: var OpenContext) {.raises: [].} =
     ctx.result = realOpen(ctx.path, ctx.flags, ctx.mode)
 
 proc callReal*(ctx: var OpenatContext) {.raises: [].} =
+  serveProgram()
   case ctx.symbol
   of lhsOpenat64:
     ctx.result = realOpenat64(ctx.dirfd, ctx.path, ctx.flags, ctx.mode)
@@ -16767,9 +18008,11 @@ proc callReal*(ctx: var OpenatContext) {.raises: [].} =
     ctx.result = realOpenat(ctx.dirfd, ctx.path, ctx.flags, ctx.mode)
 
 proc callReal*(ctx: var CloseContext) {.raises: [].} =
+  serveProgram()
   ctx.result = realClose(ctx.fd)
 
 proc callReal*(ctx: var ReadContext) {.raises: [].} =
+  serveProgram()
   ctx.result = realRead(ctx.fd, ctx.buf, ctx.count)
 
 proc callReal*(ctx: var PreadContext) {.raises: [].} =
@@ -16782,9 +18025,11 @@ proc callReal*(ctx: var PreadvContext) {.raises: [].} =
   ctx.result = realPreadv(ctx.fd, ctx.iov, ctx.iovcnt, ctx.offset)
 
 proc callReal*(ctx: var WriteContext) {.raises: [].} =
+  serveProgram()
   ctx.result = realWrite(ctx.fd, ctx.buf, ctx.count)
 
 proc callReal*(ctx: var StatContext) {.raises: [].} =
+  serveProgram()
   case ctx.symbol
   of lhsLstat:
     ctx.result = realLstat(ctx.path, ctx.buf)
@@ -16814,6 +18059,7 @@ proc callReal*(ctx: var FcloseContext) {.raises: [].} =
   ctx.result = realFclose(ctx.stream)
 
 proc callReal*(ctx: var ConnectContext) {.raises: [].} =
+  serveProgram()
   ctx.result = realConnect(ctx.fd, ctx.address, ctx.addrLen)
 
 proc callReal*(ctx: var PipeContext) {.raises: [].} =
@@ -16911,15 +18157,19 @@ proc callReal*(ctx: var EntropyContext) {.raises: [].} =
     ctx.value = realArc4randomUniform(ctx.upper)
 
 proc callReal*(ctx: var ForkContext) {.raises: [].} =
+  serveProgram()
   ctx.result = realFork()
 
 proc callReal*(ctx: var ExecveContext) {.raises: [].} =
+  serveProgram()
   ctx.result = realExecve(ctx.path, ctx.argv, ctx.envp)
 
 proc callReal*(ctx: var WordexpContext) {.raises: [].} =
+  serveProgram()
   ctx.result = realWordexp(ctx.words, ctx.pwordexp, ctx.flags)
 
 proc callReal*(ctx: var PosixSpawnContext) {.raises: [].} =
+  serveProgram()
   case ctx.symbol
   of lhsPidfdSpawn:
     ctx.result = realPidfdSpawn(ctx.pid, ctx.path, ctx.fileActions,

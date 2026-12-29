@@ -1192,13 +1192,14 @@ block cRuntimeFromList:
         exemptionPrefix(loaderPath) in it.detail and
         ";runtime=c-runtime" in it.detail)
       check dep.recorded(exeInput)
-      # The preload defines `dlopen`, which the shim hooks: that is the one
-      # loss, and it is no doubt about the C runtime.
+      # The preload defines `dlopen` and `dlsym` and looks up the C runtime's
+      # own, which the shim does not follow: those are the only losses, and
+      # none is a doubt about the C runtime.
       check dep.completeness == mcIncomplete
       for rec in dep.records:
         if rec.kind == mrEventLoss:
-          check "hook library behind the shim: " &
-            dlsymHook in rec.detail
+          check "hook library behind the shim: " & dlsymHook in rec.detail or
+            "hook library beside the shim: looked up dl" in rec.detail
 
     test "an interposed dlsym answering with an unlisted library is refused":
       # The forged answers lie in the decoy, which is not the listed file they

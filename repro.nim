@@ -446,6 +446,8 @@ package io_mon:
           # Grades captures by the hook libraries preloaded beside a private
           # shim; an outer shim would be one more.
           "test_io_mon_hook_library_beside_shim.nim",
+          "test_io_mon_hook_library_calls_recorded.nim",
+          "test_io_mon_hook_library_lookup_routes.nim",
           # Starts a child without the shim in its environment and asks
           # whether the private shim followed it. An outer shim re-injects
           # itself across exec, and it is one more hook library in the lookup
