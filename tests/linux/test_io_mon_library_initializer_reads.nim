@@ -1146,9 +1146,13 @@ suite "a library initializer's reads are recorded or graded incomplete":
         else:
           check run.exitCode == 0
           # The planted library's own loss, by its path (the shells and tools
-          # the setup runs are not what this case is about).
-          check run.records.anyIt(it.kind == mrEventLoss and
+          # the setup runs are not what this case is about). Only a process that
+          # the list cannot tell its C runtime in this namespace may record that
+          # instead: it patches nothing, so it weighs no library.
+          let own = run.records.anyIt(it.kind == mrEventLoss and
             LateSitesLoss in it.detail and "io-mon-sec747-test" in it.detail)
+          check own or (not cRuntimeKnownInOtherNamespace(loader) and
+            run.losses("C runtime could not be identified") >= 1)
           check run.completeness == mcIncomplete
 
     test "a library mounted at the executable's own path: the capture is incomplete":

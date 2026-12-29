@@ -5,7 +5,7 @@
 ## the list incomplete, and the merge checks every exemption the shim reports
 ## (the loader and C runtime included) against these tokens (SEC-747).
 ## `listLineFor` writes one list line as a program that forges the list would.
-import std/[os, posix, strutils]
+import std/[os, posix, sequtils, strutils]
 import io_mon/[fs_snoop, sha256, types, writer]
 
 proc gnuDevMajor(d: Dev): cuint {.importc: "gnu_dev_major",
@@ -91,6 +91,24 @@ proc listLineFor*(path: string): string =
     $st.st_mtim.tv_nsec.int64 & " " & $st.st_ctim.tv_sec.int64 & "." &
     $st.st_ctim.tv_nsec.int64 & " " & mapsDev & " " &
     sha256Hex(sha256(readFile(path))) & " " & displayed
+
+proc mapsShowsStatDevice*(path: string): bool =
+  ## Whether /proc/self/maps names a mapping of `path` by the device stat
+  ## reports. It does not on btrfs, whose subvolumes share the device maps
+  ## shows: there a maps device and inode do not name one file, and the shim
+  ## honours a list entry only in the mount namespace and under the path it was
+  ## recorded in and under.
+  let fields = listLineFor(path).split(' ', 8)
+  fields[0] & ":" & fields[1] == fields[6]
+
+proc cRuntimeKnownInOtherNamespace*(exe: string): bool =
+  ## Whether a process of `exe` in another mount namespace than the launcher's
+  ## can tell its C runtime by the launcher's list (`mapsShowsStatDevice`). If
+  ## not, the shim may patch none of its raw system calls; it then records that
+  ## the C runtime could not be identified, and the capture is incomplete.
+  let runtime = toolchainRuntimeOf(exe)
+  doAssert runtime.len == 2, "no loader and C runtime found for " & exe
+  runtime.allIt(mapsShowsStatDevice(it))
 
 proc exemptionPrefix*(path: string): string =
   ## The start of the in-band exemption report for the file now at `path`

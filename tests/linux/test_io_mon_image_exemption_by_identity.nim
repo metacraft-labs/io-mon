@@ -289,6 +289,14 @@ int main(int argc, char **argv) {
     run.readRecorded or (run.losses(ScannerSkipped) >= 1 and
                          run.completeness == mcIncomplete)
 
+  proc followedElsewhere(run: Run; followed: bool): bool =
+    ## For a process of `loader` in another mount namespace than the launcher's:
+    ## `followed`. Only where the list cannot tell it its C runtime may it patch
+    ## nothing instead; then the capture must say so and be incomplete.
+    followed or (not cRuntimeKnownInOtherNamespace(loader) and
+      run.losses("C runtime could not be identified") >= 1 and
+      run.completeness == mcIncomplete)
+
   proc dumpRecords(run: Run) =
     ## Every record, for a failure to explain itself.
     for record in run.records:
@@ -389,7 +397,7 @@ int main(int argc, char **argv) {
           "--mount", "--propagation", "slave", loader, evil, input],
           @[listed], @[(BindFromEnv, listed), (BindToEnv, evil)])
         check run.exitCode == 0
-        check run.recordedOrGraded
+        check run.followedElsewhere(run.recordedOrGraded)
         check run.exemptionsOf(listed) == 0
 
     # THE PROCESS'S OWN /proc VIEW. A program in a user and mount namespace
@@ -622,12 +630,6 @@ int main(int argc, char **argv) {
       ## inode, size, two times, the maps device, the digest and the path.
       listText(listed).split('\n')[1].split(' ', 8)
 
-    proc namesOneFile(): bool =
-      ## Whether a maps device and inode name one file where `listed` lies.
-      ## They do not on btrfs, which shows another device in stat.
-      let fields = listedFields()
-      fields[0] & ":" & fields[1] == fields[6]
-
     proc edited(old, new: string): Run =
       ## `listed`, read in a process whose list is the launcher's own but for
       ## one place. The C runtime's lines stay as they are.
@@ -646,7 +648,7 @@ int main(int argc, char **argv) {
       let shown = listedFields()[8]
       let run = edited(" " & shown & "\n", " /forged" & shown & "\n")
       check run.exitCode == 0
-      if namesOneFile():
+      if mapsShowsStatDevice(listed):
         check run.exemptionsOf(listed) == 1
         check run.losses("launcher did not list") >= 1
         check run.completeness == mcIncomplete
@@ -659,18 +661,14 @@ int main(int argc, char **argv) {
       let run = edited("mnt-namespace " & $ownMountNamespace() & "\n",
         "mnt-namespace " & $(ownMountNamespace() + 1) & "\n")
       check run.exitCode == 0
-      if namesOneFile():
+      if mapsShowsStatDevice(listed):
         check run.exemptionsOf(listed) == 1
         check run.losses("launcher did not list") >= 1
         check run.completeness == mcIncomplete
       else:
-        # The line holds for every entry. When the C runtime lies on such a file
-        # system too, the shim refuses its entry as well, may patch nothing,
-        # and says so.
+        # The line holds for every entry, the C runtime's too.
         check run.exemptionsOf(listed) == 0
-        check run.readRecorded or
-          (run.losses("C runtime could not be identified") >= 1 and
-           run.completeness == mcIncomplete)
+        check run.followedElsewhere(run.readRecorded)
 
     test "a list re-marking a listed image as a monitor shim is a loss":
       # The launcher listed the file as a plain listed image; the program
@@ -824,7 +822,7 @@ int main(int argc, char **argv) {
           let run = monitored(@["unshare", "--user", "--map-root-user",
             "--mount", loader, lib, input], @[lib])
           check run.exitCode == 0
-          check run.readRecorded
+          check run.followedElsewhere(run.readRecorded)
           check run.exemptionsOf(lib) == 0
 
     test "another subvolume's file with the listed maps identity, the listed file bind-mounted over it: patched":
@@ -840,7 +838,7 @@ int main(int argc, char **argv) {
             "--mount", "--propagation", "slave", loader, impostor, input],
             @[lib], @[(BindFromEnv, lib), (BindToEnv, impostor)])
           check run.exitCode == 0
-          check run.readRecorded
+          check run.followedElsewhere(run.readRecorded)
           check run.exemptionsOf(lib) == 0
 
     test "a library that replaces its own path with a symlink to the listed file: patched":
