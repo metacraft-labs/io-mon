@@ -2139,13 +2139,26 @@ static const char *repro_linux_find_late_gap(const struct link_map *map) {
 
 /* 0 when the object has no such function, else the answer of
  * `ct_linux_preload_next_definition`. */
+/* The kernel's image. The loader lists it and names it without a path, but no
+ * lookup searches it. */
+static int repro_linux_is_vdso(const struct link_map *object,
+                               const repro_linux_symbols *in) {
+  if (!repro_linux_same_text(in->soname, "linux-vdso.so.1") &&
+      !repro_linux_same_text(in->soname, "linux-gate.so.1"))
+    return 0;
+  for (const char *c = object->l_name; c != NULL && *c != 0; ++c)
+    if (*c == '/') return 0;
+  return 1;
+}
+
 static int repro_linux_defined_at(const struct link_map *object,
                                   const char *name, const char *version,
                                   void **address) {
   repro_linux_symbols in;
   if (object->l_ld == NULL) return 0;
   repro_linux_symbols_of(object, &in);
-  if (!repro_linux_searchable(&in)) return 0;
+  if (!repro_linux_searchable(&in) || repro_linux_is_vdso(object, &in))
+    return 0;
   const ElfW(Sym) *found = repro_linux_definition(&in, name, version);
   if (found == NULL) return 0;
   if ((found->st_info & 0xf) == STT_GNU_IFUNC) return -1;

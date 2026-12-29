@@ -35,6 +35,7 @@ const hookSource = """
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 extern char **environ;
 
@@ -99,6 +100,15 @@ void *hook_library_look(const char *name) {
   return found;
 }
 void hook_library_work(void) {
+  if (getenv("CLOCKS")) {
+    struct timespec now;
+    int (*clock)(clockid_t, struct timespec *) =
+      (int (*)(clockid_t, struct timespec *))dlsym(RTLD_DEFAULT,
+                                                    "clock_gettime");
+    if (!clock || clock(CLOCK_REALTIME, &now) != 0) _exit(89);
+    if (!dlsym(RTLD_DEFAULT, "gettimeofday") || !dlsym(RTLD_DEFAULT, "time"))
+      _exit(88);
+  }
   int fd = own_open(getenv("OWN_FILE"), O_RDONLY);
   if (fd < 0) _exit(94);
   close(fd);
@@ -301,6 +311,12 @@ suite "io-mon Linux: the lookups of a hook library":
         check dep.opens(ownFile) == 1 or named
         check dep.opens(ownFile) <= 1
         check dep.opens(programFile) == 1
+
+  test "the clocks, which the kernel's image also defines: no loss":
+    let dep = capture("next", {"CLOCKS": "1"})
+    checkpoint(dep.losses.join("\n"))
+    check dep.losses.len == 0
+    check dep.opens(ownFile) == 1
 
   test "a library that came with another one and does not name the C runtime: " &
       "recorded once, or a loss that names it":
