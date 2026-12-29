@@ -1735,7 +1735,9 @@ static int repro_linux_initialized_first = 0;
 static int repro_linux_c_runtime_pending = 0;
 static int repro_linux_start_waits = 0;
 
-#if defined(__GLIBC__) && !defined(IO_MON_LINKER_LACKS_INIT_FIRST)
+/* Also where the linker lacks init-first: the hook-library check below reads
+ * the same tables. */
+#if defined(__GLIBC__)
 #include <link.h>
 extern char **__environ;
 
@@ -1910,6 +1912,71 @@ static int repro_linux_foreign_interposer(const struct link_map *self) {
         continue;
       if (repro_linux_defines(&other, own.names + sym->st_name)) return 1;
     }
+  }
+  return 0;
+}
+
+/* HOOK LIBRARIES BEHIND THIS IMAGE. A start-up object behind this image that
+ * defines a function this image hooks is reported as an event loss. The
+ * functions are all that this image exports, less those that record nothing
+ * and those such a library does not forward; the exceptions are named, and
+ * the list is checked against the exports, by
+ * tests/linux/test_io_mon_hook_library_beside_shim.nim. */
+static const char repro_linux_evidence_functions[][24] = {
+  "open", "open64", "openat", "openat64", "creat", "creat64", "__open_2",
+  "__open64_2", "__openat_2", "__openat64_2", "fopen", "fopen64",
+  "fdopendir", "opendir", "readdir", "readdir64", "scandir", "scandir64",
+  "glob", "glob64", "__glob64_time64", "read", "pread", "pread64", "readv",
+  "preadv", "preadv64", "fread", "__read_chk", "__pread_chk",
+  "__pread64_chk", "write", "close", "fclose", "closedir", "stat", "stat64",
+  "lstat", "lstat64", "fstatat", "fstatat64", "statx", "__xstat", "__lxstat",
+  "__stat64_time64", "__lstat64_time64", "__fstatat64_time64", "access",
+  "faccessat", "readlink", "readlinkat", "__readlink_chk",
+  "__readlinkat_chk", "realpath", "__realpath_chk", "canonicalize_file_name",
+  "link", "linkat", "symlink", "symlinkat", "rename", "renameat",
+  "renameat2", "unlink", "unlinkat", "remove", "mkdir", "mkdirat", "rmdir",
+  "truncate", "truncate64", "mkstemp", "mkstemp64", "mkstemps", "mkstemps64",
+  "mkostemp", "mkostemp64", "mkostemps", "mkostemps64", "mkdtemp",
+  "sendfile", "sendfile64", "copy_file_range", "splice", "connect", "pipe",
+  "pipe2", "socketpair", "eventfd", "signalfd", "timerfd_create", "mmap",
+  "mmap64", "mremap", "munmap", "mprotect", "pkey_mprotect", "dlopen",
+  "dlmopen", "dlsym", "getenv", "uname", "sysconf", "clock_gettime",
+  "__clock_gettime64", "gettimeofday", "time", "__time64", "getrandom",
+  "getentropy", "syscall", "fork", "_Fork", "clone", "execve", "execv",
+  "execvp", "execvpe", "execl", "execle", "execlp", "fexecve", "execveat",
+  "posix_spawn", "posix_spawnp", "pidfd_spawn", "pidfd_spawnp", "system",
+  "popen", "pclose", "wordexp", "wait", "waitpid", "wait3", "wait4",
+  "waitid", "_exit", "_Exit"};
+
+/* The `index`th start-up object of that kind: 1 with its path and the first
+ * such function it defines, 0 when there is none. Reads the loader's list
+ * and symbol tables only. */
+__attribute__((visibility("hidden")))
+int repro_linux_hook_library_behind(int index, char **path, char **function) {
+  const struct link_map *self = repro_linux_own_start_entry();
+  if (self == NULL) return 0;
+  for (const struct link_map *m = self->l_next; m != NULL; m = m->l_next) {
+    if (m->l_ld == NULL) continue;
+    repro_linux_symbols other;
+    repro_linux_symbols_of(m, &other);
+    if (repro_linux_c_runtime_soname(other.soname)) continue;
+    const char *found = NULL;
+    if (other.symbols == NULL || other.names == NULL ||
+        (other.gnu == NULL && other.sysv == NULL)) {
+      found = "unknown";          /* its symbols cannot be looked up */
+    } else {
+      if (repro_linux_defines(&other, "repro_linux_monitor_shim_image_marker"))
+        continue;                 /* another copy of this image, standing down */
+      for (unsigned i = 0; found == NULL &&
+             i < sizeof(repro_linux_evidence_functions) /
+                 sizeof(repro_linux_evidence_functions[0]); ++i)
+        if (repro_linux_defines(&other, repro_linux_evidence_functions[i]))
+          found = repro_linux_evidence_functions[i];
+    }
+    if (found == NULL || index-- > 0) continue;
+    *path = m->l_name != NULL ? m->l_name : (char *)"";
+    *function = (char *)found;
+    return 1;
   }
   return 0;
 }
@@ -4363,6 +4430,20 @@ proc replayDeferredCalls() {.raises: [].} =
 
 proc replayPrearmRawCalls() {.raises: [].}
 
+proc reproLinuxHookLibraryBehind(index: cint; path, function: ptr cstring): cint
+  {.importc: "repro_linux_hook_library_behind", cdecl, raises: [].}
+
+proc reportHookLibrariesBehind() {.raises: [].} =
+  ## One event loss for each start-up library behind the shim that defines a
+  ## function the shim hooks (the C note "HOOK LIBRARIES BEHIND THIS IMAGE").
+  ## Asked once, at start-up; no call of the program pays for it.
+  var index = 0.cint
+  var path, function: cstring
+  while reproLinuxHookLibraryBehind(index, addr path, addr function) != 0:
+    emitEventLoss("hook library behind the shim: " & $path &
+      " defines " & $function & " (startup)")
+    inc index
+
 proc reportCallsBeforeArming(source: string) {.raises: [].} =
   ## The program calls that reached this image's interposers before its
   ## hooks were registered (the C note "HOOKS ARMED"), made by a library
@@ -5622,6 +5703,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   reportLibrarySitesPatchedLate("startup")
   leaveLoaderCall()
   reportCallsBeforeArming("startup")
+  reportHookLibrariesBehind()
   retractPrearmLoss()
   installLinuxVdsoPatches()
   if killDiagDeepIsOn() and inlineStatus.handlerInstalled:

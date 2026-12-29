@@ -215,7 +215,14 @@ suite "io-mon Linux dlsym pseudo-handles are answered relative to the caller":
     # The shim precedes the hook library in global load order.
     check monitored.output.line("main-default-access") == shimName
     require fileExists(depfile)
-    check readMonitorDepFile(depfile).completeness == mcComplete
+    # The library defines `access`, which the shim hooks: that is a loss, and
+    # the only one.
+    let dep = readMonitorDepFile(depfile)
+    check dep.completeness == mcIncomplete
+    for record in dep.records:
+      if record.kind == mrEventLoss:
+        check "hook library behind the shim: " &
+          hookLib & " defines access" in record.detail
 
   test "both preload orders answer with the first definition after the caller":
     for (order, preload, hookGetenv, defaultAccess) in [

@@ -265,6 +265,15 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   run's trusted state (SEC-748). A consumer that needs the capture to hold
   against the monitored code itself runs that code as a user that cannot
   write the run directory.
+- **Hook libraries beside the shim**: a start-up library behind the shim that
+  defines a function the shim hooks (`open`, `connect`, `execve`, ...) is
+  reported as one event loss, naming it ("hook library behind the shim"), so
+  the capture is `mcIncomplete`. The shim reads the loader's list and the
+  libraries' symbol tables once per process image; no call of the program
+  pays for it. The C runtime and a second copy of the shim are not hook
+  libraries. A new hook goes on the shim's list of these functions, or among
+  the exceptions the test names. Test:
+  `tests/linux/test_io_mon_hook_library_beside_shim.nim`.
 - **Library initializers**: the loader runs a library's initializers (ELF
   constructors, `DT_INIT`, `DT_INIT_ARRAY`) itself, and they are the program's
   code, so what they read is an input like any other. Each one is either

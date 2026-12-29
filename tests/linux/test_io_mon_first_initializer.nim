@@ -243,7 +243,14 @@ suite "io-mon Linux: the shim is initialised first":
       let run = monitored(shim, @[("LD_PRELOAD", hook)], command)
       check run.output == bare(command, hook)
       check run.records.anyIt(it.kind != mrEventLoss and it.path == input)
-      check run.complete == mcComplete
+      # A library that defines a function the shim hooks is the one loss. The
+      # other two define none.
+      let hooks = name in ["open", "dlopen"]
+      check run.complete == (if hooks: mcIncomplete else: mcComplete)
+      for record in run.records:
+        if record.kind == mrEventLoss:
+          check hooks and ("hook library behind the shim: " & hook) in
+            record.detail
 
   test "a program with an environ of its own reads what it does unmonitored":
     let command = @[ownEnviron, input]
