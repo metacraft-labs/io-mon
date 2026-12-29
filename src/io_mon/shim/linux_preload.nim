@@ -2079,8 +2079,8 @@ static int repro_linux_place(const struct link_map *object) {
 /* Every start-up object behind this image that the hook runtime cannot follow
  * in full, by index: 1 with its path and the function that is the reason, 0
  * when there is none. Reads the loader's list and symbol tables only. */
-__attribute__((visibility("hidden")))
-int repro_linux_hook_library_behind(int index, char **path, char **function) {
+static int repro_linux_find_library_behind(int index, char **path,
+                                           char **function) {
   const struct link_map *self = repro_linux_own_start_entry();
   if (self == NULL) return 0;
   for (const struct link_map *m = self->l_next; m != NULL; m = m->l_next) {
@@ -2103,8 +2103,7 @@ int repro_linux_hook_library_behind(int index, char **path, char **function) {
 
 /* For the hook runtime: whether a start-up library behind this image defines
  * a function this image hooks. */
-__attribute__((visibility("hidden")))
-int ct_linux_preload_hook_library_present(void) {
+static int repro_linux_find_library_present(void) {
   const struct link_map *self = repro_linux_own_start_entry();
   if (self == NULL) return 0;
   for (const struct link_map *m = self->l_next; m != NULL; m = m->l_next) {
@@ -2120,26 +2119,18 @@ int ct_linux_preload_hook_library_present(void) {
 
 /* The hook library that holds `address`, when its next lookups pass this
  * image by: it is behind this image, or was loaded later. */
-__attribute__((visibility("hidden")))
-const void *ct_linux_preload_hook_library_of(const void *address) {
-  Dl_info info;
-  struct link_map *map = NULL;
-  if (!dladdr1(address, &info, (void **)&map, RTLD_DL_LINKMAP) || map == NULL ||
-      map->l_ld == NULL || repro_linux_place(map) == 0)
-    return NULL;
+static int repro_linux_is_hook_library(const struct link_map *map) {
+  if (repro_linux_place(map) == 0 || map->l_ld == NULL) return 0;
   repro_linux_symbols object;
   repro_linux_symbols_of(map, &object);
-  if (!repro_linux_searchable(&object) || repro_linux_c_runtime(&object) ||
-      repro_linux_is_shim(&object) || repro_linux_hooks(&object, 0) == NULL)
-    return NULL;
-  return map;
+  return repro_linux_searchable(&object) && !repro_linux_c_runtime(&object) &&
+         !repro_linux_is_shim(&object) &&
+         repro_linux_hooks(&object, 0) != NULL;
 }
 
 /* For a hook library loaded later, why it cannot be followed in full, or
  * NULL. A start-up one is reported when this image initialises. */
-__attribute__((visibility("hidden")))
-const char *ct_linux_preload_late_hook_gap(const void *library) {
-  const struct link_map *map = (const struct link_map *)library;
+static const char *repro_linux_find_late_gap(const struct link_map *map) {
   if (repro_linux_place(map) != 2) return NULL;
   repro_linux_symbols object;
   repro_linux_symbols_of(map, &object);
@@ -2232,11 +2223,11 @@ static int repro_linux_defined_below(const struct link_map *from,
  * for the next one those after it. One loaded later searches them for the
  * default one, then itself and what it needs; for the next one, only what it
  * needs. */
-__attribute__((visibility("hidden")))
-int ct_linux_preload_definition_for(const void *map, int next, const char *name,
-                                    const char *version, void **address) {
-  const struct link_map *from = map != NULL ? (const struct link_map *)map
-                                            : repro_linux_own_start_entry();
+static int repro_linux_find_definition_for(const struct link_map *from,
+                                           int next, const char *name,
+                                           const char *version,
+                                           void **address) {
+  if (from == NULL) from = repro_linux_own_start_entry();
   if (from == NULL) return 0;
   const int place = repro_linux_place(from);
   if (place != 2 && next)
@@ -2268,16 +2259,146 @@ static int repro_linux_runtime_definition(const char *name, void **address) {
   return answer;
 }
 
+/* THE LOADER'S LIST IS READ UNDER THE LOADER'S LOCK. dlclose in another thread
+ * unlinks an object, unmaps it and frees its entry. It does so under the lock
+ * that dl_iterate_phdr(3) holds while it calls back, and dlopen adds an object
+ * under it, so the questions below, which the program's threads reach while it
+ * runs, are answered inside such a callback. There no other lock is taken and
+ * nothing is recorded. What only this image's start-up reads, before the
+ * program has threads, is read without it.
+ *
+ * It is the C runtime's own dl_iterate_phdr: a preloaded library's could look
+ * up the next one, and come back here. The C runtime is a start-up object, and
+ * those are never unloaded, so finding it needs no lock.
+ *
+ * glibc's fork() does not reset this lock in the child. One that another
+ * thread held at the fork is held there for ever. A fork child of one thread
+ * has nobody to exclude and reads the list without it. */
+extern int ct_linux_preload_fork_child_memory(void)
+    __attribute__((visibility("hidden")));
+
+static int repro_linux_one_thread(void) {
+  struct statx tasks;                    /* a directory per thread, and two */
+  return repro_raw_syscall6(SYS_statx, AT_FDCWD, (long)"/proc/self/task", 0,
+                            STATX_NLINK, (long)&tasks, 0) == 0 &&
+         (tasks.stx_mask & STATX_NLINK) != 0 && tasks.stx_nlink == 3;
+}
+
+enum repro_linux_list_question {
+  REPRO_LIST_BEHIND, REPRO_LIST_PRESENT, REPRO_LIST_HOOK_LIBRARY,
+  REPRO_LIST_LATE_GAP, REPRO_LIST_DEFINITION, REPRO_LIST_RUNTIME
+};
+typedef struct {
+  enum repro_linux_list_question question;
+  const struct link_map *map;
+  int number;                            /* the index, or `next` */
+  const char *name, *version;
+  void **address;
+  char **path, **function;
+  int asked, answer;
+  const char *gap;
+} repro_linux_list_query;
+
+static int repro_linux_answer_from_list(struct dl_phdr_info *info, size_t size,
+                                        void *data) {
+  (void)info; (void)size;
+  repro_linux_list_query *q = (repro_linux_list_query *)data;
+  q->asked = 1;
+  switch (q->question) {
+  case REPRO_LIST_BEHIND:
+    q->answer = repro_linux_find_library_behind(q->number, q->path, q->function);
+    break;
+  case REPRO_LIST_PRESENT:
+    q->answer = repro_linux_find_library_present();
+    break;
+  case REPRO_LIST_HOOK_LIBRARY:
+    q->answer = repro_linux_is_hook_library(q->map);
+    break;
+  case REPRO_LIST_LATE_GAP:
+    q->gap = repro_linux_find_late_gap(q->map);
+    break;
+  case REPRO_LIST_DEFINITION:
+    q->answer = repro_linux_find_definition_for(q->map, q->number, q->name,
+                                                q->version, q->address);
+    break;
+  case REPRO_LIST_RUNTIME:
+    q->answer = repro_linux_runtime_definition(q->name, q->address);
+    break;
+  }
+  return 1;                              /* once, not for each object */
+}
+
+static int repro_linux_ask_list(repro_linux_list_query *q) {
+  typedef int (*iterate_fn)(int (*)(struct dl_phdr_info *, size_t, void *),
+                            void *);
+  static void *iterate = NULL;
+  void *real = __atomic_load_n(&iterate, __ATOMIC_ACQUIRE);
+  if (real == NULL &&
+      repro_linux_runtime_definition("dl_iterate_phdr", &real) == 1)
+    __atomic_store_n(&iterate, real, __ATOMIC_RELEASE);
+  if (real != NULL &&
+      !(ct_linux_preload_fork_child_memory() && repro_linux_one_thread()))
+    ((iterate_fn)real)(repro_linux_answer_from_list, q);
+  if (!q->asked) repro_linux_answer_from_list(NULL, 0, q);
+  return q->answer;
+}
+
+__attribute__((visibility("hidden")))
+int repro_linux_hook_library_behind(int index, char **path, char **function) {
+  repro_linux_list_query q = {.question = REPRO_LIST_BEHIND, .number = index,
+                              .path = path, .function = function};
+  return repro_linux_ask_list(&q);
+}
+
+__attribute__((visibility("hidden")))
+int ct_linux_preload_hook_library_present(void) {
+  repro_linux_list_query q = {.question = REPRO_LIST_PRESENT};
+  return repro_linux_ask_list(&q);
+}
+
+/* dladdr1 takes the loader's other lock, so it is called before this one. */
+__attribute__((visibility("hidden")))
+const void *ct_linux_preload_hook_library_of(const void *address) {
+  Dl_info info;
+  struct link_map *map = NULL;
+  if (!dladdr1(address, &info, (void **)&map, RTLD_DL_LINKMAP) || map == NULL)
+    return NULL;
+  repro_linux_list_query q = {.question = REPRO_LIST_HOOK_LIBRARY, .map = map};
+  return repro_linux_ask_list(&q) ? map : NULL;
+}
+
+__attribute__((visibility("hidden")))
+const char *ct_linux_preload_late_hook_gap(const void *library) {
+  repro_linux_list_query q = {.question = REPRO_LIST_LATE_GAP,
+                              .map = (const struct link_map *)library};
+  (void)repro_linux_ask_list(&q);
+  return q.gap;
+}
+
+__attribute__((visibility("hidden")))
+int ct_linux_preload_definition_for(const void *map, int next, const char *name,
+                                    const char *version, void **address) {
+  repro_linux_list_query q = {.question = REPRO_LIST_DEFINITION,
+                              .map = (const struct link_map *)map,
+                              .number = next, .name = name, .version = version,
+                              .address = address};
+  return repro_linux_ask_list(&q);
+}
+
 __attribute__((visibility("hidden")))
 void *ct_linux_preload_runtime_definition(const char *name) {
   void *address = NULL;
-  return repro_linux_runtime_definition(name, &address) == 1 ? address : NULL;
+  repro_linux_list_query q = {.question = REPRO_LIST_RUNTIME, .name = name,
+                              .address = &address};
+  return repro_linux_ask_list(&q) == 1 ? address : NULL;
 }
 
 __attribute__((visibility("hidden")))
 int ct_linux_preload_runtime_defines(const char *name) {
   void *address = NULL;
-  return repro_linux_runtime_definition(name, &address) != 0;
+  repro_linux_list_query q = {.question = REPRO_LIST_RUNTIME, .name = name,
+                              .address = &address};
+  return repro_linux_ask_list(&q) != 0;
 }
 
 /* The function of the list above whose code is at `address` in the C runtime,

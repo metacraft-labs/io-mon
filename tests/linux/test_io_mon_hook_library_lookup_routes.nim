@@ -93,6 +93,11 @@ static int (*volatile own_open)(const char *, int, ...) = open;
 __attribute__((constructor)) static void start(void) {
   if (getenv("IN_CONSTRUCTOR")) look_up();
 }
+void *hook_library_look(const char *name) {
+  /* Not a tail call: dlsym would see the program as its caller. */
+  void *volatile found = dlsym(RTLD_NEXT, name);
+  return found;
+}
 void hook_library_work(void) {
   int fd = own_open(getenv("OWN_FILE"), O_RDONLY);
   if (fd < 0) _exit(94);
@@ -116,6 +121,90 @@ int main(void) {
   if (fd < 0) return 91;
   close(fd);
   if (getenv("SHELL_COMMAND") && system(getenv("SHELL_COMMAND")) != 0) return 90;
+  return 0;
+}
+"""
+
+# Looks functions up through a hook library loaded later, from other threads,
+# while this one unloads the libraries ahead of it on the loader's list
+# ("unload"), or in a fork child made while another thread holds the lock that
+# the loader's list is read under ("fork").
+const threadsSource = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <link.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+/* Each round loads the hook library anew. The shim follows four of them in a
+ * process, and reports the lookups of a fifth as losses. */
+enum { ROUNDS = 4, LIBRARIES = 24, THREADS = 4 };
+static void *(*volatile look)(const char *);
+static volatile int stop, looked, held;
+static void *lookups(void *unused) {
+  while (!stop) {
+    if (!look("open")) _exit(80);
+    __atomic_add_fetch(&looked, 1, __ATOMIC_RELAXED);
+  }
+  return unused;
+}
+static int hold(struct dl_phdr_info *info, size_t size, void *data) {
+  held = 1;
+  while (!stop) usleep(1000);
+  return 1;
+}
+static void *holder(void *unused) { dl_iterate_phdr(hold, NULL); return unused; }
+static void *hook(void) {
+  void *library = dlopen(getenv("LATER"), RTLD_NOW);
+  if (!library) _exit(81);
+  look = (void *(*)(const char *))dlsym(library, "hook_library_look");
+  if (!look) _exit(82);
+  return library;
+}
+int main(int argc, char **argv) {
+  pthread_t threads[THREADS];
+  if (strcmp(argv[1], "fork") == 0) {
+    hook();
+    pthread_create(&threads[0], NULL, holder, NULL);
+    while (!held) usleep(1000);
+    /* The child answers before it ends: only the lookup is looked at. */
+    int answer[2];
+    char byte = 0;
+    if (pipe(answer) != 0) return 83;
+    pid_t child = fork();
+    if (child == 0) {
+      alarm(20);
+      if (look("open") && write(answer[1], "x", 1) == 1) kill(getpid(), SIGKILL);
+      _exit(1);
+    }
+    close(answer[1]);
+    ssize_t got = read(answer[0], &byte, 1);
+    waitpid(child, NULL, 0);
+    stop = 1;
+    pthread_join(threads[0], NULL);
+    return got == 1 && byte == 'x' ? 0 : 84;
+  }
+  for (int round = 0; round < ROUNDS; ++round) {
+    void *ahead[LIBRARIES];
+    char path[4096];
+    for (int i = 0; i < LIBRARIES; ++i) {
+      snprintf(path, sizeof path, "%s/ahead%d.so", argv[2], i);
+      if (!(ahead[i] = dlopen(path, RTLD_NOW))) return 85;
+    }
+    void *library = hook();
+    stop = looked = 0;
+    for (int i = 0; i < THREADS; ++i)
+      pthread_create(&threads[i], NULL, lookups, NULL);
+    while (looked < THREADS) usleep(100);
+    for (int i = 0; i < LIBRARIES; ++i) dlclose(ahead[i]);
+    stop = 1;
+    for (int i = 0; i < THREADS; ++i) pthread_join(threads[i], NULL);
+    dlclose(library);
+  }
   return 0;
 }
 """
@@ -235,5 +324,54 @@ suite "io-mon Linux: the lookups of a hook library":
     check dep.losses.len == 1
     check dep.losses.allIt("rename" in it)
     check dep.completeness == mcIncomplete
+
+  let threads = work / "threads"
+  # Needs a library that is loaded after the ones that are unloaded, so a
+  # lookup from it reads the tables of all of them.
+  let needingLib = work / "libneeding.so"
+  block:
+    let neededLib = work / "libneeded.so"
+    let aheadLib = work / "ahead.so"
+    for args in [@["-shared", "-fPIC", work / "parent.c",
+          "-Wl,-soname,libneeded.so", "-o", neededLib],
+        @["-shared", "-fPIC", "-nostdlib", work / "parent.c", "-o", aheadLib],
+        @["-shared", "-fPIC", "-Wl,-Bsymbolic", work / "hook.c",
+          "-Wl,--no-as-needed", neededLib, "-ldl", "-Wl,-rpath," & work, "-o",
+          needingLib]]:
+      let built = run(cc, args)
+      checkpoint(built.output)
+      require built.code == 0
+    writeFile(work / "threads.c", threadsSource)
+    let built = run(cc, @[work / "threads.c", "-o", threads, "-ldl", "-lpthread"])
+    checkpoint(built.output)
+    require built.code == 0
+    for i in 0 ..< 24:
+      copyFile(aheadLib, work / ("ahead" & $i & ".so"))
+
+  proc lookUpInThreads(what: string): tuple[code: int; dep: MonitorDepFile] =
+    let depfile = work / "threads.iomon"
+    removeFile(depfile)
+    let env = unmonitoredEnv()
+    # The allocator overwrites what it frees, so an entry read after that is
+    # not mistaken for a good one.
+    for (key, value) in {"ROUTE": "next", "LATER": needingLib,
+        "MALLOC_PERTURB_": "165", "REPRO_MONITOR_SHIM_LIB": shimLib}:
+      env[key] = value
+    let plain = run(threads, @[what, work], env)
+    doAssert plain.code == 0, "unmonitored: " & $plain.code & plain.output
+    let ran = run(snoopBin, @["run", "--depfile", depfile, "--", threads, what,
+      work], env)
+    checkpoint("exit " & $ran.code & "\n" & ran.output)
+    (ran.code, readMonitorDepFile(depfile))
+
+  test "lookups while another thread unloads libraries: the program lives":
+    let (code, dep) = lookUpInThreads("unload")
+    check code == 0
+    check dep.losses.allIt("looked up" notin it)
+
+  test "a lookup in a fork child, the loader's lock held at the fork":
+    let (code, dep) = lookUpInThreads("fork")
+    check code == 0
+    check dep.losses.allIt("looked up" notin it)
 
   removeDir(work)

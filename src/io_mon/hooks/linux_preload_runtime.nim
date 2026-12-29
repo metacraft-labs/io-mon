@@ -3897,6 +3897,7 @@ void ct_linux_unseen_fork_arm(int force_fallback) {
   if (m < 0 && m > -4096) m = 0;
   if (m != 0) {
     *(volatile int *)m = 1;
+    ((volatile int *)m)[1] = 1;      /* ct_linux_preload_fork_child_memory */
     if (!force_fallback &&
         ct_raw_syscall6(SYS_madvise, m, 4096, MADV_WIPEONFORK, 0, 0, 0) == 0 &&
         ct_unseen_fork_page_wipes((unsigned long)m)) {
@@ -3911,6 +3912,25 @@ void ct_linux_unseen_fork_arm(int force_fallback) {
                    __ATOMIC_RELAXED);
   __atomic_store_n(&ct_unseen_fork_fallback, 1, __ATOMIC_RELEASE);
   errno = saved_errno;
+}
+
+/* 1 in a fork-like child and its own such children: memory that is a copy,
+ * taken while another thread may have held a lock. The page's second word is
+ * never stored again, so there it stays 0. A CLONE_VM child reads 1. In the
+ * fallback a CLONE_VM child of another pid cannot be told apart and reads 1 as
+ * well. 0 before the page is mapped. */
+int ct_linux_preload_fork_child_memory(void)
+    __attribute__((visibility("hidden")));
+int ct_linux_preload_fork_child_memory(void) {
+  static int fallback_pid = 0;
+  int *m = __atomic_load_n(&ct_unseen_fork_marker, __ATOMIC_ACQUIRE);
+  if (m != NULL) return ((volatile int *)m)[1] == 0;
+  if (!__atomic_load_n(&ct_unseen_fork_fallback, __ATOMIC_ACQUIRE)) return 0;
+  int none = 0;
+  const int pid = (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  return !__atomic_compare_exchange_n(&fallback_pid, &none, pid, 0,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) &&
+         none != pid;
 }
 
 static void ct_unseen_fork_note_reset(void) {
