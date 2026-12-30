@@ -42,6 +42,7 @@ import io_mon/shim/windows_hook_registry as hr
 import io_mon/shim/install_audit
 import io_mon/winsock_connect
 import io_mon/windows_search_pattern
+import io_mon/windows_spawn_record
 
 # Framework's safer grandchild-injection primitive — replaces the
 # bespoke INFINITE-wait inject_dll path with concurrent-injection cap
@@ -3897,6 +3898,13 @@ proc snoopCreateProcessW(ctx: var hr.HookContext) {.raises: [].} =
           savedLastError = shProp.failSpawnForTerminatedChild(lpProcessInfo)
           ctx.result = 0
           record.result = 0
+      # Last, once `result` and the error are final: the caller's own
+      # creation flags (not the CREATE_SUSPENDED we added) and, for a failed
+      # call, its error. That is what lets the evidence say that the guard's
+      # job refused a CREATE_BREAKAWAY_FROM_JOB request, rather than show one
+      # more failed spawn (`io_mon/windows_spawn_record`).
+      annotateWindowsSpawn(record, uint32(callerCreationFlags),
+        uint32(savedLastError))
       emitSpawnRecordDurably(record)
   except CatchableError:
     discard
@@ -3986,6 +3994,12 @@ proc snoopCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
       record.detail = "CreateProcessA"
       if childForkRuntime.len > 0:
         record.detail.add(" fork-runtime=" & childForkRuntime)
+      # The same annotation as `snoopCreateProcessW`. On this arm the record
+      # is emitted before the injection, so a spawn the injector later fails
+      # still reads as created here; that ordering is older than this
+      # annotation and is not changed by it.
+      annotateWindowsSpawn(record, uint32(savedFlagsA),
+        uint32(savedLastError))
       emitSpawnRecordDurably(record)
       # Same contract as `snoopCreateProcessW` -- see the long note there for
       # why the fork-runtime guard is gone and why the main thread may only

@@ -767,6 +767,13 @@ primitive for this: the Job Object. What a host can rely on:
   `ERROR_ACCESS_DENIED`. The job is the root's immediate job, so a host or CI
   job that does permit breakaway cannot let a descendant out either
   ([Nested Jobs](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs)).
+  The evidence names the refusal: the spawn record of every `CreateProcessW`
+  and `CreateProcessA` call carries, in `flags`, the creation flags the
+  caller passed (without the `CREATE_SUSPENDED` the shim adds), and a call
+  that failed carries its Win32 error as an `err=<n>` token in `detail`. A
+  build that fails because a program treated the refusal as fatal can be
+  traced to a spawn record with `CREATE_BREAKAWAY_FROM_JOB` in `flags` and
+  `err=5`. `result` stays the call's BOOL.
 - After the root exits, the capture is `mcComplete` only if the job's
   `ActiveProcesses`
   ([JOBOBJECT_BASIC_ACCOUNTING_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information))
@@ -815,7 +822,8 @@ primitive for this: the Job Object. What a host can rely on:
 
 Pinned by `tests/windows/test_io_mon_windows_tree_lifetime_guard.nim` (a
 quiesced control, a detached descendant, one that exits inside the window, a
-refused breakaway, a real nesting refusal, byte-identical evidence across both
+refused breakaway and its spawn record, a root that treats the refusal as
+fatal, a real nesting refusal, byte-identical evidence across both
 launch paths, a nested monitor) and
 `tests/windows/test_io_mon_windows_tree_lifetime_guard_faults.nim` (the
 failure modes with no honest trigger, through a compile-gated seam).

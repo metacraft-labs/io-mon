@@ -24,7 +24,9 @@
 ##   3. a descendant that exits inside the window (the root never waits for
 ##      it) is complete;
 ##   4. CREATE_BREAKAWAY_FROM_JOB is refused (error 5) and the capture stays
-##      sound;
+##      sound; the refused spawn's record carries the caller's creation flags
+##      and the error, through CreateProcessW and through CreateProcessA, and
+##      a root that treats the refusal as fatal exits with its own failure;
 ##   5. F4: a root whose inherited job hierarchy cannot nest further fails
 ##      closed with its own diagnostic, and the command still runs;
 ##   6. the batch and decomposed launch paths produce identical evidence, for
@@ -73,6 +75,11 @@ const
   DetachedRootArg = "--guard-detached-root"
   BriefRootArg = "--guard-brief-root"
   BreakawayRootArg = "--guard-breakaway-root"
+  ## A root that asks for a breakaway child and, refused, exits with
+  ## `BreakawayFatalExit`. Its third argument picks the creation path: `W`
+  ## (CreateProcessW) or `A` (CreateProcessA), the two the shim hooks.
+  BreakawayFatalRootArg = "--guard-breakaway-fatal-root"
+  BreakawayFatalExit = 3
   WriterChildArg = "--guard-writer-child"
   SleeperChildArg = "--guard-sleeper-child"
   BriefChildArg = "--guard-brief-child"
@@ -92,6 +99,11 @@ const
 proc CreateProcessW(app: pointer; cmd: ptr uint16; pa, ta: pointer;
     inherit: BOOL; flags: DWORD; env, cwd: pointer; si: ptr StartupInfoW;
     pi: ptr ProcessInformation): BOOL {.importc, stdcall, dynlib: "kernel32".}
+proc CreateProcessA(app: cstring; cmd: cstring; pa, ta: pointer;
+    inherit: BOOL; flags: DWORD; env, cwd: pointer; si: ptr StartupInfoW;
+    pi: ptr ProcessInformation): BOOL {.importc, stdcall, dynlib: "kernel32".}
+  ## STARTUPINFOA has STARTUPINFOW's layout (its string members are pointers
+  ## either way, and all of them are nil here), so one Nim type serves both.
 proc CloseHandle(h: HANDLE): BOOL {.importc, stdcall, dynlib: "kernel32".}
 proc GetLastError(): DWORD {.importc, stdcall, dynlib: "kernel32".}
 proc OpenProcess(access: DWORD; inherit: BOOL; pid: DWORD): HANDLE
@@ -125,6 +137,15 @@ proc spawnRaw(argv: openArray[string]; flags: DWORD): tuple[pi: ProcessInformati
   var si: StartupInfoW
   si.cb = DWORD(sizeof(si))
   if CreateProcessW(nil, addr cmd[0], nil, nil, 0, flags, nil, nil, addr si,
+      addr result.pi) == 0:
+    result.err = GetLastError()
+
+proc spawnRawA(argv: openArray[string]; flags: DWORD): tuple[pi: ProcessInformation; err: DWORD] =
+  ## The same through CreateProcessA, the shim's other spawn hook.
+  var cmd = argv.mapIt(quoteShell(it)).join(" ")
+  var si: StartupInfoW
+  si.cb = DWORD(sizeof(si))
+  if CreateProcessA(nil, cstring(cmd), nil, nil, 0, flags, nil, nil, addr si,
       addr result.pi) == 0:
     result.err = GetLastError()
 
@@ -229,6 +250,24 @@ proc fixtureMain() =
     let code = waitForExit(child)
     close(child)
     quit(code)
+  of BreakawayFatalRootArg:
+    # A program for which the refused breakaway is not harmless: it asks for
+    # a breakaway child and treats the refusal as fatal. The child it asks for
+    # would write `escaped.txt`; under the guard it is never created.
+    let (escaped, err) =
+      if paramCount() >= 3 and paramStr(3) == "A":
+        spawnRawA([self, WriterChildArg, dir, "escaped.txt"],
+          CREATE_BREAKAWAY_FROM_JOB)
+      else:
+        spawnRaw([self, WriterChildArg, dir, "escaped.txt"],
+          CREATE_BREAKAWAY_FROM_JOB)
+    writeFile(dir / "breakaway.err", $err)
+    if err != 0:
+      quit(BreakawayFatalExit)
+    discard WaitForSingleObject(escaped.hProcess, 10_000)
+    discard CloseHandle(escaped.hThread)
+    discard CloseHandle(escaped.hProcess)
+    quit(0)
   of DeepJobHostArg:
     # Exhaust the job nesting depth of THIS process (the host), so the root it
     # monitors inherits a job chain that cannot take one more level. No seam:
@@ -286,6 +325,26 @@ proc request(dir: string; args: varargs[string]): FsSnoopRequest =
 proc losses(dep: MonitorDepFile): seq[string] =
   for r in dep.records:
     if r.kind == mrEventLoss: result.add r.detail
+
+proc shimSpawns(dep: MonitorDepFile; entry: string): seq[MonitorRecord] =
+  ## The spawn records the shim's `entry` hook wrote (the detail starts with
+  ## the entry point's name; the merge's synthetic root spawn does not).
+  for r in dep.records:
+    if r.kind == mrProcessSpawn and
+        (r.detail == entry or r.detail.startsWith(entry & " ")):
+      result.add r
+
+template expectRefusedBreakaway(dep: MonitorDepFile; entry: string) =
+  ## Exactly one refused spawn through `entry`, and its record names the
+  ## refusal: the caller's flags exactly (no CREATE_SUSPENDED from the shim),
+  ## and ERROR_ACCESS_DENIED.
+  let refused = dep.shimSpawns(entry).filterIt(it.result == 0)
+  checkpoint entry & " refused spawns: " & $refused
+  check refused.len == 1
+  if refused.len == 1:
+    check refused[0].flags == CREATE_BREAKAWAY_FROM_JOB
+    check detailToken(refused[0].detail, "err") == "5"
+    check refused[0].childOsPid == 0
 
 proc runDecomposed(req: FsSnoopRequest; hostDelayMs = 0): MonitorResult =
   var h = startMonitor(req)
@@ -483,6 +542,32 @@ suite "Windows tree-lifetime guard (Job Object)":
     check fileExists(dir / "child.txt")             # the in-job retry did
     check res.completeness == mcComplete
     check res.depFile.losses.len == 0
+    # The evidence names the refusal, and only the refusal: the in-job retry
+    # (osproc, through CreateProcessW) succeeded and carries no error token.
+    expectRefusedBreakaway(res.depFile, "CreateProcessW")
+    let created = res.depFile.shimSpawns("CreateProcessW").filterIt(
+      it.result != 0)
+    check created.len == 1
+    check created.allIt(detailToken(it.detail, "err") == "" and
+      (it.flags and CREATE_BREAKAWAY_FROM_JOB) == 0)
+
+  test "4b. a root that treats the refused breakaway as fatal fails, and the evidence says why":
+    # A program that cannot do without the breakaway, through both creation
+    # paths the shim hooks: the program exits with its own failure, the
+    # capture is still complete, and the refused spawn is in the evidence with
+    # the caller's flags and the error.
+    for (path, entry) in [("W", "CreateProcessW"), ("A", "CreateProcessA")]:
+      let dir = newWork("breakaway-fatal-" & path)
+      defer: removeDir(dir)
+      let res = runMonitored(request(dir, BreakawayFatalRootArg, dir, path))
+      checkpoint "creation path " & entry
+      check res.exitCode == BreakawayFatalExit
+      require fileExists(dir / "breakaway.err")
+      check readFile(dir / "breakaway.err") == "5"   # ERROR_ACCESS_DENIED
+      check not fileExists(dir / "escaped.txt")
+      check res.completeness == mcComplete
+      check res.depFile.losses.len == 0
+      expectRefusedBreakaway(res.depFile, entry)
 
   test "5. F4: an inherited job that cannot nest fails closed, named":
     let dir = newWork("deep")

@@ -53,6 +53,12 @@ The observation kinds (`mrFileOpen`, `mrFileRead`, `mrPathProbe`, `mrDirectoryEn
 environment, sysctl and clock reads) do not list `osPid`: some never name the process that made the observation and
 the others name it only on some transports, so a consumer cannot rely on it. See [Observer Attribution](#observer-attribution).
 
+On Windows, an `mrProcessSpawn` written by the shim's `CreateProcessW` or `CreateProcessA` hook carries the call's
+BOOL in `result` (1 created, 0 failed), the creation flags the caller passed in `flags` (verbatim, without the
+`CREATE_SUSPENDED` the shim adds to inject the child), and, when the call failed, its Win32 error as an `err=<n>` token
+in `detail`. A refused `CREATE_BREAKAWAY_FROM_JOB` request therefore reads `flags` with bit `0x01000000` set and
+`err=5`. Filling `flags` and adding the token changed no byte layout, so the format version did not move.
+
 An `mrDirectoryEnumerate` is a dependency on the directory's membership, not on the entries it returned: a consumer
 invalidates it when an entry is added to or removed from `path`. A record whose `detail` carries
 `glob pattern=<component>` depends only on the entries that match that component.

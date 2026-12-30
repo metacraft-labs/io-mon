@@ -238,7 +238,9 @@ client that goes through `CreateFileW`, which is nearly all of them.
 suspended start, in a job that refuses breakaway and whose process count
 reached zero within the grace window) with real
 processes: a quiesced control, a detached descendant named by pid and image, a
-descendant that dies inside the window, a refused `CREATE_BREAKAWAY_FROM_JOB`,
+descendant that dies inside the window, a refused `CREATE_BREAKAWAY_FROM_JOB`
+whose spawn record names the refusal (through `CreateProcessW` and
+`CreateProcessA`, and from a root that treats it as fatal),
 a real nesting refusal (a helper host nests itself into jobs until the
 kernel's depth limit), byte-identical evidence across both launch paths, and a
 nested monitor. Its held descendant waits on a named EVENT, not on a sentinel
