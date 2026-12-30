@@ -522,7 +522,14 @@ package io_mon:
         "test_io_mon_windows_read_capture.nim",
         "test_io_mon_windows_root_guard.nim",
         "test_io_mon_windows_spawn_abandoned_injection.nim",
+        # Runs the command line with THIS checkout's shim (`build/lib`, set
+        # explicitly) three times; under an enclosing monitor the engine's
+        # shim would reach each root first.
+        "test_io_mon_windows_depfile_path_holds_one_run.nim",
         "test_io_mon_windows_spawn_resume_invariant.nim",
+        # Cases 4 and 4b grade the creation flags and the error of a refused
+        # spawn, which only the CURRENT shim writes (see the next note).
+        "test_io_mon_windows_tree_lifetime_guard.nim",
         # These grade records only the CURRENT shim writes: the resolved
         # process-start image and the refused-connect attempt. Their captures
         # find the shim through `findShimLibrary`, which honours an inherited

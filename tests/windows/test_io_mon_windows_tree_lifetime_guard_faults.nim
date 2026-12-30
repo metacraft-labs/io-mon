@@ -16,8 +16,8 @@
 ##
 ## F5 is reachable only when this test runs in no job: the root inherits the
 ## test's job, and inside one the same refusal is F4. On such a host the F5
-## case checks the refusal against F4's diagnostic and prints a marker saying
-## that F5 itself was not reached.
+## case checks the refusal against F4's diagnostic, then prints a marker and
+## counts as SKIPPED: F5 itself was not shown there.
 ##
 ## F6 (the assignment fails AND `IsProcessInJob` fails on the root) has no
 ## case. Both calls are made inside nim-stackable-hooks' injector, on the
@@ -138,14 +138,15 @@ suite "Windows tree-lifetime guard failure modes (fault seam)":
     # job handle without JOB_OBJECT_ASSIGN_PROCESS. The root inherits this
     # process's job, so on a host that runs the test inside a job the very
     # same refusal is F4 by design, and F5 cannot be reached there. That
-    # host still checks the refusal, against F4's diagnostic, and prints
-    # `F5NotReachedMarker` so that a runner can tell it apart from a host
-    # that checked F5 (the case passes on both).
+    # host still checks the refusal, against F4's diagnostic, and then
+    # reports the case as skipped, with `F5NotReachedMarker`: F5 was not
+    # shown there.
     if thisProcessIsInAJob():
       echo F5NotReachedMarker
       expectOnlyLoss("assign", "windows tree-lifetime guard unavailable: " &
         "the root already belongs to a job that refused nesting " &
         "(AssignProcessToJobObject err=5) run=")
+      if testStatusIMPL == TestStatus.OK: skip()
     else:
       # The prefix runs up to ` run=`: F6's detail starts the same way and
       # then adds `root-job-membership=unknown`.

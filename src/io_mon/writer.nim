@@ -7,6 +7,7 @@ export regular_file.NonRegularEntryError
 import io_mon/codec
 import io_mon/capabilities
 import io_mon/types
+import io_mon/windows_spawn_record
 import io_mon/encode
 import io_mon/capture_budget
 export encode
@@ -3091,6 +3092,52 @@ proc blessingPinStampLossCount*(records: openArray[MonitorRecord];
         detailToken(r.detail, PinStampToken) != expectedPinStamp):
       inc result
 
+proc settleWindowsSpawnRecords*(records: var seq[MonitorRecord]): seq[string] =
+  ## Fold the two records a Windows spawn leaves when the shim is mapped into
+  ## its child (`io_mon/windows_spawn_record`, "THE PAIR") into the final one,
+  ## so a consumer sees one record per spawn, and answer one loss detail for
+  ## every pending record that has no final one: the process that wrote it was
+  ## ended in between, or its record was lost, so nobody can say whether the
+  ## child was observed. Such a pending record stays in the evidence, since it
+  ## names the child.
+  ##
+  ## Records are COUNTED per (writer, child, spawn id), not looked up: process
+  ## ids are reused, and one finished spawn must not settle another's pending
+  ## record. A pending record without one usable id settles with nothing.
+  type SpawnKey = tuple[parent, child: uint64, id: string]
+  func isPending(r: MonitorRecord): bool =
+    (SpawnInjectToken & "=" & SpawnInjectPending) in r.detail.splitWhitespace()
+  proc keyOf(r: MonitorRecord): SpawnKey =
+    (r.osPid, r.childOsPid, trustedDetailToken(r.detail, SpawnIdToken))
+  var finals: CountTable[SpawnKey]
+  var paired = false
+  for r in records:
+    if r.kind == mrProcessSpawn and (SpawnIdToken & "=") in r.detail:
+      paired = true
+      if not isPending(r) and keyOf(r).id.len > 0:
+        finals.inc keyOf(r)
+  if not paired:
+    return
+  var kept = newSeqOfCap[MonitorRecord](records.len)
+  for r in records:
+    if r.kind != mrProcessSpawn or (SpawnIdToken & "=") notin r.detail:
+      kept.add r
+      continue
+    let key = keyOf(r)
+    if isPending(r):
+      if key.id.len > 0 and finals.getOrDefault(key) > 0:
+        finals.inc(key, -1)
+        continue
+      result.add "windows spawn without a final record parent=" & $r.osPid &
+        " child=" & $r.childOsPid & " path=" & r.path
+    var settled = r
+    var tokens: seq[string]
+    for token in r.detail.splitWhitespace():
+      if not token.startsWith(SpawnIdToken & "="): tokens.add token
+    settled.detail = tokens.join(" ")
+    kept.add settled
+  records = kept
+
 proc hasDuplicateIdentityToken(detail: string): bool =
   for key in [RunIdToken, StartTimeToken, ChildStartTimeToken,
       PeerStartTimeToken, NonceToken]:
@@ -4656,8 +4703,11 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # rather than a false skip — self-flagged by io-mon, not left solely to the
   # consumer. See
   # unmonitoredSubtreeLossCount.
+  # The two records of a Windows spawn become one first; a pending one without
+  # its final one is a loss of the same kind (`settleWindowsSpawnRecords`).
+  let unsettledSpawns = settleWindowsSpawnRecords(records)
   let subtreeLosses = unmonitoredSubtreeLossDetails(records, trustedPeerPids)
-  for loss in subtreeLosses:
+  for loss in unsettledSpawns & subtreeLosses:
     records.add MonitorRecord(kind: mrEventLoss,
       observationKind: moEventLoss,
       detail: UnmonitoredSubtreeLossPrefix & loss)

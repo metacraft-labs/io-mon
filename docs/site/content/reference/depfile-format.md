@@ -59,7 +59,8 @@ BOOL in `result` (1 created, 0 failed), the creation flags the caller passed in 
 in `detail`. A refused `CREATE_BREAKAWAY_FROM_JOB` request therefore reads `flags` with bit `0x01000000` set and
 `err=5`. The record says what the caller got: when the shim had to terminate a child it was injecting (`inject=ioChildTerminated`),
 the caller's call failed with `ERROR_TIMEOUT`, so the record reads `result` 0 and `err=1460` on both hooks, though it still
-names the child's process id. Filling `flags` and adding the token changed no byte layout, so the format version did not move.
+names the child's process id. A record with `inject=pending` names a child whose injection has no recorded end; the depfile
+then also carries an `mrEventLoss` and is incomplete. Filling `flags` and adding the token changed no byte layout, so the format version did not move.
 
 An `mrDirectoryEnumerate` is a dependency on the directory's membership, not on the entries it returned: a consumer
 invalidates it when an entry is added to or removed from `path`. A record whose `detail` carries

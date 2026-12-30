@@ -41,17 +41,45 @@ import io_mon/types
 const
   SpawnErrorToken* = "err"
     ## The `detail` key that carries a failed spawn's Win32 error.
+  SpawnInjectToken* = "inject"
+    ## The `detail` key that says what came of mapping the shim into the child.
+  SpawnInjectPending* = "pending"
+    ## The value of `SpawnInjectToken` in the first record of a spawn whose
+    ## child the shim is about to be mapped into.
+  SpawnIdToken* = "spawn-id"
+    ## The `detail` key that joins that first record and its final one. The
+    ## merge removes it (`settleWindowsSpawnRecords` in `writer.nim`).
+
+# THE PAIR. The record that names a child has to be on disk before the shim is
+# mapped into it, because the process that writes it can be ended while it
+# waits for that. What came of the mapping is known only afterwards. So such a
+# spawn writes two records with one `spawn-id`: a pending one before, a final
+# one after. The merge keeps the final one alone, and a pending one without a
+# final one is a loss: nobody knows what came of that child.
+
+func pendingWindowsSpawn*(record: MonitorRecord; spawnId: uint64):
+    MonitorRecord {.raises: [].} =
+  ## The record to write before the shim is mapped into the child.
+  result = record
+  result.detail.add(" " & SpawnInjectToken & "=" & SpawnInjectPending & " " &
+    SpawnIdToken & "=" & $spawnId)
+
+func finalWindowsSpawn*(record: MonitorRecord; spawnId: uint64):
+    MonitorRecord {.raises: [].} =
+  ## The record to write after it.
+  result = record
+  result.detail.add(" " & SpawnIdToken & "=" & $spawnId)
 
 func annotateWindowsSpawn*(record: var MonitorRecord;
                            callerCreationFlags: uint32;
                            lastError: uint32) {.raises: [].} =
   ## Add the caller's creation flags, and for a failed call its error, to a
-  ## Windows `mrProcessSpawn` record whose `result` is already final.
+  ## Windows `mrProcessSpawn` record, from the `result` it carries.
   ##
-  ## Call it LAST, after anything that can still turn the spawn into a
-  ## failure (an injection that had to terminate the child sets `result` to 0
-  ## and replaces the error with its own), so the token always names the
-  ## error the caller observes.
+  ## A spawn whose child gets the shim writes two records (see "THE PAIR").
+  ## Annotate each just before it is emitted: an injection that had to
+  ## terminate the child sets `result` to 0 and replaces the error with its
+  ## own, so the token in the final one names the error the caller observes.
   record.flags = callerCreationFlags
   if record.result == 0:
     record.detail.add(" " & SpawnErrorToken & "=" & $lastError)

@@ -3561,6 +3561,42 @@ proc injectSpawnedChild(record: var MonitorRecord;
     record.detail.add(" inject-wait-ms=" & $report.waitedMs)
   report.outcome == shProp.ioChildTerminated
 
+var spawnIdCounter: Atomic[uint64]
+  ## Numbers the spawns of this process whose child gets the shim.
+
+proc recordAndInjectSpawn(record: var MonitorRecord;
+                          pi: ptr PROCESS_INFORMATION; inject: bool;
+                          hThread: HANDLE; callerFlags: DWORD;
+                          lastError: var DWORD): bool {.raises: [].} =
+  ## The part both CreateProcess hooks share: put the spawn on record, map the
+  ## shim into the child, and record what came of it. Answers TRUE when the
+  ## injector had to TERMINATE the child: the spawn has then failed,
+  ## ``lastError`` is the error the caller must see, and the caller of this
+  ## proc must not resume the child. ``hThread`` is the child's main thread
+  ## when the hook owns its suspension, else nil.
+  ##
+  ## THE FIRST RECORD IS ON DISK BEFORE THE INJECTION STARTS. Mapping the shim
+  ## can take minutes on a starved host, and this process can be ended while it
+  ## waits. The record that names the child must not depend on that wait being
+  ## survived (see ``emitSpawnRecordDurably``). It is marked pending, and the
+  ## final record replaces it in the merge; a pending one that stays alone is
+  ## graded as a loss (`io_mon/windows_spawn_record`, "THE PAIR").
+  if not inject:
+    annotateWindowsSpawn(record, uint32(callerFlags), uint32(lastError))
+    emitSpawnRecordDurably(record)
+    return false
+  let spawnId = spawnIdCounter.fetchAdd(1'u64) + 1'u64
+  var first = pendingWindowsSpawn(record, spawnId)
+  annotateWindowsSpawn(first, uint32(callerFlags), uint32(lastError))
+  emitSpawnRecordDurably(first)
+  result = injectSpawnedChild(record, pi, hThread)
+  if result:
+    lastError = shProp.failSpawnForTerminatedChild(pi)
+    record.result = 0
+  record = finalWindowsSpawn(record, spawnId)
+  annotateWindowsSpawn(record, uint32(callerFlags), uint32(lastError))
+  emitSpawnRecordDurably(record)
+
 # --- The Visual C++ telemetry collector ---------------------------------
 #
 # MSVC `link.exe` reports usage telemetry to `vctip.exe`, the collector that
@@ -3838,8 +3874,8 @@ proc snoopCreateProcessW(ctx: var hr.HookContext) {.raises: [].} =
       record.detail = "CreateProcessW"
       if childForkRuntime.len > 0:
         record.detail.add(" fork-runtime=" & childForkRuntime)
-      # Inject BEFORE emitting so the spawn record can say whether the child
-      # was actually instrumented.
+      # What came of the injection goes on record too (the final record, after
+      # the durable pending one; see `recordAndInjectSpawn`).
       #
       # The outcome used to be discarded. A failed injection then surfaced
       # only downstream, as the writer synthesising "spawn child missing
@@ -3891,21 +3927,17 @@ proc snoopCreateProcessW(ctx: var hr.HookContext) {.raises: [].} =
       if collectorImage.len > 0:
         record.path = collectorImage
         record.detail.add(" inject=" & TelemetryCollectorInjectOutcome)
-      elif created and selfDllPathW.len > 0:
-        if injectSpawnedChild(record, lpProcessInfo,
-            (if shimForcedSuspend: lpProcessInfo[].hThread else: nil)):
-          childMainThread = nil
-          savedLastError = shProp.failSpawnForTerminatedChild(lpProcessInfo)
-          ctx.result = 0
-          record.result = 0
-      # Last, once `result` and the error are final: the caller's own
-      # creation flags (not the CREATE_SUSPENDED we added) and, for a failed
-      # call, its error. That is what lets the evidence say that the guard's
-      # job refused a CREATE_BREAKAWAY_FROM_JOB request, rather than show one
-      # more failed spawn (`io_mon/windows_spawn_record`).
-      annotateWindowsSpawn(record, uint32(callerCreationFlags),
-        uint32(savedLastError))
-      emitSpawnRecordDurably(record)
+      # Both records carry the caller's own creation flags (not the
+      # CREATE_SUSPENDED we added) and, for a failed call, its error. That is
+      # what lets the evidence say that the guard's job refused a
+      # CREATE_BREAKAWAY_FROM_JOB request, rather than show one more failed
+      # spawn (`io_mon/windows_spawn_record`).
+      if recordAndInjectSpawn(record, lpProcessInfo,
+          inject = created and selfDllPathW.len > 0 and
+            collectorImage.len == 0,
+          childMainThread, callerCreationFlags, savedLastError):
+        childMainThread = nil
+        ctx.result = 0
   except CatchableError:
     discard
   finally:
@@ -3925,9 +3957,8 @@ proc snoopCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
   # snoopCreateProcessW -- see the note there. The string width differs,
   # and the telemetry-collector exemption (`telemetryCollectorChild`) is not
   # applied here: a collector started through this call is injected like any
-  # child. The record is built, the child injected, a spawn the injector
-  # failed turned into a failed call, and only then is the record annotated
-  # and emitted, in that order on both hooks.
+  # child. Recording and injecting are one shared proc,
+  # `recordAndInjectSpawn`, so the two hooks cannot come to differ in it.
   let savedFlagsA = DWORD(ctx.args[5])
   let callerAskedForSuspendedA =
     (savedFlagsA and CREATE_SUSPENDED) != 0
@@ -3996,24 +4027,15 @@ proc snoopCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
       record.detail = "CreateProcessA"
       if childForkRuntime.len > 0:
         record.detail.add(" fork-runtime=" & childForkRuntime)
-      # Inject BEFORE emitting, as `snoopCreateProcessW` does (see the long
-      # note there for the fork-runtime guard and for why the main thread may
-      # only be handed over when `shimForcedSuspend` says the suspension is
-      # ours). The record then says what the caller got: a child the
-      # injector had to terminate is a failed call, `result` 0 and the
-      # call's error, exactly as on the W hook, and it carries the same
-      # `inject=` annotation.
-      if created and selfDllPathW.len > 0:
-        if injectSpawnedChild(record, lpProcessInfo,
-            (if shimForcedSuspend: lpProcessInfo[].hThread else: nil)):
-          childMainThread = nil
-          savedLastError = shProp.failSpawnForTerminatedChild(lpProcessInfo)
-          ctx.result = 0
-          record.result = 0
-      # Last, once `result` and the error are final; see the W hook.
-      annotateWindowsSpawn(record, uint32(savedFlagsA),
-        uint32(savedLastError))
-      emitSpawnRecordDurably(record)
+      # Record, inject, and record what came of it, as `snoopCreateProcessW`
+      # does (see the long note there for the fork-runtime guard and for why
+      # the main thread may only be handed over when `shimForcedSuspend` says
+      # the suspension is ours).
+      if recordAndInjectSpawn(record, lpProcessInfo,
+          inject = created and selfDllPathW.len > 0,
+          childMainThread, savedFlagsA, savedLastError):
+        childMainThread = nil
+        ctx.result = 0
   except CatchableError:
     discard
   finally:

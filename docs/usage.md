@@ -801,11 +801,12 @@ primitive for this: the Job Object. What a host can rely on:
   `windows job descendants still live after root exit active=<n> pids=<p,...> images=<i,...> run=<id>`
   and grades `mcIncomplete`, as Linux does for a detached descendant. Those
   members are **left running**: the job has no
-  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and closing it does not end them. A
-  child whose injector dies while the child is parked at its entry point is
-  the one that does not outlive it: nim-stackable-hooks'
+  `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and closing it does not end them. That
+  includes a child whose injector ended while the child was parked at its entry
+  point: it is counted here like any other member. nim-stackable-hooks'
   `docs/windows-borrowed-call-deadline.md`, "Who owns a parked or borrowed
-  child", owns that rule. A long-lived server a step leaves behind (`mspdbsrv.exe`, MSBuild nodes,
+  child", specifies that such a child ends with its injector; a capture does
+  not rely on it. A long-lived server a step leaves behind (`mspdbsrv.exe`, MSBuild nodes,
   `VBCSCompiler.exe`) makes the step incomplete by design. Keep such servers
   out of steps you want cached.
 - If the guard cannot be established, the command still runs and the capture
