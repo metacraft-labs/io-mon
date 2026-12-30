@@ -18,6 +18,8 @@
 ##
 ## NO MOCKS: the real writer and the real command line over real files.
 
+import foreign_preload_isolation
+
 import std/[algorithm, os, strutils, tempfiles, unittest]
 
 import io_mon
