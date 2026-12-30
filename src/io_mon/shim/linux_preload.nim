@@ -1838,7 +1838,7 @@ static const ElfW(Sym) *repro_linux_definition(const repro_linux_symbols *in,
     if (i < first) return NULL;
     for (;; ++i) {
       const uint32_t c = chain[i - first];
-      if ((c | 1) == (h | 1) && in->symbols[i].st_shndx != SHN_UNDEF && 
+      if ((c | 1) == (h | 1) && in->symbols[i].st_shndx != SHN_UNDEF &&
           repro_linux_version_fits(in, i, version) &&
           repro_linux_is_function(&in->symbols[i]) &&
           repro_linux_same_text(in->names + in->symbols[i].st_name, name))
@@ -1859,7 +1859,7 @@ static const ElfW(Sym) *repro_linux_definition(const repro_linux_symbols *in,
   for (uint32_t i = in->sysv[2 + h % buckets], seen = 0;
        i != 0 && i < entries && seen < entries;
        i = in->sysv[2 + buckets + i], ++seen)
-    if (in->symbols[i].st_shndx != SHN_UNDEF && 
+    if (in->symbols[i].st_shndx != SHN_UNDEF &&
           repro_linux_version_fits(in, i, version) &&
         repro_linux_is_function(&in->symbols[i]) &&
         repro_linux_same_text(in->names + in->symbols[i].st_name, name))
