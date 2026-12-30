@@ -105,8 +105,9 @@ compile("-O1", work / "main.c", "-o", program, "-L" & work, "-lstate",
   "-ldl", "-Wl,-rpath," & work)
 
 # A hook library whose pointers to the next definitions are set by its own
-# constructor: called earlier, it calls NULL. `open`, `dlopen` the shim
-# forwards; `pthread_mutex_init` it imports.
+# constructor: called earlier, it calls NULL. It looks up only the function that
+# it defines: a lookup of `dlopen` is a loss of its own. `open`, `dlopen` the
+# shim forwards; `pthread_mutex_init` it imports.
 writeFile(work / "hook.c", """
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -118,10 +119,18 @@ static void *(*next_dlopen)(const char *, int);
 static int (*next_init)(pthread_mutex_t *, const pthread_mutexattr_t *);
 static void *(*next_malloc)(size_t);
 __attribute__((constructor)) static void init(void) {
+#ifdef HOOK_OPEN
   next_open = dlsym(RTLD_NEXT, "open");
+#endif
+#ifdef HOOK_DLOPEN
   next_dlopen = dlsym(RTLD_NEXT, "dlopen");
+#endif
+#ifdef HOOK_MUTEX
   next_init = dlsym(RTLD_NEXT, "pthread_mutex_init");
+#endif
+#ifdef HOOK_MALLOC
   next_malloc = dlsym(RTLD_NEXT, "malloc");
+#endif
 }
 #ifdef HOOK_OPEN
 int open(const char *path, int flags, ...) {
@@ -243,14 +252,21 @@ suite "io-mon Linux: the shim is initialised first":
       let run = monitored(shim, @[("LD_PRELOAD", hook)], command)
       check run.output == bare(command, hook)
       check run.records.anyIt(it.kind != mrEventLoss and it.path == input)
-      # A library that defines a function the shim hooks is the one loss. The
-      # other two define none.
-      let hooks = name in ["open", "dlopen"]
-      check run.complete == (if hooks: mcIncomplete else: mcComplete)
-      for record in run.records:
-        if record.kind == mrEventLoss:
-          check hooks and ("hook library behind the shim: " & hook) in
-            record.detail
+      # The shim follows a library that hooks `open`, and does not hook what the
+      # last two define. It cannot follow one that hooks `dlopen`: it reports the
+      # definition and the lookup, and nothing else.
+      let losses = run.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail)
+      if name == "dlopen":
+        check run.complete == mcIncomplete
+        let expected = ["hook library behind the shim: " & hook &
+          " defines dlopen", "hook library beside the shim: looked up dlopen"]
+        for loss in expected:
+          check losses.anyIt(loss in it)
+        for loss in losses:
+          check expected.anyIt(it in loss)
+      else:
+        check run.complete == mcComplete
+        check losses.len == 0
 
   test "a program with an environ of its own reads what it does unmonitored":
     let command = @[ownEnviron, input]
