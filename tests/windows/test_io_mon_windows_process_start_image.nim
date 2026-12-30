@@ -43,6 +43,10 @@ const
   RelativeFlag = "--io-mon-image-relative"
   ExactFlag = "--io-mon-image-exact"
   LaunchErrorEnvVar = "IO_MON_TEST_LAUNCH_ERROR_FILE"
+  ErrorUntrustedMountPoint = 448
+    ## ERROR_UNTRUSTED_MOUNT_POINT: this process may not follow a link that
+    ## an account without administrator rights made.
+    ## https://learn.microsoft.com/windows/win32/debug/system-error-codes--0-499-
 
 proc launch(commandLine: string): int =
   ## CreateProcessW with NO application name, so the loader resolves the
@@ -159,14 +163,19 @@ suite "Windows process-start names the resolved image":
       let unmonitored = launch("\"" & link & "\" " & ChildFlag)
       checkpoint("unmonitored start through the link: exit " & $unmonitored &
         ", CreateProcessW error " & launchError())
-      check unmonitored == 0
-      removeFile(errorFile)
-      let viaLink = capture(@[ExactFlag, link])
-      checkpoint("monitored start through the link: exit " &
-        $viaLink.exitCode & ", CreateProcessW error " & launchError())
-      checkResolved(viaLink, target)
-      check viaLink.records.allIt(it.kind != mrProcessStart or
-        not samePath(it.path, link))
+      if unmonitored == 3 and launchError() == $ErrorUntrustedMountPoint:
+        echo "    skipped: Windows refuses this process a start through a " &
+          "link it made itself (error 448), without the monitor too"
+        skip()
+      else:
+        check unmonitored == 0
+        removeFile(errorFile)
+        let viaLink = capture(@[ExactFlag, link])
+        checkpoint("monitored start through the link: exit " &
+          $viaLink.exitCode & ", CreateProcessW error " & launchError())
+        checkResolved(viaLink, target)
+        check viaLink.records.allIt(it.kind != mrProcessStart or
+          not samePath(it.path, link))
 
   try: removeDir(dir)
   except CatchableError: discard
