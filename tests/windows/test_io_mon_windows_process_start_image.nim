@@ -42,15 +42,22 @@ const
   ByNameFlag = "--io-mon-image-by-name"
   RelativeFlag = "--io-mon-image-relative"
   ExactFlag = "--io-mon-image-exact"
+  LaunchErrorEnvVar = "IO_MON_TEST_LAUNCH_ERROR_FILE"
 
 proc launch(commandLine: string): int =
   ## CreateProcessW with NO application name, so the loader resolves the
   ## command line's first token itself, then wait and return its exit code.
+  ## 3 when the call failed; its Win32 error then goes to the file
+  ## `LaunchErrorEnvVar` names.
   var si: STARTUPINFO
   si.cb = int32(sizeof(si))
   var pi: PROCESS_INFORMATION
   var cmd = newWideCString(commandLine)
   if createProcessW(nil, cmd, nil, nil, 0, 0, nil, nil, si, pi) == 0:
+    let err = getLastError()
+    let errorFile = getEnv(LaunchErrorEnvVar)
+    if errorFile.len > 0:
+      writeFile(errorFile, $err)
     return 3
   discard waitForSingleObject(pi.hProcess, INFINITE)
   var code: int32
@@ -142,7 +149,21 @@ suite "Windows process-start names the resolved image":
         2) == 0:
       skip()
     else:
+      # Control: the same start without the monitor. When it fails too, this
+      # host or account refuses the link, and io-mon has no part in it.
+      let errorFile = dir / "launch-error.txt"
+      putEnv(LaunchErrorEnvVar, errorFile)
+      defer: delEnv(LaunchErrorEnvVar)
+      proc launchError(): string =
+        if fileExists(errorFile): readFile(errorFile) else: "none"
+      let unmonitored = launch("\"" & link & "\" " & ChildFlag)
+      checkpoint("unmonitored start through the link: exit " & $unmonitored &
+        ", CreateProcessW error " & launchError())
+      check unmonitored == 0
+      removeFile(errorFile)
       let viaLink = capture(@[ExactFlag, link])
+      checkpoint("monitored start through the link: exit " &
+        $viaLink.exitCode & ", CreateProcessW error " & launchError())
       checkResolved(viaLink, target)
       check viaLink.records.allIt(it.kind != mrProcessStart or
         not samePath(it.path, link))
