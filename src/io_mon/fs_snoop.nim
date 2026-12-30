@@ -1966,6 +1966,14 @@ type
       ## Set by `finishMonitor` once the evidence is graded complete:
       ## `releaseMonitor` reports files still appearing in the fragment
       ## directory after that as a monitor defect.
+    budgetPage: CaptureBudgetPageOutcome
+    budgetPageName: string
+      ## Linux: the name of the page the host made, for the merge and the
+      ## removal (never the directory's pointer, which the command can
+      ## rewrite).
+      ## Linux: whether the host made this run's capture-budget page on tmpfs
+      ## (`io_mon/capture_budget`); when it did, the merge must find it, and
+      ## when every name it tried was taken, the run is graded incomplete.
     request: FsSnoopRequest
     transportUsed: CaptureTransport
       ## How this run's records actually reach the host: `ctSharedMemory`
@@ -2374,6 +2382,11 @@ proc releaseMonitor(h: var MonitorHandle) =
     # exactly as a Linux descendant outlives its scan.
     closeTreeJob(h.treeJob)
   if h.fragmentDir.len > 0:
+    # On Linux the budget page is on tmpfs, outside the directory
+    # (`io_mon/capture_budget`, "WHERE THE PAGE LIVES"). The host's own
+    # mapping of it, if it wrote a record there, goes too.
+    releaseCaptureBudget(h.fragmentDir)
+    removeCaptureBudget(h.fragmentDir, h.budgetPageName)
     if removeScratchDir(h.fragmentDir) == srStillWritten and
         h.evidenceComplete:
       # Only the monitored tree writes this directory. Files that kept
@@ -3263,6 +3276,12 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       # `request.env`, would send this run's records into a set this run
       # never reads (event-transport-and-loss-freedom.md §4.2).
       spawnEnv.del("REPRO_MONITOR_DEP_SHM")
+      # The file transport's budget page, as on macOS and Windows
+      # (`io_mon/capture_budget`): the producers charge what they write to it,
+      # and count there the records they could not write.
+      h.budgetPage = createCaptureBudgetPage(h.fragmentDir,
+                                             request.captureBudgetBytes,
+                                             h.budgetPageName)
     if h.nestedCapture.active:
       # Observe the enclosing run's full evidence before the existing inner
       # host filter narrows its own result; no parent environment is changed.
@@ -3758,6 +3777,18 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
           observationKind: moEventLoss,
           detail: "dep-set held " & $undecodable &
             " element(s) this host cannot decode")
+    case h.budgetPage
+    of cbpNameTaken:
+      # Another user may have taken every name tried: never silent.
+      depDrained.add MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss, detail: CaptureBudgetPageDeniedDetail)
+    of cbpUnavailable:
+      # No page was made; said in the evidence, never silent.
+      depDrained.add MonitorRecord(kind: mrCapabilityGap,
+        observationKind: moCapabilityGap,
+        detail: CaptureBudgetPageUnavailableDetail)
+    of cbpMade, cbpNotAsked:
+      discard
     if h.nestedCapture.active:
       # This capture's grade is not its own (`NestedContingentLoss`).
       depDrained.add MonitorRecord(kind: mrEventLoss,
@@ -3784,7 +3815,8 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
           "libc's own object: none of its own is listed")
     result = mergeFragments(h.fragmentDir, h.request.depFilePath,
       expectedRootPid = h.rootPid, currentRunId = h.runId,
-      setRecords = depDrained,
+      setRecords = depDrained, budgetPageExpected = h.budgetPage == cbpMade,
+      budgetPageName = h.budgetPageName,
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope,
       monitoredInterest = monitoredInterestOf(h),
@@ -3949,7 +3981,8 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
     h.request.eventStreamPath)
   # Read before the release deletes the fragment directory.
   if h.fragmentDir.len > 0:
-    result.captureBudget = captureBudgetUsage(h.fragmentDir)
+    result.captureBudget = captureBudgetUsage(h.fragmentDir,
+                                              h.budgetPageName)
     when defined(linux):
       # The set transport: the budget is the chain's, and a refused growth is
       # the hit. The shard files sit in the fragment directory.

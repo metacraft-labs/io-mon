@@ -39,6 +39,8 @@ const exceptions = [
   # Thread and program start: they record nothing either.
   "__libc_start_main", "pthread_attr_destroy", "pthread_attr_init",
   "pthread_create",
+  # Hooked to learn of a seccomp filter before it is in place: no record.
+  "prctl",
   # A library that defines these (libbsd) does not forward them, and the seed
   # it draws comes through getrandom or getentropy, which are on the list.
   "arc4random", "arc4random_buf", "arc4random_uniform"]

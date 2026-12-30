@@ -38,6 +38,7 @@
 ## descendant still holds a fragment is a separate, open question.
 
 import std/[os, strutils, times]
+from io_mon/capture_budget import removeCaptureBudget
 when defined(posix):
   import std/posix
 when defined(macosx):
@@ -153,6 +154,10 @@ proc reclaimStaleScratchDirs*(root: string): seq[string] =
           continue
         if not creatorIsGone(name):
           continue
+        # A Linux run's budget page is on tmpfs, named by a pointer in its
+        # fragment directory (`io_mon/capture_budget`): a host that was
+        # killed left it. Read the pointer before the directory goes.
+        removeCaptureBudget(path)
         try:
           removeDir(path)
           result.add(base)

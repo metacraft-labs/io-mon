@@ -393,9 +393,9 @@ when fragmentFileIsFd:
       done += n
     done
 
-  proc flushFile(f: FragFile) {.inline, raises: [].} =
+  proc flushedToFile(f: FragFile): bool {.inline, raises: [].} =
     ## Nothing is buffered in user space; see `fragmentFileIsFd`.
-    discard f
+    true
 
   proc close(f: FragFile) {.raises: [].} =
     discard posix.close(cint(f))
@@ -405,6 +405,15 @@ when fragmentFileIsFd:
 else:
   type FragFile = File
   template noFragFile(): FragFile = nil
+
+  proc c_fflush(f: File): cint
+    {.importc: "fflush", header: "<stdio.h>", raises: [].}
+
+  proc flushedToFile(f: FragFile): bool {.inline, raises: [].} =
+    ## Hand what stdio buffered to the file. False when that failed (a full
+    ## disk), so the bytes are gone although `writeBuffer` accepted them;
+    ## `flushFile` does not report it.
+    c_fflush(f) == 0
 
   proc closeFragmentDirHandle*() {.raises: [].} = discard
     ## Windows keeps opening fragments by path (see `fragmentFileIsFd`).
@@ -1402,6 +1411,195 @@ proc sigSafeMarkSlotClosed*() {.raises: [].} =
   slot.readingSentinelActive = false
   slot.committedFrameLen = 0
 
+const
+  DroppedRecordLossSuffix* = "-dropped-record-loss.iomon-frag"
+    ## Suffix of the Linux writer's dropped-record files,
+    ## `repro-monitor-<pid>-r<run hash>-dropped-record-loss.iomon-frag`: this
+    ## process had records it could not write and no budget page to count them
+    ## in. Empty; the merge reads its existence (`noteDroppedRecord`).
+  DroppedRecordLossDetail* = "monitor records dropped: their fragment " &
+    "could not be written"
+
+var droppedRecordRunId: string
+  ## The run id a dropped-record file is scoped to (`setDroppedRecordRunId`).
+
+proc setDroppedRecordRunId*(runId: string) =
+  ## Name the run whose records this process writes, so that a dropped-record
+  ## file left in a reused fragment directory counts for its own run only. Set
+  ## once by the shim at init; empty means the run is not known.
+  droppedRecordRunId = runId
+
+proc runIdHash(runId: string): string {.raises: [].} =
+  ## The run id as a fixed part of a file name (`fnv1aHex`); empty when the
+  ## run is not known.
+  if runId.len == 0:
+    return ""
+  fnv1aHex(runId)
+
+when defined(linux):
+  type RawSyscall6* = proc (nr, a1, a2, a3, a4, a5, a6: clong): clong
+    {.cdecl, gcsafe, raises: [].}
+    ## A system call with the kernel's return convention (`-errno`).
+
+  var
+    SYS_mknodat_C {.importc: "SYS_mknodat", header: "<sys/syscall.h>".}: clong
+    AT_FDCWD_C {.importc: "AT_FDCWD", header: "<fcntl.h>".}: cint
+    droppedRecordSyscall: RawSyscall6
+      ## The shim's raw entry (`setDroppedRecordSyscall`), nil in a host.
+
+  proc c_syscall(number: clong): clong
+    {.importc: "syscall", header: "<unistd.h>", varargs, raises: [].}
+    ## `mknodat` itself is a glibc symbol only from 2.33 on.
+
+  proc setDroppedRecordSyscall*(entry: RawSyscall6) =
+    ## The shim defines the preloaded `syscall`, so libc's name would lead the
+    ## writer back into the shim's own hook. It names its raw entry here, once
+    ## at init.
+    droppedRecordSyscall = entry
+
+  proc createDroppedRecordFile(fragmentDir: string): bool {.raises: [].} =
+    ## True when this process's dropped-record file exists afterwards. Creating
+    ## a regular file with mknod(2) opens nothing, so it works in a process
+    ## that has no descriptor left. https://man7.org/linux/man-pages/man2/mknod.2.html
+    let name = "repro-monitor-" & $getCurrentProcessId() & "-r" &
+      runIdHash(droppedRecordRunId) & DroppedRecordLossSuffix
+    let dirFd = if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32
+    let path = if dirFd >= 0: name else: fragmentDir / name
+    let at = clong(if dirFd >= 0: dirFd else: AT_FDCWD_C)
+    let mode = clong(posix.S_IFREG or 0o600)
+    if droppedRecordSyscall != nil:
+      let r = droppedRecordSyscall(SYS_mknodat_C, at,
+        cast[clong](cstring(path)), mode, 0, 0, 0)
+      return r == 0 or r == -clong(posix.EEXIST)
+    c_syscall(SYS_mknodat_C, at, cstring(path), mode, clong(0)) == 0 or
+      posix.errno == posix.EEXIST
+
+type
+  DroppedRecordCallGate* = proc (strict: bool): bool
+    {.cdecl, gcsafe, raises: [].}
+    ## Opens a bracket of system calls made for the capture-budget page or a
+    ## report: true when they may be made, and `DroppedRecordCallsDone` must
+    ## follow. False while an install is pending, and once a seccomp filter
+    ## may forbid them: with `strict`, any filter that may be active; without,
+    ## only one installed since the image started (`setDroppedRecordCallGate`;
+    ## hooks/linux_preload_runtime.nim, "SECCOMP SEEN").
+  DroppedRecordCallsDone* = proc () {.cdecl, gcsafe, raises: [].}
+  DroppedRecordCallsOk* = proc (): bool {.cdecl, gcsafe, raises: [].}
+    ## Inside an open bracket, before each call: false once a filter has been
+    ## installed since it opened (an install whose wait ran out), when no
+    ## further call may be made.
+
+var
+  droppedRecordCallGate: DroppedRecordCallGate
+    ## The shim's gate, nil outside a shim (a host process, a test): there
+    ## every call may be made.
+  droppedRecordCallsDone: DroppedRecordCallsDone
+  droppedRecordCallsOk: DroppedRecordCallsOk
+
+proc setDroppedRecordCallGate*(gate: DroppedRecordCallGate;
+                               done: DroppedRecordCallsDone;
+                               ok: DroppedRecordCallsOk = nil) =
+  ## The Linux shim names, once at init, the bracket that tells whether a
+  ## seccomp filter was active when it initialised or has been installed
+  ## since. A filter can kill the program for any call it does not expect,
+  ## so a report with no mapped page then makes none (`noteDroppedRecord`).
+  ## The bracket also holds an install back until the calls in flight end,
+  ## so a filter another thread installs cannot land between the check and
+  ## the call (hooks/linux_preload_runtime.nim, "THE HANDSHAKE"); `ok` is
+  ## asked again before each call, here and in the page's mapping
+  ## (`capture_budget.setBudgetCallCheck`), and stops the report once a
+  ## filter landed anyway.
+  droppedRecordCallGate = gate
+  droppedRecordCallsDone = done
+  droppedRecordCallsOk = ok
+  setBudgetCallCheck(ok)
+
+type DroppedRecordCallBracket = enum
+  dcRefused   ## no call may be made
+  dcFree      ## no gate: calls may be made, nothing was counted
+  dcCounted   ## the gate counted the calls in flight: end must uncount
+
+proc beginDroppedRecordCalls(strict: bool): DroppedRecordCallBracket
+    {.raises: [].} =
+  let gate = droppedRecordCallGate
+  if gate == nil: dcFree
+  elif gate(strict): dcCounted
+  else: dcRefused
+
+proc endDroppedRecordCalls(bracket: DroppedRecordCallBracket) {.raises: [].} =
+  ## Uncounts only what `beginDroppedRecordCalls` counted, so a gate set
+  ## between the two cannot unbalance the count.
+  if bracket == dcCounted:
+    droppedRecordCallsDone()
+
+proc mapCaptureBudgetUnderGate*(fragmentDir: string) {.raises: [].} =
+  ## Map the run's budget page unless an install is pending or a seccomp
+  ## filter was installed since the image started: its calls could then
+  ## kill the program (`beginDroppedRecordCalls`). The Linux shim calls it
+  ## at init, and the writer at each thread's first fragment open.
+  let bracket = beginDroppedRecordCalls(strict = false)
+  if bracket == dcRefused:
+    return
+  try:
+    when defined(posix):
+      mapCaptureBudget(if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32,
+                       fragmentDir)
+    else:
+      mapCaptureBudget(-1'i32, fragmentDir)
+  finally:
+    endDroppedRecordCalls(bracket)
+
+proc noteDroppedRecord(fragmentDir: string) {.raises: [].}
+
+when defined(ioMonReportCallsRaceTest):
+  proc noteDroppedRecordForTest*(fragmentDir: string) {.raises: [].} =
+    ## TEST-ONLY (-d:ioMonReportCallsRaceTest): a report of a dropped
+    ## record made with no lock of the shim held, as the eager flush of a
+    ## thread other than the main one, a slot's close and the shutdown sweep
+    ## make theirs (tests/linux/test_io_mon_linux_dropped_record_is_a_loss.nim).
+    noteDroppedRecord(fragmentDir)
+
+proc noteDroppedRecord(fragmentDir: string) {.raises: [].} =
+  ## A record of this process could not be written to `fragmentDir`. LEAVE THE
+  ## LOSS HERE, not at the caller: the shims swallow every error of this writer
+  ## (a monitor must not break the program), so an error alone is a silent drop
+  ## (LF-1). The loss must hold whatever the process does next, `_exit` and a
+  ## kill included, so nothing is kept in memory to be written later.
+  ##
+  ## The count in the run's budget page comes first. The page is mapped with
+  ## the process's first fragment or inherited across fork, and when it is
+  ## mapped the report makes NO system call (`noteDroppedRecordInMappedBudget`):
+  ## a program whose seccomp filter kills it for an unexpected call must not
+  ## die of a report. A process that has not mapped the page tries to map it
+  ## now, and failing that, on Linux, creates an empty file, which needs no
+  ## descriptor. Both make system calls, so neither is tried once a seccomp
+  ## filter may be active (`beginDroppedRecordCalls`). Where no route is
+  ## open the drop is a stated limit, not a report: see
+  ## docs/contributors/event-transport-and-loss-freedom.md §4.3.
+  if fragmentDir.len == 0:
+    return
+  if noteDroppedRecordInMappedBudget(fragmentDir):
+    return
+  let bracket = beginDroppedRecordCalls(strict = true)
+  if bracket == dcRefused:
+    return
+  try:
+    when defined(posix):
+      mapCaptureBudget(if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32,
+                       fragmentDir)
+    else:
+      mapCaptureBudget(-1'i32, fragmentDir)
+    # Counted only in THIS directory's page: another thread of the process
+    # may have published another directory's page meanwhile (a host running
+    # two runs at once).
+    let counted = noteDroppedRecordInMappedBudget(fragmentDir)
+    when defined(linux):
+      if not counted and (droppedRecordCallsOk == nil or
+                          droppedRecordCallsOk()):
+        discard createDroppedRecordFile(fragmentDir)
+  finally:
+    endDroppedRecordCalls(bracket)
+
 proc fragmentHandleIsCurrent(): bool {.raises: [].}
 proc reopenFragmentHandle(): bool {.raises: [].}
 
@@ -1414,10 +1612,17 @@ proc writeReadTailMarker(detail: string) =
   ## run. Best-effort at the syscall level (a short write / flush failure is
   ## swallowed — it never aborts the monitored process), but UNLIKE the round-2
   ## sidecar it does not depend on a writable directory: the fd is already open, so a
-  ## tracee that chmod's the fragment dir cannot block it.
+  ## tracee that chmod's the fragment dir cannot block it. A marker that could not be
+  ## written is a dropped record like any other (`noteDroppedRecord`), except the
+  ## `read-tail-committed` one: without it the pending marker stays unmatched, which
+  ## already grades the run incomplete.
   let slot = peekFragmentSlot()
   if slot == nil or not slot.isOpen:
     return
+  var written = false
+  defer:
+    if not written and detail != ReadTailCommittedDetail:
+      noteDroppedRecord(slotFragmentDir(slot[]))
   if not fragmentHandleIsCurrent() and not reopenFragmentHandle():
     return
   let marker = MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
@@ -1426,8 +1631,7 @@ proc writeReadTailMarker(detail: string) =
   let frame = encodeFrame(marker)
   try:
     let n = slot.file.writeBuffer(unsafeAddr frame[0], frame.len)
-    if n == frame.len:
-      flushFile(slot.file)
+    written = n == frame.len and flushedToFile(slot.file)
   except IOError, OSError:
     discard
 
@@ -1618,6 +1822,12 @@ proc reopenFragmentHandle(): bool {.raises: [].} =
     return false
   let path = fragmentPath(slotFragmentDir(slot[]),
     slot.osPid, slot.threadId)
+  var reopened = false
+  defer:
+    # The batch goes with the slot (the next open starts an empty one), and
+    # not every caller raises.
+    if not reopened and slot.batchLen > 0:
+      noteDroppedRecord(slotFragmentDir(slot[]))
   slot.file = noFragFile()
   try:
     if not open(slot.file, extendedPath(path), fmAppend):
@@ -1636,6 +1846,7 @@ proc reopenFragmentHandle(): bool {.raises: [].} =
     unregisterFragmentSlot()
     return false
   discard fragmentOpenCount.fetchAdd(1, moRelaxed)
+  reopened = true
   true
 
 proc fragmentSlotOwnsDescriptor*(fd: cint): bool {.raises: [].} =
@@ -1762,18 +1973,22 @@ proc flushFragmentBatch*() =
     raiseEnvelopeError(eeMalformed,
       "cannot recover externally replaced iomon fragment handle")
   let bufLen = slot.batchLen
-  let written = slot.file.writeBuffer(
-    addr slot.batchBuf[0], bufLen)
-  if written != bufLen:
+  var written = false
+  try:
+    written = slot.file.writeBuffer(addr slot.batchBuf[0], bufLen) == bufLen and
+      flushedToFile(slot.file)
+  except IOError, OSError:
+    discard                              # stdio's writeBuffer raises
+  if not written:
     # Drain whatever we managed, reset the buffer so we don't replay
     # bytes on the next flush, and raise — the producer cannot
-    # recover from a short write.
+    # recover from a short write, so its records are a loss.
+    noteDroppedRecord(slotFragmentDir(slot[]))
     slot.batchLen = 0
     slot.batchOpenedAtNs = 0
     raiseEnvelopeError(eeMalformed,
       "short write to iomon fragment for osPid=" & $slot.osPid &
       " threadId=" & $slot.threadId)
-  flushFile(slot.file)
   discard fragmentWriteCount.fetchAdd(1, moRelaxed)
   discard fragmentFlushCount.fetchAdd(1, moRelaxed)
   slot.batchLen = 0
@@ -1956,8 +2171,7 @@ proc flushAllRegisteredSlots*() =
       let bufLen = slot.batchLen
       try:
         let written = slot.file.writeBuffer(addr slot.batchBuf[0], bufLen)
-        if written == bufLen:
-          flushFile(slot.file)
+        if written == bufLen and flushedToFile(slot.file):
           discard fragmentWriteCount.fetchAdd(1, moRelaxed)
           discard fragmentFlushCount.fetchAdd(1, moRelaxed)
           # ROUND-2 R5, cross-thread arm — RETIRE THE SWEPT THREAD'S
@@ -1984,7 +2198,7 @@ proc flushAllRegisteredSlots*() =
           # THE ORDER AND THE CONDITIONS ARE THE SOUNDNESS ARGUMENT, not
           # housekeeping. The marker claims durability, so it is written
           # ONLY after this thread's `writeBuffer` returned the full length
-          # AND `flushFile` returned — i.e. only where the claim is already
+          # AND `flushedToFile` succeeded — i.e. only where the claim is already
           # true. A short write, a raise, or a `committedFrameLen` of 0 (an
           # over-long run token the pre-encode refused) all leave the
           # pending UNMATCHED and the run honestly `mcIncomplete`. Nothing
@@ -1994,13 +2208,15 @@ proc flushAllRegisteredSlots*() =
             let markerLen = int(slot.committedFrameLen)
             let markerWritten = slot.file.writeBuffer(
               addr slot.committedFrame[0], markerLen)
-            if markerWritten == markerLen:
-              flushFile(slot.file)
+            if markerWritten == markerLen and flushedToFile(slot.file):
               slot.readingSentinelActive = false
+        else:
+          noteDroppedRecord(slotFragmentDir(slot[]))
         slot.batchLen = 0
         slot.batchOpenedAtNs = 0
         slot.batchProbeCountdown = 0
       except IOError, OSError:
+        noteDroppedRecord(slotFragmentDir(slot[]))
         slot.batchLen = 0
   release(registryLock)
   # Close the caller's own slot (flushes its batch + retires its sentinel +
@@ -2142,14 +2358,12 @@ proc openFragmentSlot(slot: ptr FragmentSlot; fragmentDir: string;
   if not sameIdentity:
     slot.fragmentBytes = 0
     slot.overCap = false
-  # The run's byte budget page, mapped once per process and directory. Windows
-  # writes fragments too, so it is charged there as well; it has no pinned
-  # directory handle and maps the page by path.
-  when defined(posix):
-    mapCaptureBudget(if gFragDirFdPlus1 > 0: pinnedDirFd() else: -1'i32,
-                     fragmentDir)
-  else:
-    mapCaptureBudget(-1'i32, fragmentDir)
+  # The run's byte budget page, mapped once per process and directory (the
+  # Linux shim maps it at init already). Windows writes fragments too, so it
+  # is charged there as well; it has no pinned directory handle and maps the
+  # page by path. Not once a filter was installed since the image started
+  # (`mapCaptureBudgetUnderGate`).
+  mapCaptureBudgetUnderGate(fragmentDir)
   precomputeSigSafeCommittedFrame(slot[])
   # Join the process-global registry so a shutdown sweep on
   # ANY thread can reach this batch. No-op after the first open per thread.
@@ -2329,8 +2543,8 @@ proc recordNamesTransport(record: MonitorRecord;
       return false
   true
 
-proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
-  ## Emit ``record`` to the (osPid, threadId)
+proc appendRecord(fragmentDir: string; record: MonitorRecord) =
+  ## The body of `appendFragmentRecord`. Emit ``record`` to the (osPid, threadId)
   ## fragment under ``fragmentDir``. The file handle is cached in a
   ## per-thread slot; the directory is only ``createDir``-ed on the
   ## open path. Truncated trailing bytes are tolerated by
@@ -2542,11 +2756,10 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
         "cannot recover externally replaced iomon fragment handle")
     let frame = encodeFrame(record)
     let n = slot.file.writeBuffer(unsafeAddr frame[0], frame.len)
-    if n != frame.len:
+    if n != frame.len or not flushedToFile(slot.file):
       raiseEnvelopeError(eeMalformed,
         "short write to iomon fragment for osPid=" & $record.osPid &
         " threadId=" & $record.threadId)
-    flushFile(slot.file)
     discard fragmentWriteCount.fetchAdd(1, moRelaxed)
     discard fragmentFlushCount.fetchAdd(1, moRelaxed)
     # LEAK-GUARD — a single oversize frame counts toward the cap too.
@@ -2648,6 +2861,20 @@ proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
   # residual of 182 shim-only escapees; regression pin in
   # tests/portable/test_io_mon_sig_safe_committed_frame.nim.
   markReadingSentinel(record)
+
+proc appendFragmentRecord*(fragmentDir: string; record: MonitorRecord) =
+  ## Emit ``record`` to the run's transport: the set when this process is
+  ## attached to one, else its thread's fragment file under ``fragmentDir``
+  ## (`appendRecord`). A record that cannot be written raises, and the run is
+  ## then already marked incomplete (`noteDroppedRecord`), so a caller may
+  ## swallow the error without losing the record silently.
+  var handled = false
+  try:
+    appendRecord(fragmentDir, record)
+    handled = true
+  finally:
+    if not handled:
+      noteDroppedRecord(fragmentDir)
 
 proc readFragmentRecords*(path: string): seq[MonitorRecord] =
   ## Raises `NonRegularEntryError` for an entry that is not a regular file
@@ -3855,6 +4082,27 @@ proc prearmLossRecord*(fileName: string): MonitorRecord =
   result = armedInlineLossRecord(fileName)
   result.detail = PrearmLossDetail & " (" & fileName & ")"
 
+proc droppedRecordFileIsStale*(fileName, runScope: string): bool =
+  ## Whether a dropped-record file was left by another run than `runScope`, in
+  ## a reused fragment directory. A file or a merge that names no run cannot
+  ## be told apart, so the file counts (fail closed).
+  let nameEnd = fileName.len - DroppedRecordLossSuffix.len
+  let at = fileName.rfind("-r", last = nameEnd - 1)
+  if at < 0 or runScope.len == 0:
+    return false
+  let hash = fileName[at + 2 ..< nameEnd]
+  hash.len > 0 and hash != runIdHash(runScope)
+
+proc droppedRecordLossRecord*(fileName, runScope: string): MonitorRecord =
+  ## The event-loss a dropped-record file of this run stands for. It carries
+  ## the run's stamp, so `dropStaleRunRecords` keeps it even when its pid is
+  ## known only from an earlier run: a process that could write nothing has no
+  ## process-start of its own.
+  result = armedInlineLossRecord(fileName)
+  result.detail = DroppedRecordLossDetail & " (" & fileName & ")"
+  if runScope.len > 0:
+    result.detail.add " " & RunIdToken & "=" & runScope
+
 proc foldObservationIdentity*(records: openArray[MonitorRecord]):
     seq[MonitorRecord] =
   ## THE IDENTITY FOLD ON THE FILE/MERGE PATH, so a backend that has no
@@ -3996,7 +4244,14 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     acceptedSiteTable = "";
     expectedPinStamp = "";
     monitoredInterest: set[EventCategory] = {};
-    listedImages: openArray[string] = @[]): MonitorDepFile =
+    listedImages: openArray[string] = @[];
+    budgetPageExpected = false;
+    budgetPageName = ""): MonitorDepFile =
+  ## `budgetPageExpected`: the host made this run's capture-budget page
+  ## (`createCaptureBudget` returned true), so a page missing or malformed
+  ## now is a loss. `budgetPageName` (Linux): the name of the page the host
+  ## made, read instead of the one the directory's pointer names now; a
+  ## pointer changed since is a loss (`captureBudgetPointerChanged`).
   ## `listedImages` is the launcher's own copy of the image list it wrote
   ## (`ListedImagesFileName`), as `exemptImageToken`s. Every in-band report
   ## of an object the shim exempted (`ExemptImageKey`) must name one of them;
@@ -4076,6 +4331,9 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # then surfaces all complete frames, dropping only the last partial
   # frame (if any).
   closeFragmentSlot()
+  # The run this merge is for (see "warm-restart stale-fragment guard" below).
+  let runScope =
+    if currentRunId.len > 0: currentRunId else: getEnv("REPRO_MONITOR_SESSION")
   var records: seq[MonitorRecord] = @[]
   # Fail-closed accounting: any fragment that does not decode cleanly to EOF
   # is a partial or corrupt iomon write. The monitor's failure contract says
@@ -4121,6 +4379,9 @@ proc mergeFragments*(fragmentDir, outputPath: string;
           records.add armedInlineLossRecord(fragName)
         elif fragName.endsWith(PrearmLossSuffix):
           records.add prearmLossRecord(fragName)
+        elif fragName.endsWith(DroppedRecordLossSuffix) and
+            not droppedRecordFileIsStale(fragName, runScope):
+          records.add droppedRecordLossRecord(fragName, runScope)
         try:
           var cleanEof = true
           records.add readFragmentRecordsForMerge(path, cleanEof)
@@ -4166,8 +4427,6 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # Empty ⇒ no filtering (the CLI's fresh-dir case). This
   # runs BEFORE the corrupt-fragment loss injection below so a real corrupt fragment
   # of the CURRENT run is still counted.
-  let runScope =
-    if currentRunId.len > 0: currentRunId else: getEnv("REPRO_MONITOR_SESSION")
   records = dropStaleRunRecords(records, runScope)
   if acceptedSiteTable.len > 0:
     var kept = newSeqOfCap[MonitorRecord](records.len)
@@ -4233,6 +4492,44 @@ proc mergeFragments*(fragmentDir, outputPath: string;
       records.add MonitorRecord(kind: mrEventLoss,
         observationKind: moEventLoss,
         detail: "unreadable iomon fragment in " & fragmentDir)
+  # Drops the producers counted in the budget page (`noteDroppedRecord`).
+  # The host writes a fresh page for every run, so the count is this run's.
+  # `budgetPageName`: the page the host made, read whatever the directory's
+  # pointer, which the monitored command can rewrite, names now.
+  let budgetUsage = captureBudgetUsage(fragmentDir, budgetPageName)
+  if captureBudgetPointerChanged(fragmentDir, budgetPageName):
+    records.add MonitorRecord(kind: mrEventLoss,
+      observationKind: moEventLoss,
+      detail: "the capture-budget page name in " & fragmentDir & " was " &
+        "changed during the run: producers that read it counted their " &
+        "drops in a page this run's host does not read")
+  let droppedInBudget = budgetUsage.dropped
+  # `budgetPageExpected`: the host made a page for this run. One that is gone
+  # or malformed now took its counts with it (anything of the host's uid can
+  # remove a file in /dev/shm), so the run cannot be shown complete.
+  if budgetPageExpected and not budgetUsage.present:
+    records.add MonitorRecord(kind: mrEventLoss,
+      observationKind: moEventLoss,
+      detail: "the capture-budget page this run's host made is missing or " &
+        "malformed at the merge: its drop and budget counts are unknown")
+  # A page marked exceeded is a loss by itself: the producer that crossed
+  # the budget may have died before its own loss record was written.
+  if budgetUsage.exceeded:
+    var named = false
+    for r in records:
+      if r.kind == mrEventLoss and r.detail.startsWith(CaptureBudgetLossDetail):
+        named = true
+        break
+    if not named:
+      records.add MonitorRecord(kind: mrEventLoss,
+        observationKind: moEventLoss,
+        detail: CaptureBudgetLossDetail & "used=" & $budgetUsage.used &
+          " budget=" & $budgetUsage.budget & " (from the capture-budget page)")
+  if droppedInBudget != 0:
+    records.add MonitorRecord(kind: mrEventLoss,
+      observationKind: moEventLoss,
+      detail: DroppedRecordLossDetail & " (" & $droppedInBudget &
+        " report(s) in the capture-budget page)")
   for name in nonRegularFragments:
     records.add MonitorRecord(kind: mrEventLoss,
       observationKind: moEventLoss,

@@ -73,18 +73,24 @@ file there records the last scan. POSIX only.
 
 **Capture budget.** A run has a byte budget for everything its capture writes,
 8 GiB by default; `--capture-budget <bytes>` sets another. On macOS and
-Windows, where the capture is written as per-process fragment files, the host
-puts a small `capture-budget` page in the run's fragment directory, and every
-monitored process adds the bytes it writes. Past the budget each process stops writing,
-records a `capture-budget-exceeded` loss, and the depfile is graded
+Windows, and on Linux without the shared-memory set
+(`REPRO_MONITOR_DEP_SHM_DISABLE`), where the capture is written as per-process
+fragment files, the host puts a small `capture-budget` page in the run's
+fragment directory (on Linux, a `repro-monitor-budget-…` file in `/dev/shm`
+under a random name, which the fragment directory's `capture-budget-page`
+names; `/dev/shm` must be tmpfs; without a page, or for a process that sees
+another `/dev/shm`, as in a container, the run has no budget, and the
+capture says so), and every monitored
+process adds the bytes it writes. Past
+the budget each process stops writing, records a `capture-budget-exceeded` loss, and the depfile is graded
 `mcIncomplete`, so it is never cached. `run` then prints a line starting
 `MONITOR DEFECT:` with the bytes used and the fragment count, and exits with the
 monitored command's status as usual. A real workload is not expected to reach
 the budget: a hit is presumed to be a defect in io-mon itself (duplicates, a
 feedback loop, an unbounded retry), so please report it. On Linux the
-shared-memory dependency set carries the same budget as its chain budget: growth
-past it is refused, the run is graded incomplete, and `run` reports it the same
-way.
+shared-memory dependency set, when there is one, carries the same budget as its
+chain budget: growth past it is refused, the run is graded incomplete, and `run`
+reports it the same way.
 
 A depfile path holds one run's depfile or nothing. Once its arguments are
 accepted, `run` removes any file at the `--depfile` path before it starts the

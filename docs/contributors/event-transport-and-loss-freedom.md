@@ -501,6 +501,240 @@ Otherwise the inner run's shims would publish into the enclosing run's set, the
 inner run would read an empty fragment directory, and the enclosing run would
 gain records of a process tree that is not its own.
 
+### 4.3 A fragment that cannot be written
+
+A producer on the file transport can fail to write: its thread has no
+descriptor left to open its fragment, the disk is full, or the program made the
+directory read-only. The shims swallow every writer error, because a monitor
+must not break the program it observes, so LF-1 is met inside the writer
+(`noteDroppedRecord`, `src/io_mon/writer.nim`) before the error is raised:
+
+1. The writer counts the drop in the run's budget page, which the process
+   mapped at shim init (Linux) or with its first fragment, or inherited across
+   `fork`. When the page of this fragment directory is mapped, the report is a
+   load, a compare and an atomic add: no descriptor and no system call of its
+   own (the error the writer then raises allocates, as any raise does), so a
+   program under a strict seccomp filter is not killed for a call it never
+   made. A non-zero count is an event loss.
+2. A process that has not mapped the page tries to map it now. Failing that,
+   a Linux process creates an empty file,
+   `repro-monitor-<pid>-r<run hash>-dropped-record-loss.iomon-frag`, with
+   `mknodat`, which opens nothing. The merge reads the file's existence as an
+   event loss. The run hash makes a file left in a reused directory count for
+   its own run only. Both steps make system calls, so neither is taken once a
+   seccomp filter may be active in the process: the Linux shim reads the
+   `Seccomp` field of `/proc/thread-self/status` at init, and notes every
+   `prctl(PR_SET_SECCOMP)` and `seccomp(2)` install it sees (a filter can
+   kill the program for a call it does not expect).
+
+Neither is kept in memory for a later report, so the loss holds for a process
+that then ends in `_exit`, `exit_group` or a kill.
+
+**Which installs the shim sees.** An install is noted before its call on
+every route the Linux shim intercepts: its `prctl` interposer; `syscall(2)`,
+whether the shim's own interposer runs it or, on x86-64 and ARM32, the
+replacement the shim patches into libc's `syscall` body (which notes first,
+before anything else it does, also in a process the shim does not record);
+and a system-call instruction the shim trapped and replays. A raw call the
+shim hears of only afterwards is noted then.
+
+**A provisional mark.** The note before the call marks the install as
+pending, and a pending install closes the report routes as a filter does.
+After the call the mark is settled: a call that succeeded marks the process
+for good (a filter is never removed), and one that failed withdraws its
+pending mark and leaves nothing. A `SECCOMP_FILTER_FLAG_TSYNC` install that
+fails because another thread cannot be synchronised returns that thread's
+id, which is not an error code, and is taken for a filter: that costs only
+a report route. libseccomp probes the kernel with calls that
+are meant to fail (no program, an unknown flag), and those do not close the
+routes.
+
+**The install handshake.** On Linux the calls of step 2, and the page mapping
+of a later fragment open, are bracketed: the writer counts them in flight,
+and an install marks itself pending and then waits for the calls in flight
+to end. Both sides store, then load the other side's word, sequentially
+consistent, so either the writer sees the pending install and makes no call,
+or the install waits for it. Another thread's `SECCOMP_FILTER_FLAG_TSYNC`
+install therefore cannot land between a check and its call. The writer also
+checks, before each call of a report, that no filter was installed since the
+report began. The wait does not count the waiting thread's own report calls
+(a signal handler that installs a filter on a thread in the middle of a
+report would otherwise wait for itself); it spins briefly without a system
+call, then polls every 50 µs, bounded at two seconds and at as many polls
+(a clock that cannot be read neither ends the wait early nor makes it
+endless), past which the install goes ahead. A report in progress then stops before its next call
+until that install is settled. Once a filter is in place an install does
+not wait at all: every report since is refused, and the wait's own calls
+would run under that filter. A fork child with its own
+address space starts with no calls in flight, on every fork route (`fork`,
+`_Fork`, a fork-like `clone`, `syscall(SYS_fork)`), and takes an install
+another thread had pending at the fork for a filter.
+
+**One state per process.** Two shim images can be loaded at once (an inner
+monitor's and an outer one's). Each image keeps its marks and counts in a
+state of its own, which only it changes, and every decision reads them across
+all images loaded into the process's global scope: each image exports its
+state and, in its constructor, enters it in a list held by the first
+definition the dynamic linker finds there. So an install one image sees
+closes the other's report routes, and waits for its calls. Nothing is copied
+from one state to another when an image joins, so no count can be lost or
+end off by one, and calls an image had in flight before it joined are waited
+for from then on. Because the images then read each other's state for the
+life of the process, an image first pins itself and the root
+(`RTLD_NOLOAD | RTLD_NODELETE`), so a `dlclose` of either never unmaps a
+state another image reads; an image that cannot pin both does not join. A
+pinned image's destructors therefore run at process exit, not at its
+`dlclose`. The pin names the image by its file path, so for a copy of the shim
+opened with `dlmopen` from the same path as a copy in the base namespace,
+the pin can hold the base namespace's copy instead of its own. The bracket depth that the wait subtracts is per image. In
+a fork child, the first image to run clears every image's counts.
+
+**Where the page lives.** On macOS and Windows it is `capture-budget` in the
+fragment directory. On Linux it is on tmpfs, under a name no other user can
+guess: `/dev/shm/repro-monitor-budget-<euid>-<16 hex digits>`, the digits a
+SipHash-2-4 of the host's pid, the time and a counter, keyed with the 16
+random bytes the kernel gives every process (`AT_RANDOM`, read with
+`getauxval`, so no `getrandom` call is made and the host's own capture
+records no entropy read; a process given no `AT_RANDOM` has no key, and
+makes no page rather than a name anyone could compute). `/dev/shm` is
+writable by every user, and a name
+derived from the fragment directory alone could be created first by another
+user, leaving the run without a page. The host creates the page with
+`O_EXCL`, tries a fresh name when one is taken (16 at most), and never
+removes an entry it did not make. When every name is taken it makes no page
+and grades the run incomplete, saying why (`CaptureBudgetPageDeniedDetail`).
+When it makes no page for another reason (`/dev/shm` is not tmpfs, is full,
+or refused the file, or there was no key) the run's evidence records a
+capability gap saying so
+(`CaptureBudgetPageUnavailableDetail`).
+
+The host writes the page whole, closes it, and only then publishes its name in
+the fragment directory: `capture-budget-page`, written under a temporary name
+and renamed into place. A producer finds the page by that file, which travels
+with the fragment directory every producer is already given, so nothing else
+has to reach it (an environment variable can be scrubbed on the way). A
+producer reads that file without following a link and only if it is a regular
+file, and takes a name only of the exact form above with its own euid; it then
+maps the page only if it is a regular file with one link, owned by its euid,
+at least a page long, and on tmpfs (`fstatfs`). A page whose name is not yet
+published is one the host has not finished writing, so a producer never maps
+a partly written page.
+
+A producer writes the page through a shared mapping, and on a copy-on-write
+file system (btrfs, ZFS) writing a mapped page can need new space; on a full
+disk that fault is SIGBUS in the program, in the very case the page reports.
+The host writes every byte of the tmpfs page before the tree starts, so a
+later write fault needs no space, even when `/dev/shm` fills afterwards. A
+host that made a page grades a run whose page is gone or malformed at the
+merge incomplete. Without a page the run has no byte budget on that transport
+and drops go to step 2. The host unmaps its own mapping of the page (it maps
+it when it writes a record there itself) and removes the page, then the name
+file, when it releases the run, and a later host's scratch reclaim removes the
+page of a run whose host was killed: the one that run's name file names. The
+command could have rewritten that file to name another page of its own uid,
+which it could have removed itself.
+
+**Calls on the normal path.** On Linux the shim's init makes one `openat`,
+`read` and `close` of `/proc/thread-self/status`, then maps the page: an
+`openat`, `fstat`, `read` and `close` of the name file, then an `open` of the
+page, `fstat`, `geteuid`, `fstatfs`, a shared writable `mmap` and `close`,
+before the program's code runs; on the shared-memory transport the shim makes
+none of them. Elsewhere the page is mapped at the first fragment open,
+relative to the pinned directory. A process that has no page mapped tries
+again at each thread's first fragment open (on Linux not once a filter was
+installed since the image started) and at each report. A report itself makes
+no call while the page is mapped.
+
+**Limits.** In these cases a drop is not reported, the run can read
+complete, or the program can be harmed:
+
+- a Linux process with no page mapped in which a seccomp filter may be
+  active, or in which the shim could not read `/proc/thread-self/status` at
+  init, or did not (its `REPRO_MONITOR_DEP_SHM` names a set it then fails to
+  use, so it writes fragments without having probed).
+  Where every process starts under a filter (a container's default profile,
+  systemd's `SystemCallFilter=`, Nix's build sandbox, a sandbox's
+  user-notification filter), step 2 is closed for every process, and only the
+  page counts a drop;
+- a filter set before the exec that started the program, which kills one of
+  the page mapping's calls that the shim's own init does not also make
+  (`geteuid`, `fstatfs`, which the shim's init makes only on some file
+  systems, a shared writable `mmap`): the program is killed at shim init.
+  A filter that kills `openat`, `fstat`, `read` or `close` kills it there
+  already, without the page;
+- a filter installed by a raw system-call instruction the shim does not
+  intercept, or by a `prctl` call that does not reach the shim's interposer
+  (from statically linked code, or through a libc-internal entry), which the
+  shim does not see; an install that outlasted the handshake's bounded wait
+  (the report then stops before its next call, but a call already made
+  cannot be recalled); and an install made from a signal handler that runs
+  on a reporting thread between the report's check before a call and that
+  call (the handler's install does not wait for its own thread). Such a
+  process can still be killed by step 2. An install past the bound is
+  counted, but the count is not in the run's evidence;
+- a shim image loaded outside the global scope (`dlopen` with
+  `RTLD_LOCAL` before any image in the global scope), one built before the
+  shared state, one that could not pin itself or the root, or one past the
+  fifteenth, keeps a state of its own and does not see the other image's
+  installs; and an install made from a signal handler, through one image, on
+  a thread that is in the middle of another image's report, waits out the
+  bound;
+- a signal handler that leaves an install's wait with `siglongjmp` leaves its
+  pending mark set: every later report of the process is refused, and that
+  is not in the run's evidence either;
+- a `vfork` or `CLONE_VM` child that installs a filter: it shares its
+  parent's marks, so its install marks the parent too (whose reports are
+  then refused), and one killed between its note and its call leaves the
+  parent's pending mark set;
+- a fork child whose pid equals the pid an ancestor recorded when it, as a
+  fork child, cleared the counts (pid 1 of a nested pid namespace, whose
+  parent was pid 1 of its own): the child does not clear the counts it
+  inherited, so its installs wait out the bound, and an install another
+  thread had pending keeps its reports refused. Both fail closed;
+- a Linux run with no page: `/dev/shm` is not tmpfs or is full, another local
+  user took every name tried, or a producer runs as another uid than the
+  host. A producer that sees another `/dev/shm` than its host (a child
+  started in a mount namespace with a fresh `/dev`: bubblewrap, a container,
+  systemd's `PrivateDevices=`) has no page either, though it sees the
+  fragment directory;
+- a process with no page and a directory that takes no new file;
+- on macOS and Windows, a process that could never map the page, because
+  step 2 is Linux only;
+- a monitored program that rewrites its page's counts or deletes its marker
+  files, which it can, as it can rewrite its own fragments (one that rewrites
+  the page's name file is seen: the host reads and removes the page it made,
+  whatever the file says, and grades a changed file as a loss); and one that
+  truncates the page, which it can as the page's owner, after which a
+  producer's next write to it is SIGBUS.
+
+A page outlives its run until reboot when its host was killed and its scratch
+directory is gone before the next reclaim. A process that survived an earlier
+run in a reused fragment directory, and maps the page late, counts in the new
+run's page; that makes the new run incomplete, never complete.
+
+A host other than `runMonitored` must call `createCaptureBudget` on the
+directory before it starts the tree, and `releaseCaptureBudget` and
+`removeCaptureBudget` (before it removes the directory) after it reads the
+page, or step 1 does not exist.
+
+`tests/linux/test_io_mon_linux_dropped_record_is_a_loss.nim` drives both steps
+with real limits, a filter set before exec (with and without a page, and in an
+image that can open no fragment at all), filters installed with `prctl` and
+with `syscall(SYS_seccomp)`, installs that fail (which leave the report
+open), and `/dev/shm` filled after the page was made; its race cases park a
+report or an install at a test-only futex (`-d:ioMonReportCallsRaceTest`,
+never in a shipped build) and check that an install on each route the shim
+notes (libc's patched `syscall`, the shim's own `syscall(2)`, `prctl` and an
+inline instruction) waits for the report, that a report made while an
+install is pending makes no call, that a fork child on each route finds no
+call in flight, that two shim images each see the install the other has
+pending, and that a `dlclose` of a joined image or of a `dlopen`ed root
+leaves the remaining image's install and report unharmed. The cases that need step 2 skip when
+the test itself runs under a filter.
+`tests/linux/test_io_mon_linux_capture_budget_page.nim` covers the page's
+name, its publication and every check a producer makes before it maps it.
+`tests/portable/test_io_mon_dropped_record_loss.nim` pins the merge's half.
+
 ---
 
 ## 5. Per-OS producer arms

@@ -3459,6 +3459,72 @@ static void repro_linux_resolve_libc_syscall(void) {
     dlsym(RTLD_NEXT, "syscall");
 }
 
+/* hooks/linux_preload_runtime.nim, "SECCOMP SEEN". */
+extern int ct_linux_note_seccomp_call(long nr, long a1)
+    __attribute__((visibility("hidden")));
+extern void ct_linux_note_seccomp_call_done(int noted, long nr, long a1,
+                                            long result)
+    __attribute__((visibility("hidden")));
+
+/* prctl(2) interposer. It only notes a PR_SET_SECCOMP before forwarding, so
+ * that the fragment writer knows a filter may be active before it can be
+ * (SECCOMP SEEN). glibc's prctl is a variadic wrapper that passes four
+ * further words to the kernel whatever the option; this forwards the same
+ * four to the next prctl in the lookup scope, or, if there is none, issues
+ * the call itself in the kernel's convention. */
+typedef int (*repro_libc_prctl_fn)(int, unsigned long, unsigned long,
+                                   unsigned long, unsigned long);
+static repro_libc_prctl_fn repro_real_libc_prctl = NULL;
+
+static repro_libc_prctl_fn repro_linux_resolve_libc_prctl(void) {
+  repro_libc_prctl_fn real = __atomic_load_n(&repro_real_libc_prctl,
+                                             __ATOMIC_ACQUIRE);
+  if (real == NULL) {
+    real = (repro_libc_prctl_fn)dlsym(RTLD_NEXT, "prctl");
+    __atomic_store_n(&repro_real_libc_prctl, real, __ATOMIC_RELEASE);
+  }
+  return real;
+}
+
+int prctl(int option, ...) {
+  va_list ap;
+  va_start(ap, option);
+  unsigned long a2 = va_arg(ap, unsigned long);
+  unsigned long a3 = va_arg(ap, unsigned long);
+  unsigned long a4 = va_arg(ap, unsigned long);
+  unsigned long a5 = va_arg(ap, unsigned long);
+  va_end(ap);
+#ifdef SYS_prctl
+  int noted = ct_linux_note_seccomp_call(SYS_prctl, option);
+#endif
+  repro_libc_prctl_fn real = repro_linux_resolve_libc_prctl();
+  long r;
+  int v = 0;
+  if (real != NULL) {
+    v = real(option, a2, a3, a4, a5);
+    r = v == -1 ? -errno : 0;  /* only success or failure is settled */
+  } else {
+    r = repro_raw_syscall6(SYS_prctl, option, (long)a2, (long)a3, (long)a4,
+                           (long)a5, 0);
+  }
+#ifdef SYS_prctl
+  if (noted) {
+    int saved_errno = errno;
+    ct_linux_note_seccomp_call_done(noted, SYS_prctl, option, r);
+    errno = saved_errno;
+  }
+#endif
+  if (real != NULL) return v;  /* the next prctl's answer, unchanged */
+  if (r < 0 && r >= -4095) {
+    errno = (int)-r;
+    return -1;
+  }
+  return (int)r;
+}
+
+/* For shim init: resolve the next prctl now, not first in a signal handler. */
+void repro_linux_prepare_prctl(void) { (void)repro_linux_resolve_libc_prctl(); }
+
 /* The shim's `syscall` is an assembly front
  * (linux_syscall_interposer_front.c, ../hooks/linux_syscall_front.h): a call
  * whose child shares the caller's stack (syscall(SYS_vfork), or a clone or
@@ -3634,9 +3700,30 @@ static int repro_linux_syscall_is_evidence_free(long number, long prot,
 
 extern void ct_linux_preload_defer_unarmed_clock_read(long clock_id);
 
+static long repro_linux_syscall_body_calls(long number, long a0, long a1,
+                                           long a2, long a3, long a4,
+                                           long a5);
+
+/* Where libc's syscall(2) is not patched to the runtime's replacement (the
+ * replacement notes for itself, ct_linux_preload_syscall_body): a seccomp
+ * install is noted before the call and settled with its result. */
 __attribute__((visibility("hidden"), used)) long
 repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
                          long a4, long a5) {
+  int noted = ct_linux_note_seccomp_call(number, a0);
+  long r = repro_linux_syscall_body_calls(number, a0, a1, a2, a3, a4, a5);
+  if (noted) {
+    int saved_errno = errno;
+    ct_linux_note_seccomp_call_done(noted, number, a0,
+                                    r == -1 ? -saved_errno : r);
+    errno = saved_errno;
+  }
+  return r;
+}
+
+static long repro_linux_syscall_body_calls(long number, long a0, long a1,
+                                           long a2, long a3, long a4,
+                                           long a5) {
   repro_linux_resolve_libc_syscall();
   /* A standing-down image records nothing and has nothing to flush: it only
    * forwards, still recognising its own raw-fork child below. */
@@ -3768,6 +3855,7 @@ repro_linux_syscall_body(long number, long a0, long a1, long a2, long a3,
 
 extern void ct_linux_preload_prepare_real_connect(void);
 extern void ct_linux_preload_prime_real_functions(void);
+extern void ct_linux_seccomp_report_state_adopt(void);
 extern void repro_linux_prepare_thread_exit_key(void);
 
 /* Nim's own initialisation, of the runtime and of every module here. It is
@@ -3786,6 +3874,8 @@ static void repro_linux_initialize_image(void) {
    * heap (linux_private_heap.c) needs no resolution: it is the shim's own
    * mmap-backed allocator, in need of no set-up. */
   ct_linux_preload_prime_real_functions();
+  /* After the priming, never before it (see the function). */
+  ct_linux_seccomp_report_state_adopt();
   repro_linux_resolve_libc_syscall();
   repro_linux_prepare_thread_exit_key();
   /* Only the image that owns the program's symbols records it (see "ONE
@@ -3948,8 +4038,10 @@ void repro_linux_disarm_thread_exit_flush_c(void) {
  * frames nor writes through the COW-shared fd. Idempotent with the fork
  * hook's own reset (a second reset of an already-empty slot is a no-op). */
 extern void repro_linux_atfork_child(void);
+extern void ct_linux_report_calls_fork_child_reset(void);
 
 void repro_linux_atfork_child_c(void) {
+  ct_linux_report_calls_fork_child_reset();
   repro_linux_atfork_child();
 }
 """.}
@@ -3987,8 +4079,33 @@ proc c_fd_proc_path(fd: cint; buf: pointer; len: csize_t): cint
   {.importc: "repro_linux_fd_proc_path", raises: [].}
 proc c_self_exe_path(buf: pointer; len: csize_t): cint
   {.importc: "repro_linux_self_exe_path", raises: [].}
+proc c_seccomp_probe_at_init()
+  {.importc: "ct_linux_seccomp_probe_at_init", cdecl, raises: [].}
+proc c_prepare_prctl() {.importc: "repro_linux_prepare_prctl", cdecl,
+                         raises: [].}
+
+proc c_report_calls_begin(strict: cint): cint
+  {.importc: "ct_linux_report_calls_begin", cdecl, gcsafe, raises: [].}
+proc c_report_calls_end()
+  {.importc: "ct_linux_report_calls_end", cdecl, gcsafe, raises: [].}
+
+proc droppedRecordCallGate(strict: bool): bool {.cdecl, gcsafe, raises: [].} =
+  ## The writer's `DroppedRecordCallGate`: no system call for the budget page
+  ## or a report once a seccomp filter may forbid it
+  ## (hooks/linux_preload_runtime.nim, "SECCOMP SEEN" and "THE HANDSHAKE").
+  c_report_calls_begin(if strict: 1 else: 0) != 0
+
+proc droppedRecordCallsDone() {.cdecl, gcsafe, raises: [].} =
+  c_report_calls_end()
+
+proc c_report_calls_ok(): cint
+  {.importc: "ct_linux_report_calls_ok", cdecl, gcsafe, raises: [].}
+
+proc droppedRecordCallsOk(): bool {.cdecl, gcsafe, raises: [].} =
+  c_report_calls_ok() != 0
+
 proc c_raw_syscall6(nr, a1, a2, a3, a4, a5, a6: clong): clong
-  {.importc: "repro_linux_raw_syscall6", cdecl, raises: [].}
+  {.importc: "repro_linux_raw_syscall6", cdecl, gcsafe, raises: [].}
   ## Bound to the exported portable wrapper, NOT to
   ## ``stackable_linux_raw_syscall6`` directly and NOT to the ``static``
   ## ``repro_raw_syscall6``. nim-stackable-hooks emits the former only on amd64,
@@ -4677,8 +4794,10 @@ proc readMarkIsNew(fd: cint): bool {.inline, raises: [].} =
 proc publishRecord(record: MonitorRecord): bool {.raises: [].} =
   ## `emitRecord`, answering whether the record was handed to the transport
   ## (true), or a gate below dropped it (false). A transport failure past the
-  ## hand-off is reported as loss by the transport itself, so it counts as
-  ## handed off. The resolution dedup remembers only a handed-off record.
+  ## hand-off is reported as loss by the transport itself (on the file
+  ## transport, `noteDroppedRecord` in writer.nim, before the error that
+  ## `withShimMuted` discards here), so it counts as handed off. The
+  ## resolution dedup remembers only a handed-off record.
   if not initialized or fragmentDir.len == 0 or shouldBypass():
     return false
   # Event-interest gate (docs/contributors/event-interest-filter.md §4). Skip
@@ -6214,6 +6333,29 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   withShimMuted:
     fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
     runId = getEnv("REPRO_MONITOR_SESSION")
+    setDroppedRecordRunId(runId)
+    setDroppedRecordSyscall(c_raw_syscall6)
+    # On the file transport only (no shared-memory set; on a set there is
+    # no page and a record never fails to be written): whether a seccomp
+    # filter is already active (set before the exec that started this
+    # image), and the prctl the program may install one with. An image that
+    # writes fragments although the variable is set (a value that names no
+    # set) has not probed, and its reports then make no call at all
+    # (hooks/linux_preload_runtime.nim, `ct_seccomp_probed`).
+    let fileTransport = fragmentDir.len > 0 and
+      getEnv("REPRO_MONITOR_DEP_SHM").len == 0
+    if fileTransport:
+      c_seccomp_probe_at_init()
+    c_prepare_prctl()
+    setDroppedRecordCallGate(droppedRecordCallGate, droppedRecordCallsDone,
+                             droppedRecordCallsOk)
+    # Map the run's budget page now, before the process-start record: a
+    # process whose first fragment cannot be opened (no descriptor, a
+    # directory that takes no new file) can then still count its drops with
+    # no system call, also when a filter set before exec closes the marker
+    # route (writer.nim, noteDroppedRecord).
+    if fileTransport:
+      mapCaptureBudgetUnderGate(fragmentDir)
     # The blessed daemon connection (io_mon/blessed_daemon), read once. An
     # unset variable blesses nothing; a set one that does not parse blesses
     # nothing either, and every connect it would have covered says so.
@@ -6515,6 +6657,15 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
       state = state or KillDiagShimStateInlinePatchesInstalled
     setKillDiagDeepShimState(state)
   result = 0
+
+when defined(ioMonReportCallsRaceTest):
+  proc repro_test_note_dropped_record*() {.exportc, dynlib, raises: [].} =
+    ## TEST-ONLY (-d:ioMonReportCallsRaceTest): report a dropped record of
+    ## this run as the writer's lock-free report sites do (writer.nim,
+    ## `noteDroppedRecordForTest`), for a program that drives the races of
+    ## hooks/linux_preload_runtime.nim, "THE HANDSHAKE".
+    withShimMuted:
+      noteDroppedRecordForTest(fragmentDir)
 
 proc repro_monitor_shim_flush*(): cint {.exportc, dynlib, raises: [].} =
   ## Flush + close the calling thread's fragment slot so no buffered records

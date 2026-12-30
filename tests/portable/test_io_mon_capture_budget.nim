@@ -56,6 +56,7 @@ template withRun(name: string; body: untyped) =
   finally:
     closeFragmentSlot()
     closeCaptureBudget()
+    removeCaptureBudget(dir)
     try: removeDir(dir)
     except CatchableError: discard
 
@@ -63,7 +64,7 @@ suite "io-mon capture budget":
 
   test "under the budget every record is kept and the run is complete":
     withRun("io_mon_budget_under_"):
-      createCaptureBudget(dir, 1024 * 1024)
+      require createCaptureBudget(dir, 1024 * 1024)
       for i in 1 .. 100:
         appendFragmentRecord(dir, bigWrite(uint64(i), 6100, 1, i))
       flushFragmentBatch()
@@ -79,7 +80,7 @@ suite "io-mon capture budget":
   test "crossing the budget stops writing, names the loss, and grades incomplete":
     withRun("io_mon_budget_over_"):
       const Budget = 64 * 1024
-      createCaptureBudget(dir, Budget)
+      require createCaptureBudget(dir, Budget)
       for i in 1 .. 500:
         appendFragmentRecord(dir, bigWrite(uint64(i), 6200, 1, i))
       flushFragmentBatch()
@@ -95,7 +96,7 @@ suite "io-mon capture budget":
 
   test "a producer that starts after the budget was exceeded writes nothing":
     withRun("io_mon_budget_late_"):
-      createCaptureBudget(dir, 32 * 1024)
+      require createCaptureBudget(dir, 32 * 1024)
       for i in 1 .. 300:
         appendFragmentRecord(dir, bigWrite(uint64(i), 6300, 1, i))
       flushFragmentBatch()

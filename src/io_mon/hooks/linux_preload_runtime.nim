@@ -26,6 +26,9 @@ const TrapSignalCHash =
 when defined(ioMonCopyUncheckedTest):
   # Test-only: see repro_test_copy_unchecked_after.
   {.passC: "-DCT_KCOPY_TEST".}
+when defined(ioMonReportCallsRaceTest):
+  # Test-only: see CT_REPORT_CALLS_RACE_TEST ("THE HANDSHAKE").
+  {.passC: "-DCT_REPORT_CALLS_RACE_TEST".}
 {.compile: ("linux_trap_signal.c",
             "linux_trap_signal_" & TrapSignalCHash & ".o").}
 # Function starts from an image's unwind table, for the pass over excluded
@@ -2405,8 +2408,11 @@ extern void repro_linux_private_heap_after_raw_fork_child(void)
     __attribute__((weak));
 
 static void ct_unseen_fork_note_reset(void);
+void ct_linux_report_calls_fork_child_reset(void)
+    __attribute__((visibility("hidden")));
 static void ct_raw_fork_child_reset(void) {
   ct_unseen_fork_note_reset();
+  ct_linux_report_calls_fork_child_reset();
   ct_raw_owner_after_fork_child();
   if (repro_linux_private_heap_after_raw_fork_child != NULL)
     repro_linux_private_heap_after_raw_fork_child();
@@ -2423,9 +2429,533 @@ static void ct_raw_fork_child_reset(void) {
  * PID is only a deduplication key after a proven private-address-space fork;
  * a new PID alone is not sufficient (vfork/CLONE_VM share the parent's heap).
  * This also works when the process-wide owner is an older V2 image. */
+/* SECCOMP SEEN. Whether a seccomp filter may be active in this process,
+ * so that the fragment writer's report of a record it could not write makes
+ * no system call that such a filter could kill the program for
+ * (writer.nim, noteDroppedRecord). It is set from the Seccomp field of
+ * /proc/thread-self/status at shim init (a filter installed before the exec
+ * that started this image, or inherited), and by every route this image
+ * sees a filter being installed: syscall(2), whether the shim's interposer
+ * or the replacement patched into libc's body runs it; the prctl
+ * interposer; and the inline-trap replay. Each notes the install BEFORE its
+ * call (ct_linux_note_seccomp_call) and settles the note after it
+ * (ct_linux_note_seccomp_call_done); a raw call this image only hears of
+ * afterwards is marked then. A filter installed by a raw system-call
+ * instruction this image does not intercept is not seen; that is a stated
+ * limit (event-transport-and-loss-freedom.md §4.3).
+ *
+ * A PROVISIONAL MARK. An install is noted as pending (`installing`) before
+ * its call, and a report is refused while any is pending. It becomes a
+ * filter (CT_SECCOMP_INSTALLED, never cleared, because a filter is never
+ * removed) only if the call succeeds; a call that fails -- libseccomp's
+ * probes, which pass no program or an invalid flag to learn what the
+ * kernel supports -- withdraws its pending mark and leaves nothing. So the
+ * note precedes the call, and only a real filter closes the report routes
+ * for good.
+ *
+ * THE HANDSHAKE. A report's calls are bracketed by
+ * ct_linux_report_calls_begin / _end, which count them in flight; an
+ * install marks itself pending and then waits for the calls in flight to
+ * end. Both sides use sequentially consistent operations (a store, then a
+ * load of the other side's word), so either the report sees the pending
+ * install and makes no call, or the install waits for it. That closes the
+ * window in which another thread installs a filter with
+ * SECCOMP_FILTER_FLAG_TSYNC between a report's check and its call. A report
+ * also checks before each of its calls that no filter has been installed
+ * since (ct_linux_report_calls_ok), so one that landed anyway stops it.
+ * The wait counts only other threads' calls (this thread's own bracket
+ * depth is subtracted: a signal handler that installs a filter on a thread
+ * in the middle of a report would otherwise wait for itself), and it is
+ * bounded in time; past the bound the install goes ahead, and that window
+ * is a stated limit.
+ *
+ * ONE STATE PER PROCESS. Two shim images can be loaded at once (an inner
+ * monitor's and an outer one's), and each routes installs and reports of
+ * its own. Each image changes only the words of its own state, and every
+ * decision reads them across all images: every image defines
+ * `repro_linux_seccomp_report_state_v1`, and at init (its constructor)
+ * enters its own in the `joined` list of the definition the dynamic linker
+ * finds first in the global scope (the root). No count ever moves from one
+ * state to another, so none can be lost or end off by one, and a bracket an
+ * image opened before it joined is seen by the others from then on. Until
+ * it joins (and if the list is full) an image is on its own. An image
+ * loaded with RTLD_LOCAL, or one older than this state, never joins; that
+ * is a stated limit. */
+#define CT_SECCOMP_AT_INIT 1
+#define CT_SECCOMP_INSTALLED 2
+struct ct_seccomp_report_state {
+  int seen;            /* CT_SECCOMP_* bits, only ever set */
+  int installing;      /* installs noted before their call, not yet settled */
+  int in_flight;       /* report calls in flight, every thread and image */
+  int bound_expired;   /* installs that went ahead past the wait's bound */
+  int unwaited;        /* such installs not yet settled: their filter may be
+                        * in place before their mark (ct_linux_report_calls_ok) */
+  int reset_pid;       /* the root's only: the fork child that last reset
+                        * the counts of every image */
+  /* The root's only: the states of the other images that joined it, filled
+   * from the front, once each, and never emptied. */
+  struct ct_seccomp_report_state *joined[15];
+};
+struct ct_seccomp_report_state repro_linux_seccomp_report_state_v1
+    __attribute__((visibility("default")));
+/* This image's own state, the only one it changes. */
+static struct ct_seccomp_report_state *const ct_srs =
+    &repro_linux_seccomp_report_state_v1;
+/* The state whose `joined` list is read: the root once this image joined
+ * it, its own before (and if it is the root, or never joins). Written once,
+ * by the constructor. */
+static struct ct_seccomp_report_state *ct_srs_root =
+    &repro_linux_seccomp_report_state_v1;
+
+/* A word across every image: the root's, and each joined image's. */
+enum { CT_SRS_SEEN, CT_SRS_INSTALLING, CT_SRS_IN_FLIGHT, CT_SRS_EXPIRED,
+       CT_SRS_UNWAITED };
+static int ct_srs_word(const struct ct_seccomp_report_state *st, int which) {
+  switch (which) {
+  case CT_SRS_SEEN: return __atomic_load_n(&st->seen, __ATOMIC_SEQ_CST);
+  case CT_SRS_INSTALLING:
+    return __atomic_load_n(&st->installing, __ATOMIC_SEQ_CST);
+  case CT_SRS_IN_FLIGHT:
+    return __atomic_load_n(&st->in_flight, __ATOMIC_SEQ_CST);
+  case CT_SRS_EXPIRED:
+    return __atomic_load_n(&st->bound_expired, __ATOMIC_SEQ_CST);
+  default: return __atomic_load_n(&st->unwaited, __ATOMIC_SEQ_CST);
+  }
+}
+/* The sum (or, for `seen`, the union) of one word over every image. */
+static int ct_srs_all(int which) {
+  struct ct_seccomp_report_state *root =
+      __atomic_load_n(&ct_srs_root, __ATOMIC_SEQ_CST);
+  int v = ct_srs_word(root, which);
+  for (unsigned i = 0; i < sizeof(root->joined) / sizeof(root->joined[0]);
+       ++i) {
+    struct ct_seccomp_report_state *st =
+        __atomic_load_n(&root->joined[i], __ATOMIC_SEQ_CST);
+    if (st == NULL) break;
+    if (which == CT_SRS_SEEN) v |= ct_srs_word(st, which);
+    else v += ct_srs_word(st, which);
+  }
+  return v;
+}
+/* This thread's report brackets open in this image. */
+static __thread int ct_report_depth = 0;
+/* Whether this image's init ran the probe below (whatever it found). A
+ * strict bracket fails closed without it: an image that writes fragments
+ * without having probed (init took it for one on the shared-memory set)
+ * cannot tell a filter set before exec from none. A fork child inherits it
+ * with the answer; an exec'd image starts at 0 again. */
+static int ct_seccomp_probed = 0;
+/* The wait's bound: far beyond any report's few calls. */
+static long ct_report_wait_bound_ns = 2000000000L;
+
+#ifndef PR_SET_SECCOMP
+#define PR_SET_SECCOMP 22
+#endif
+#ifndef SECCOMP_SET_MODE_STRICT
+#define SECCOMP_SET_MODE_STRICT 0
+#endif
+#ifndef SECCOMP_SET_MODE_FILTER
+#define SECCOMP_SET_MODE_FILTER 1
+#endif
+
+static void ct_mark_seccomp_seen(int bit) {
+  __atomic_fetch_or(&ct_srs->seen, bit, __ATOMIC_SEQ_CST);
+}
+
+#ifdef CT_REPORT_CALLS_RACE_TEST
+/* TEST-ONLY, never in a shipped build (-d:ioMonReportCallsRaceTest;
+ * tests/linux/test_io_mon_linux_dropped_record_is_a_loss.nim). A program
+ * finds these with dlsym. `repro_test_park_next_report(word)` parks the next
+ * report whose bracket opens, right after its check and before its calls;
+ * `repro_test_park_next_install(word)` parks the next install right after
+ * its pending mark and before its wait. A parked thread stores 1 in *word,
+ * wakes its waiters, and sleeps on the word until the program stores
+ * anything else there and wakes it (futex(2), FUTEX_WAIT). The getters read
+ * the shared state; REPRO_TEST_REPORT_WAIT_BOUND_MS sets the wait's bound. */
+#include <linux/futex.h>
+static int *ct_race_park_report = NULL;
+static int *ct_race_park_install = NULL;
+
+static void ct_race_park(int **slot) {
+  int *word = __atomic_exchange_n(slot, NULL, __ATOMIC_SEQ_CST);
+  if (word == NULL) return;
+  __atomic_store_n(word, 1, __ATOMIC_SEQ_CST);
+  ct_raw_syscall6(SYS_futex, (long)word, FUTEX_WAKE_PRIVATE, 1 << 30, 0, 0,
+                  0);
+  while (__atomic_load_n(word, __ATOMIC_SEQ_CST) == 1)
+    ct_raw_syscall6(SYS_futex, (long)word, FUTEX_WAIT_PRIVATE, 1, 0, 0, 0);
+}
+
+void repro_test_park_next_report(int *word)
+    __attribute__((visibility("default")));
+void repro_test_park_next_report(int *word) {
+  __atomic_store_n(&ct_race_park_report, word, __ATOMIC_SEQ_CST);
+}
+void repro_test_park_next_install(int *word)
+    __attribute__((visibility("default")));
+void repro_test_park_next_install(int *word) {
+  __atomic_store_n(&ct_race_park_install, word, __ATOMIC_SEQ_CST);
+}
+int repro_test_report_calls_in_flight(void)
+    __attribute__((visibility("default")));
+int repro_test_report_calls_in_flight(void) {
+  return ct_srs_all(CT_SRS_IN_FLIGHT);
+}
+int repro_test_report_installs_pending(void)
+    __attribute__((visibility("default")));
+int repro_test_report_installs_pending(void) {
+  return ct_srs_all(CT_SRS_INSTALLING);
+}
+int repro_test_report_wait_bound_expired(void)
+    __attribute__((visibility("default")));
+int repro_test_report_wait_bound_expired(void) {
+  return ct_srs_all(CT_SRS_EXPIRED);
+}
+void *repro_test_seccomp_report_state(void)
+    __attribute__((visibility("default")));
+void *repro_test_seccomp_report_state(void) {
+  return __atomic_load_n(&ct_srs_root, __ATOMIC_SEQ_CST);
+}
+#endif
+
+/* The state every shim image in the global scope shares: the definition
+ * the dynamic linker finds first there (ONE STATE PER PROCESS). Called by
+ * every image's constructor (repro_linux_monitor_constructor), whether or not
+ * it goes on to monitor (an image that stands down still notes the installs
+ * its syscall(2) and prctl see), and only AFTER
+ * ct_linux_preload_prime_real_functions: its dlopen and dlsym go through
+ * glibc's dlerror bookkeeping, which frees through the process's free, and a
+ * static ASan runtime's free reads the clock, which must not be resolved
+ * inside that free (tests/linux/test_io_mon_shim_static_asan_host). */
+void *ct_linux_preload_real_dlsym(void *handle, char *name);
+extern void *ct_linux_preload_runtime_definition(const char *name)
+    __attribute__((weak, visibility("hidden")));
+typedef void *(*ct_srs_dlopen_fn)(const char *, int);
+
+/* Keeps the image that holds the given address loaded for the life of the
+ * process: a dlopen of it, already loaded (RTLD_NOLOAD), with RTLD_NODELETE,
+ * whose handle is never closed. The dlopen is the C runtime's own
+ * definition. 1 when it holds. A state that another image reads must outlive every dlclose of
+ * its image, or that read touches unmapped memory (SIGSEGV in the
+ * program). A pinned image is never unmapped, so its destructors run at
+ * process exit, not at its dlclose. */
+static int ct_srs_pin_image(ct_srs_dlopen_fn real_open, const void *addr) {
+  Dl_info info;
+#ifdef CT_REPORT_CALLS_RACE_TEST
+  /* TEST BUILDS ONLY: REPRO_TEST_SRS_PIN_FAILS=self or =root makes that pin
+   * fail as a failed dlopen would, so a test can show that the image then
+   * stays on its own and both images still work. */
+  const char *fail = getenv("REPRO_TEST_SRS_PIN_FAILS");
+  if (fail != NULL &&
+      strcmp(fail, addr == (const void *)ct_srs ? "self" : "root") == 0)
+    return 0;
+#endif
+  if (real_open == NULL || !dladdr(addr, &info) || info.dli_fname == NULL ||
+      info.dli_fname[0] == 0)
+    return 0;
+  return real_open(info.dli_fname,
+                   RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) != NULL;
+}
+
+void ct_linux_seccomp_report_state_adopt(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_seccomp_report_state_adopt(void) {
+  /* Looked up in the main program's scope, not with RTLD_DEFAULT: the shim
+   * is linked -Bsymbolic (DT_SYMBOLIC), which puts the shim itself first in
+   * the scope RTLD_DEFAULT searches for a caller inside it, so every image
+   * would find its own. The dlopen is the C runtime's own definition, and so
+   * is the lookup (ct_linux_preload_real_dlsym): no other preloaded library's
+   * hook runs for them. */
+  ct_srs_dlopen_fn real_open = ct_linux_preload_runtime_definition == NULL
+      ? NULL
+      : (ct_srs_dlopen_fn)ct_linux_preload_runtime_definition("dlopen");
+  void *main_scope = real_open ? real_open(NULL, RTLD_LAZY) : NULL;
+  void *shared = main_scope == NULL ? NULL :
+      ct_linux_preload_real_dlsym(
+          main_scope, (char *)"repro_linux_seccomp_report_state_v1");
+  /* A failed lookup leaves an error on this thread; consume it so the
+   * program's next dlerror() does not report a lookup the shim made. */
+  (void)dlerror();
+  if (shared == NULL || shared == (void *)ct_srs) return;
+  /* Once joined, the root reads this image's state and this image reads
+   * the root's, for as long as the process lives: both images are pinned
+   * first, and an image that cannot pin both does not join (it stays on
+   * its own, as an image outside the global scope does). A root loaded at
+   * startup is never unloaded anyway; a root that was itself dlopen'ed
+   * would otherwise go with its dlclose while this image still reads it. */
+  /* When the root's pin fails after this image's own pin held, this image
+   * stays pinned although it does not join: harmless, it only lives on to
+   * process exit. */
+  int pinned = ct_srs_pin_image(real_open, ct_srs) &&
+               ct_srs_pin_image(real_open, shared);
+  (void)dlerror();
+  if (!pinned) return;
+  /* This image's own state enters the root's list; nothing is copied, so a
+   * count this image made before (its init can run from an interposer
+   * before its constructors) stays where it is, and is read from now on. */
+  struct ct_seccomp_report_state *root =
+      (struct ct_seccomp_report_state *)shared;
+  for (unsigned i = 0; i < sizeof(root->joined) / sizeof(root->joined[0]);
+       ++i) {
+    struct ct_seccomp_report_state *empty = NULL;
+    if (__atomic_compare_exchange_n(&root->joined[i], &empty, ct_srs, 0,
+                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+      __atomic_store_n(&ct_srs_root, root, __ATOMIC_SEQ_CST);
+      return;
+    }
+    if (empty == ct_srs) return;   /* joined already */
+  }
+}
+
+static long ct_monotonic_ns(void) {
+  struct timespec ts;
+  if (ct_raw_syscall6(SYS_clock_gettime, CLOCK_MONOTONIC, (long)&ts, 0, 0, 0,
+                      0) != 0)
+    return 0;
+  return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+
+/* An install is about to be made: no other thread's report call may be in
+ * flight once it is. Returns 0 when none is, 1 when the bound ran out first.
+ * Once a filter is in place no wait is needed (every bracket opened since is
+ * refused, and one opened before stops at its next ct_linux_report_calls_ok)
+ * and none is made: a wait makes system calls, under that filter. It spins
+ * first, with no system call, then polls every 50 microseconds, bounded both
+ * in time and in polls: a clock that cannot be read (taken as 0) never ends
+ * the wait early, and cannot make it endless either. */
+static int ct_wait_report_calls(void) {
+  long start = -1;
+  long polls = 0;
+  for (int spin = 0;; ++spin) {
+    if (ct_srs_all(CT_SRS_SEEN) & CT_SECCOMP_INSTALLED) return 0;
+    int others = ct_srs_all(CT_SRS_IN_FLIGHT) - ct_report_depth;
+    if (others <= 0) return 0;
+    if (spin < 1000) {
+      __asm__ __volatile__("" ::: "memory");
+      continue;
+    }
+    long now = ct_monotonic_ns();
+    if (start < 0) start = now;
+    if (now - start > ct_report_wait_bound_ns ||
+        ++polls > ct_report_wait_bound_ns / 50000) {
+      __atomic_add_fetch(&ct_srs->bound_expired, 1, __ATOMIC_SEQ_CST);
+      return 1;
+    }
+    struct timespec pause = {0, 50000};
+    ct_raw_syscall6(SYS_nanosleep, (long)&pause, 0, 0, 0, 0, 0);
+  }
+}
+
+static int ct_is_seccomp_install(long nr, long a1) {
+#ifdef SYS_seccomp
+  if (nr == SYS_seccomp &&
+      (a1 == SECCOMP_SET_MODE_STRICT || a1 == SECCOMP_SET_MODE_FILTER))
+    return 1;
+#endif
+#ifdef SYS_prctl
+  if (nr == SYS_prctl && a1 == PR_SET_SECCOMP) return 1;
+#endif
+  (void)nr;
+  (void)a1;
+  return 0;
+}
+
+/* BEFORE a call that may install a seccomp filter: seccomp(2) setting
+ * strict or filter mode, or prctl(PR_SET_SECCOMP). Marks it pending, then
+ * waits for report calls in flight (THE HANDSHAKE). Returns non-zero when it
+ * noted one (2 when the wait ran out, and the install is also counted
+ * `unwaited`), which the caller passes to ct_linux_note_seccomp_call_done
+ * unchanged. */
+int ct_linux_note_seccomp_call(long nr, long a1)
+    __attribute__((visibility("hidden")));
+int ct_linux_note_seccomp_call(long nr, long a1) {
+  if (!ct_is_seccomp_install(nr, a1)) return 0;
+  __atomic_add_fetch(&ct_srs->installing, 1, __ATOMIC_SEQ_CST);
+#ifdef CT_REPORT_CALLS_RACE_TEST
+  ct_race_park(&ct_race_park_install);
+#endif
+  if (ct_wait_report_calls()) {
+    __atomic_add_fetch(&ct_srs->unwaited, 1, __ATOMIC_SEQ_CST);
+    return 2;
+  }
+  return 1;
+}
+
+/* AFTER such a call: a filter if it succeeded (a call that returns a
+ * listener's descriptor succeeded too; a TSYNC failure's thread id is
+ * taken for one, which only costs a report route), and the pending mark
+ * `noted` (ct_linux_note_seccomp_call's result) withdrawn. The bit is set
+ * before the withdrawal, so a report never sees neither. */
+void ct_linux_note_seccomp_call_done(int noted, long nr, long a1,
+                                     long result)
+    __attribute__((visibility("hidden")));
+void ct_linux_note_seccomp_call_done(int noted, long nr, long a1,
+                                     long result) {
+  if (!ct_is_seccomp_install(nr, a1)) return;
+  if (result >= 0) ct_mark_seccomp_seen(CT_SECCOMP_INSTALLED);
+  if (noted == 2) __atomic_sub_fetch(&ct_srs->unwaited, 1, __ATOMIC_SEQ_CST);
+  if (noted) __atomic_sub_fetch(&ct_srs->installing, 1, __ATOMIC_SEQ_CST);
+}
+
+/* At shim init: the Seccomp field of /proc/thread-self/status (proc(5);
+ * seccomp is per thread, and this is the thread that will run the program),
+ * or of /proc/self/status on a kernel without thread-self, read with raw
+ * calls so no hook of this image runs. A field that is not 0, a file that
+ * cannot be read, or one without the field all mark the process: the
+ * report then stays silent rather than risk a killed program. */
+static void ct_seccomp_probe_status(void);
+void ct_linux_seccomp_probe_at_init(void)
+    __attribute__((visibility("hidden")));
+void ct_linux_seccomp_probe_at_init(void) {
+#ifdef CT_REPORT_CALLS_RACE_TEST
+  const char *bound = getenv("REPRO_TEST_REPORT_WAIT_BOUND_MS");
+  if (bound != NULL) ct_report_wait_bound_ns = strtol(bound, NULL, 10) * 1000000L;
+#endif
+  /* An earlier constructor installed one through a route this image saw:
+   * make no call under it. Otherwise the read is bracketed like a report's
+   * calls, so an install on another thread waits for it (THE HANDSHAKE). */
+  if (ct_srs_all(CT_SRS_SEEN) != 0 || ct_srs_all(CT_SRS_INSTALLING) != 0)
+    return;
+  ++ct_report_depth;
+  __atomic_add_fetch(&ct_srs->in_flight, 1, __ATOMIC_SEQ_CST);
+  if (ct_srs_all(CT_SRS_SEEN) == 0 && ct_srs_all(CT_SRS_INSTALLING) == 0) {
+    ct_seccomp_probe_status();
+    __atomic_store_n(&ct_seccomp_probed, 1, __ATOMIC_SEQ_CST);
+  }
+  __atomic_sub_fetch(&ct_srs->in_flight, 1, __ATOMIC_SEQ_CST);
+  --ct_report_depth;
+}
+
+static void ct_seccomp_probe_status(void) {
+  char buf[8192];
+  long fd = ct_raw_syscall6(SYS_openat, AT_FDCWD,
+                            (long)"/proc/thread-self/status",
+                            O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd == -ENOENT)
+    fd = ct_raw_syscall6(SYS_openat, AT_FDCWD, (long)"/proc/self/status",
+                         O_RDONLY | O_CLOEXEC, 0, 0, 0);
+  if (fd < 0) {
+    ct_mark_seccomp_seen(CT_SECCOMP_AT_INIT);
+    return;
+  }
+  long len = 0;
+  while (len < (long)sizeof(buf) - 1) {
+    long n = ct_raw_syscall6(SYS_read, fd, (long)(buf + len),
+                             (long)sizeof(buf) - 1 - len, 0, 0, 0);
+    if (n <= 0) break;
+    len += n;
+  }
+  ct_raw_syscall6(SYS_close, fd, 0, 0, 0, 0, 0);
+  buf[len] = 0;
+  const char *field = strstr(buf, "\nSeccomp:");
+  if (field == NULL) {
+    ct_mark_seccomp_seen(CT_SECCOMP_AT_INIT);
+    return;
+  }
+  field += strlen("\nSeccomp:");
+  while (*field == ' ' || *field == '\t') ++field;
+  if (*field != '0' || (field[1] != '\n' && field[1] != 0))
+    ct_mark_seccomp_seen(CT_SECCOMP_AT_INIT);
+}
+
+/* Opens a bracket of report calls (THE HANDSHAKE): 1 when they may be
+ * made, and ct_linux_report_calls_end must follow; 0 when not. Never while
+ * an install is pending, nor once one has succeeded. `strict`: a filter
+ * active since init forbids them too, as does an image that did not probe
+ * (the marker's mknodat, which no program is expected to make); otherwise
+ * it does not (mapping the budget page: openat, fstat, read, geteuid,
+ * fstatfs, a shared writable mmap and close). A filter set before the exec
+ * that let the program start may still forbid one of those: the shim's own
+ * init makes openat, fstat, read and close calls under it, so such a filter
+ * that kills them kills the program there already, but one that kills
+ * geteuid, fstatfs (which the shim's init makes only on some file systems)
+ * or a shared mmap, and nothing the shim's init needs, kills the program at
+ * the page's mapping. That is a stated limit
+ * (event-transport-and-loss-freedom.md §4.3). */
+int ct_linux_report_calls_begin(int strict)
+    __attribute__((visibility("hidden")));
+int ct_linux_report_calls_begin(int strict) {
+  /* This thread's depth first, so an install a signal handler makes on it
+   * from here on never waits for this thread's own bracket. */
+  ++ct_report_depth;
+  __atomic_add_fetch(&ct_srs->in_flight, 1, __ATOMIC_SEQ_CST);
+  int seen = ct_srs_all(CT_SRS_SEEN);
+  int installing = ct_srs_all(CT_SRS_INSTALLING);
+  if (strict && !__atomic_load_n(&ct_seccomp_probed, __ATOMIC_SEQ_CST))
+    seen |= CT_SECCOMP_AT_INIT;
+  if (installing != 0 ||
+      (strict ? seen != 0 : (seen & CT_SECCOMP_INSTALLED) != 0)) {
+    __atomic_sub_fetch(&ct_srs->in_flight, 1, __ATOMIC_SEQ_CST);
+    --ct_report_depth;
+    return 0;
+  }
+#ifdef CT_REPORT_CALLS_RACE_TEST
+  ct_race_park(&ct_race_park_report);
+#endif
+  return 1;
+}
+
+/* Inside an open bracket, before each of its calls: 0 once a filter has
+ * been installed since the bracket opened, or an install whose wait ran out
+ * is under way (its filter may be in place before its mark), when the
+ * report must make no further call. An install that is waiting for this
+ * bracket does not stop it: it is waiting precisely so this report can
+ * finish. */
+int ct_linux_report_calls_ok(void) __attribute__((visibility("hidden")));
+int ct_linux_report_calls_ok(void) {
+  return (ct_srs_all(CT_SRS_SEEN) & CT_SECCOMP_INSTALLED) == 0 &&
+         ct_srs_all(CT_SRS_UNWAITED) == 0;
+}
+
+void ct_linux_report_calls_end(void) __attribute__((visibility("hidden")));
+void ct_linux_report_calls_end(void) {
+  __atomic_sub_fetch(&ct_srs->in_flight, 1, __ATOMIC_SEQ_CST);
+  --ct_report_depth;
+}
+
+/* In a fork child with its own address space (never a vfork or CLONE_VM
+ * child, which shares the parent's count): the calls another thread of the
+ * parent had in flight do not exist here, and a count left at 1 would make
+ * every install of the child wait out the bound. An install another thread
+ * had pending may have put its filter on this thread before the fork, so
+ * it is taken for one. Called by every image of the child, and only once
+ * the child is a single thread: the first image to run in this child clears
+ * the shared words (`reset_pid` tells it is the first), and every image then
+ * adds its own open brackets on this thread back, so one image's reset never
+ * erases another's. */
+static void ct_srs_fork_child_clear(struct ct_seccomp_report_state *st) {
+  if (__atomic_load_n(&st->installing, __ATOMIC_SEQ_CST) != 0)
+    __atomic_fetch_or(&st->seen, CT_SECCOMP_INSTALLED, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&st->installing, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&st->unwaited, 0, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&st->in_flight, 0, __ATOMIC_SEQ_CST);
+}
+
+void ct_linux_report_calls_fork_child_reset(void) {
+  int pid = (int)ct_raw_syscall6(SYS_getpid, 0, 0, 0, 0, 0, 0);
+  struct ct_seccomp_report_state *root =
+      __atomic_load_n(&ct_srs_root, __ATOMIC_SEQ_CST);
+  if (__atomic_exchange_n(&root->reset_pid, pid, __ATOMIC_SEQ_CST) != pid) {
+    /* Every image's words, for an image whose hooks do not see this fork
+     * (a raw one, issued through another image's route) resets none. */
+    ct_srs_fork_child_clear(root);
+    for (unsigned i = 0; i < sizeof(root->joined) / sizeof(root->joined[0]);
+         ++i) {
+      struct ct_seccomp_report_state *st =
+          __atomic_load_n(&root->joined[i], __ATOMIC_SEQ_CST);
+      if (st == NULL) break;
+      ct_srs_fork_child_clear(st);
+    }
+  }
+  __atomic_add_fetch(&ct_srs->in_flight, ct_report_depth, __ATOMIC_SEQ_CST);
+}
+
 void ct_linux_preload_after_raw_fork_syscall(long nr, long a1, long result)
     __attribute__((visibility("hidden")));
 void ct_linux_preload_after_raw_fork_syscall(long nr, long a1, long result) {
+  /* A raw call this image hears of only now (its pending mark, if a route
+   * noted one, is settled by that route). */
+  ct_linux_note_seccomp_call_done(0, nr, a1, result);
   /* A clone3's class from the copy its call was issued from, captured by
    * the syscall(2) route before the call (in a fork-like child, its copy of
    * the creator's capture), never from the program's block now. */
@@ -6619,8 +7149,12 @@ static void ct_linux_inline_syscall_sigtrap_handler(
   } else {
     ct_trapsig_clone_before(regs.nr, kernel_args);
     reap = ct_reap_substitute(regs.nr, regs.args);
+    /* A seccomp install replayed here is noted before it ("SECCOMP SEEN"). */
+    int seccomp_noted = ct_linux_note_seccomp_call(regs.nr, regs.args[0]);
     if (!ct_trapsig_filter_syscall(regs.nr, regs.args, &result, ucontext))
       result = stackable_linux_replay_syscall_regs(&regs);
+    ct_linux_note_seccomp_call_done(seccomp_noted, regs.nr, regs.args[0],
+                                    result);
     ct_trapsig_clone_after(regs.nr, kernel_args, result);
   }
   regs.args[0] = program_args[0];
@@ -8471,12 +9005,32 @@ ct_linux_preload_syscall_front_finish(long result, const long *frame) {
  * that reaped is told as a reap whose end is unknown. */
 static void ct_raw_note_reaped(long nr, const long *kernel_args, long result);
 
+static long ct_linux_preload_syscall_body_calls(long nr, long a1, long a2,
+                                                long a3, long a4, long a5,
+                                                long a6);
+
 /* The C replacement: every call but one whose child shares the caller's
  * stack, which the front (ct_linux_preload_syscall_replacement,
- * linux_syscall_replacement_front.c) finishes itself. */
+ * linux_syscall_replacement_front.c) finishes itself. A seccomp install is
+ * noted before anything else, whether or not this image records
+ * (CT_BYPASS) and whatever hooks it has ("SECCOMP SEEN"), and settled with
+ * the call's result. */
 __attribute__((visibility("hidden"), used)) long
 ct_linux_preload_syscall_body(long nr, long a1, long a2, long a3, long a4,
                               long a5, long a6) {
+  int noted = ct_linux_note_seccomp_call(nr, a1);
+  long r = ct_linux_preload_syscall_body_calls(nr, a1, a2, a3, a4, a5, a6);
+  if (noted) {
+    int saved_errno = errno;
+    ct_linux_note_seccomp_call_done(noted, nr, a1, r);
+    errno = saved_errno;
+  }
+  return r;
+}
+
+static long ct_linux_preload_syscall_body_calls(long nr, long a1, long a2,
+                                                long a3, long a4, long a5,
+                                                long a6) {
   int saved_errno = errno;
   /* The program's arguments, and the ones the kernel is given: they differ
    * only for a clone3, which the front prepared (see "A syscall(2) CLONE3
@@ -14093,6 +14647,21 @@ proc cInlineSyscallPublishSite(index: clong; address, limit: culong)
   {.importc: "ct_linux_inline_syscall_publish_site", raises: [].}
 proc cSiteForbidden(address: culong): cint
   {.importc: "ct_linux_site_forbidden", raises: [].}
+
+when defined(ioMonReportCallsRaceTest):
+  # TEST BUILDS ONLY (`-d:ioMonReportCallsRaceTest`, passed only by the race
+  # test's private shim build): drops the counted self-reference the
+  # raw-syscall owner takes in ct_linux_preload_raw_owner_prepare, so a test
+  # can dlclose a root that holds no reference to itself and see that only a
+  # joiner's pin keeps it mapped. The production build never has it, and
+  # without the define this file's generated C is unchanged.
+  {.emit: """
+int repro_test_drop_raw_self_reference(void) {
+  void *pin = __atomic_exchange_n(&ct_raw_self_handle, NULL, __ATOMIC_ACQ_REL);
+  if (pin == NULL) return 0;
+  return dlclose(pin) == 0;
+}
+""".}
 
 when defined(ioMonShimSelfCheck):
   # TEST BUILDS ONLY (`-d:ioMonShimSelfCheck`, passed only by the test's

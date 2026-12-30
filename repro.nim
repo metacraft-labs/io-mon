@@ -404,6 +404,10 @@ package io_mon:
           # changes that experiment, so execution must own its monitor too.
           "test_io_mon_uninjectable_image_entry.nim",
           "test_io_mon_linux_fragment_fd_reuse.nim",
+          # Its host lowers its own descriptor and file-size limits and must
+          # lose exactly the private shim's records; an outer shim would lose
+          # its own under the same limits and change the host's evidence.
+          "test_io_mon_linux_dropped_record_is_a_loss.nim",
           # This suite builds and selects a private current shim. The same
           # fixture exits 139 with an enclosing shim and passes all 39 cases
           # under this policy (diagnostic e13a98f, Linux job 110498730972).
