@@ -129,11 +129,13 @@ proc IsProcessInJob(processHandle, jobHandle: HANDLE; result: ptr BOOL): BOOL
 when defined(ioMonWindowsJobGuardFaultTest):
   # TEST SEAM — compiled ONLY under `-d:ioMonWindowsJobGuardFaultTest`, so it
   # does not exist in any shipped artefact (the rule in tests/windows/README.md
-  # for fault-injection switches). F1, F2, F3 and F7 have no honest trigger on
-  # a healthy host. The seam does not FAKE a failure: it makes the REAL Win32
-  # call fail by handing it a real bad argument, so the diagnostic carries the
-  # error code Windows actually returned. Every fault can only make the guard
-  # fail, i.e. make a capture LESS complete; none can produce a clean grade.
+  # for fault-injection switches). F1, F2, F3, F5, F7 and F8 have no honest
+  # trigger on a healthy host. The seam does not FAKE a failure: it makes the
+  # REAL Win32 call fail by handing it a real bad argument, so the diagnostic
+  # carries the error code Windows actually returned (F8 is the exception: it
+  # is an internal invariant with no Win32 call behind it, so the seam breaks
+  # the invariant itself). Every fault can only make the guard fail, i.e. make
+  # a capture LESS complete; none can produce a clean grade.
   proc CreateEventW(attrs: pointer; manualReset, initialState: BOOL;
       name: ptr uint16): HANDLE
     {.importc, stdcall, dynlib: "kernel32".}
@@ -141,8 +143,50 @@ when defined(ioMonWindowsJobGuardFaultTest):
       info: pointer; infoLength: DWORD): BOOL
     {.importc, stdcall, dynlib: "kernel32".}
 
+  proc DuplicateHandle(sourceProcess, sourceHandle, targetProcess: HANDLE;
+      targetHandle: ptr HANDLE; desiredAccess: DWORD; inheritHandle: BOOL;
+      options: DWORD): BOOL
+    {.importc, stdcall, dynlib: "kernel32".}
+  proc GetCurrentProcess(): HANDLE
+    {.importc, stdcall, dynlib: "kernel32".}
+
+  const
+    JOB_OBJECT_QUERY = 0x0004'u32
+      ## Job object access rights:
+      ## https://learn.microsoft.com/en-us/windows/win32/procthread/job-object-security-and-access-rights
+
   proc injectedFault(): string =
     getEnv("IO_MON_TEST_WINDOWS_JOB_FAULT")
+
+  proc faultAssignmentHandle*(job: pointer): pointer =
+    ## F5: the handle the launcher passes to the injector for the root's
+    ## assignment. Under the `assign` fault it is a DUPLICATE of the job's
+    ## handle carrying only JOB_OBJECT_QUERY, so the injector's real
+    ## `AssignProcessToJobObject` is refused by the kernel's access check
+    ## (`JOB_OBJECT_ASSIGN_PROCESS` is missing) and returns its real error.
+    ## The job itself is untouched and stays the one the guard owns. Without
+    ## the fault, or if the duplicate cannot be made, it is `job` itself.
+    ##
+    ## F5 is the row for a root IN NO JOB, and the injector decides that with
+    ## `IsProcessInJob` on the root, which inherits this process's job. On a
+    ## host that runs this test inside a job the same refusal is F4, so the
+    ## test checks its own membership first.
+    result = job
+    if job != nil and injectedFault() == "assign":
+      var reduced: HANDLE = nil
+      if DuplicateHandle(GetCurrentProcess(), job, GetCurrentProcess(),
+          addr reduced, JOB_OBJECT_QUERY, 0, 0) != 0 and reduced != nil:
+        result = reduced
+
+  proc releaseFaultAssignmentHandle*(job, handed: pointer) =
+    ## Close the duplicate `faultAssignmentHandle` made, if it made one.
+    if handed != nil and handed != job:
+      discard CloseHandle(handed)
+
+  proc faultDropsRecordedJob*(): bool =
+    ## F8: forget the job recorded for a spawned root, with no failure
+    ## recorded either, which no production path does.
+    injectedFault() == "drop-job"
 
 type
   TreeJob* = object

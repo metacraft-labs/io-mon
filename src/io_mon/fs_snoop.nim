@@ -2197,6 +2197,16 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
       # closed while the command still does its work.
       h.treeJob = openTreeJob()
       h.treeJobFailure = h.treeJob.failure
+      # The handle the injector assigns the root with. Always the job itself,
+      # except in the fault-seam test build, where F5 hands over a duplicate
+      # that may not assign (`io_mon/windows_job_guard`).
+      var assignJob = h.treeJob.handle
+      when defined(ioMonWindowsJobGuardFaultTest):
+        assignJob = faultAssignmentHandle(h.treeJob.handle)
+        # Released however the spawn ends, a raise included. The job itself
+        # is captured now, before F8 below may close the recorded one.
+        let seamJob = h.treeJob.handle
+        defer: releaseFaultAssignmentHandle(seamJob, assignJob)
       # onBorrowTimeout is NAMED here, not left to the library default: when a
       # call borrowed on the root's parked main thread outlives the deadline,
       # io-mon's policy is to TERMINATE and let runWithMonitorShim raise, never
@@ -2207,11 +2217,16 @@ proc waitForMonitorRoot(h: var MonitorHandle) =
                                        captureStdio = h.request.captureChildStdio,
                                        captureStdioPath = h.request.captureStdioPath,
                                        env = h.spawnEnv,
-                                       job = h.treeJob.handle,
+                                       job = assignJob,
                                        onBorrowTimeout = btpTerminate)
       if h.treeJob.handle != nil and not h.injection.jobAssigned:
         h.treeJobFailure = assignmentFailure(h.injection.jobAssignError,
           h.injection.jobAssignRootMembership)
+      when defined(ioMonWindowsJobGuardFaultTest):
+        # F8: no job recorded for the spawned root, and no failure either.
+        if faultDropsRecordedJob():
+          closeTreeJob(h.treeJob)
+          h.treeJobFailure = ""
       h.rootPid =
         if h.injection.monitoringSkipped: 0'u64 else: h.injection.rootPid
       recordRootExit(h, h.injection.exitCode, 0)

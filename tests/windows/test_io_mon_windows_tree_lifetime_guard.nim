@@ -13,8 +13,8 @@
 ## of them. The one failure-mode case that is provoked rather than observed
 ## (F4) is provoked honestly, by nesting a host process 101 jobs deep, which is
 ## the real limit of the real kernel (measured on Windows 11 26200). F1, F2,
-## F3 and F7 have no honest trigger and live in the separately compiled
-## `test_io_mon_windows_tree_lifetime_guard_faults.nim`.
+## F3, F5, F7 and F8 have no honest trigger on a healthy host and live in the
+## separately compiled `test_io_mon_windows_tree_lifetime_guard_faults.nim`.
 ##
 ## Cases:
 ##   1. a quiesced control (the child exits before the root) is complete, with

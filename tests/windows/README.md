@@ -248,9 +248,13 @@ file: a still-running process that polls for a file emits a timing-dependent
 number of probe records, which no two launch paths could agree on.
 
 The guard's remaining failure modes (the job cannot be created, its limits
-cannot be read or permit breakaway, the census fails) have no outside lever,
+cannot be read or permit breakaway, the root cannot be assigned, the census
+fails, no job is recorded for the root) have no outside lever,
 so `test_io_mon_windows_tree_lifetime_guard_faults.nim` reaches them through a
 seam compiled only under `-d:ioMonWindowsJobGuardFaultTest`. Its sibling
 `.nims` sets that define for that one binary. The seam follows the rule above
 and goes further: it can only make the guard FAIL, and it makes the real Win32
-call fail with a real bad argument rather than faking a result.
+call fail with a real bad argument or a handle without the access it needs,
+rather than faking a result. The one exception is the missing job: it is an
+internal invariant with no Win32 call behind it, so that fault breaks the
+invariant itself.
