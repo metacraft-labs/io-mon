@@ -173,10 +173,12 @@ proc dirEvent(dir, purpose: string): HANDLE =
 proc releaseAndReap(dir: string; pid: int) =
   ## Release a held sleeper, wait for it to leave, and terminate it as a last
   ## resort, so no case can leak a process into the next one or the host.
+  # Opened before the release: once the sleeper may leave, Windows may give
+  # its number to another process, and that one would be terminated below.
+  let h = OpenProcess(SYNCHRONIZE or PROCESS_TERMINATE, 0, DWORD(pid))
   let release = dirEvent(dir, "release")
   discard SetEvent(release)
   discard CloseHandle(release)
-  let h = OpenProcess(SYNCHRONIZE or PROCESS_TERMINATE, 0, DWORD(pid))
   if h == nil: return
   defer: discard CloseHandle(h)
   if WaitForSingleObject(h, 10_000) != 0:
