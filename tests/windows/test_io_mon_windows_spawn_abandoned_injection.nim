@@ -16,17 +16,24 @@
 ##
 ## The injector now waits while the child lives. When a borrowed call outlives
 ## the HARD deadline, it terminates the child instead of resuming it
-## (``ioChildTerminated``). This file pins the shim's half of that contract:
-## ``CreateProcessW`` must FAIL, returning ``FALSE`` with ``ERROR_TIMEOUT``,
-## with the handles closed and ``PROCESS_INFORMATION`` zeroed. The resume the
-## hook owes the child is cancelled, and the child's own exit code is never
-## observed.
+## (``ioChildTerminated``). This file pins the shim's half of that contract,
+## through both spawn hooks: ``CreateProcessW`` and ``CreateProcessA`` must
+## FAIL, returning ``FALSE`` with ``ERROR_TIMEOUT``, with the handles closed
+## and ``PROCESS_INFORMATION`` zeroed. The resume the hook owes the child is
+## cancelled, and the child's own exit code is never observed.
+##
+## The spawn record must say what the caller got: one record, ``result`` 0,
+## ``err=1460``, the caller's own creation flags and ``inject=ioChildTerminated``.
+## The ``CreateProcessA`` hook used to emit its record before the injection,
+## so a spawn the injector failed read as created there.
 ##
 ## HOW THE SLOW PATH IS FORCED, FOR REAL
 ## -------------------------------------
 ## ``selfDllPath()`` is pointed at ``tests/windows/fixtures/slow_load_lib.nim``,
 ## a real DLL whose ``DllMain`` sleeps for ``IO_MON_TEST_SLOW_LOAD_MS``. The
-## child is this executable in its exit-42 fixture mode. The park is real,
+## child is this executable in its exit-42 fixture mode. The spawn record is
+## read back from a real fragment directory, through ``mergeFragments``, as
+## every consumer reads it. The park is real,
 ## as are the borrowed ``LoadLibraryW``, the deadline and the termination. The only thing
 ## the test changes is ``spawnInjectionConfig.parkTimeoutMs``, shortened so
 ## the deadline expires in seconds rather than minutes.
@@ -50,7 +57,7 @@
 when not defined(windows):
   {.error: "windows-only test".}
 
-import std/[os, osproc, unittest]
+import std/[os, osproc, strutils, tempfiles, unittest]
 import ../helpers/windows_fixture_child
 
 include io_mon/shim/windows_interpose
@@ -76,6 +83,14 @@ proc RealCreateProcessW(lpApplicationName: LPCWSTR, lpCommandLine: LPWSTR,
                         lpStartupInfo: ptr STARTUPINFOW,
                         lpProcessInformation: ptr PROCESS_INFORMATION): BOOL
   {.importc: "CreateProcessW", stdcall, dynlib: "kernel32".}
+proc RealCreateProcessA(lpApplicationName: LPCSTR, lpCommandLine: LPSTR,
+                        lpProcessAttributes: LPSECURITY_ATTRIBUTES,
+                        lpThreadAttributes: LPSECURITY_ATTRIBUTES,
+                        bInheritHandles: BOOL, dwCreationFlags: DWORD,
+                        lpEnvironment: LPVOID, lpCurrentDirectory: LPCSTR,
+                        lpStartupInfo: ptr STARTUPINFOA,
+                        lpProcessInformation: ptr PROCESS_INFORMATION): BOOL
+  {.importc: "CreateProcessA", stdcall, dynlib: "kernel32".}
 proc OpenProcess(access: DWORD, inherit: BOOL, pid: DWORD): HANDLE
   {.importc, stdcall, dynlib: "kernel32".}
 proc GetExitCodeProcess(hProcess: HANDLE, lpExitCode: ptr DWORD): BOOL
@@ -102,6 +117,20 @@ proc originalCreateProcessWStub(ctx: var hr.HookContext) {.raises: [].} =
     gChildHandle = OpenProcess(SYNCHRONIZE or
       PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pi[].dwProcessId)
 
+proc originalCreateProcessAStub(ctx: var hr.HookContext) {.raises: [].} =
+  let pi = cast[ptr PROCESS_INFORMATION](ctx.args[9])
+  gChildFlags = DWORD(ctx.args[5])
+  let r = RealCreateProcessA(
+    cast[LPCSTR](ctx.args[0]), cast[LPSTR](ctx.args[1]),
+    cast[LPSECURITY_ATTRIBUTES](ctx.args[2]),
+    cast[LPSECURITY_ATTRIBUTES](ctx.args[3]),
+    BOOL(ctx.args[4]), DWORD(ctx.args[5]), cast[LPVOID](ctx.args[6]),
+    cast[LPCSTR](ctx.args[7]), cast[ptr STARTUPINFOA](ctx.args[8]), pi)
+  ctx.result = uint64(uint32(r))
+  if r != 0:
+    gChildHandle = OpenProcess(SYNCHRONIZE or
+      PROCESS_QUERY_LIMITED_INFORMATION, BOOL(0), pi[].dwProcessId)
+
 proc toWide(s: string): seq[uint16] =
   result = newSeq[uint16](s.len + 1)
   for i, c in s:
@@ -123,8 +152,9 @@ proc buildFixtureDll(): string =
 
 proc armShim(dll: string) =
   ## A live, injected shim's state WITHOUT any kernel32 patch, as in
-  ## `test_io_mon_windows_spawn_resume.armShim`. `fragmentDir` stays empty so
-  ## no evidence files are written. `selfDllPathW` names the slow fixture: it
+  ## `test_io_mon_windows_spawn_resume.armShim`. `fragmentDir` is empty here,
+  ## so nothing is written; each case points it at a temp directory of its
+  ## own to read its spawn record back. `selfDllPathW` names the slow fixture: it
   ## is what the hook injects.
   if not locksReady:
     initLock(initLockVar)
@@ -136,8 +166,38 @@ proc armShim(dll: string) =
   selfDllPathW = toWide(dll)
   selfDllPathReady = true
   hr.initShimRegistry()
-  hr.setOriginalCallback(hr.HookCreateProcessW, originalCreateProcessWStub)
-  hr.registerMonitorHook(hr.HookCreateProcessW, snoopCreateProcessW)
+  # Once per process: the registry keeps every callback it is given, so a
+  # second registration would run the hook nested in itself.
+  if hr.hookCount(hr.HookCreateProcessW) == 0:
+    hr.setOriginalCallback(hr.HookCreateProcessW, originalCreateProcessWStub)
+    hr.registerMonitorHook(hr.HookCreateProcessW, snoopCreateProcessW)
+    hr.setOriginalCallback(hr.HookCreateProcessA, originalCreateProcessAStub)
+    hr.registerMonitorHook(hr.HookCreateProcessA, snoopCreateProcessA)
+  doAssert hr.hookCount(hr.HookCreateProcessW) == 1
+  doAssert hr.hookCount(hr.HookCreateProcessA) == 1
+
+proc spawnRecordsIn(dir, entry: string): seq[MonitorRecord] =
+  ## The spawn records the `entry` hook wrote into the fragment directory
+  ## `dir`, read the way every consumer reads them: through the merge.
+  closeFragmentSlot()
+  let merged = mergeFragments(dir, dir / "merged.iomon")
+  for r in merged.records:
+    if r.kind == mrProcessSpawn and
+        (r.detail == entry or r.detail.startsWith(entry & " ")):
+      result.add r
+
+template checkFailedSpawnRecord(dir, entry: string; callerFlags: uint32) =
+  ## One spawn record, and it says what the caller got.
+  let spawns = spawnRecordsIn(dir, entry)
+  for r in spawns:
+    checkpoint("spawn record: result=" & $r.result & " flags=" & $r.flags &
+      " detail=" & r.detail)
+  check spawns.len == 1
+  if spawns.len == 1:
+    check spawns[0].result == 0
+    check detailToken(spawns[0].detail, "err") == $shProp.ERROR_TIMEOUT
+    check spawns[0].flags == callerFlags
+    check detailToken(spawns[0].detail, "inject") == "ioChildTerminated"
 
 suite "windows CreateProcess snoop: an injection that had to kill the child fails the spawn":
 
@@ -155,6 +215,9 @@ suite "windows CreateProcess snoop: an injection that had to kill the child fail
     var cmd = toWide(quoteShellCommand(childCommand))
     var si = STARTUPINFOW(cb: DWORD(sizeof(STARTUPINFOW)))
     var pi: PROCESS_INFORMATION
+    let evidence = createTempDir("io-mon-abandoned-w-", "")
+    fragmentDir = evidence
+    defer: fragmentDir = ""
     var ctx = hr.HookContext(args: newSeq[uint64](10))
     ctx.args[0] = cast[uint64](addr app[0])
     ctx.args[1] = cast[uint64](addr cmd[0])
@@ -190,3 +253,55 @@ suite "windows CreateProcess snoop: an injection that had to kill the child fail
     checkpoint("child exit code: " & $code)
     check code == shProp.InjectionAbandonedExitCode
     check code != ChildExitCode
+    # The evidence says what the caller got.
+    checkFailedSpawnRecord(evidence, "CreateProcessW", CREATE_NO_WINDOW)
+
+  test "A: ioChildTerminated -> CreateProcessA returns FALSE/ERROR_TIMEOUT, and its record says so":
+    let dll = buildFixtureDll()
+    armShim(dll)
+    putEnv(SlowLoadEnvVar, $WedgedMs)
+    defer: putEnv(SlowLoadEnvVar, "0")
+    let savedCfg = spawnInjectionConfig
+    spawnInjectionConfig.parkTimeoutMs = ShortHardDeadlineMs
+    defer: spawnInjectionConfig = savedCfg
+
+    let childCommand = windowsFixtureCommand(int(ChildExitCode))
+    var app = childCommand[0]
+    var cmd = quoteShellCommand(childCommand)
+    var si = STARTUPINFOA(cb: DWORD(sizeof(STARTUPINFOA)))
+    var pi: PROCESS_INFORMATION
+    let evidence = createTempDir("io-mon-abandoned-a-", "")
+    fragmentDir = evidence
+    defer: fragmentDir = ""
+    var ctx = hr.HookContext(args: newSeq[uint64](10))
+    ctx.args[0] = cast[uint64](app.cstring)
+    ctx.args[1] = cast[uint64](cmd.cstring)
+    ctx.args[5] = uint64(CREATE_NO_WINDOW)
+    ctx.args[8] = cast[uint64](addr si)
+    ctx.args[9] = cast[uint64](addr pi)
+    gChildHandle = nil
+    hr.dispatchShimHook(hr.HookCreateProcessA, ctx)
+    let err = GetLastError()
+    defer:
+      if gChildHandle != nil:
+        if WaitForSingleObject(gChildHandle, 0) != WAIT_OBJECT_0:
+          discard TerminateProcess(gChildHandle, 1)
+        discard CloseHandle(gChildHandle)
+
+    checkpoint("result=" & $ctx.result & " lastError=" & $err)
+    # `check`, not `require`: a failed `require` would stop the whole file.
+    check gChildHandle != nil
+    check (gChildFlags and CREATE_SUSPENDED) != 0
+    check (ctx.result and 0xFFFF_FFFF'u64) == 0'u64
+    check err == shProp.ERROR_TIMEOUT
+    check pi.hProcess == nil
+    check pi.hThread == nil
+    check pi.dwProcessId == 0
+    if gChildHandle != nil:
+      check WaitForSingleObject(gChildHandle, ChildRunBudgetMs) == WAIT_OBJECT_0
+      var code: DWORD = 0
+      check GetExitCodeProcess(gChildHandle, addr code) != 0
+      checkpoint("child exit code: " & $code)
+      check code == shProp.InjectionAbandonedExitCode
+    # The rule this case is for: the record says the call failed.
+    checkFailedSpawnRecord(evidence, "CreateProcessA", CREATE_NO_WINDOW)

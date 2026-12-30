@@ -3922,10 +3922,12 @@ proc snoopCreateProcessW(ctx: var hr.HookContext) {.raises: [].} =
 
 proc snoopCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
   # Byte-for-byte the same resume-ownership contract as
-  # snoopCreateProcessW -- see the note there. The string width and the
-  # record/inject ordering differ, and the telemetry-collector exemption
-  # (`telemetryCollectorChild`) is not applied here: a collector started
-  # through this call is injected like any child.
+  # snoopCreateProcessW -- see the note there. The string width differs,
+  # and the telemetry-collector exemption (`telemetryCollectorChild`) is not
+  # applied here: a collector started through this call is injected like any
+  # child. The record is built, the child injected, a spawn the injector
+  # failed turned into a failed call, and only then is the record annotated
+  # and emitted, in that order on both hooks.
   let savedFlagsA = DWORD(ctx.args[5])
   let callerAskedForSuspendedA =
     (savedFlagsA and CREATE_SUSPENDED) != 0
@@ -3994,25 +3996,24 @@ proc snoopCreateProcessA(ctx: var hr.HookContext) {.raises: [].} =
       record.detail = "CreateProcessA"
       if childForkRuntime.len > 0:
         record.detail.add(" fork-runtime=" & childForkRuntime)
-      # The same annotation as `snoopCreateProcessW`. On this arm the record
-      # is emitted before the injection, so a spawn the injector later fails
-      # still reads as created here; that ordering is older than this
-      # annotation and is not changed by it.
-      annotateWindowsSpawn(record, uint32(savedFlagsA),
-        uint32(savedLastError))
-      emitSpawnRecordDurably(record)
-      # Same contract as `snoopCreateProcessW` -- see the long note there for
-      # why the fork-runtime guard is gone and why the main thread may only
-      # be handed over when `shimForcedSuspend` says the suspension is ours.
-      # The spawn record has already been emitted on this arm, so the
-      # annotation is dropped; the failed-spawn handling is not.
+      # Inject BEFORE emitting, as `snoopCreateProcessW` does (see the long
+      # note there for the fork-runtime guard and for why the main thread may
+      # only be handed over when `shimForcedSuspend` says the suspension is
+      # ours). The record then says what the caller got: a child the
+      # injector had to terminate is a failed call, `result` 0 and the
+      # call's error, exactly as on the W hook, and it carries the same
+      # `inject=` annotation.
       if created and selfDllPathW.len > 0:
-        var lateRecord = record
-        if injectSpawnedChild(lateRecord, lpProcessInfo,
+        if injectSpawnedChild(record, lpProcessInfo,
             (if shimForcedSuspend: lpProcessInfo[].hThread else: nil)):
           childMainThread = nil
           savedLastError = shProp.failSpawnForTerminatedChild(lpProcessInfo)
           ctx.result = 0
+          record.result = 0
+      # Last, once `result` and the error are final; see the W hook.
+      annotateWindowsSpawn(record, uint32(savedFlagsA),
+        uint32(savedLastError))
+      emitSpawnRecordDurably(record)
   except CatchableError:
     discard
   finally:

@@ -57,7 +57,9 @@ On Windows, an `mrProcessSpawn` written by the shim's `CreateProcessW` or `Creat
 BOOL in `result` (1 created, 0 failed), the creation flags the caller passed in `flags` (verbatim, without the
 `CREATE_SUSPENDED` the shim adds to inject the child), and, when the call failed, its Win32 error as an `err=<n>` token
 in `detail`. A refused `CREATE_BREAKAWAY_FROM_JOB` request therefore reads `flags` with bit `0x01000000` set and
-`err=5`. Filling `flags` and adding the token changed no byte layout, so the format version did not move.
+`err=5`. The record says what the caller got: when the shim had to terminate a child it was injecting (`inject=ioChildTerminated`),
+the caller's call failed with `ERROR_TIMEOUT`, so the record reads `result` 0 and `err=1460` on both hooks, though it still
+names the child's process id. Filling `flags` and adding the token changed no byte layout, so the format version did not move.
 
 An `mrDirectoryEnumerate` is a dependency on the directory's membership, not on the entries it returned: a consumer
 invalidates it when an entry is added to or removed from `path`. A record whose `detail` carries
