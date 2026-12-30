@@ -14,14 +14,23 @@
 ## The control is the same path written by a run that succeeds: it must hold a
 ## readable depfile of that run. NO MOCKS: the real CLI, the real shim and the
 ## real merge.
+##
+## The last cases give the run a path that stands for its own standard output,
+## which is redirected to a regular file. The path is not io-mon's to remove or
+## replace, although a regular file is behind it: `/dev/stdout` itself (never as
+## root, where a wrong rule would remove it) and links to it in the test's own
+## directory.
+##
+## The other half of the rule, a merge that fails before its rename, is graded
+## on every POSIX host by `tests/posix/test_io_mon_depfile_publication_is_atomic.nim`.
 
 import foreign_preload_isolation
 
 import std/[os, osproc, streams, strtabs, unittest]
+from std/posix import geteuid
 
 import io_mon
 import build_test_shim
-import expected_failure
 
 const
   repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
@@ -71,7 +80,7 @@ suite "io-mon Linux depfile publication":
     let dep = readMonitorDepFile(depfile)
     check dep.completeness == mcComplete
 
-  expectedFailure "a run that fails to start leaves no earlier depfile at the path":
+  test "a run that fails to start leaves no earlier depfile at the path":
     removeFile(depfile)
     let first = run(snoopBin, @["run", "--depfile", depfile, "--", "cat", input],
       envWithShim(shimLib))
@@ -83,8 +92,28 @@ suite "io-mon Linux depfile publication":
       envWithShim(work / "no-such-shim.so"))
     checkpoint(failed.output)
     check failed.code != 0                 # the run really failed
-    checkFixed not fileExists(depfile)     # and left nothing to mistake for it
+    check not fileExists(depfile)          # and left nothing to mistake for it
+
+  for (name, target) in [("link-to-dev-stdout", "/dev/stdout"),
+                         ("link-to-dev-fd-1", "/dev/fd/1"),
+                         ("link-to-proc-fd-1", "/proc/self/fd/1"),
+                         ("", "/dev/stdout")]:
+    test (if name.len > 0: "a link to " & target else: target) &
+        ", sent to a file, is written through and stays":
+      if name.len == 0 and geteuid() == 0:
+        skip()
+      else:
+        let path = if name.len > 0: work / name else: target
+        if name.len > 0: createSymlink(target, path)
+        let before = expandSymlink(path)
+        let sent = work / ("sent-" & (if name.len > 0: name else: "itself"))
+        let ran = run("sh", @["-c", "exec \"$0\" \"$@\" > " & quoteShell(sent),
+          snoopBin, "run", "--depfile", path, "--", "test", "-r", input],
+          envWithShim(shimLib))
+        checkpoint(ran.output)
+        check ran.code == 0
+        check symlinkExists(path)
+        check expandSymlink(path) == before
+        check readMonitorDepFile(sent).completeness == mcComplete
 
   removeDir(work)
-
-reportExpectedFailures()

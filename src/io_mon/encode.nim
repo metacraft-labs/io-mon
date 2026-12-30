@@ -8,12 +8,15 @@
 ## format cluster (types/codec/encode/reader/render) can be consumed without
 ## dragging in any shared-memory machinery.
 
-import std/[algorithm, sets, strutils]
+import std/[algorithm, atomics, os, sets, strutils]
 from io_mon/paths import extendedPath
 
 import io_mon/codec
 import io_mon/types
 import io_mon/capabilities
+
+when defined(posix):
+  from std/posix import nil
 
 const
   CanonicalFileKind = 1'u16
@@ -390,8 +393,133 @@ proc encodeCanonical*(records: openArray[MonitorRecord]): seq[byte] =
   result.writeU64Le(uint64(ordered.len))
   result.writeU64Le(checksum(body))
 
+# --------------------------------------------------------------------------
+# Publishing a depfile.
+#
+# A depfile path holds one run's depfile or nothing (docs/usage.md, "`io-mon
+# run`"). A writer never opens the path itself: it writes a temporary file in
+# the same directory and renames it onto the path only once the whole file is
+# written and flushed, so a reader of the path sees the earlier file or the new
+# one, whole, and never a torn mixture. A writer that fails before the rename
+# removes its temporary file and leaves the path as it was.
+
+var depFilePartialNonce: Atomic[uint64]
+  ## Separates the temporary files of writers in one process, so two writes
+  ## (to one path or to two in one directory) never share one.
+
+proc c_fflush(f: File): cint {.importc: "fflush", header: "<stdio.h>".}
+proc c_ferror(f: File): cint {.importc: "ferror", header: "<stdio.h>".}
+proc c_fclose(f: File): cint {.importc: "fclose", header: "<stdio.h>".}
+
+proc depFilePartialPath*(outputPath: string): string =
+  ## The temporary file a write of ``outputPath`` goes to: in the same
+  ## directory (a rename does not cross file systems), hidden, and named
+  ## after the depfile, the process and a per-process counter, so it can be
+  ## told apart from the depfile and from every other writer's.
+  let (dir, name) = splitPath(outputPath)
+  let nonce = depFilePartialNonce.fetchAdd(1'u64) + 1'u64
+  dir / ("." & name & ".partial-" & $getCurrentProcessId() & "-" & $nonce)
+
+proc openDepFilePartial(path: string; outp: var File): bool =
+  ## Create ``path`` for writing only if nothing is there. Returns true when
+  ## this call created it, false when the name is taken; any other failure
+  ## raises `OSError`. On POSIX the create is exclusive (`O_CREAT | O_EXCL`,
+  ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html),
+  ## which also refuses a symbolic link at the name, so a write never lands in
+  ## a file another writer made or a link points to. That holds across PID
+  ## namespaces sharing one directory too, where two writers can have the same
+  ## pid and so try the same name.
+  when defined(posix):
+    let fd = posix.open(path.cstring,
+      posix.O_WRONLY or posix.O_CREAT or posix.O_EXCL or posix.O_CLOEXEC,
+      posix.Mode(0o666))
+    if fd < 0:
+      if posix.errno == posix.EEXIST:
+        return false
+      raiseOSError(osLastError(), path)
+    if not open(outp, FileHandle(fd), fmWrite):
+      let err = osLastError()
+      discard posix.close(fd)
+      try: removeFile(path)
+      except OSError: discard
+      raiseOSError(err, path)
+    true
+  else:
+    # Windows: a process id is not reused while its process lives, and the
+    # counter separates the writers of one process, so a taken name belongs to
+    # a temporary file that a writer which was killed left behind. It is
+    # skipped, never written through.
+    if fileExists(path):
+      return false
+    if not open(outp, path, fmWrite):
+      raiseOSError(osLastError(), path)
+    true
+
+when defined(posix):
+  proc leadsThroughSystemEntry(path: string): bool =
+    ## Whether ``path``, or a link it leads through, is an entry of `/dev`,
+    ## of `/dev/fd` or of `/proc`: `/dev/stdout`, `/proc/self/fd/3`, or a link
+    ## of the caller's to one of them. Such a name stands for a descriptor or a
+    ## device, whatever kind of file is behind it now: `/dev/stdout` leads to a
+    ## regular file when the output is redirected to one. Directories below
+    ## `/dev` that hold ordinary files, `/dev/shm` for one, do not count.
+    ##
+    ## Each link is read by itself and its directory resolved by the system, so
+    ## a `..` after a linked directory means what it means to open(2).
+    const MaxLinks = 40            # as Linux follows (path_resolution(7))
+    var at = if path.isAbsolute: path else: getCurrentDir() & "/" & path
+    for _ in 0 .. MaxLinks:
+      let (dir, _) = splitPath(at)
+      var real: string
+      try:
+        real = expandFilename(if dir.len == 0: "/" else: dir)
+      except OSError:
+        return false               # no such directory: nothing is there
+      if real in ["/dev", "/dev/fd", "/proc"] or real.startsWith("/proc/"):
+        return true
+      if not symlinkExists(at):
+        return false
+      var target: string
+      try:
+        target = expandSymlink(at)
+      except OSError:
+        return false
+      at = if target.isAbsolute: target else: real & "/" & target
+    false
+
+proc isSpecialDepFilePath(path: string): bool =
+  ## Whether ``path`` is not io-mon's to remove or replace, but written to as
+  ## it is: it leads to a device, a pipe or a socket, or through an entry of
+  ## `/dev` or `/proc` (`leadsThroughSystemEntry`). A link is followed, as a
+  ## write to it would be.
+  when defined(posix):
+    var st: posix.Stat
+    if posix.stat(path.cstring, st) == 0 and
+        not posix.S_ISREG(st.st_mode) and not posix.S_ISDIR(st.st_mode):
+      return true
+    leadsThroughSystemEntry(path)
+  else:
+    false
+
+proc clearDepFilePath*(outputPath: string) =
+  ## Remove whatever file is at ``outputPath``: the step `io-mon run` takes
+  ## once its arguments are accepted, before it starts the command, so a run
+  ## that fails at any later point leaves no depfile at the path, never an
+  ## earlier run's. A missing file is not an error; a path that cannot be
+  ## cleared (a directory, no permission) raises, and the run must not start.
+  ## A path that is not io-mon's to remove (`isSpecialDepFilePath`) is left
+  ## alone.
+  if outputPath.len == 0 or isSpecialDepFilePath(outputPath):
+    return
+  try:
+    removeFile(extendedPath(outputPath))
+  except OSError as err:
+    raiseEnvelopeError(eeMalformed, "cannot remove the earlier depfile at " &
+      outputPath & ": " & err.msg)
+
 proc writeCanonicalInPlace*(outputPath: string; records: var seq[MonitorRecord]) =
-  ## Write the canonical iomon envelope without materializing the full body/file.
+  ## Write the canonical iomon envelope without materializing the full body/file,
+  ## and publish it at ``outputPath`` (see "Publishing a depfile" above).
   ##
   ## Large monitored builds can produce enough frames that `encodeCanonical`'s
   ## ordered copy + body buffer + final file buffer dominate the monitor process'
@@ -409,29 +537,80 @@ proc writeCanonicalInPlace*(outputPath: string; records: var seq[MonitorRecord])
     bodyLen += uint64(frame.len)
     bodyChecksum = checksumUpdate(bodyChecksum, frame)
 
-  var outp: File
-  if not open(outp, extendedPath(outputPath), fmWrite):
+  if outputPath.len == 0:
     raiseEnvelopeError(eeMalformed, "cannot open iomon depfile for write: " &
-      outputPath)
+      "no path given")
+  let direct = isSpecialDepFilePath(outputPath)
+  var partial = ""
+  var published = false
   try:
-    var header: seq[byte] = @[]
-    header.add IomonMagic.toBytes()
-    header.writeU16Le(IomonVersion)
-    header.writeU16Le(CanonicalFileKind)
-    header.writeU64Le(uint64(records.len))
-    header.writeU64Le(bodyLen)
-    outp.writeBytes(header)
+    var outp: File
+    try:
+      if direct:
+        if not open(outp, outputPath, fmWrite):
+          raiseOSError(osLastError(), outputPath)
+      else:
+        # A taken name (one a killed writer left, or another writer's) is
+        # skipped for the next; 64 taken in a row is not a collision.
+        for attempt in 0 ..< 64:
+          let candidate = depFilePartialPath(outputPath)
+          if openDepFilePartial(extendedPath(candidate), outp):
+            partial = candidate
+            break
+    except OSError as err:
+      raiseEnvelopeError(eeMalformed, "cannot open iomon depfile for write: " &
+        outputPath & ": " & err.msg)
+    if not direct and partial.len == 0:
+      raiseEnvelopeError(eeMalformed, "cannot open iomon depfile for write: " &
+        outputPath & ": every temporary name beside it is taken")
+    try:
+      var header: seq[byte] = @[]
+      header.add IomonMagic.toBytes()
+      header.writeU16Le(IomonVersion)
+      header.writeU16Le(CanonicalFileKind)
+      header.writeU64Le(uint64(records.len))
+      header.writeU64Le(bodyLen)
+      outp.writeBytes(header)
 
-    for record in records:
-      outp.writeBytes(encodeFrame(record))
+      for record in records:
+        outp.writeBytes(encodeFrame(record))
 
-    var trailer: seq[byte] = @[]
-    trailer.add IomonTrailerMagic.toBytes()
-    trailer.writeU64Le(uint64(records.len))
-    trailer.writeU64Le(bodyChecksum)
-    outp.writeBytes(trailer)
+      var trailer: seq[byte] = @[]
+      trailer.add IomonTrailerMagic.toBytes()
+      trailer.writeU64Le(uint64(records.len))
+      trailer.writeU64Le(bodyChecksum)
+      outp.writeBytes(trailer)
+      # The stream's buffer is written here, not by `close`: `flushFile` and
+      # `close` both discard the C library's error, so a write the file
+      # system refused in the last buffer (a full disk, a file-size limit)
+      # would otherwise go unnoticed and a truncated file would be renamed
+      # into place as a complete one.
+      if c_fflush(outp) != 0 or c_ferror(outp) != 0:
+        raiseEnvelopeError(eeMalformed, "short write to iomon depfile: " &
+          outputPath)
+      # The close is checked too: a file system that writes back late (NFS,
+      # a quota) can report the failure of an earlier write only here.
+      let closed = c_fclose(outp)
+      outp = nil
+      if closed != 0:
+        raiseEnvelopeError(eeMalformed, "short write to iomon depfile: " &
+          outputPath)
+    finally:
+      if not outp.isNil:
+        close(outp)
+    if not direct:
+      try:
+        moveFile(extendedPath(partial), extendedPath(outputPath))
+      except OSError as err:
+        raiseEnvelopeError(eeMalformed, "cannot publish iomon depfile at " &
+          outputPath & ": " & err.msg)
+    published = true
   finally:
-    close(outp)
+    if not published and partial.len > 0:
+      try:
+        removeFile(extendedPath(partial))
+      except OSError:
+        discard
 
 proc writeCanonical*(outputPath: string; records: openArray[MonitorRecord]) =
   var owned = @records

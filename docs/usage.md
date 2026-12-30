@@ -100,6 +100,21 @@ a reader sees either no file or a complete one. A run that fails before that
 rename leaves no depfile at the path, never an earlier run's. `mergeFragments`
 and `writeCanonical` publish the same way. Two concurrent runs that name the
 same path are a caller error; the file left behind is one of the two, whole.
+A path that leads to a device or a pipe, or through an entry of `/dev` or
+`/proc`, such as `/dev/null`, `/dev/stdout` or `/dev/fd/3`, is written to directly
+and never removed or replaced, also when a regular file is behind it. A run that
+fails can then leave what was written there before.
+
+On Windows a file cannot be removed or replaced while another process holds it
+open without delete sharing (`FILE_SHARE_DELETE`), and the C runtime's `fopen`
+does not grant it. A reader that holds the earlier depfile open therefore makes
+the run fail, with an error that names the path, and never leaves a stale
+depfile in place of this run's. When the earlier depfile cannot be removed,
+`run` exits 1 with `cannot remove the earlier depfile at <path>` and does not
+start the command. When the new depfile cannot be renamed onto the path, the
+merge raises `cannot publish iomon depfile at <path>` (and `run` exits 1),
+removes its temporary file, and leaves the path as it was. This has not yet
+been run on Windows.
 
 The `run` verb is optional for backward compatibility: a bare
 `io-mon --depfile <out> -- <command>` works identically (the legacy

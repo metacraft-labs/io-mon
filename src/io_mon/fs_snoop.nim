@@ -3861,6 +3861,19 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       observedInterest = normalizeInterest(h.request.interest),
       observedEvidenceScope = h.request.evidenceScope)
 
+  # The merge above has published this run's depfile, but the evidence is not
+  # settled until a nested capture is closed and a narrowed depfile rewritten.
+  # When either raises, the run fails before its final depfile is published
+  # (docs/usage.md, "`io-mon run`"): withdraw the one the merge published
+  # rather than leave an unnarrowed depfile at the path.
+  var evidenceSettled = false
+  defer:
+    if not evidenceSettled and h.request.depFilePath.len > 0:
+      try:
+        clearDepFilePath(h.request.depFilePath)
+      except CatchableError:
+        discard
+
   when defined(macosx) or defined(linux):
     finishNestedCapture(h.nestedCapture, result.records)
 
@@ -3929,6 +3942,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       result.summary = summarizeRecords(kept)
       if h.request.depFilePath.len > 0:
         writeCanonical(h.request.depFilePath, kept)
+  evidenceSettled = true
 
 proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
   ## **Public parent-host API.** Consume the
