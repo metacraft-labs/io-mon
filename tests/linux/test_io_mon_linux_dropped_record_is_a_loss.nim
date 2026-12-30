@@ -494,6 +494,51 @@ static int pin_fails(void) {
   return work_through(a, "a_after");
 }
 
+/* Whether an address lies in any mapping of the process. */
+static int addr_mapped(const void *p) {
+  FILE *maps = fopen("/proc/self/maps", "r");
+  unsigned long lo, hi, a = (unsigned long)p;
+  char line[4096];
+  int found = 0;
+  if (maps == NULL) return -1;
+  while (fgets(line, sizeof line, maps) != NULL)
+    if (sscanf(line, "%lx-%lx", &lo, &hi) == 2 && a >= lo && a < hi) found = 1;
+  fclose(maps);
+  return found;
+}
+
+/* dlmopen-copy: B, dlopen'ed into the global scope, is the root, with its
+ * own self-reference dropped; C is the same file opened again with dlmopen
+ * in a new namespace. C finds B's state through the main program's scope,
+ * but B's path, opened from C's namespace, names C: a pin by path would hold
+ * C, not B. C must not join on such a pin. B is then closed and unmapped,
+ * and C's work (a failing install, which waits on every joined state, and
+ * a report) must not read it. */
+static int dlmopen_copy(void) {
+  const char *path = getenv("IMAGE_B");
+  void *b = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+  if (b == NULL) { printf("dlopen: %s\n", dlerror()); return 91; }
+  void *c = dlmopen(LM_ID_NEWLM, path, RTLD_NOW);
+  if (c == NULL) { printf("dlmopen: %s\n", dlerror()); return 92; }
+  void *(*state_b)(void) =
+      (void *(*)(void))dlsym(b, "repro_test_seccomp_report_state");
+  void *(*state_c)(void) =
+      (void *(*)(void))dlsym(c, "repro_test_seccomp_report_state");
+  int (*drop)(void) =
+      (int (*)(void))dlsym(b, "repro_test_drop_raw_self_reference");
+  if (state_b == NULL || state_c == NULL || drop == NULL ||
+      (void *)state_b == (void *)state_c)
+    return 93;
+  void *root_state = state_b();
+  printf("joined=%d\n", state_c() == root_state);
+  printf("dropped=%d\n", drop());
+  fflush(stdout);
+  if (dlclose(b) != 0) return 94;
+  printf("root_state_mapped=%d\n", addr_mapped(root_state));
+  fflush(stdout);
+  return work_through(c, "copy");
+}
+
 /* /dev/shm (a small private tmpfs) filled after the host made the page in
  * it: exits 0 only if a write there now fails for want of space. */
 static int fill_shm(void) {
@@ -561,6 +606,7 @@ int main(int argc, char **argv) {
   if (strcmp(mode, "two-images") == 0) return two_images();
   if (strncmp(mode, "unload-", 7) == 0) return unload();
   if (strncmp(mode, "pin-fails-", 10) == 0) return pin_fails();
+  if (strcmp(mode, "dlmopen-copy") == 0) return dlmopen_copy();
   if (strcmp(mode, "fill-shm-no-descriptor") == 0 && !fill_shm()) return 97;
   if (strcmp(mode, "foreign-set-filter-then-exec") == 0) {
     /* The next image is told of a set that does not exist, so its shim
@@ -690,6 +736,11 @@ let shims = [("debug", buildShim("debug")), ("release", buildShim("release"))]
 # CT_REPORT_CALLS_RACE_TEST); a debug build.
 let raceShim = buildPrivateLinuxShimWithFlags(repoRoot,
   ["-d:ioMonReportCallsRaceTest"])
+# The same as `zig cc` links it: without `-z initfirst` and `-z nodelete`
+# (shim/linux_preload.nim.cfg), so a dlclose can unload it and an image that
+# joins another has to pin both.
+let unloadableShim = buildPrivateLinuxShimWithFlags(repoRoot,
+  ["-d:ioMonReportCallsRaceTest", "-d:ioMonLinkerLacksInitFirst"])
 
 var captures = 0
 proc capture(shim, mode: string; fileTransport = true;
@@ -1056,7 +1107,7 @@ suite "a report in flight and a filter installed meanwhile":
       let a = work / "unload-a.so"
       let b = work / "unload-b.so"
       let c = work / "unload-c.so"
-      for copy in [a, b, c]: copyFile(raceShim, copy)
+      for copy in [a, b, c]: copyFile(unloadableShim, copy)
       let frags = work / ("unload-frags-" & unloadMode)
       createDir(frags)
       let env = unmonitoredEnv()
@@ -1096,7 +1147,7 @@ suite "a report in flight and a filter installed meanwhile":
     test "when the " & which & " pin fails, the image stays on its own and both images work":
       let a = work / "pinfail-a.so"
       let b = work / "pinfail-b.so"
-      for copy in [a, b]: copyFile(raceShim, copy)
+      for copy in [a, b]: copyFile(unloadableShim, copy)
       let frags = work / ("pinfail-frags-" & which)
       createDir(frags)
       let env = unmonitoredEnv()
@@ -1114,6 +1165,58 @@ suite "a report in flight and a filter installed meanwhile":
         check ("pending_" & tag & "=0") in ran.output
         check ("worked_" & tag & "=1") in ran.output
       check ("still_mapped=" & $int(staysMapped)) in ran.output
+
+  # A copy of the shim opened with dlmopen, from the root's own file, in a
+  # new namespace: it finds the root's state through the main program's
+  # scope, but a pin of the root by its path, made from the copy's
+  # namespace, holds the copy itself. A pin that holds another image is no
+  # pin: the copy must stay on its own, and after the root's dlclose unmaps
+  # it, the copy's calls must not read the root's state.
+  test "a dlmopen'ed copy of the root's own file does not join, and works after the root's dlclose":
+    let b = work / "dlmopen-b.so"
+    copyFile(unloadableShim, b)
+    let frags = work / "dlmopen-frags"
+    createDir(frags)
+    let env = unmonitoredEnv()
+    # A dlopen'ed copy and a second namespace (with a libc of its own) need
+    # more of the static TLS surplus than glibc reserves by default.
+    env["GLIBC_TUNABLES"] = "glibc.rtld.optional_static_tls=1048576"
+    env["IMAGE_B"] = b
+    env["REPRO_MONITOR_FRAGMENT_DIR"] = frags
+    env["REPRO_MONITOR_DEP_SHM_DISABLE"] = "1"
+    let ran = execCmdEx(quoteShellCommand([host, "dlmopen-copy", input]),
+                        env = env)
+    checkpoint("exit " & $ran.exitCode & ": " & ran.output)
+    check ran.exitCode == 0          # no SIGSEGV
+    check "joined=0" in ran.output
+    # The root really went (else the case shows nothing): its own counted
+    # reference was dropped, and nothing else holds it.
+    when defined(amd64):
+      check "dropped=1" in ran.output
+    check "root_state_mapped=0" in ran.output
+    check "pending_copy=0" in ran.output
+    check "worked_copy=1" in ran.output
+
+  # The shim as every other linker builds it is never unloaded, so there is
+  # nothing to pin: the copy joins, and the root's state outlives its dlclose.
+  test "a dlmopen'ed copy of a root that is never unloaded joins it, and works after the root's dlclose":
+    let b = work / "dlmopen-nodelete-b.so"
+    copyFile(raceShim, b)
+    let frags = work / "dlmopen-nodelete-frags"
+    createDir(frags)
+    let env = unmonitoredEnv()
+    env["GLIBC_TUNABLES"] = "glibc.rtld.optional_static_tls=1048576"
+    env["IMAGE_B"] = b
+    env["REPRO_MONITOR_FRAGMENT_DIR"] = frags
+    env["REPRO_MONITOR_DEP_SHM_DISABLE"] = "1"
+    let ran = execCmdEx(quoteShellCommand([host, "dlmopen-copy", input]),
+                        env = env)
+    checkpoint("exit " & $ran.exitCode & ": " & ran.output)
+    check ran.exitCode == 0          # no SIGSEGV
+    check "joined=1" in ran.output
+    check "root_state_mapped=1" in ran.output
+    check "pending_copy=0" in ran.output
+    check "worked_copy=1" in ran.output
 
 proc bufferedRecord(id: uint64): MonitorRecord =
   # Not a captured dependency, so no read-tail marker is written with it.

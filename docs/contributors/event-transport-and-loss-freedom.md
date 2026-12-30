@@ -580,13 +580,17 @@ closes the other's report routes, and waits for its calls. Nothing is copied
 from one state to another when an image joins, so no count can be lost or
 end off by one, and calls an image had in flight before it joined are waited
 for from then on. Because the images then read each other's state for the
-life of the process, an image first pins itself and the root
-(`RTLD_NOLOAD | RTLD_NODELETE`), so a `dlclose` of either never unmaps a
-state another image reads; an image that cannot pin both does not join. A
-pinned image's destructors therefore run at process exit, not at its
-`dlclose`. The pin names the image by its file path, so for a copy of the shim
-opened with `dlmopen` from the same path as a copy in the base namespace,
-the pin can hold the base namespace's copy instead of its own. The bracket depth that the wait subtracts is per image. In
+life of the process, neither may be unloaded. An image linked `-z nodelete` never
+is, and every shim whose linker supports `-z initfirst` is linked so. For any
+other image (a shim linked by `zig cc`), the joining image first pins itself and
+the root (`RTLD_NOLOAD | RTLD_NODELETE`), so a `dlclose` of either never unmaps a
+state another image reads; an image that cannot pin both does not join. A pinned
+image's destructors therefore run at process exit, not at its `dlclose`. The pin
+can name the image only by its file path, which the loader resolves in the
+caller's namespace: from a copy of the root's own file opened with `dlmopen`, the
+root's path names that copy itself. So a pin holds only when the handle it gets is
+the image's own link map, and a `dlmopen` copy of such a root's file stays on its
+own. The bracket depth that the wait subtracts is per image. In
 a fork child, the first image to run clears every image's counts.
 
 **Where the page lives.** On macOS and Windows it is `capture-budget` in the

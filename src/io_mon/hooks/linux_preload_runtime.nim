@@ -2638,9 +2638,37 @@ typedef void *(*ct_srs_dlopen_fn)(const char *, int);
  * definition. 1 when it holds. A state that another image reads must outlive every dlclose of
  * its image, or that read touches unmapped memory (SIGSEGV in the
  * program). A pinned image is never unmapped, so its destructors run at
- * process exit, not at its dlclose. */
+ * process exit, not at its dlclose.
+ *
+ * The dlopen can only name the image by its file path, and the loader
+ * resolves that name in the caller's link-map namespace. A copy of the
+ * root's own file opened with dlmopen in a namespace of its own finds the
+ * root's state through the main program's scope, but the root's path,
+ * opened from its namespace, is that copy itself. So the pin holds only if the
+ * handle is the image's own link map (dladdr1 RTLD_DL_LINKMAP, dlinfo
+ * RTLD_DI_LINKMAP; https://man7.org/linux/man-pages/man3/dladdr.3.html and
+ * dlinfo.3.html); any other image it names is not pinned for this one. That
+ * dlopen has then pinned the other image instead, which only keeps it to
+ * process exit.
+ *
+ * An image linked `-z nodelete` is never unmapped and needs no dlopen. That is
+ * every shim whose linker knows `-z initfirst` (linux_preload.nim.cfg). A copy
+ * of it opened with dlmopen can run this before its namespace's C runtime is
+ * initialised, when no dlopen may name a file ("NO LOADER CALL THAT NAMES A
+ * FILE BEFORE THE C RUNTIME IS INITIALISED"): the pin of any other image then
+ * fails. (Of two preloaded shims each waits for the other libraries, so the C
+ * runtime is initialised by then.) */
+static int ct_c_runtime_uninitialized_at_start(void);
+static int ct_srs_never_unloaded(const struct link_map *image) {
+  if (image->l_ld == NULL) return 0;
+  for (const ElfW(Dyn) *d = image->l_ld; d->d_tag != DT_NULL; ++d)
+    if (d->d_tag == DT_FLAGS_1) return (d->d_un.d_val & DF_1_NODELETE) != 0;
+  return 0;
+}
 static int ct_srs_pin_image(ct_srs_dlopen_fn real_open, const void *addr) {
   Dl_info info;
+  struct link_map *image = NULL;
+  struct link_map *held = NULL;
 #ifdef CT_REPORT_CALLS_RACE_TEST
   /* TEST BUILDS ONLY: REPRO_TEST_SRS_PIN_FAILS=self or =root makes that pin
    * fail as a failed dlopen would, so a test can show that the image then
@@ -2650,11 +2678,18 @@ static int ct_srs_pin_image(ct_srs_dlopen_fn real_open, const void *addr) {
       strcmp(fail, addr == (const void *)ct_srs ? "self" : "root") == 0)
     return 0;
 #endif
-  if (real_open == NULL || !dladdr(addr, &info) || info.dli_fname == NULL ||
+  if (real_open == NULL ||
+      !dladdr1(addr, &info, (void **)&image, RTLD_DL_LINKMAP) ||
+      image == NULL)
+    return 0;
+  if (ct_srs_never_unloaded(image)) return 1;
+  if (ct_c_runtime_uninitialized_at_start() || info.dli_fname == NULL ||
       info.dli_fname[0] == 0)
     return 0;
-  return real_open(info.dli_fname,
-                   RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) != NULL;
+  void *handle =
+      real_open(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE);
+  return handle != NULL && dlinfo(handle, RTLD_DI_LINKMAP, &held) == 0 &&
+         held == image;
 }
 
 void ct_linux_seccomp_report_state_adopt(void)
