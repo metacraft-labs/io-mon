@@ -19,6 +19,7 @@ import clispec
 
 import ./types
 import ./fs_snoop
+from ./encode import clearDepFilePath
 import ./host_termination
 import ./render
 import ./cli_description
@@ -168,6 +169,14 @@ proc runFsSnoopCli*(programName: string; args: seq[string];
     if parsed.request.depFilePath.len == 0:
       tempRoot = createLocalTempDir("repro-fs-snoop")
       parsed.request.depFilePath = tempRoot / "evidence.iomon"
+    else:
+      # A depfile path holds one run's depfile or nothing (docs/usage.md,
+      # "`io-mon run`"): the arguments are accepted, so whatever an earlier
+      # run left at the path goes now, before the command starts. A run that
+      # fails at any later point then leaves no depfile there, never the
+      # earlier run's complete one for a consumer to take as this run's. The
+      # merge publishes the new one by rename (`writeCanonicalInPlace`).
+      clearDepFilePath(parsed.request.depFilePath)
     # A terminating signal sent to this host ends the capture rather than
     # orphaning it (`io_mon/host_termination`). Taken before the spawn, so no
     # signal can end the host between the spawn and naming the root.
