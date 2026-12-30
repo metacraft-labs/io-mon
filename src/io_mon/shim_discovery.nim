@@ -63,6 +63,11 @@ proc findShimLibrary*(): string =
   ## Returns the absolute path of the first existing discovery candidate, or the
   ## empty string when no candidate exists.
   ##
+  ## **The standalone lookup only.** A program that starts the monitor on
+  ## behalf of a build engine passes the shim the engine chose as an argument
+  ## (`FsSnoopRequest.shimLibrary`, `requestedShimLibrary`), and this lookup,
+  ## the variable included, is then not consulted.
+  ##
   ## **The override is honoured or the call FAILS — it is never ignored.** A set
   ## ``REPRO_MONITOR_SHIM_LIB`` that does not name an existing file raises
   ## ``IOError`` instead of falling through to a discovered shim. Falling
@@ -84,3 +89,20 @@ proc findShimLibrary*(): string =
     if candidate.len > 0 and fileExists(extendedPath(candidate)):
       return absolutePath(candidate)
   ""
+
+proc requestedShimLibrary*(named: string): string =
+  ## The shim a run preloads: ``named`` when a caller passed one, else
+  ## ``findShimLibrary``.
+  ##
+  ## The monitor that records an action is chosen by the program
+  ## that starts the monitor and handed over as an argument. A named shim is
+  ## used as given, never replaced by ``REPRO_MONITOR_SHIM_LIB`` from this
+  ## process's environment or by a discovered candidate, and a name that does
+  ## not exist raises ``IOError`` rather than falling through.
+  if named.len == 0:
+    return findShimLibrary()
+  if not fileExists(extendedPath(named)):
+    raise newException(IOError,
+      "the monitor shim this run was given, \"" & named &
+        "\", does not exist; refusing to substitute another shim")
+  absolutePath(named)

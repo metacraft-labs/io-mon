@@ -373,6 +373,21 @@ int main(int argc, char **argv) {
         (ownLibcDir / "libc.so.6") in it.detail) == 1
       check run.completeness == mcIncomplete
 
+    test "a C runtime swapped in through LD_LIBRARY_PATH: not identified":
+      # A step whose environment points the loader at a C runtime
+      # of its own (`LD_LIBRARY_PATH`, no RUNPATH in the program) is no
+      # different from one that brings it along: the copy is not listed,
+      # the C runtime is not identified, and the capture is incomplete.
+      let run = monitored(@["env", "LD_LIBRARY_PATH=" & ownLibcDir, reader,
+        input])
+      check run.exitCode == 0
+      # Positive control: the process really ran on the copy.
+      check ("libc=" & ownLibcDir / "libc.so.6") in run.output
+      check run.records.countIt(it.kind == mrEventLoss and
+        Unidentified in it.detail and
+        (ownLibcDir / "libc.so.6") in it.detail) == 1
+      check run.completeness == mcIncomplete
+
     test "a list forged to name the program's own C runtime: a loss":
       # The program replaces the launcher's list with one that names its copy
       # of the C runtime; the covered C runtime is reported in-band like any

@@ -1814,6 +1814,9 @@ type
       ## applies (the shared-memory transport keeps its own bound).
     fragmentCount*: int
       ## How many fragment files the capture wrote, for the budget report.
+    captureTransport*: CaptureTransport
+      ## The transport this run's records actually used (`ctSharedMemory` or
+      ## `ctFiles`), whatever was asked for.
 
 proc completeness*(r: MonitorResult): MonitorCompleteness =
   ## Convenience accessor: the honest completeness of the captured dependency
@@ -1964,6 +1967,10 @@ type
       ## `releaseMonitor` reports files still appearing in the fragment
       ## directory after that as a monitor defect.
     request: FsSnoopRequest
+    transportUsed: CaptureTransport
+      ## How this run's records actually reach the host: `ctSharedMemory`
+      ## when the set is live, else `ctFiles` (the evidence records
+      ## the transport that ran, not only the one asked for).
     when defined(linux) or defined(macosx):
       process: Process
       nestedCapture: NestedCapture
@@ -2064,6 +2071,13 @@ proc rootPid*(h: MonitorHandle): uint64 =
   ## spawned yet (which on Windows is the whole window between `startMonitor`
   ## and the first `pollMonitor`; see `pollMonitor`).
   h.rootPid
+
+proc captureTransport*(h: MonitorHandle): CaptureTransport =
+  ## The transport this run's records actually use (`ctSharedMemory` or
+  ## `ctFiles`), fixed once `startMonitor` returns (the evidence
+  ## records the transport that ran). `finishMonitor` reports the same value
+  ## as `MonitorResult.captureTransport`.
+  h.transportUsed
 
 proc recordRootExit(h: var MonitorHandle; code: int; signal: int) =
   ## **The ONLY writer of `h.exitCode`, `h.rootSignal` and `h.exited`.**
@@ -3003,8 +3017,9 @@ when defined(linux):
 
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
+  h.transportUsed = ctFiles
   when defined(macosx):
-    let shimLib = findShimLibrary()
+    let shimLib = requestedShimLibrary(request.shimLibrary)
     if shimLib.len == 0:
       raise newException(IOError,
         "cannot find librepro_monitor_shim.dylib; run just build or set " &
@@ -3099,7 +3114,7 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     h.rootStartAbs = processStartAbs(h.process.processID)
     h.rootUniqueId = processUniqueId(h.process.processID)
   elif defined(linux):
-    let shimLib = findShimLibrary()
+    let shimLib = requestedShimLibrary(request.shimLibrary)
     if shimLib.len == 0:
       raise newException(IOError,
         "cannot find librepro_monitor_shim.so; run just build or set " &
@@ -3153,8 +3168,19 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # `childEnv` below) when REPRO_MONITOR_DEP_SHM_DISABLE is set — the
     # pure-file baseline that LF-6 (the set route's depfile is equivalent to
     # the file route's, not byte-identical to it) is measured against.
+    #
+    # The variable is consulted ONLY for a run whose starter named
+    # no transport (`ctUnspecified`, a standalone run). A program that starts
+    # the monitor on behalf of a build engine names the transport the engine
+    # chose, and then neither the request's environment nor the one this
+    # host inherited (a caller's shell, a request forwarded to a daemon)
+    # changes it.
     let depSetEnabled = shmGSetSupported and
-      requestEnvValue(request, "REPRO_MONITOR_DEP_SHM_DISABLE").len == 0
+      (case request.captureTransport
+       of ctFiles: false
+       of ctSharedMemory: true
+       of ctUnspecified:
+         requestEnvValue(request, "REPRO_MONITOR_DEP_SHM_DISABLE").len == 0)
     if depSetEnabled:
       # The appId scopes the SET's cross-restart reaper so one application never
       # reaps another's shared-memory segments (segment name gains an `{appId}~`
@@ -3181,6 +3207,7 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       # through `releaseMonitor`'s `finish()` (markConsumerGone + unmap).
       h.depSetLive = h.depSet.available
       if h.depSetLive:
+        h.transportUsed = ctSharedMemory
         injected.add ("REPRO_MONITOR_DEP_SHM", h.depSet.path0)
         # Export the resolved appId too, so a producer that re-derives the
         # reaper scope (or an in-tree consumer that shares the segments dir)
@@ -3272,7 +3299,9 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       # root and every orphan of the tree ended. The root is started exactly
       # as `startProcess(poUsePath)` started it: `request.command[0]` found
       # on this process's PATH from `request.cwd` (`resolveSpawnTarget`), the
-      # same arguments, exactly `spawnEnv`, this process's stdio.
+      # same arguments, exactly `spawnEnv`, this process's stdio. The
+      # reaper is the shim this run uses, the one the request named
+      # (`request.shimLibrary`), never one looked up again.
       let target =
         if '/' in request.command[0]: request.command[0]
         else: resolveSpawnTarget(request.command[0], request.cwd)
@@ -3334,7 +3363,7 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # instead of the DYLD_INSERT_LIBRARIES env var. Fragment-dir + output
     # path env vars are still set so the in-DLL hook bodies know where to
     # append iomon fragments.
-    h.shimLib = findShimLibrary()
+    h.shimLib = requestedShimLibrary(request.shimLibrary)
     if h.shimLib.len == 0:
       raise newException(IOError,
         "cannot find librepro_monitor_shim.dll; run just build or set " &
@@ -3906,6 +3935,7 @@ proc finishMonitor*(handle: sink MonitorHandle): MonitorResult =
 
   waitForMonitorRoot(h)
   result.exitCode = h.exitCode
+  result.captureTransport = h.transportUsed
 
   # The evidence is produced HERE and only here, by the one funnel that
   # runs the detached-descendant guard (event-transport-and-loss-freedom.md

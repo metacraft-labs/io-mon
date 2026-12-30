@@ -113,7 +113,10 @@ proc parseFsSnoopArgs*(args: seq[string]): ParsedFsSnoopCommand =
   ## `fsSnoopCommandOf` does.
   fsSnoopCommandOf(IoMonCommandLine.load(args))
 
-proc runFsSnoopCli*(programName: string; args: seq[string]): int =
+proc runFsSnoopCli*(programName: string; args: seq[string];
+                    shimLibrary = "";
+                    captureTransport = ctUnspecified;
+                    transportRecordPath = ""): int =
   ## Runs io-mon's command line `args` (without the program name). Never
   ## raises:
   ##
@@ -128,6 +131,18 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
   ## usage errors name `io-mon`, whose command line this is. A program that
   ## mounts the description under its own command answers help and usage
   ## errors with its own parser before calling this.
+  ##
+  ## `shimLibrary`, when non-empty, is the monitor shim the run preloads
+  ## (`FsSnoopRequest.shimLibrary`): a program that mounts this command line
+  ## and starts it on behalf of a build engine passes the shim the engine
+  ## chose, and `REPRO_MONITOR_SHIM_LIB` in this process's
+  ## environment is then not consulted. Empty keeps the standalone lookup.
+  ## `captureTransport` is the run's record transport, chosen the same way
+  ## (`FsSnoopRequest.captureTransport`); `ctUnspecified` keeps the
+  ## standalone behaviour. `transportRecordPath`, when non-empty, receives
+  ## the transport the run actually used (`MonitorResult.captureTransport`,
+  ## one word and a newline) once the capture is finished, so the program
+  ## that chose the transport can record the one that ran.
   var parsed: ParsedFsSnoopCommand
   try:
     parsed = parseFsSnoopArgs(args)
@@ -145,6 +160,10 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
       echo renderMonitorDepFile(parsed.inspectPath, parsed.inspectFormat)
       return 0
 
+    if shimLibrary.len > 0:
+      parsed.request.shimLibrary = shimLibrary
+    if captureTransport != ctUnspecified:
+      parsed.request.captureTransport = captureTransport
     var tempRoot = ""
     if parsed.request.depFilePath.len == 0:
       tempRoot = createLocalTempDir("repro-fs-snoop")
@@ -164,6 +183,8 @@ proc runFsSnoopCli*(programName: string; args: seq[string]): int =
       setHostTerminationTarget(int(handle.rootPid))
       let outcome = finishMonitor(move handle)
       result = outcome.exitCode
+      if transportRecordPath.len > 0:
+        writeFile(transportRecordPath, $outcome.captureTransport & "\n")
       # A budget hit is presumed to be a defect in the monitor or its
       # transport, not a genuine workload: say so loudly, with the figures.
       if outcome.captureBudget.exceeded:

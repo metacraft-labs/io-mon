@@ -825,8 +825,38 @@ type
     iuAllow   ## setup reaches the kernel (a ring with a kernel submission
               ## thread excepted); using a ring is an event loss
 
+  CaptureTransport* = enum
+    ## How a run's processes hand their records to the host.
+    ## `ctUnspecified` (the zero value) is a standalone run's: the
+    ## shared-memory set where the platform has one, unless
+    ## `REPRO_MONITOR_DEP_SHM_DISABLE` is set in the request's environment or
+    ## in the host's own. `ctSharedMemory` is the set where the platform has
+    ## one, whatever that variable says; `ctFiles` is per-process files alone,
+    ## for a run whose processes cannot reach the host's shared memory (a
+    ## sandbox with a private `/dev`).
+    ctUnspecified = "unspecified"
+    ctSharedMemory = "shared-memory"
+    ctFiles = "files"
+
   FsSnoopRequest* = object
     command*: seq[string]
+    shimLibrary*: string
+      ## The monitor shim this run preloads, named by the program that starts
+      ## the monitor. Non-empty: io-mon uses exactly this file
+      ## and consults neither ``REPRO_MONITOR_SHIM_LIB`` in its own
+      ## environment nor its discovery candidates; a file that does not exist
+      ## fails the start. Empty (the zero value): the standalone behaviour,
+      ## ``findShimLibrary``.
+    captureTransport*: CaptureTransport
+      ## How this run's records reach the host, chosen by the program that
+      ## starts the monitor and handed over as an argument. A
+      ## program that starts the monitor on behalf of a build engine names
+      ## `ctSharedMemory` or `ctFiles`, and `REPRO_MONITOR_DEP_SHM_DISABLE`
+      ## is then NOT consulted, wherever it is set. Only `ctUnspecified` (the
+      ## zero value, a standalone run) reads that variable, from the
+      ## request's environment or, failing that, from the host's own; it is
+      ## the variable alone that makes such a run use files. What a run
+      ## actually used is `MonitorResult.captureTransport`.
     captureBudgetBytes*: int64
       ## The run's byte budget for everything its capture writes
       ## (`io_mon/capture_budget`); 0 selects the 8 GiB default. Past it the
