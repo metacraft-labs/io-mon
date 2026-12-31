@@ -298,6 +298,24 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   `tests/linux/test_io_mon_hook_library_calls_recorded.nim` and
   `tests/linux/test_io_mon_hook_library_lookup_routes.nim`.
 
+- **Launcher settings**: the launcher writes one settings file per run,
+  `monitor-settings` in the run's fragment directory, before it spawns the
+  root (`io_mon/monitor_settings`). The file is created read-only and
+  exclusively, holds the run's capture route (`REPRO_MONITOR_FRAGMENT_DIR`,
+  `SESSION`, `DEP_SHM`, `APP_ID`, `SHIM_LIB`) and its capture values
+  (`INTEREST`, `EVIDENCE`, `COLLECTION_EVIDENCE`, `IO_URING`, the site-table and
+  blessed-daemon variables) in a fixed order, and the launcher keeps its
+  sha256. `REPRO_MONITOR_SETTINGS` names the file. When it names a file that
+  parses, the shim takes every one of those values from the file and none
+  from its environment. Each process start records `settings=<sha256>`, or
+  `settings=none` when the shim found no valid file. The merge counts every
+  process start whose token is not the launcher's digest as an event loss,
+  so the capture is `mcIncomplete`. A child that starts with a cleared
+  environment, but with the run's fragment directory and session set again
+  (a sandbox that passes the capture route through), is given the settings
+  variable back by the spawn hook and stays complete. A nested launcher
+  writes its own file, so its tree's process starts do not carry the
+  enclosing launcher's digest.
 - **Library initializers**: the loader runs a library's initializers (ELF
   constructors, `DT_INIT`, `DT_INIT_ARRAY`) itself, and they are the program's
   code, so what they read is an input like any other. Each one is either

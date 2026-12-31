@@ -73,6 +73,7 @@ from std/options import isSome, get
 from std/posix import Stat, lstat, S_ISSOCK, getuid, realpath
 import io_mon/hooks/linux_preload_runtime
 import io_mon/inline_site_table
+import io_mon/monitor_settings
 import io_mon/shim/linux_pod_tables
 import stackable_hooks/platform/linux_raw_syscalls
 
@@ -4983,6 +4984,19 @@ proc markChildInTreeLedger(childPid: int) {.raises: [].} =
   markTreeLedgerEntry(cint(childPid), linuxProcStartTicksSys(ledgerSyscall,
     childPid))
 
+# THE LAUNCHER'S SETTINGS (io_mon/monitor_settings): read once at init, from
+# the file `REPRO_MONITOR_SETTINGS` names. Every capture value below comes
+# from it and from nothing else, so neither the program that started this
+# process nor a library initialiser that ran first can change what it
+# captures, where its records go or which run they belong to. Without usable
+# settings the variables still route the records, so the consumer receives
+# this process's report; the process-start record then says
+# `settings=none`, and the launcher's merge grades that as a loss.
+var launcherSettings: LauncherSettings
+
+proc setting(name: string): string {.raises: [].} =
+  if launcherSettings.ok: launcherSettings.value(name) else: getEnv(name)
+
 proc recordProcessStart() {.raises: [].} =
   # The tree-ledger entry first: it is the guard's liveness evidence, and it
   # must exist before this process runs any program code (shim init runs
@@ -4996,6 +5010,10 @@ proc recordProcessStart() {.raises: [].} =
     markSelfInTreeLedger()
   var record = baseRecord(mrProcessStart, moProcessStart)
   record.detail = "linux-preload-hooks" & gBlessedPinToken & gBlessedPinStamp
+  # The digest of the settings this process captures with, for the
+  # launcher to compare with its own (`mergeFragments`).
+  record.detail.add " " & SettingsToken & "=" &
+    (if launcherSettings.ok: launcherSettings.digest else: SettingsNone)
   # THE RESOLVED IMAGE (docs/usage.md, "The process-start image"). The exec
   # and spawn records carry what the program PASSED: a bare name looked up in
   # the program's own PATH, or a path relative to its working directory, which
@@ -6331,8 +6349,13 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
   # CHILD THE SHIM DID NOT SEE CREATED RESETS ITSELF").
   armUnseenForkMarker(forceFallback = defined(ioMonUnseenForkFallbackTest))
   withShimMuted:
-    fragmentDir = getEnv("REPRO_MONITOR_FRAGMENT_DIR")
-    runId = getEnv("REPRO_MONITOR_SESSION")
+    let settingsPath = getEnv(SettingsEnvVar)
+    launcherSettings = readSettings(settingsPath)
+    fragmentDir = setting("REPRO_MONITOR_FRAGMENT_DIR")
+    runId = setting("REPRO_MONITOR_SESSION")
+    if launcherSettings.ok:
+      setOwnCaptureRoute(cstring(fragmentDir), cstring(runId),
+        cstring(settingsPath))
     setDroppedRecordRunId(runId)
     setDroppedRecordSyscall(c_raw_syscall6)
     # On the file transport only (no shared-memory set; on a set there is
@@ -6343,7 +6366,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # set) has not probed, and its reports then make no call at all
     # (hooks/linux_preload_runtime.nim, `ct_seccomp_probed`).
     let fileTransport = fragmentDir.len > 0 and
-      getEnv("REPRO_MONITOR_DEP_SHM").len == 0
+      setting("REPRO_MONITOR_DEP_SHM").len == 0
     if fileTransport:
       c_seccomp_probe_at_init()
     c_prepare_prctl()
@@ -6367,10 +6390,10 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # given no set at all writes to REPRO_MONITOR_FRAGMENT_DIR
     # (event-transport-and-loss-freedom.md §4.2). Attached BEFORE the
     # blessing below, which reads the action's pin through this very mapping.
-    depShmPath = getEnv("REPRO_MONITOR_DEP_SHM")
+    depShmPath = setting("REPRO_MONITOR_DEP_SHM")
     if depShmPath.len > 0:
       attachDepQueueForShim(depShmPath)
-    let blessedValue = getEnv(BlessedDaemonEnvVar)
+    let blessedValue = setting(BlessedDaemonEnvVar)
     # The root's value is the action's (`blessedPinVerdictAt`): compared
     # before anything below acts on this process's own.
     # WHERE THE PIN IS READ is where this process's records go: in the
@@ -6378,7 +6401,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # fragment directory. A descendant that points either variable at a
     # place of its own, holding a pin of its own, publishes its records
     # there too, where the host never reads them: a loss, never a blessing.
-    let depShm = getEnv("REPRO_MONITOR_DEP_SHM")
+    let depShm = setting("REPRO_MONITOR_DEP_SHM")
     # ON THE SHARED-MEMORY TRANSPORT THE PIN TRAVELS IN THE SET
     # (`io_mon/shm/blessed_pin_words`): two control words of shard0 that only
     # the host writes, before the spawn. They are read here, once, through
@@ -6462,13 +6485,13 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # this build knows is read as "capture everything" rather than "capture
     # nothing". The shim has no way to refuse, and only one of the two readings
     # can be wrong in a direction the host filter cannot undo.
-    gInterest = shimInterestFromEnv(getEnv("REPRO_MONITOR_INTEREST"))
+    gInterest = shimInterestFromEnv(setting("REPRO_MONITOR_INTEREST"))
     # Set by the host, never by a recipe; a program that sets it for its
     # children gains only losses, since every submission is still checked.
-    ioUringAllowed = getEnv("REPRO_MONITOR_IO_URING") == "allow"
+    ioUringAllowed = setting("REPRO_MONITOR_IO_URING") == "allow"
     ioUringSetAllow(ioUringAllowed)
-    gEvidenceScope = parseEvidenceScopeToken(getEnv("REPRO_MONITOR_EVIDENCE"))
-    let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
+    gEvidenceScope = parseEvidenceScopeToken(setting("REPRO_MONITOR_EVIDENCE"))
+    let collection = setting("REPRO_MONITOR_COLLECTION_EVIDENCE")
     if collection.len > 0:
       # This can only broaden collection. It never grants capture completeness.
       # Tie the host collection request to this exact child capture route.
@@ -6532,7 +6555,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # The host's inline site table, mapped before the startup scan below uses
     # it. Read here, muted, so neither the variable nor the table's descriptor
     # becomes evidence (the table is opened with raw system calls as well).
-    let siteTablePath = getEnv(SiteTableEnv)
+    let siteTablePath = setting(SiteTableEnv)
     if siteTablePath.len > 0:
       useInlineSiteTable(siteTablePath)
   initialized = true
@@ -6579,7 +6602,7 @@ proc repro_monitor_shim_init*(configPath: cstring): cint
     # could not be reported on the file transport (the set's loss signal
     # needs no frame).
     emitEventLoss("record-lock loss report unavailable")
-  let collection = getEnv("REPRO_MONITOR_COLLECTION_EVIDENCE")
+  let collection = setting("REPRO_MONITOR_COLLECTION_EVIDENCE")
   if collection.len > 0 and collection != "full:" & runId:
     emitEventLoss("invalid internal collection scope for active capture route")
   # LIBRARY-LOAD OBSERVATION — the first scan, and the one that does the most

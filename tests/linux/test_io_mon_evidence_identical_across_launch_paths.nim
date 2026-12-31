@@ -39,6 +39,11 @@
 ##      unique BY CONSTRUCTION — that is what stops two concurrent
 ##      monitors fabricating each other's losses — so two runs can never agree on
 ##      it. The VALUE becomes `<RUN>`; the token, and everything around it, stay.
+##   3a. **The `settings=` detail token**, the digest of the launcher's
+##      settings file a process captured with (io_mon/monitor_settings). The
+##      file holds the run id and the fragment directory, so it is per-call
+##      unique like (3). Mapped through its own bijection, so "every process
+##      used the same settings" survives; `none` is compared verbatim.
 ##   4. **The `pids=` detail token**, which is how the descendant guard's
 ##      marker (event-transport-and-loss-freedom.md §4.1) names the
 ##      descendants it found. Each entry goes through the SAME bijection as (1),
@@ -242,10 +247,25 @@ type
     nextPid: int
     inodes: Table[string, string]
     nextInode: int
+    settings: Table[string, string]
+    nextSettings: int
 
 proc newNorm(): Norm =
   Norm(pids: initTable[uint64, string](), nextPid: 0,
-       inodes: initTable[string, string](), nextInode: 0)
+       inodes: initTable[string, string](), nextInode: 0,
+       settings: initTable[string, string](), nextSettings: 0)
+
+proc settingsTok(n: var Norm; v: string): string =
+  ## The digest of the launcher's settings file covers this call's run id and
+  ## fragment directory, so two runs never share it. `none` (a process that
+  ## found no settings) stays `none`.
+  if v == "none":
+    return v
+  if n.settings.hasKey(v):
+    return n.settings[v]
+  result = "S" & $n.nextSettings
+  n.settings[v] = result
+  inc n.nextSettings
 
 proc pidTok(n: var Norm; v: uint64): string =
   if v == 0:
@@ -317,6 +337,8 @@ proc normaliseDetail(detail: string; n: var Norm): string =
     if parts[i].startsWith("run="):
       inc runSeen
       parts[i] = "run=<RUN>"
+    elif parts[i].startsWith("settings="):
+      parts[i] = "settings=" & settingsTok(n, parts[i][len("settings=") .. ^1])
     elif parts[i].startsWith("pids="):
       inc pidsSeen
       var toks: seq[string] = @[]

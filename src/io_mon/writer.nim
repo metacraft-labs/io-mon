@@ -4293,12 +4293,19 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     monitoredInterest: set[EventCategory] = {};
     listedImages: openArray[string] = @[];
     budgetPageExpected = false;
-    budgetPageName = ""): MonitorDepFile =
+    budgetPageName = "";
+    expectedSettingsDigest = ""): MonitorDepFile =
   ## `budgetPageExpected`: the host made this run's capture-budget page
   ## (`createCaptureBudget` returned true), so a page missing or malformed
   ## now is a loss. `budgetPageName` (Linux): the name of the page the host
   ## made, read instead of the one the directory's pointer names now; a
   ## pointer changed since is a loss (`captureBudgetPointerChanged`).
+  ##
+  ## `expectedSettingsDigest` is the digest of the settings file the launcher
+  ## wrote (`io_mon/monitor_settings`). Every Linux process-start must carry
+  ## exactly that digest in its `settings=` token: a process that captured
+  ## with any other settings, or none, is a loss. Empty checks nothing.
+  ##
   ## `listedImages` is the launcher's own copy of the image list it wrote
   ## (`ListedImagesFileName`), as `exemptImageToken`s. Every in-band report
   ## of an object the shim exempted (`ExemptImageKey`) must name one of them;
@@ -4504,6 +4511,26 @@ proc mergeFragments*(fragmentDir, outputPath: string;
     records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
       detail: "launcher image list unavailable: " & ListedImagesFileName &
         " was removed during the capture")
+  # EVERY PROCESS CAPTURED WITH THE LAUNCHER'S SETTINGS. A process that read
+  # another settings file, or none, may have captured less than the launcher
+  # asked for, sent its records elsewhere, or named another run; what it
+  # recorded here cannot stand for what it did. One loss names them. After
+  # the stale-run drop, so a previous run's processes in a reused directory
+  # are not counted. (`settings` is `monitor_settings.SettingsToken`.)
+  if expectedSettingsDigest.len > 0:
+    var foreign = 0
+    var pids: seq[string]
+    for r in records:
+      if r.kind == mrProcessStart and r.detail.startsWith("linux-preload-hooks") and
+          (detailTokenDuplicate(r.detail, "settings") or
+           detailToken(r.detail, "settings") != expectedSettingsDigest):
+        inc foreign
+        if pids.len < 8:
+          pids.add $r.osPid
+    if foreign > 0:
+      records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+        detail: "capture settings the launcher did not issue: " & $foreign &
+          " process start(s), pid(s) " & pids.join(","))
   # After the stale-run drop, so a previous run's stamps in a reused directory
   # are not this run's evidence.
   let forgedPinReads = blessingPinStampLossCount(records, expectedPinStamp)

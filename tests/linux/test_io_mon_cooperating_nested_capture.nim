@@ -101,6 +101,14 @@ if mode.startsWith("inner-"):
 if mode != "outer":
   raise newException(ValueError, "unknown mode")
 writeFile(input, "genuine nested input\n")
+
+proc onlySettingsLosses(observed: MonitorResult): bool =
+  ## The capture has losses, and every one is that a process captured with
+  ## settings this launcher did not issue.
+  let losses = observed.records.filterIt(it.kind == mrEventLoss)
+  losses.len > 0 and losses.allIt(it.detail.startsWith(
+    "capture settings the launcher did not issue"))
+
 suite "Linux actual cooperating nested capture":
   test "finished narrower inner capture supplies genuine full evidence to parent":
     var request: FsSnoopRequest
@@ -109,10 +117,13 @@ suite "Linux actual cooperating nested capture":
     request.streamMode = fsoNone
     let observed = runMonitored(request)
     check observed.exitCode == 0
-    check observed.completeness == mcComplete
     check observed.records.anyIt(it.kind == mrFileRead and it.path == input)
     check observed.records.anyIt(it.kind == mrFileWrite and it.path == output)
-    check not observed.records.anyIt(it.kind == mrEventLoss)
+    # The inner tree captured with the inner host's settings, which this
+    # launcher did not issue, and nothing yet lets it verify the inner host:
+    # that is the capture's one loss.
+    check onlySettingsLosses(observed)
+    check observed.completeness == mcIncomplete
   test "an honest inner host under a blessing on the file transport adds no loss":
     # The enclosing capture names a blessing (no process connects to it) and
     # runs on the file transport, so an inner host passes none down: it pins
@@ -136,7 +147,9 @@ suite "Linux actual cooperating nested capture":
       "pin=" in it.detail)
     check not observed.records.anyIt(it.kind == mrEventLoss and
       BlessingPinLossDetail in it.detail)
-    check observed.completeness == mcComplete
+    # As above: the inner host's settings are the capture's one loss.
+    check onlySettingsLosses(observed)
+    check observed.completeness == mcIncomplete
   for forged in [false, true]:
     test "an inner host cannot bless what the enclosing capture does not" &
         (if forged: ", even beside a pin forged with links" else: ""):

@@ -56,6 +56,7 @@ import std/[os, osproc, sequtils, streams, strtabs, strutils, tempfiles,
 import monitor_image_list
 import io_mon
 import io_mon/nested_capture
+import io_mon/monitor_settings
 import build_test_shim
 import std/[posix]
 import build_test_cli
@@ -199,6 +200,11 @@ if paramCount() == 4 and paramStr(1) == "--host":
     env["REPRO_MONITOR_SHIM_LIB"] = innerShim
     env["REPRO_MONITOR_EXEC_GEN"] = "0"
     env["LD_PRELOAD"] = innerShim
+    # A route of its own has settings of its own, as `startMonitor` writes
+    # them (io_mon/monitor_settings); the enclosing run's would win.
+    let settingsFile = writeSettingsFile(fragments,
+      proc (name: string): string = env.getOrDefault(name))
+    env[SettingsEnvVar] = settingsFile.path
     let child = startProcess(getAppFilename(), args = reader, env = env,
       options = {poParentStreams})
     let childPid = child.processID
@@ -346,7 +352,14 @@ void repro_linux_monitor_shim_image_marker(void) {}
         # The enclosing capture is graded on its own merge: the inner run's
         # contingency is not forwarded to it.
         check not outer.records.anyIt(it.detail == NestedContingentLoss)
-        check outer.completeness == mcComplete
+        # The inner tree captured with the inner launcher's settings, which
+        # the enclosing launcher did not issue, and nothing yet lets the
+        # enclosing run verify that launcher: that is its one loss.
+        let outerLosses = outer.records.filterIt(it.kind == mrEventLoss)
+        check outerLosses.len > 0
+        check outerLosses.allIt(it.detail.startsWith(
+          "capture settings the launcher did not issue"))
+        check outer.completeness == mcIncomplete
         check outer.records.anyIt(it.kind == mrFileRead and
           it.path == nested / "outer-input")
         check outer.records.anyIt(it.kind == mrFileRead and

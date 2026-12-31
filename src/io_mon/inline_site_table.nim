@@ -27,10 +27,13 @@
 ## ever stored on disk, so there is no file a monitored process could replace
 ## for a later build. The host verifies the seals before it hands the memfd to
 ## the tree (`REPRO_MONITOR_SITE_TABLES` names it as `/proc/<host>/fd/<n>`).
-## A monitored process can, as with every other inherited setting, give its
-## own descendants a different file; the shim then reports the identity of the
-## table it used (`SiteTableServedDetail`), the host accepts only the one it
-## issued, and any other table leaves an event loss in the capture.
+## On Linux the shim takes the table's path from the launcher's settings file
+## (io_mon/monitor_settings), as every other capture value, so a table a
+## monitored process names to its own descendants is never used. The shim
+## reports the identity of the table it used (`SiteTableServedDetail`), the
+## host accepts only the one it issued, and any other table (one a caller
+## named in the request's environment instead of issuing it) leaves an event
+## loss in the capture.
 ##
 ## WHEN THE SHIM USES ONE. Only when every one of these holds for a mapping,
 ## otherwise the mapping is scanned exactly as before:

@@ -41,6 +41,7 @@ import monitor_image_list
 when defined(linux):
   import io_mon
   import io_mon/blessed_daemon
+  from io_mon/monitor_settings import SettingsEnvVar
   import io_mon/shm/dep_set_policy
   import io_mon/shm/blessed_pin_words
   import shm_gset
@@ -289,13 +290,18 @@ suite "the blessed daemon connection on Linux":
       ## way they do in a build: the shared-memory set the host names. The
       ## child points REPRO_MONITOR_FRAGMENT_DIR at a directory of its own
       ## and blesses a daemon of its own there; with `forgePin` it also
-      ## writes a pin matching its own value into that directory.
+      ## writes a pin matching its own value into that directory. The step
+      ## drops the launcher's settings for the child, which would otherwise
+      ## give it the run's directory and blessing (io_mon/monitor_settings);
+      ## a child whose directory differs from the run's does not get them
+      ## back from the spawn hook.
       let rootSock = work / (tag & "r.sock")
       let ownSock = work / (tag & "o.sock")
       let ownDir = work / (tag & "-own-fragments")
       let ownDaemon = startDaemon(daemonBin, ownSock, work / (tag & "o.ready"))
       let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
-      var script = "mkdir -p " & quoteShell(ownDir) & " && "
+      var script = "unset " & SettingsEnvVar & "; mkdir -p " &
+        quoteShell(ownDir) & " && "
       if forgePin:
         script.add "printf %s " & quoteShell(blessedPinContent(childValue)) &
           " > " & quoteShell(ownDir / BlessedPinFile) & " && "
@@ -328,6 +334,8 @@ suite "the blessed daemon connection on Linux":
         "blessed=refused" in it)
       check not connects.anyIt("blessed=1" in it)
       check res.completeness != mcComplete
+      check res.depFile.records.anyIt(it.kind == mrEventLoss and
+        "capture settings the launcher did not issue" in it.detail)
 
     proc hostRun(command: seq[string]; extra: openArray[(string, string)];
                  depfile: string): MonitorResult =
@@ -371,10 +379,14 @@ suite "the blessed daemon connection on Linux":
       check unmonitoredSubtreeLossCount(res.depFile.records) == 0
       check res.completeness == mcComplete
 
-    test "a pin forged with links to the host's shards is refused":
+    test "a pin forged with links to the host's shards changes nothing: the child keeps the run's blessing":
       # The child links the host's shard files into a directory of its own,
-      # writes a pin of its own beside them, and names its link: its records
-      # still land in the host's set, whose words hold the ROOT's pin.
+      # writes a pin of its own beside them, and names its link and its own
+      # blessing in the environment of the program it starts. The shim takes
+      # the set and the blessing from the launcher's settings file
+      # (io_mon/monitor_settings), not from its environment, so neither
+      # reaches it: the program keeps the root's blessing, under the root's
+      # pin, and its connect to its own daemon is blessed by nothing.
       let rootSock = work / "fr.sock"
       let ownSock = work / "fo.sock"
       let ownDir = work / "forged-shards"
@@ -400,11 +412,10 @@ suite "the blessed daemon connection on Linux":
       let connects = connectDetails(res.depFile)
       checkpoint($connects)
       require connects.anyIt(it.startsWith(ownSock))
-      # Refused because the set's words are not its pin.
-      check connects.filterIt(it.startsWith(ownSock)).allIt(
-        "blessed=refused" in it)
       check not connects.anyIt("blessed=1" in it)
-      check res.depFile.records.anyIt(it.kind == mrProcessStart and
+      # The program read the root's blessing against the root's pin: no
+      # start says the pin it read differed.
+      check not res.depFile.records.anyIt(it.kind == mrProcessStart and
         "blessed=diverged" in it.detail)
       check res.completeness != mcComplete
 
@@ -464,12 +475,13 @@ suite "the blessed daemon connection on Linux":
         "blessing pin words changed" in it.detail)
       check res.completeness == mcIncomplete
 
-    test "words forged for a child and restored before the run ends are caught":
+    test "words forged for a child and restored before the run ends bless nothing, and the child's start says so":
       # A process that writes the set's words (same uid, the set mapped
       # writable) sets them to the digest of a child's own blessing, lets the
       # child start (its init reads and caches them), and restores the host's
-      # words before the run ends. The words then look intact; the stamp the
-      # child put on its process start does not.
+      # words before the run ends. The child's blessing comes from the
+      # launcher's settings, the root's, so the forged words do not match it:
+      # its shim blesses nothing and marks its start `blessed=diverged`.
       let rootSock = work / "fx.sock"
       let ownSock = work / "fo2.sock"
       let ownDaemon = startDaemon(daemonBin, ownSock, work / "fo2.ready")
@@ -525,9 +537,10 @@ suite "the blessed daemon connection on Linux":
       # The words were restored, so they look intact ...
       check not res.depFile.records.anyIt(it.kind == mrEventLoss and
         "pin words changed" in it.detail)
-      # ... but the child's stamp says what it read, and the host catches it.
-      check res.depFile.records.anyIt(it.kind == mrEventLoss and
-        BlessingPinLossDetail in it.detail)
+      # ... but the child read the forged words, and its start says so.
+      check res.depFile.records.anyIt(it.kind == mrProcessStart and
+        "blessed=diverged" in it.detail)
+      check not connects.anyIt("blessed=1" in it)
       check res.completeness == mcIncomplete
 
     test "on the file transport the host's pin is honoured":
@@ -658,13 +671,17 @@ suite "the blessed daemon connection on Linux":
     test "records written under a step's own pin and moved to the host afterwards are a loss":
       # Nothing is linked at an open: the child writes its records, honestly,
       # in the step's directory beside the step's pin, and the step moves its
-      # fragments into the host's directory after the child has exited.
+      # fragments into the host's directory after the child has exited. The
+      # step also drops the launcher's settings for the child: a child that
+      # keeps them takes its directory and its blessing from them, not from
+      # its environment (io_mon/monitor_settings), and could not do this.
       let rootSock = work / "mvr.sock"
       let ownSock = work / "mvo.sock"
       let ownDir = work / "mv-own"
       let ownDaemon = startDaemon(daemonBin, ownSock, work / "mvo.ready")
       let childValue = "endpoint=unix:" & ownSock & ";client=" & SomeClient
-      let script = "H=\"$REPRO_MONITOR_FRAGMENT_DIR\"; mkdir -p " &
+      let script = "H=\"$REPRO_MONITOR_FRAGMENT_DIR\"; unset " &
+        SettingsEnvVar & "; mkdir -p " &
         quoteShell(ownDir) & " && printf %s " &
         quoteShell(blessedPinContent(childValue)) & " > " &
         quoteShell(ownDir / BlessedPinFile) & " && REPRO_MONITOR_FRAGMENT_DIR=" &
@@ -682,11 +699,20 @@ suite "the blessed daemon connection on Linux":
         stopDaemon(ownDaemon, clientBin, ownSock)
       check res.exitCode == 0
       checkForgedStampCaught(res)
+      # The child started without the launcher's settings, which is itself
+      # a loss.
+      check res.depFile.records.anyIt(it.kind == mrEventLoss and
+        "capture settings the launcher did not issue" in it.detail)
 
-    test "a pin file rewritten during the run is a loss":
+    test "a pin file rewritten during the run blesses nothing, and the child's start says so":
       # The step overwrites the host's own pin with a value of its own, then
       # starts a child carrying that value in the host's directory: the
-      # child reads the rewritten pin through the genuine handle.
+      # child reads the rewritten pin through the genuine handle. Its
+      # blessing comes from the launcher's settings (io_mon/monitor_settings),
+      # the root's, which the spawn hook gives back to a child that keeps the
+      # run's directory even if the step unsets the variable; so the
+      # rewritten pin does not match it, nothing is blessed, and the child's
+      # start is marked `blessed=diverged`.
       let rootSock = work / "rwr.sock"
       let ownSock = work / "rwo.sock"
       let ownDaemon = startDaemon(daemonBin, ownSock, work / "rwo.ready")
@@ -705,7 +731,13 @@ suite "the blessed daemon connection on Linux":
       finally:
         stopDaemon(ownDaemon, clientBin, ownSock)
       check res.exitCode == 0
-      checkForgedStampCaught(res)
+      let connects = connectDetails(res.depFile)
+      checkpoint($connects)
+      require connects.anyIt(it.startsWith(ownSock))
+      check not connects.anyIt("blessed=1" in it)
+      check res.depFile.records.anyIt(it.kind == mrProcessStart and
+        "blessed=diverged" in it.detail)
+      check res.completeness == mcIncomplete
 
     test "a child that redirects its fragment directory is not blessed":
       redirectCase("ra", forgePin = false)

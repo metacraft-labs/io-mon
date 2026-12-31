@@ -519,19 +519,31 @@ template siteTableCases(f: Fixture; layout: Layout) =
       check served.anyIt(("table=" & $st.st_dev & ":" & $st.st_ino) in it)
       check direct.dep.completeness == mcIncomplete
 
-  test caseName("a monitored process handing its child another table: capture incomplete"):
+  test caseName("a monitored process handing its child another table changes nothing: the child uses the run's"):
+    # The shim takes the table from the launcher's settings file
+    # (io_mon/monitor_settings), never from its environment, so a table a
+    # monitored process names to its child reaches no shim. The child still
+    # finds every site, nothing names the forged table, and the capture is
+    # complete. Had a shim used it, it would name it in a served-record and
+    # the capture would be incomplete, as the case above shows for a table
+    # the host did not issue.
     inLayout:
       let issuedTable = sealed(tableFor([f.at(layout, f.host)]))
       defer: discard posix.close(issuedTable.fd)
       let forged = sealed(tableFor([f.at(layout, f.host)]))
       defer: discard posix.close(forged.fd)
+      var st: Stat
+      doAssert fstat(forged.fd, st) == 0
+      let forgedIdentity = "table=" & $st.st_dev & ":" & $st.st_ino
       let r = f.capture(layout, "forged", f.host, @["forge", forged.path],
                         table = issuedTable.path)
       check r.code == 0
+      check lineValue(r.output, "table-env") == "set"
       check siteList(r.output, "sites") == scanSites
       checkpoint($r.dep.losses)
-      check r.dep.servedLosses.len == 1
-      check r.dep.completeness == mcIncomplete
+      check not r.dep.records.anyIt(forgedIdentity in it.detail)
+      check r.dep.servedLosses.len == 0
+      check r.dep.completeness == mcComplete
 
   test caseName("code at a nonzero file offset is served from the table"):
     inLayout:

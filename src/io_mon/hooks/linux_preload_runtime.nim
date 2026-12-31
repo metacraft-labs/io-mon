@@ -7911,7 +7911,8 @@ void ct_linux_preload_set_shim_env_name(const char *name) {
 /* Only arrays returned as different from the supplied envp are owned.
  * Entry strings borrowed from envp/environ are never freed. */
 typedef struct ct_owned_env {
-  char *owned[8];
+  /* The preload entry and up to CT_CAPTURE_SEED_COUNT seeds (8), with room. */
+  char *owned[10];
   size_t ownedCount;
   char **parent;
   char *entries[];
@@ -7937,12 +7938,34 @@ void ct_linux_preload_free_owned_env(char **entries, char *const original[]) {
 }
 
 /* Explicit child routes are never combined with a parent's capture route. */
-static const char *ct_capture_seed_names[] = {
+/* REPRO_MONITOR_SETTINGS names the launcher's settings file
+ * (io_mon/monitor_settings), which is where the child's shim takes its
+ * capture values from; the others still route the records. */
+#define CT_CAPTURE_SEED_COUNT 8
+static const char *ct_capture_seed_names[CT_CAPTURE_SEED_COUNT] = {
   "REPRO_MONITOR_FRAGMENT_DIR", "REPRO_MONITOR_SESSION",
   "REPRO_MONITOR_SHIM_LIB", "REPRO_MONITOR_INTEREST",
   "REPRO_MONITOR_EVIDENCE", "REPRO_MONITOR_DEP_SHM",
-  "REPRO_MONITOR_COLLECTION_EVIDENCE"
+  "REPRO_MONITOR_COLLECTION_EVIDENCE", "REPRO_MONITOR_SETTINGS"
 };
+
+/* This process's own run, as its shim took it from the launcher's settings
+ * at init (`ct_linux_preload_set_own_route`); never this process's current
+ * environment, which the program rewrites (coreutils `env -i` clears its own
+ * `environ` before the exec). Empty until init has run. */
+static char ct_own_fragment[4096], ct_own_session[256], ct_own_settings[4096];
+
+void ct_linux_preload_set_own_route(const char *fragment, const char *session,
+                                    const char *settings) {
+  ct_own_fragment[0] = ct_own_session[0] = ct_own_settings[0] = '\0';
+  if (fragment == NULL || session == NULL || settings == NULL) return;
+  if (strlen(fragment) >= sizeof ct_own_fragment ||
+      strlen(session) >= sizeof ct_own_session ||
+      strlen(settings) >= sizeof ct_own_settings) return;
+  strcpy(ct_own_fragment, fragment);
+  strcpy(ct_own_session, session);
+  strcpy(ct_own_settings, settings);
+}
 
 static int ct_child_env_has(char *const source[], const char *name) {
   size_t n = strlen(name);
@@ -7957,6 +7980,48 @@ static const char *ct_child_env_value(char *const source[], const char *name) {
   for (char *const *it = source; *it != NULL; ++it)
     if (strncmp(*it, name, n) == 0 && (*it)[n] == '=') return *it + n + 1;
   return NULL;
+}
+
+/* "REPRO_MONITOR_SETTINGS=<this run's file>", malloc'd, for a child given
+ * this process's own route explicitly but no settings (a sandbox that clears
+ * the environment and sets the route again, as coreutils `env -i` or
+ * `bwrap --clearenv --setenv` do): it stays in this run, so it is given the
+ * run's settings and nothing else. NULL for any other child. Compared with
+ * the route the shim took from the launcher's settings at init, never with
+ * this process's current environment, which such a sandbox has cleared. */
+static char *ct_own_settings_seed(char *const source[]) {
+  if (ct_linux_preload_shim_env_name == NULL ||
+      strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0 ||
+      ct_own_fragment[0] == '\0' || ct_own_session[0] == '\0' ||
+      ct_own_settings[0] == '\0' ||
+      ct_child_env_has(source, "REPRO_MONITOR_SETTINGS")) return NULL;
+  const char *childFragment = ct_child_env_value(source, "REPRO_MONITOR_FRAGMENT_DIR");
+  const char *childSession = ct_child_env_value(source, "REPRO_MONITOR_SESSION");
+  if (childFragment == NULL || childSession == NULL ||
+      strcmp(childFragment, ct_own_fragment) != 0 ||
+      strcmp(childSession, ct_own_session) != 0) return NULL;
+  size_t size = strlen("REPRO_MONITOR_SETTINGS=") + strlen(ct_own_settings) + 1;
+  char *seed = (char *)malloc(size);
+  if (seed != NULL) snprintf(seed, size, "REPRO_MONITOR_SETTINGS=%s", ct_own_settings);
+  return seed;
+}
+
+/* `envp` (or `environ`) with only the settings seed added, for a child this
+ * process injects no shim into; `envp` itself when no seed is due. */
+static char **ct_env_with_own_settings(char *const envp[], char *const source[]) {
+  char *seed = ct_own_settings_seed(source);
+  if (seed == NULL) return (char **)envp;
+  size_t count = 0;
+  for (char *const *it = source; *it != NULL; ++it) ++count;
+  char **result = ct_alloc_env(count + 2);
+  if (result == NULL) { free(seed); return (char **)envp; }
+  ct_owned_env *owner = ct_env_owner(result);
+  owner->owned[owner->ownedCount++] = seed;
+  size_t index = 0;
+  for (char *const *it = source; *it != NULL; ++it) result[index++] = *it;
+  result[index++] = seed;
+  result[index] = NULL;
+  return result;
 }
 
 /* The shim a child's LD_PRELOAD must carry, or NULL when this process injects
@@ -7997,10 +8062,10 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
       strcmp(ct_linux_preload_shim_env_name, "REPRO_MONITOR_SHIM_LIB") != 0) return 0;
   char *const *source = envp != NULL ? envp : environ;
   if (source == NULL) return 0;
-  unsigned counts[7] = {0};
-  const char *values[7] = {0};
+  unsigned counts[CT_CAPTURE_SEED_COUNT] = {0};
+  const char *values[CT_CAPTURE_SEED_COUNT] = {0};
   for (char *const *it = source; *it != NULL; ++it) {
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < CT_CAPTURE_SEED_COUNT; ++i) {
       size_t n = strlen(ct_capture_seed_names[i]);
       if (strncmp(*it, ct_capture_seed_names[i], n) == 0 && (*it)[n] == '=') {
         if (++counts[i] > 1) return 1;
@@ -8019,7 +8084,7 @@ int ct_linux_preload_child_capture_route_status(char *const envp[]) {
     int hasSession = session != NULL && session[0] != '\0';
     if (hasFragment != hasSession) return 5;
     if (hasFragment && hasSession) {
-      for (size_t i = 2; i < 7; ++i) {
+      for (size_t i = 2; i < CT_CAPTURE_SEED_COUNT; ++i) {
         const char *parent = getenv(ct_capture_seed_names[i]);
         if (counts[i] != 0 && (parent == NULL || strcmp(values[i], parent) != 0)) return 6;
       }
@@ -8032,7 +8097,7 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
   char *const *source = envp != NULL ? envp : environ;
   if (source == NULL) return (char **)envp;
   const char *shim = ct_linux_preload_injected_shim(source);
-  if (shim == NULL) return (char **)envp;
+  if (shim == NULL) return ct_env_with_own_settings(envp, source);
 
   const char *existing = NULL;
   size_t count = 0;
@@ -8047,7 +8112,7 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
                        "REPRO_MONITOR_SHIM_LIB") == 0 &&
     !ct_child_env_has(source, "REPRO_MONITOR_FRAGMENT_DIR") &&
     !ct_child_env_has(source, "REPRO_MONITOR_SESSION");
-  char *seeds[7] = {0};
+  char *seeds[CT_CAPTURE_SEED_COUNT] = {0};
   size_t seedCount = 0;
   if (inherit) {
     const char *fragment = getenv("REPRO_MONITOR_FRAGMENT_DIR");
@@ -8055,8 +8120,16 @@ char **ct_linux_preload_env_with_preload(char *const envp[]) {
     inherit = fragment != NULL && fragment[0] != '\0' &&
               session != NULL && session[0] != '\0';
   }
+  /* A child given this process's own route explicitly (a sandbox that clears
+   * the environment and sets the route again) stays in this run: it is given
+   * the settings file of this run as well, which it would otherwise lack, and
+   * nothing else. A different route is another run's, and is left alone. */
+  if (!inherit) {
+    char *seed = ct_own_settings_seed(source);
+    if (seed != NULL) seeds[seedCount++] = seed;
+  }
   if (inherit) {
-    for (size_t i = 0; i < 7; ++i) {
+    for (size_t i = 0; i < CT_CAPTURE_SEED_COUNT; ++i) {
       const char *name = ct_capture_seed_names[i];
       const char *value = getenv(name);
       if (ct_child_env_has(source, name) || value == NULL) continue;
@@ -14388,6 +14461,10 @@ proc setPreloadShimEnvVar*(name: cstring) {.importc: "ct_linux_preload_set_shim_
     raises: [].}
 proc childCaptureRouteStatus*(envp: cstringArray): cint
   {.importc: "ct_linux_preload_child_capture_route_status", raises: [].}
+proc setOwnCaptureRoute*(fragment, session, settings: cstring)
+  {.importc: "ct_linux_preload_set_own_route", raises: [].}
+  ## This process's run as its shim took it from the launcher's settings: a
+  ## child given that route explicitly is given the settings file too.
 
 proc freeOwnedEnv*(envp: cstringArray; original: cstringArray)
   {.importc: "ct_linux_preload_free_owned_env", raises: [].}

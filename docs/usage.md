@@ -328,7 +328,12 @@ not caught by this check, at any interest.
 
 Variables the **driver sets for the shim** (you normally do not set these by
 hand): `REPRO_MONITOR_FRAGMENT_DIR` (per-capture fragment-log dir),
-`REPRO_MONITOR_OUTPUT` (depfile path), `REPRO_MONITOR_SESSION` (capture id).
+`REPRO_MONITOR_OUTPUT` (depfile path), `REPRO_MONITOR_SESSION` (capture id),
+`REPRO_MONITOR_SETTINGS` (the launcher's read-only settings file for the run;
+on Linux the shim takes its capture values from that file, not from the
+environment, and a process that captured with other settings makes the run
+`mcIncomplete` — see
+[architecture.md](contributors/architecture.md), _Launcher settings_).
 
 Variables for the **shim build script** (`scripts/build_shim.sh`):
 `STACKABLE_HOOKS_SRC` (sibling `nim-stackable-hooks/src` override),
@@ -1193,9 +1198,12 @@ result once per image and pass it with `--inline-site-tables`:
   ranges match, and no code page has been written in the process. Otherwise
   it decodes the image, as it always did. A process patched from the table is
   patched at exactly the sites the decode would have found.
+- The shim takes the table from the run's settings file
+  (`REPRO_MONITOR_SETTINGS`), never from its environment, so a table a
+  monitored process names to its own children is not used.
 - A shim that used a table names it in the capture. `io-mon run` accepts only
-  the table it was given; a table any other party supplied (a monitored
-  process can hand its own children a different one) leaves the capture
+  the table it was given; any other table (one a caller named in the
+  request's environment instead of `--inline-site-tables`) leaves the capture
   incomplete.
 - A file changed less than two seconds before the table is computed gets no
   table, because file timestamps come from a coarse clock.

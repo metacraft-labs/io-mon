@@ -55,6 +55,7 @@ when defined(linux):
   import io_mon/exec_image_injectability
   import io_mon/linux_reaper_host
   import io_mon/linux_inherited_ignores
+  import io_mon/monitor_settings
 
   const
     LinuxInjectedDescendantGraceMsDefault = 500
@@ -2012,6 +2013,9 @@ type
       siteTableFd: cint        ## This host's descriptor of the sealed inline
                                ## site table it names to the tree, -1 (or 0
                                ## in a default handle, never opened) when none.
+      settingsDigest: string   ## The digest of the settings file this
+                               ## host wrote (`io_mon/monitor_settings`): every
+                               ## process must report it, or it is a loss.
       listedImageTokens: seq[string] ## The image list this host wrote
                                ## (`writeListedImages`), as `exemptImageToken`s:
                                ## the merge accepts no other exemption.
@@ -3302,6 +3306,15 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
       # host filter narrows its own result; no parent environment is changed.
       spawnEnv["REPRO_MONITOR_INTEREST"] = interestToShimTokens(FullInterest)
       spawnEnv["REPRO_MONITOR_COLLECTION_EVIDENCE"] = "full:" & h.runId
+    # THE RUN'S CAPTURE SETTINGS (io_mon/monitor_settings), from exactly the
+    # values the child is given, written before the tree exists. The shim
+    # takes its capture values from this file alone and reports its digest;
+    # this host keeps the digest, so a process that used any other settings,
+    # or none, is a loss in the merge.
+    let settingsFile = writeSettingsFile(h.fragmentDir,
+      proc (name: string): string = spawnEnv.getOrDefault(name))
+    h.settingsDigest = settingsFile.digest
+    spawnEnv[SettingsEnvVar] = settingsFile.path
 
     let childArgs =
       if request.command.len > 1:
@@ -3837,6 +3850,7 @@ proc collectMonitorEvidence(h: var MonitorHandle): MonitorDepFile =
       monitoredInterest = monitoredInterestOf(h),
       acceptedSiteTable = h.siteTableIdentity,
       listedImages = h.listedImageTokens,
+      expectedSettingsDigest = h.settingsDigest,
       # On both Linux transports every record a blessing changed carries the
       # pin its process read; each must be the pin this host wrote.
       expectedPinStamp = pinStamp(pinDigestWords(h.pinContent)))
