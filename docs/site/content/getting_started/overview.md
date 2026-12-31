@@ -1,13 +1,13 @@
 ---
 title: Overview & Concepts
-description: Core concepts of io-mon, cross-platform interception mechanisms, process tracing, and honest completeness guarantees.
+description: Core concepts of io-mon, cross-platform interception mechanisms, process tracing, and the completeness signal.
 section: getting_started
 order: 1
 ---
 
 # Overview & Concepts
 
-`io-mon` is designed to solve a fundamental challenge in incremental compilation and hermetic execution: **accurate, automatic dependency detection without compiler cooperation**.
+`io-mon` is designed to solve a fundamental challenge in incremental compilation and hermetic execution: **automatic dependency detection without compiler cooperation**.
 
 Most traditional build systems rely on compiler-emitted dependency lists (such as `gcc -MD` generating `.d` files). While effective for standard C/C++ compilation, this model fails when:
 
@@ -15,7 +15,7 @@ Most traditional build systems rely on compiler-emitted dependency lists (such a
 - Build commands invoke multi-stage shell scripts, sub-processes, or generators.
 - Implicit dependencies (shared libraries, dynamic configurations, path probes) are loaded outside the compiler's knowledge.
 
-`io-mon` acts as a transparent, high-performance monitoring layer that wraps any command, traces all filesystem and process activity across child trees, and outputs a canonical binary depfile (`.iomon`).
+`io-mon` acts as a transparent, high-performance monitoring layer that wraps any command, records the filesystem and process activity of the processes it follows, and outputs a canonical binary depfile (`.iomon`).
 
 ---
 
@@ -31,14 +31,14 @@ Most traditional build systems rely on compiler-emitted dependency lists (such a
 
 ### Process Lifecycle Tracking
 
-When a monitored root process runs, `io-mon` tracks the full lifetime of all descendant processes across:
+When a monitored root process runs, `io-mon` follows descendant processes across:
 
 - `fork` and `vfork`
 - `execve`, `execveat`, `fexecve`, and `posix_spawn`
 - Windows process creation (`CreateProcessW`)
 
 Every process record (start, exec, spawn) carries the originating `osPid`, `parentOsPid`, and `threadId`, producing a
-complete tree of execution. A process is identified by its pid together with its kernel start time, which its records
+tree of execution. A process is identified by its pid together with its kernel start time, which its records
 carry as `detail` tokens: `start=` on a process-start, `childstart=` on a spawn (the child's), `peerstart=` on an IPC
 connect (the peer's), and `run=`, the invocation's run id. A reused pid therefore names a different process, and a
 consumer that rebuilds the tree matches on the pair, not on the pid alone. A file read or probe is recorded once per distinct observation rather than once per
@@ -47,7 +47,7 @@ process, so it does not always name the process that made it; see
 
 ---
 
-## The Completeness Guarantee
+## The Completeness Signal
 
 The core design principle of `io-mon` is **honest completeness**:
 
@@ -55,7 +55,7 @@ The core design principle of `io-mon` is **honest completeness**:
 
 Every `.iomon` depfile contains a `completeness` field:
 
-- **`mcComplete`**: The monitor observed every input channel of its default evidence floor that the capture's interest set selects, and lost no event. Raw system calls that a program issues from executable memory the shim does not scan are a threat model outside that floor: a consumer that must rule them out calls `evaluateMonitorEvidence(dep, required)` with `mcapAdversarialRawSyscall` and `mcapExecutableMappingLifecycle` in `required`.
+- **`mcComplete`**: The monitor knows of nothing missing: its backend supports every input channel of the default evidence floor that the capture's interest set selects, and it noticed no lost event in the processes it followed. Raw system calls that a program issues from executable memory the shim does not scan are a threat model outside that floor: a consumer that must rule them out calls `evaluateMonitorEvidence(dep, required)` with `mcapAdversarialRawSyscall` and `mcapExecutableMappingLifecycle` in `required`.
 - **`mcIncomplete`**: The monitor encountered an unmonitored boundary (such as an untracked SIP binary, an executable image it could not scan for inline system calls, an out-of-band IPC connection, or buffer overflow). Consumers must treat this as a signal to conservatively invalidate or re-run the action.
 
 Completeness is necessary for reusing an action's result, and not sufficient. A consumer caches the result only when, in addition:

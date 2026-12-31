@@ -67,7 +67,7 @@ A token selects record kinds, not system calls: the calls in parentheses are exa
 
 ### Filter Semantics & Safety
 
-- **Omitting `--interest` means all categories**: If the flag is omitted or empty (`--interest ""`), `io-mon` captures everything. Forgetting the flag only costs slightly more capture work, never a missed dependency.
-- **Completeness**: Leaving a category out is a request, not a loss, so it does not downgrade `mcComplete`. The depfile names the categories the capture recorded, and a consumer checks them with `observedInterestCovers` before it relies on the capture (see [The Completeness Guarantee](/getting_started/overview#the-completeness-guarantee)).
+- **Omitting `--interest` means all categories**: If the flag is omitted or empty (`--interest ""`), `io-mon` captures every category. Forgetting the flag only costs slightly more capture work and leaves no category out.
+- **Completeness**: Leaving a category out is a request, not a loss, so it does not downgrade `mcComplete`. The depfile names the categories the capture recorded, and a consumer checks them with `observedInterestCovers` before it relies on the capture (see [The Completeness Signal](/getting_started/overview#the-completeness-signal)).
 - **Validation**: Specifying only unknown tokens is refused with an error to prevent silent filtering mistakes. Unknown tokens alongside valid ones are ignored to support forward compatibility across `io-mon` versions.
 - **Legacy spellings**: The older tokens are still accepted. `file` expands to `file-reads,path-probes,file-writes` and `nondet` to `env,entropy,ambient`; `proc` and `lib` are unchanged. `ipc` selects nothing, because IPC connections are always recorded whatever the interest set; a value naming only `ipc` is refused.

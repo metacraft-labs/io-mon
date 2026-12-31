@@ -13,7 +13,7 @@ The `io-mon` binary provides two main subcommands: **`run`** (for executing and 
 
 ## `io-mon run`
 
-Executes a command under the interposition shim, traces all filesystem and process activity across its child hierarchy, and saves the resulting depfile.
+Executes a command under the interposition shim, records the filesystem and process activity of the processes it follows, and saves the resulting depfile.
 
 ```bash
 io-mon run [options] -- <command> [args...]

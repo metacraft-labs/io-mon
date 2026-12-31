@@ -38,7 +38,7 @@ Most modern compilers are not monolithic executables:
 - `gcc` or `clang` invoke sub-processes such as preprocessors, compiler passes (`cc1`), assemblers (`as`), and linkers (`ld`).
 - Language runners like `rustc`, `go build`, or `npm` spawn multi-threaded or multi-process pipelines.
 
-`io-mon` automatically hooks child creation across `fork`, `execve`, and `posix_spawn`. You do not need to wrap sub-commands individually; wrapping the top-level command captures the entire tree.
+`io-mon` automatically hooks child creation across `fork`, `execve`, and `posix_spawn`. You do not need to wrap sub-commands individually; from the top-level command on, `io-mon` follows the processes that each one starts.
 
 ---
 

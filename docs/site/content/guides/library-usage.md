@@ -28,7 +28,7 @@ try:
   let dep = readMonitorDepFile("build.iomon")
 
   # 1. Before trusting the dependencies, make every check of the overview's
-  #    "The Completeness Guarantee": completeness, the recorded categories and
+  #    "The Completeness Signal": completeness, the recorded categories and
   #    the evidence scope (and `evaluateMonitorEvidence` for a wider threat model).
   if dep.completeness != mcComplete:
     echo "Warning: capture is incomplete (reason: ", dep.capabilityGaps, ")"

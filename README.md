@@ -1,6 +1,6 @@
 # io-mon
 
-> Cross-platform filesystem and process monitoring library and CLI. Traces exact file reads, writes, and path probes across process hierarchies with provable completeness guarantees for incremental builds.
+> Cross-platform filesystem and process monitoring library and CLI. For incremental builds: records the files that the processes it follows read, write and probe, and says when it knows that something is missing.
 
 📖 **Documentation: <https://metacraft-labs.github.io/io-mon/>** — complete user guide, CLI reference, library guide, and depfile format specification.
 
@@ -90,7 +90,7 @@ req.depFilePath = "compile.iomon"
 
 let result = runMonitored(req)
 
-# 2. Inspect the provable completeness signal
+# 2. Check the completeness signal
 if result.exitCode == 0 and result.completeness == mcComplete:
   for r in result.records:
     if r.kind in {mrFileRead, mrLibraryLoad}:
@@ -105,9 +105,9 @@ else:
 
 ## Core Capabilities
 
-- **Deep Process Hierarchy Tracking**: Traces child processes across `fork`, `execve`, and `posix_spawn` without missing short-lived sub-commands.
-- **Exhaustive Filesystem Observation**: Intercepts file reads, writes, path existence checks (`stat`/`access`), directory listings, dynamic library loads (`dlopen`), and memory write-backs (`mmap`).
-- **Honest Completeness Guarantee**: Every capture reports an explicit `completeness` signal (`mcComplete` or `mcIncomplete`). Consumers never rely on false cache hits from unmonitored binaries or dropped events.
+- **Deep Process Hierarchy Tracking**: Traces child processes across `fork`, `execve`, and `posix_spawn`.
+- **Filesystem Observation**: Intercepts file reads, writes, path existence checks (`stat`/`access`), directory listings, dynamic library loads (`dlopen`), and memory write-backs (`mmap`).
+- **Honest Completeness Signal**: Every capture reports an explicit `completeness` signal. `mcIncomplete` says that `io-mon` knows something is missing, such as an unmonitored binary or a dropped event.
 - **Evidence Scopes**: Choose between `full` evidence (records all lookups including failed probes) and `reads-only` evidence (records successful reads only, matching compiler depfiles).
 - **Public Batch & Event-Loop APIs**: Supports both blocking batch execution (`runMonitored`) and non-blocking event-loop polling (`startMonitor` / `pollMonitor` / `finishMonitor`).
 

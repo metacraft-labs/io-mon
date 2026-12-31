@@ -30,7 +30,7 @@ The worst outcome of a monitored run is a **false complete signal**. If `io-mon`
 To prevent this:
 
 - `io-mon` defines a completeness enum: `mcComplete` | `mcIncomplete`.
-- **Every uncertainty downgrades to `mcIncomplete`**.
+- **Every loss that `io-mon` detects downgrades to `mcIncomplete`**.
 
 #### How that invariant is actually enforced
 
@@ -205,14 +205,16 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   build and test arm, and a decision on injecting a companion shim into
   32-bit children. Test: `tests/portable/test_linux_shim_compiles_for_every_target.nim`
   (every supported CPU type-checks; i386 is refused by name).
-- **One filesystem view**: a recorded path means what it names in the monitor
-  host's mount namespace and root, because that is where a consumer resolves it.
-  A monitored process whose mount namespace (`/proc/self/ns/mnt`) or root
-  differs from the host's, whether it started that way or changed it with
-  `unshare`, `setns`, `clone(CLONE_NEWNS)`, `chroot` or `pivot_root`, records
-  an event loss naming the transition, and the capture is `mcIncomplete`, as
-  for a process in another pid namespace (`docs/usage.md`, "The
-  descendant guard is not yours to remember").
+- **Filesystem view**: a recorded path means what it names in the monitor host's
+  mount namespace and root, because that is where a consumer resolves it. The
+  shim makes two checks when it scans a process for raw system calls. The
+  process's view of `/proc` must hold and must show the shim's own code and the
+  main executable as the files they were loaded from; otherwise the capture is
+  `mcIncomplete`. And where `/proc/self/maps` doesn't identify a file by itself
+  (btrfs, bcachefs, some overlays), a listed image is recognised only in the
+  host's mount namespace. An image that isn't recognised is scanned like the
+  program's own code; when it is the loader or the C runtime, the capture is
+  `mcIncomplete`.
 - **One active shim per process**: nested monitors can preload two distinct
   shim builds into one child (an inner host puts its shim in front of the
   list it inherited, or an outer exec hook meets a route that names another
@@ -328,7 +330,7 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   given by absolute path, with no `LD_AUDIT`, and with the `LD_LIBRARY_PATH`
   the launcher gave the tree (`REPRO_MONITOR_LIBRARY_PATH` in the settings). Its
   settings capture no less than the run's: every event kind the run captures,
-  the same or full evidence, and no io_uring where the run refuses it (a
+  the same or full evidence, and no `io_uring` where the run refuses it (a
   blessed daemon or a site table it accepts is checked again by the enclosing
   merge). And it announced its own settings file to the enclosing shim
   (`repro_linux_monitor_announce_settings`, which `startMonitor` calls) before
