@@ -3047,6 +3047,53 @@ when defined(linux):
     ## contingent (`NestedContingentLoss`): `startMonitor` records that loss.
     writeListedImages(fragmentDir, paths)
 
+when defined(linux):
+  var ownLauncherDigest {.threadvar.}: tuple[key, digest: string]
+    ## This executable's content digest, kept per thread with the stat
+    ## identity it was computed for, so a host that starts many monitors
+    ## hashes its own file once.
+
+  proc ownLauncherSha256(): string =
+    ## The sha256 of the file this process runs (`/proc/self/exe`), or "".
+    let fd = posix.open("/proc/self/exe", O_RDONLY or O_CLOEXEC)
+    if fd < 0:
+      return ""
+    defer: discard posix.close(fd)
+    var st: Stat
+    if fstat(fd, st) != 0:
+      return ""
+    let key = $st.st_dev & ":" & $st.st_ino & ":" & $st.st_size & ":" &
+      $st.st_mtim.tv_sec.int64 & "." & $st.st_mtim.tv_nsec.int64 & ":" &
+      $st.st_ctim.tv_sec.int64 & "." & $st.st_ctim.tv_nsec.int64
+    if ownLauncherDigest.key == key:
+      return ownLauncherDigest.digest
+    result = contentSha256(fd)
+    if result.len > 0:
+      ownLauncherDigest = (key, result)
+
+  proc nestedLauncherList(paths: seq[string]): string =
+    ## The run's `NestedLaunchersEnvVar`: this host's executable, then each
+    ## requested one, by content. A file that cannot be hashed is left out
+    ## (a nested capture it starts is then a loss, never trusted by name).
+    var digests: seq[string]
+    for d in @[ownLauncherSha256()] & paths.mapIt(fileContentSha256(it)):
+      if d.len == 64 and d notin digests:
+        digests.add d
+    digests.join(",")
+
+  proc announceNestedSettings(path: string): cint =
+    ## Announce this run's settings file to the enclosing shim loaded into
+    ## this process (`repro_linux_monitor_announce_settings`, in the shim). 0
+    ## when accepted; -1 when no shim here exports the call (an older one).
+    type AnnounceProc = proc (path: cstring): cint {.cdecl, gcsafe, raises: [].}
+    proc dlsymDefault(handle: pointer; name: cstring): pointer
+      {.importc: "dlsym", header: "<dlfcn.h>".}
+    let rtldDefault = cast[pointer](0)
+    let sym = dlsymDefault(rtldDefault, "repro_linux_monitor_announce_settings")
+    if sym == nil:
+      return -1
+    cast[AnnounceProc](sym)(cstring(path))
+
 proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
   h.request = request
   h.transportUsed = ctFiles
@@ -3311,10 +3358,20 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # takes its capture values from this file alone and reports its digest;
     # this host keeps the digest, so a process that used any other settings,
     # or none, is a loss in the merge.
+    # The executables that may start a nested capture in this run: this
+    # host's own and the request's, by content (`nestedLauncherList`).
+    spawnEnv[NestedLaunchersEnvVar] = nestedLauncherList(request.nestedLaunchers)
+    spawnEnv[LibraryPathEnvVar] = spawnEnv.getOrDefault("LD_LIBRARY_PATH")
     let settingsFile = writeSettingsFile(h.fragmentDir,
       proc (name: string): string = spawnEnv.getOrDefault(name))
     h.settingsDigest = settingsFile.digest
     spawnEnv[SettingsEnvVar] = settingsFile.path
+    if h.nestedCapture.active:
+      # A host inside an enclosing capture announces these settings through
+      # the enclosing shim before it starts anything, so the enclosing merge
+      # can accept the digest its tree reports. A refusal is the enclosing
+      # shim's to record; this host starts its tree either way.
+      discard announceNestedSettings(settingsFile.path)
 
     let childArgs =
       if request.command.len > 1:
@@ -3404,6 +3461,8 @@ proc startMonitorInner(h: var MonitorHandle; request: FsSnoopRequest) =
     # a real race, just a vanishingly rare one) disables the skip for this
     # monitor and it pays the old exhaustive sweep. Slower, never blinder.
     h.rootStartTicks = procStartTicks(h.rootPid)
+    # A nested hand-off is named by the root it covers (`nested_capture`).
+    setNestedRoot(h.nestedCapture, h.rootPid, h.rootStartTicks)
   elif defined(windows):
     # Windows: same end-to-end flow as macOS, but the injection uses
     # CreateProcess(CREATE_SUSPENDED) + CreateRemoteThread(LoadLibraryW)

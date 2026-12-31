@@ -315,7 +315,42 @@ three nesting levels, inner loss, interruption and real filesystem failures.
   (a sandbox that passes the capture route through), is given the settings
   variable back by the spawn hook and stays complete. A nested launcher
   writes its own file, so its tree's process starts do not carry the
-  enclosing launcher's digest.
+  enclosing launcher's digest; the next item says when the enclosing run
+  accepts them.
+- **Nested launchers**: an io-mon host started inside the run (a build engine
+  that monitors its own actions, a test that runs `runMonitored`) is accepted
+  only when all of the following hold. Its executable is listed in the run's
+  settings by the sha256 of its content (`REPRO_MONITOR_NESTED_LAUNCHERS`):
+  the launcher's own executable always, and each
+  `FsSnoopRequest.nestedLaunchers` / `--nested-launcher` file. It started (by
+  its starting environment, `/proc/self/environ`, which a constructor that
+  runs before the shim's cannot rewrite) with the shim as its only preload,
+  given by absolute path, with no `LD_AUDIT`, and with the `LD_LIBRARY_PATH`
+  the launcher gave the tree (`REPRO_MONITOR_LIBRARY_PATH` in the settings). Its
+  settings capture no less than the run's: every event kind the run captures,
+  the same or full evidence, and no io_uring where the run refuses it (a
+  blessed daemon or a site table it accepts is checked again by the enclosing
+  merge). And it announced its own settings file to the enclosing shim
+  (`repro_linux_monitor_announce_settings`, which `startMonitor` calls) before
+  starting its tree. The shim checks all of this when it accepts the
+  announcement, and refuses it with an event loss otherwise; one process keeps
+  at most 256 announcements. The exec that enters the nested tree with those
+  settings then carries the announcement on its record: the nested digest, the
+  nested run and the exec'ing process's start time. The enclosing merge trusts
+  it only when that process captured with the enclosing settings and its
+  recorded parents lead to the enclosing root. It accepts the nested digest
+  only for that process and its recorded descendants. It reads the nested
+  hand-off only from the nested host's own folder in the fragment directory
+  (`nested-<run>.d`, mode 0700, of this user), and there only the pending
+  marker and the file named for the announced process and its start time, each
+  record stamped with this run and the nested run. An announced run that left
+  no folder is a loss. Every other nested process start, a refused or
+  misplaced announcement, and a hand-off nobody announced are event losses,
+  and the capture is `mcIncomplete`. A listed launcher's behaviour when given
+  hostile arguments is io-mon's own code. A process of the same user that
+  writes into the run directory or into another process's memory is outside
+  this boundary (_Trust boundary_ above). macOS keeps the variables, and its
+  nested hosts are not yet checked this way.
 - **Library initializers**: the loader runs a library's initializers (ELF
   constructors, `DT_INIT`, `DT_INIT_ARRAY`) itself, and they are the program's
   code, so what they read is an input like any other. Each one is either

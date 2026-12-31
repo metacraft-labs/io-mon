@@ -1,12 +1,33 @@
-## Cooperating macOS hosts hand observed child evidence to their enclosing run.
+## Cooperating hosts hand observed child evidence to their enclosing run.
 ## A pending loss fragment remains until publication succeeds, including when
 ## the host dies or abandons its monitor. No dependency observations are invented.
+##
+## On Linux the hand-off lives in a folder of the nested host's own inside the
+## enclosing fragment directory, `nested-<run>.d`, created mode 0700: the
+## pending marker is `pending.iomon-frag`, and the evidence is named by the
+## nested root it covers, `root-<pid>-<start ticks>.iomon-frag`. The enclosing
+## merge reads a folder only for a nested capture the enclosing shim saw
+## announced, for that run and that root (`NestedFolderPrefix`; writer.nim,
+## "NESTED CAPTURES"). On macOS the files stay at the top of the directory.
 import std/[os, strutils]
+when defined(linux):
+  import std/posix
 import io_mon/[encode, types]
 from io_mon/paths import extendedPath
 
 type NestedCapture* = object
-  parentRun, sourceRun, pendingPath, evidencePath: string
+  parentRun, sourceRun, pendingPath, evidencePath, folder: string
+
+const
+  NestedFolderPrefix* = "nested-"
+  NestedFolderSuffix* = ".d"
+    ## Linux: `<prefix><nested run><suffix>`, the nested host's own folder.
+  NestedPendingName* = "pending.iomon-frag"
+  NestedRootPrefix* = "root-"
+    ## Linux: `root-<pid>-<start ticks>.iomon-frag`, the evidence for that root.
+
+proc nestedRootEvidenceName*(rootPid, rootStartTicks: uint64): string =
+  NestedRootPrefix & $rootPid & "-" & $rootStartTicks & ".iomon-frag"
 
 proc active*(capture: NestedCapture): bool = capture.pendingPath.len > 0
 
@@ -28,9 +49,16 @@ proc startNestedCapture*(fragmentDir, parentRun, sourceRun: string): NestedCaptu
   result.parentRun = parentRun
   result.sourceRun = sourceRun
   # sourceRun is the host's freshly generated nonce, not a caller-supplied path.
-  let prefix = fragmentDir / ("nested-" & sourceRun)
-  result.pendingPath = prefix & "-pending.iomon-frag"
-  result.evidencePath = prefix & ".iomon-frag"
+  when defined(linux):
+    result.folder = fragmentDir / (NestedFolderPrefix & sourceRun &
+      NestedFolderSuffix)
+    if posix.mkdir(cstring(result.folder), Mode(0o700)) != 0:
+      raiseOSError(osLastError(), "cannot create " & result.folder)
+    result.pendingPath = result.folder / NestedPendingName
+  else:
+    let prefix = fragmentDir / ("nested-" & sourceRun)
+    result.pendingPath = prefix & "-pending.iomon-frag"
+    result.evidencePath = prefix & ".iomon-frag"
   let file = open(extendedPath(result.pendingPath), fmWrite)
   try:
     file.writeRecord(MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
@@ -54,9 +82,19 @@ proc parentDetail(detail, parentRun, sourceRun: string): string =
       inc pos
   result.add " run=" & parentRun & " nested-run=" & sourceRun
 
+proc setNestedRoot*(capture: var NestedCapture;
+                    rootPid, rootStartTicks: uint64) =
+  ## Linux: the root this hand-off covers, which names its evidence file.
+  if capture.folder.len > 0:
+    capture.evidencePath = capture.folder /
+      nestedRootEvidenceName(rootPid, rootStartTicks)
+
 proc finishNestedCapture*(capture: NestedCapture;
                           records: openArray[MonitorRecord]) =
   if not capture.active:
+    return
+  if capture.evidencePath.len == 0:
+    # No root was started: the pending marker stays, and with it the loss.
     return
   let staging = capture.evidencePath & ".partial"
   try:

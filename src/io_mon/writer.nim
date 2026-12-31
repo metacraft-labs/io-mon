@@ -1,6 +1,8 @@
 import std/[algorithm, atomics, locks, monotimes, os, sets, strutils, tables,
             times]
 from io_mon/paths import extendedPath
+from io_mon/nested_capture import NestedFolderPrefix, NestedFolderSuffix,
+  NestedPendingName, nestedRootEvidenceName
 import io_mon/regular_file
 export regular_file.NonRegularEntryError
 
@@ -4282,6 +4284,119 @@ proc foldObservationIdentity*(records: openArray[MonitorRecord]):
     # arrived.
     result.add (if ok: decoded else: firstSeen[key])
 
+# NESTED CAPTURES (docs/contributors/architecture.md, "Nested launchers"). A
+# nested io-mon host announces its settings through the enclosing shim, and
+# the exec that enters its tree carries the announcement: the nested digest,
+# the nested run and the exec'ing process's start time
+# (`monitor_settings.AnnounceToken`). The merge trusts an announcement only
+# when the process that made it captured with this launcher's settings and
+# its recorded parents lead to this run's root; it then reads that nested
+# run's hand-off from the nested host's own folder, and only the file named
+# for the announced process, and accepts the nested digest only for that
+# process and its recorded descendants in the hand-off.
+const
+  SettingsKey = "settings"            ## monitor_settings.SettingsToken
+  AnnounceKey = "announce"            ## monitor_settings.AnnounceToken
+  AnnounceRunKey = "announce-run"     ## monitor_settings.AnnounceRunToken
+  AnnounceStartKey = "announce-start" ## monitor_settings.AnnounceStartToken
+  NestedRunKey = "nested-run"         ## nested_capture.parentDetail
+  MaxTreeWalk = 4096
+
+type NestedAnnouncement = object
+  pid: uint64
+  startTicks: uint64
+  digest: string
+
+proc isShimProcessStart(r: MonitorRecord): bool =
+  r.kind == mrProcessStart and r.detail.startsWith("linux-preload-hooks")
+
+const ParentConflict = high(uint64)
+  ## A pid recorded with two different parents (a reused pid).
+
+proc parentsByPid(records: openArray[MonitorRecord];
+                  keep: proc (r: MonitorRecord): bool): Table[uint64, uint64] =
+  ## The recorded parent of each pid among the process starts `keep` admits,
+  ## or `ParentConflict`.
+  for r in records:
+    if isShimProcessStart(r) and keep(r):
+      let parent = result.getOrDefault(r.osPid, r.parentOsPid)
+      result[r.osPid] =
+        if parent == r.parentOsPid: parent else: ParentConflict
+
+proc reachesAncestor(parents: Table[uint64, uint64];
+                     pid, ancestor: uint64): bool =
+  ## Whether `pid`'s recorded parent chain, within `parents`, reaches
+  ## `ancestor`. A pid with no record, or with two different parents (a reused
+  ## pid), ends the chain unanswered.
+  var at = pid
+  for _ in 0 ..< MaxTreeWalk:
+    if at == ancestor:
+      return true
+    let parent = parents.getOrDefault(at, ParentConflict)
+    if parent == ParentConflict:
+      return false
+    at = parent
+  false
+
+proc nestedAnnouncements(records: openArray[MonitorRecord];
+                         ownDigest: string; rootPid: uint64;
+                         losses: var seq[string]): Table[string, NestedAnnouncement] =
+  ## The accepted announcements by nested run. One that a process outside
+  ## this run's recorded tree made, that is malformed, or that disagrees with
+  ## another for the same run, is a loss and accepts nothing.
+  # Built only when some exec announces: an ordinary run pays nothing here.
+  var own: Table[uint64, uint64]
+  var ownBuilt = false
+  var refused = initHashSet[string]()
+  for r in records:
+    if r.kind != mrProcessExec or detailToken(r.detail, AnnounceKey).len == 0:
+      continue
+    let run = detailToken(r.detail, AnnounceRunKey)
+    let digest = detailToken(r.detail, AnnounceKey)
+    let start = detailToken(r.detail, AnnounceStartKey)
+    var ticks: BiggestUInt = 0
+    if start.len in 1 .. 19 and start.allCharsInSet(Digits):
+      ticks = parseBiggestUInt(start)
+    if run.len == 0 or digest.len != 64 or ticks == 0 or
+        detailTokenDuplicate(r.detail, AnnounceKey) or
+        detailTokenDuplicate(r.detail, AnnounceRunKey) or
+        detailTokenDuplicate(r.detail, AnnounceStartKey):
+      losses.add "a malformed nested-capture announcement, pid " & $r.osPid
+      if run.len > 0: refused.incl run
+      continue
+    if not ownBuilt:
+      own = parentsByPid(records, proc (r: MonitorRecord): bool =
+        detailToken(r.detail, SettingsKey) == ownDigest and
+          detailToken(r.detail, NestedRunKey).len == 0)
+      ownBuilt = true
+    if rootPid == 0 or not own.hasKey(r.osPid) or
+        not reachesAncestor(own, r.osPid, rootPid):
+      losses.add "a nested capture was announced by pid " & $r.osPid &
+        ", which is not a recorded descendant of this run's root"
+      refused.incl run
+      continue
+    let a = NestedAnnouncement(pid: r.osPid, startTicks: uint64(ticks),
+      digest: digest)
+    if result.hasKey(run) and result[run] != a:
+      losses.add "two different announcements of nested run " & run
+      refused.incl run
+      continue
+    result[run] = a
+  for run in refused:
+    result.del run
+
+when defined(posix):
+  from std/posix import nil
+
+proc privateOwnFolder(path: string): bool =
+  ## A directory (not a link) of this user that no one else can write or list.
+  when defined(posix):
+    var st: posix.Stat
+    posix.lstat(cstring(path), st) == 0 and posix.S_ISDIR(st.st_mode) and
+      st.st_uid == posix.geteuid() and (int(st.st_mode) and 0o077) == 0
+  else:
+    dirExists(path)
+
 proc mergeFragments*(fragmentDir, outputPath: string;
     breakawayReportDir = ""; expectedRootPid: uint64 = 0;
     currentRunId = "";
@@ -4410,9 +4525,17 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # as event loss, like a fragment that cannot be read; it is never skipped
   # silently and never followed.
   var nonRegularFragments: seq[string] = @[]
+  # Nested hosts' hand-off folders (`nested_capture`), read below once the
+  # announcements this run's records hold are known.
+  var nestedFolders: seq[tuple[kind: PathComponent, path: string]]
   if dirExists(extendedPath(fragmentDir)):
     for kind, path in walkDir(extendedPath(fragmentDir)):
-      if kind != pcFile and path.endsWith(".iomon-frag"):
+      let entryName = extractFilename(path)
+      if kind in {pcDir, pcLinkToDir} and entryName.startsWith(NestedFolderPrefix) and
+          entryName.endsWith(NestedFolderSuffix) and
+          entryName.len > NestedFolderPrefix.len + NestedFolderSuffix.len:
+        nestedFolders.add (kind, path)
+      elif kind != pcFile and path.endsWith(".iomon-frag"):
         # A symlink (to anything) or a directory at a fragment's name. The
         # producer writes neither, and following the link would read evidence
         # from outside this capture.
@@ -4482,6 +4605,97 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # runs BEFORE the corrupt-fragment loss injection below so a real corrupt fragment
   # of the CURRENT run is still counted.
   records = dropStaleRunRecords(records, runScope)
+  # NESTED HAND-OFFS (see "NESTED CAPTURES" above). Without a launcher
+  # digest (a host that merges by hand) every folder is read as before. With
+  # one, a folder is read only for an announcement this run's tree made, and
+  # only its pending marker and the file named for the announced process.
+  var nestedLosses: seq[string]
+  let announced =
+    if expectedSettingsDigest.len > 0:
+      nestedAnnouncements(records, expectedSettingsDigest, expectedRootPid,
+        nestedLosses)
+    else:
+      initTable[string, NestedAnnouncement]()
+  var foldersSeen = initHashSet[string]()
+  for (kind, folder) in nestedFolders:
+    let folderName = extractFilename(folder)
+    let run = folderName[NestedFolderPrefix.len ..< folderName.len -
+      NestedFolderSuffix.len]
+    foldersSeen.incl run
+    if kind != pcDir or not privateOwnFolder(folder):
+      nestedLosses.add "nested hand-off " & folderName &
+        " is not a private folder of this user"
+      continue
+    var wanted = ""
+    if expectedSettingsDigest.len > 0:
+      if not announced.hasKey(run):
+        nestedLosses.add "nested hand-off " & folderName &
+          " has no announcement from this run's tree"
+        continue
+      let a = announced[run]
+      wanted = nestedRootEvidenceName(a.pid, a.startTicks)
+    var folderRecords: seq[MonitorRecord]
+    var handedOff = false
+    var entries: seq[(PathComponent, string)]
+    try:
+      for entryKind, entry in walkDir(folder, checkDir = true):
+        entries.add (entryKind, entry)
+    except OSError:
+      nestedLosses.add "nested hand-off " & folderName & " could not be listed"
+      continue
+    for (entryKind, entry) in entries:
+      let entryName = extractFilename(entry)
+      if not entryName.endsWith(".iomon-frag"):
+        continue
+      if entryName != NestedPendingName and wanted.len > 0 and
+          entryName != wanted:
+        nestedLosses.add "nested hand-off " & folderName & " holds " &
+          entryName & ", which is not the announced process's"
+        continue
+      if entryKind != pcFile:
+        nonRegularFragments.add folderName & "/" & entryName
+        continue
+      if entryName != NestedPendingName:
+        handedOff = true
+      try:
+        var cleanEof = true
+        folderRecords.add readFragmentRecordsForMerge(entry, cleanEof)
+        if not cleanEof:
+          inc corruptFragments
+      except NonRegularEntryError:
+        nonRegularFragments.add folderName & "/" & entryName
+      except IOError, OSError:
+        inc unreadableFragments
+    if wanted.len > 0 and not handedOff:
+      nestedLosses.add "nested capture " & run &
+        " was announced, but its hand-off names no announced process"
+    if wanted.len > 0:
+      # An announced hand-off speaks for this run and for its own nested run
+      # only. A record stamped otherwise (a nested host that took another
+      # run's name from its environment) is not a stale leftover to drop
+      # quietly: the announced tree would vanish from the merge with it.
+      var stamped: seq[MonitorRecord]
+      var misstamped = 0
+      for r in folderRecords:
+        if detailTokenDuplicate(r.detail, "run") or
+            detailTokenDuplicate(r.detail, NestedRunKey) or
+            (runScope.len > 0 and detailToken(r.detail, "run") != runScope) or
+            detailToken(r.detail, NestedRunKey) != run:
+          inc misstamped
+        else:
+          stamped.add r
+      if misstamped > 0:
+        nestedLosses.add "nested hand-off " & folderName & " holds " &
+          $misstamped & " record(s) stamped for another run"
+      folderRecords = move(stamped)
+    records.add dropStaleRunRecords(folderRecords, runScope)
+  for run in announced.keys:
+    if run notin foldersSeen:
+      nestedLosses.add "nested capture " & run &
+        " was announced, but left no hand-off folder"
+  for loss in nestedLosses:
+    records.add MonitorRecord(kind: mrEventLoss, observationKind: moEventLoss,
+      detail: loss)
   if acceptedSiteTable.len > 0:
     var kept = newSeqOfCap[MonitorRecord](records.len)
     for r in records:
@@ -4517,13 +4731,35 @@ proc mergeFragments*(fragmentDir, outputPath: string;
   # recorded here cannot stand for what it did. One loss names them. After
   # the stale-run drop, so a previous run's processes in a reused directory
   # are not counted. (`settings` is `monitor_settings.SettingsToken`.)
+  # A nested run's processes carry its digest instead, and are accepted only
+  # as the announced process and its recorded descendants in that run's
+  # hand-off ("NESTED CAPTURES" above).
   if expectedSettingsDigest.len > 0:
+    var nestedParents: Table[string, Table[uint64, uint64]]
+    for key, a in announced:
+      let run = key
+      let digest = a.digest
+      nestedParents[run] = parentsByPid(records, proc (r: MonitorRecord): bool =
+        detailToken(r.detail, NestedRunKey) == run and
+          detailToken(r.detail, SettingsKey) == digest)
     var foreign = 0
     var pids: seq[string]
     for r in records:
-      if r.kind == mrProcessStart and r.detail.startsWith("linux-preload-hooks") and
-          (detailTokenDuplicate(r.detail, "settings") or
-           detailToken(r.detail, "settings") != expectedSettingsDigest):
+      if not isShimProcessStart(r):
+        continue
+      let digest = detailToken(r.detail, SettingsKey)
+      let run = detailToken(r.detail, NestedRunKey)
+      let accepted =
+        if detailTokenDuplicate(r.detail, SettingsKey) or
+            detailTokenDuplicate(r.detail, NestedRunKey):
+          false
+        elif digest == expectedSettingsDigest and run.len == 0:
+          true
+        elif announced.hasKey(run) and digest == announced[run].digest:
+          reachesAncestor(nestedParents[run], r.osPid, announced[run].pid)
+        else:
+          false
+      if not accepted:
         inc foreign
         if pids.len < 8:
           pids.add $r.osPid

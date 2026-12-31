@@ -943,6 +943,14 @@ type
       ## A launcher that runs this host in a user namespace not mapping root
       ## also names what `defaultListedImages` returns OUTSIDE that namespace,
       ## since the ownership it judges by cannot be seen inside.
+    nestedLaunchers*: seq[string]
+      ## Linux: further executables that may start a nested capture inside
+      ## this run (an io-mon host the tree runs, such as a build engine), each
+      ## listed by the sha256 of its content, in the run's settings
+      ## (`monitor_settings.NestedLaunchersEnvVar`). The launcher's own
+      ## executable is always listed. A nested capture whose launcher is not
+      ## listed, or that did not announce its settings, leaves the run
+      ## incomplete (docs/contributors/architecture.md, "Nested launchers").
     inlineSiteTables*: string
       ## Linux x86-64: a path this host can open (normally
       ## `/proc/<pid>/fd/<n>`) naming a SEALED inline site table file produced

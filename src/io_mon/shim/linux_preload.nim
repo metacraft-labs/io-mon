@@ -1587,6 +1587,30 @@ void repro_linux_monitor_shim_image_marker(void) {
   __asm__ volatile("");
 }
 
+/* A nested io-mon host announces the settings file of its own run before it
+ * starts that run's tree (src/io_mon/monitor_settings.nim, "NESTED
+ * LAUNCHER"). Returns 0 when this shim accepted it; a refusal is recorded by
+ * the shim as a loss. The checks are in `repro_linux_announce_settings_impl`. */
+#include <limits.h>
+#include <stdlib.h>
+extern int repro_linux_announce_settings_impl(char *path);
+__attribute__((visibility("default")))
+int repro_linux_monitor_announce_settings(const char *path) {
+  return repro_linux_announce_settings_impl((char *)path);
+}
+
+/* The canonical path of this shim's own image, into `out`; its length, or -1. */
+int repro_linux_own_shim_image(char *out, int cap) {
+  Dl_info info;
+  char real[PATH_MAX];
+  if (dladdr((void *)&repro_linux_monitor_shim_image_marker, &info) == 0 ||
+      info.dli_fname == 0 || realpath(info.dli_fname, real) == 0) return -1;
+  size_t n = strlen(real);
+  if (n + 1 > (size_t)cap) return -1;
+  memcpy(out, real, n + 1);
+  return (int)n;
+}
+
 extern void *ct_linux_preload_real_dlsym(void *handle, char *name);
 extern void *ct_linux_preload_real_dlopen(char *path, int flags);
 
@@ -5033,6 +5057,182 @@ proc emitEventLoss(detail: string; result: int64 = 0) {.raises: [].} =
   record.detail = detail
   record.result = result
   emitRecord(record)
+
+# A NESTED LAUNCHER (io_mon/monitor_settings, "NESTED LAUNCHER"). An io-mon
+# host running in this run writes settings of its own for the tree it starts,
+# so that tree reports another digest. The host announces its settings file
+# here first. This shim accepts the announcement only when this process runs
+# an executable the run's settings list, by content, and it started with no
+# preload but this shim and no audit library. An accepted announcement is
+# kept, and the exec that enters the nested tree with those settings carries
+# it on its record (`emitExecAttempt`): the digest, the nested run and this
+# process's start time. Nothing else is trusted: the enclosing merge accepts
+# the nested digest only for that process and its recorded descendants, and
+# only when the announcing process itself descends from the run's root.
+type Announcement = object
+  path, digest, run: string
+
+const MaxAnnouncements = 256
+  ## Slots are never reused (an exec in a fork child reads them without the
+  ## lock); past this, an announcement is refused, a loss and not a hang.
+var gAnnouncements: array[MaxAnnouncements, Announcement]
+var gAnnouncementCount: int
+  ## Entries below this are complete and never change; written under
+  ## `gAnnounceLock` with a release store, read with an acquire load (an exec
+  ## in a fork child reads them without the lock).
+var gAnnounceLock: int32
+var gExeIdentity, gExeDigest: string
+  ## The last `/proc/self/exe` hashed, by `fileIdentity`, under the lock.
+const AnnounceLockSpins = 200_000
+  ## A fork child can inherit the lock held by a thread that does not exist
+  ## in it; after this many yields the announcement is refused instead.
+
+proc ownShimImage(output: cstring; cap: cint): cint
+  {.importc: "repro_linux_own_shim_image", raises: [].}
+proc c_realpath(path, resolved: cstring): cstring
+  {.importc: "realpath", header: "<stdlib.h>", raises: [].}
+proc c_strncmp(a, b: cstring; n: csize_t): cint
+  {.importc: "strncmp", header: "<string.h>", raises: [].}
+proc auditImageCount(output: cstring; cap: cint): cint
+  {.importc: "repro_linux_audit_images", raises: [].}
+proc c_sched_yield(): cint {.importc: "sched_yield", header: "<sched.h>",
+  raises: [].}
+
+proc narrowerThanThisRun(nested: LauncherSettings): string {.raises: [].} =
+  ## Why the nested settings would capture less than this run does, or "".
+  ## Interest, evidence and io_uring are compared here; a blessed daemon or a
+  ## site table the nested host accepts is checked again by the enclosing
+  ## merge, which decides exemptions itself.
+  let interest = shimInterestFromEnv(nested.value("REPRO_MONITOR_INTEREST"))
+  if not (gInterest <= interest):
+    return "the announced settings capture fewer kinds of event than this run"
+  let scope =
+    if nested.value("REPRO_MONITOR_COLLECTION_EVIDENCE").len > 0: esFull
+    else: parseEvidenceScopeToken(nested.value("REPRO_MONITOR_EVIDENCE"))
+  if scope != esFull and scope != gEvidenceScope:
+    return "the announced settings record less evidence than this run"
+  if launcherSettings.value("REPRO_MONITOR_IO_URING") != "allow" and
+      nested.value("REPRO_MONITOR_IO_URING") == "allow":
+    return "the announced settings allow io_uring, which this run refuses"
+  ""
+
+proc announceSettingsLocked(path, listed: string): string {.raises: [].} =
+  let identity = fileIdentity("/proc/self/exe")
+  let exeDigest =
+    if identity.len > 0 and identity == gExeIdentity: gExeDigest
+    else: fileContentSha256("/proc/self/exe")
+  if identity.len > 0 and exeDigest.len > 0:
+    gExeIdentity = identity
+    gExeDigest = exeDigest
+  if not listsLauncher(listed, exeDigest):
+    return "this executable is not a listed nested launcher (sha256 " &
+      (if exeDigest.len > 0: exeDigest else: "unknown") & ")"
+  # The environment this process STARTED with: a constructor that ran before
+  # this shim's (glibc runs them in reverse load order) could have rewritten
+  # the live one.
+  let audit0 = initialEnvironment("LD_AUDIT")
+  let preload0 = initialEnvironment("LD_PRELOAD")
+  let libraryPath0 = initialEnvironment("LD_LIBRARY_PATH")
+  if not (audit0.ok and preload0.ok and libraryPath0.ok):
+    return "this process's starting environment cannot be read"
+  if audit0.value.len > 0:
+    return "this process started with LD_AUDIT"
+  if libraryPath0.value != launcherSettings.value(LibraryPathEnvVar):
+    return "this process started with an LD_LIBRARY_PATH the launcher did not give the tree"
+  var audit = newString(256)
+  if auditImageCount(cstring(audit), cint(audit.len)) > 0:
+    return "a loaded object names an audit library"
+  var own = newString(4096)
+  let n = ownShimImage(cstring(own), cint(own.len))
+  if n <= 0:
+    return "this shim's own image cannot be resolved"
+  own.setLen(n)
+  var preloaded = false
+  for entry in preload0.value.split({':', ' '}):
+    if entry.len == 0:
+      continue
+    var real = newString(4096)
+    if not entry.startsWith("/") or
+        c_realpath(cstring(entry), cstring(real)) == nil or
+        $cstring(real) != own:
+      return "this process started with a preload other than this shim"
+    preloaded = true
+  if not preloaded:
+    return "this process started without this shim in LD_PRELOAD"
+  if path.len == 0 or path == getEnv(SettingsEnvVar):
+    return "no settings of its own"
+  let nested = readSettings(path)
+  if not nested.ok:
+    return "the announced settings are not a launcher's (" & nested.problem & ")"
+  let run = nested.value("REPRO_MONITOR_SESSION")
+  if run.len == 0 or run == runId or ' ' in run:
+    return "the announced settings name no run of their own"
+  let narrower = narrowerThanThisRun(nested)
+  if narrower.len > 0:
+    return narrower
+  let count = atomicLoadN(addr gAnnouncementCount, ATOMIC_RELAXED)
+  if count >= MaxAnnouncements:
+    return "too many nested captures in one process"
+  gAnnouncements[count] = Announcement(path: path, digest: nested.digest,
+    run: run)
+  atomicStoreN(addr gAnnouncementCount, count + 1, ATOMIC_RELEASE)
+  ""
+
+proc announceSettings(path: string): string {.raises: [].} =
+  ## "" when accepted, else why not.
+  if not launcherSettings.ok:
+    return "this process captures without the launcher's settings"
+  let listed = launcherSettings.value(NestedLaunchersEnvVar)
+  if listed.len == 0:
+    return "the run lists no nested launcher"
+  var spins = 0
+  var unlocked = 0'i32
+  while not atomicCompareExchangeN(addr gAnnounceLock, addr unlocked, 1'i32,
+                                   false, ATOMIC_ACQUIRE, ATOMIC_RELAXED):
+    unlocked = 0'i32
+    inc spins
+    if spins > AnnounceLockSpins:
+      return "another announcement in this process did not finish"
+    discard c_sched_yield()
+  result = announceSettingsLocked(path, listed)
+  atomicStoreN(addr gAnnounceLock, 0'i32, ATOMIC_RELEASE)
+
+proc repro_linux_announce_settings_impl(path: cstring): cint
+    {.exportc, cdecl, raises: [].} =
+  result = 1
+  if not initialized or path == nil:
+    return
+  # Read and hashed muted (none of it is the program's I/O); the refusal is
+  # recorded after, since a muted shim publishes nothing.
+  var refusal = "the announcement could not be checked"
+  withShimMuted:
+    refusal = announceSettings($path)
+  if refusal.len == 0:
+    result = 0
+  else:
+    emitEventLoss("nested launcher announcement refused: " & refusal)
+
+proc announcementTokens(envp: cstringArray): string {.raises: [].} =
+  ## The tokens for an exec whose environment names an announced settings
+  ## file, else "". Cheap when nothing was announced: one load.
+  let count = atomicLoadN(addr gAnnouncementCount, ATOMIC_ACQUIRE)
+  if count == 0 or envp == nil:
+    return ""
+  const prefix = SettingsEnvVar & "="
+  var i = 0
+  while envp[i] != nil:
+    let entry = envp[i]
+    if c_strncmp(entry, prefix, csize_t(prefix.len)) == 0:
+      let value = $cast[cstring](cast[uint](entry) + uint(prefix.len))
+      for k in 0 ..< count:
+        if gAnnouncements[k].path == value:
+          return AnnounceToken & "=" & gAnnouncements[k].digest & " " &
+            AnnounceRunToken & "=" & gAnnouncements[k].run & " " &
+            AnnounceStartToken & "=" &
+            $linuxProcStartTicksSys(ledgerSyscall, int(c_getpid()))
+      return ""
+    inc i
+  ""
 
 # ---------------------------------------------------------------------------
 # LIBRARY-LOAD OBSERVATION (`mcapLibraryLoad`) — see the long design note above
@@ -9272,6 +9472,8 @@ proc emitExecAttempt(path: cstring; envp: cstringArray) {.raises: [].} =
   var record = baseRecord(mrProcessExec, moExecute)
   if path != nil:
     record.path = $path
+  # The exec that enters an announced nested capture says so.
+  record.detail = announcementTokens(envp)
   emitRecord(record)
   # An exec into an image the loader will not inject this shim into (another
   # ELF class or machine, static, or a `#!` script whose interpreter is one of

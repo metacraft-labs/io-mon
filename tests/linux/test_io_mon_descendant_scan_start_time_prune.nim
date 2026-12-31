@@ -341,12 +341,21 @@ suite "io-mon detached-descendant scan start-time prune":
     check assignments[0] == "h.rootStartTicks = procStartTicks(h.rootPid)"
 
     # And the sweep is handed that field and nothing else: the ONE read of it
-    # is the argument of the ONE call to the grace wait.
+    # outside the nested hand-off is the argument of the ONE call to the grace
+    # wait. The hand-off reads it only to name the file of the root it covers
+    # (`nested_capture.setNestedRoot`), exactly once, and passes it nowhere
+    # else.
+    const handOffRead = "setNestedRoot(h.nestedCapture, h.rootPid, h.rootStartTicks)"
     var readIndices: seq[int] = @[]
+    var handOffReads = 0
     for i, line in code:
       if "h.rootStartTicks" in line and not line.contains("h.rootStartTicks ="):
-        readIndices.add i
+        if line == handOffRead:
+          inc handOffReads
+        else:
+          readIndices.add i
     checkpoint("reads: " & $readIndices.mapIt(code[it]))
+    check handOffReads == 1
     check readIndices.len == 1
     check readIndices[0] > 0
     let callSite = code[readIndices[0] - 1] & " " & code[readIndices[0]]

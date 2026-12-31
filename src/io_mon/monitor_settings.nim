@@ -17,6 +17,14 @@
 ## mode: the program runs as the same user and could rewrite the file, but
 ## not the digest in the launcher's memory.
 ##
+## A NESTED LAUNCHER (an io-mon host started inside the run) writes settings
+## of its own, so its tree reports another digest. The enclosing merge accepts
+## that digest only when the nested launcher ANNOUNCED it through the
+## enclosing shim and the process descends from the announcement
+## (`AnnounceToken`; docs/contributors/architecture.md, "Nested launchers").
+## The enclosing settings list the launchers allowed to announce, by the
+## sha256 of their content (`NestedLaunchersEnvVar`).
+##
 ## The format: a header line, then `NAME=VALUE` lines in `SettingsNames`
 ## order, one for each variable the launcher set to a non-empty value. A value
 ## never contains a newline (the writer refuses one). The parser accepts
@@ -36,12 +44,29 @@ const
   SettingsNone* = "none"
     ## The token's value for a process that found no settings it could use.
   SettingsHeader = "io-mon-settings 1"
+  NestedLaunchersEnvVar* = "REPRO_MONITOR_NESTED_LAUNCHERS"
+    ## The executables allowed to announce a nested capture: a comma-separated
+    ## list of the sha256 of each file's content, the launcher's own first.
+  AnnounceToken* = "announce"
+    ## On an exec record: the digest of the nested settings the exec enters,
+    ## which the enclosing shim accepted from this process's launcher.
+  AnnounceRunToken* = "announce-run"
+    ## On the same record: the nested run's id (its `REPRO_MONITOR_SESSION`).
+  AnnounceStartToken* = "announce-start"
+    ## On the same record: the exec'ing process's kernel start time (field 22
+    ## of `/proc/self/stat`), which an exec keeps.
+  LibraryPathEnvVar* = "REPRO_MONITOR_LIBRARY_PATH"
+    ## The `LD_LIBRARY_PATH` the launcher gave the tree (absent when none). A
+    ## nested launcher must have started with exactly this value: a library
+    ## path the program chose can swap the libraries of a listed executable
+    ## whose own content still matches.
   SettingsNames* = [
     "REPRO_MONITOR_FRAGMENT_DIR", "REPRO_MONITOR_SESSION",
     "REPRO_MONITOR_DEP_SHM", "REPRO_MONITOR_APP_ID",
     "REPRO_MONITOR_SHIM_LIB", "REPRO_MONITOR_INTEREST",
     "REPRO_MONITOR_EVIDENCE", "REPRO_MONITOR_COLLECTION_EVIDENCE",
-    "REPRO_MONITOR_IO_URING", SiteTableEnv, BlessedDaemonEnvVar]
+    "REPRO_MONITOR_IO_URING", SiteTableEnv, BlessedDaemonEnvVar,
+    NestedLaunchersEnvVar, LibraryPathEnvVar]
     ## Every variable whose value the shim takes from the settings. The
     ## per-exec generation (`REPRO_MONITOR_EXEC_GEN`) is not a run setting.
 
@@ -117,6 +142,76 @@ proc readSettings*(path: string): LauncherSettings {.raises: [].} =
   parseSettings(text)
 
 var O_NOFOLLOW_S {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+proc contentSha256*(fd: cint): string {.raises: [].} =
+  ## The sha256 (hex) of the regular file open at `fd`, read from its start;
+  ## "" when it is not a regular file, cannot be read, or changed while it
+  ## was read (its stat identity before and after differ).
+  var before, after: Stat
+  if fstat(fd, before) != 0 or not S_ISREG(before.st_mode):
+    return ""
+  var state = initSha256()
+  var buf = newSeq[byte](1 shl 16)
+  var offset = 0
+  while true:
+    let n = pread(fd, addr buf[0], buf.len, Off(offset))
+    if n < 0:
+      return ""
+    if n == 0:
+      break
+    state.update(buf.toOpenArray(0, n - 1))
+    offset += n
+  if fstat(fd, after) != 0 or before.st_dev != after.st_dev or
+      before.st_ino != after.st_ino or before.st_size != after.st_size or
+      before.st_mtim.tv_sec != after.st_mtim.tv_sec or
+      before.st_mtim.tv_nsec != after.st_mtim.tv_nsec or
+      before.st_ctim.tv_sec != after.st_ctim.tv_sec or
+      before.st_ctim.tv_nsec != after.st_ctim.tv_nsec or
+      offset != int(after.st_size):
+    return ""
+  sha256Hex(state.finish())
+
+proc fileContentSha256*(path: string): string {.raises: [].} =
+  ## `contentSha256` of the file at `path` (links followed), or "".
+  let fd = posix.open(cstring(path), O_RDONLY or O_CLOEXEC)
+  if fd < 0:
+    return ""
+  result = contentSha256(fd)
+  discard posix.close(fd)
+
+proc fileIdentity*(path: string): string {.raises: [].} =
+  ## Device, inode, size and modification time of the file at `path` (links
+  ## followed), or "": a cache key for `fileContentSha256`.
+  var st: Stat
+  if posix.stat(cstring(path), st) != 0:
+    return ""
+  $st.st_dev.uint64 & ":" & $st.st_ino.uint64 & ":" & $int64(st.st_size) &
+    ":" & $int64(st.st_mtim.tv_sec) & "." & $int64(st.st_mtim.tv_nsec)
+
+proc initialEnvironment*(name: string): tuple[ok: bool, value: string]
+    {.raises: [].} =
+  ## The value `name` had when this process started, from
+  ## `/proc/self/environ` (the exec's own environment block, which `setenv`
+  ## and `putenv` do not change). `ok` is false when the block cannot be read.
+  var data: string
+  try:
+    data = readFile("/proc/self/environ")
+  except IOError, OSError:
+    return (false, "")
+  let prefix = name & "="
+  for entry in data.split('\0'):
+    if entry.startsWith(prefix):
+      return (true, entry[prefix.len .. ^1])
+  (true, "")
+
+proc listsLauncher*(launchers, digest: string): bool {.raises: [].} =
+  ## Whether `digest` is one of the comma-separated `launchers`.
+  if digest.len != 64:
+    return false
+  for entry in launchers.split(','):
+    if entry == digest:
+      return true
+  false
 
 proc writeSettingsFile*(fragmentDir: string;
                         lookup: proc (name: string): string):

@@ -63,6 +63,14 @@ import build_test_cli
 import control_shell
 import unmonitored_env
 
+proc procStartTicks(pid: int): uint64 =
+  ## Field 22 of /proc/<pid>/stat: the process's start time, as the shim and
+  ## the launcher read it.
+  let stat = readFile("/proc/" & $pid & "/stat")
+  let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+  uint64(parseBiggestUInt(fields[19]))
+
+
 const repoRoot = currentSourcePath().parentDir().parentDir().parentDir()
 const FakeShimEnv = "IO_MON_TEST_FAKE_SHIM"
 
@@ -201,13 +209,16 @@ if paramCount() == 4 and paramStr(1) == "--host":
     env["REPRO_MONITOR_EXEC_GEN"] = "0"
     env["LD_PRELOAD"] = innerShim
     # A route of its own has settings of its own, as `startMonitor` writes
-    # them (io_mon/monitor_settings); the enclosing run's would win.
+    # them (io_mon/monitor_settings). This host does not announce them, as
+    # `startMonitor` would, so the enclosing run cannot accept its tree.
     let settingsFile = writeSettingsFile(fragments,
       proc (name: string): string = env.getOrDefault(name))
     env[SettingsEnvVar] = settingsFile.path
     let child = startProcess(getAppFilename(), args = reader, env = env,
       options = {poParentStreams})
     let childPid = child.processID
+    var handOff = capture
+    setNestedRoot(handOff, uint64(childPid), procStartTicks(childPid))
     let code = child.waitForExit()
     child.close()
     doAssert code == 0, "inner reader failed"
@@ -218,7 +229,7 @@ if paramCount() == 4 and paramStr(1) == "--host":
       setRecords = @[MonitorRecord(kind: mrEventLoss,
         observationKind: moEventLoss, detail: NestedContingentLoss)],
       listedImages = listed)
-    finishNestedCapture(capture, inner.records)
+    finishNestedCapture(handOff, inner.records)
   doAssert readFile(work / "outer-input") == "outer"
   quit(0)
 
@@ -345,25 +356,36 @@ void repro_linux_monitor_shim_image_marker(void) {}
           it.path in [shim, second, expandFilename(shim), expandFilename(second)])
 
         let outer = readMonitorDepFile(nested / "outer.iomon")
-        checkpoint("outer losses=" &
-          $outer.records.filterIt(it.kind == mrEventLoss).mapIt(it.detail))
+        let outerLosses = outer.records.filterIt(it.kind == mrEventLoss).
+          mapIt(it.detail)
+        checkpoint("outer losses=" & $outerLosses)
         if order == "fake-preload":
           check outer.records.exemptionsOf(fakePrefix) == 0
         # The enclosing capture is graded on its own merge: the inner run's
         # contingency is not forwarded to it.
         check not outer.records.anyIt(it.detail == NestedContingentLoss)
-        # The inner tree captured with the inner launcher's settings, which
-        # the enclosing launcher did not issue, and nothing yet lets the
-        # enclosing run verify that launcher: that is its one loss.
-        let outerLosses = outer.records.filterIt(it.kind == mrEventLoss)
-        check outerLosses.len > 0
-        check outerLosses.allIt(it.detail.startsWith(
-          "capture settings the launcher did not issue"))
-        check outer.completeness == mcIncomplete
         check outer.records.anyIt(it.kind == mrFileRead and
           it.path == nested / "outer-input")
-        check outer.records.anyIt(it.kind == mrFileRead and
-          it.path == nested / "inner-input")
+        case order
+        of "inherited":
+          # `startMonitor` in this program, which the enclosing run lists as
+          # its own launcher, announced the inner settings: the enclosing
+          # run accepts the inner tree and holds its evidence.
+          check outerLosses.len == 0
+          check outer.completeness == mcComplete
+          check outer.records.anyIt(it.kind == mrFileRead and
+            it.path == nested / "inner-input")
+        of "fake-preload":
+          # The nested host started with a preload beside the shim, so the
+          # enclosing shim refused its announcement.
+          check outerLosses.anyIt(it.startsWith(
+            "nested launcher announcement refused: this process started " &
+            "with a preload other than this shim"))
+          check outer.completeness == mcIncomplete
+        else:
+          # A route built by hand is never announced.
+          check outerLosses.anyIt("has no announcement" in it)
+          check outer.completeness == mcIncomplete
 
 # ----------------------------------------------------------------------
 # The second-shim-image block, folded in from

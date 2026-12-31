@@ -75,6 +75,8 @@ proc runParams(visibility: string): NimNode {.compileTime.} =
       help = "Linux: whether the monitored processes may create io_uring rings: refuse (the default: io_uring_setup fails with ENOSYS, as on a kernel without io_uring) or allow (rings are created, and a capture whose processes use one is never complete)"
     flag exemptImage is seq[string], repeated = true, visibility = `vis`,
       help = "Linux: a file of the build's declared toolchain whose raw system calls may go untrapped, its C runtime and loader included; listed by identity, never by name or path, repeatable"
+    flag nestedLauncher is seq[string], repeated = true, visibility = `vis`,
+      help = "Linux: an executable that may start a nested io-mon capture inside this run, such as a build engine; listed by the sha256 of its content, repeatable (io-mon's own executable is always listed)"
     boolFlag captureStdio is bool, visibility = `vis`,
       help = "Capture the command's merged standard output and error instead of passing them through"
     flag captureStdioPath is Option[string], visibility = `vis`,
