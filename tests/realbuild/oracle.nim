@@ -224,8 +224,23 @@ proc cargoDeclaredDeps(crateDir: string): HashSet[string] =
 proc parseStraceReads(logPath: string): HashSet[string] =
   ## Extract the paths a `strace -f -e trace=openat,open` log shows successfully
   ## opened for reading (O_RDONLY, numeric fd >= 0), resolved + confirmed to exist.
+  ## strace splits a call that another process interrupts over two lines,
+  ## `PID openat(... <unfinished ...>` and `PID <... openat resumed>) = FD`; they
+  ## are joined here, or the read would be missed.
   if not fileExists(logPath): return
-  for line in readFile(logPath).splitLines():
+  var unfinished = initTable[string, string]()
+  for rawLine in readFile(logPath).splitLines():
+    var line = rawLine
+    let pid = line.split(' ', 1)[0]
+    let cut = line.find("<unfinished ...>")
+    if cut >= 0:
+      unfinished[pid] = line[0 ..< cut]
+      continue
+    let resumed = line.find(" resumed>")
+    if resumed >= 0:
+      var start: string
+      if not unfinished.pop(pid, start): continue
+      line = start & line[resumed + " resumed>".len .. ^1]
     # ... openat(AT_FDCWD, "PATH", O_RDONLY|... ) = <fd>
     if "O_RDONLY" notin line: continue
     if "O_WRONLY" in line or "O_RDWR" in line: continue
@@ -489,9 +504,67 @@ proc isSourceOrHeaderInput(path, projDir: string): bool =
   let (_, _, ext) = splitFile(path)
   ext in [".c", ".h", ".hpp", ".hh", ".cc", ".cpp", ".cxx", ".inc", ".gch", ".i"]
 
+const
+  KillLandedMarker = "oracle-kill-landed"
+    ## Printed by the script after it has ended the compiler of its build.
+  KilledBuildScript = """
+# Build ./build from clean and SIGKILL its compiler in the middle of the compile.
+# A clean start matters: with nothing left to compile there is nothing to kill
+# and nothing to compare.
+ninja -C build -t clean >/dev/null || exit 99
+
+descendants() {
+  local child
+  for child in $(< "/proc/$1/task/$1/children"); do
+    echo "$child"; descendants "$child"
+  done
+}
+
+# The process that compiles C, known by its program file, cc1 (gcc) or clang. The
+# process name isn't enough: the nix compiler wrapper is a bash script that is
+# called `clang` too and runs the real one as its child, which would survive a
+# kill of the wrapper.
+is_compiler() {
+  local exe
+  exe=$(readlink "/proc/$1/exe"); exe=${exe##*/}
+  [[ $exe =~ ^(cc1|clang(-[0-9]+)?)$ ]]
+}
+
+# Whether the compiler has read its source. A short fixed time won't do: under
+# the monitor, clang spends seconds of CPU time on its start-up. clang keeps the
+# source mapped. gcc's cc1 starts fast, then reads and closes the source, early
+# in a compile many times longer than the 5 s of CPU time asked for here.
+has_read_source() {
+  local stat
+  if [[ $(readlink "/proc/$1/exe") != */cc1 ]]; then
+    grep -q '/src/big\.c$' "/proc/$1/maps"; return
+  fi
+  read -r stat < "/proc/$1/stat" || return 1
+  set -- ${stat##*) }
+  [ "${12}" -ge "$five_seconds" ]    # utime, field 14 of the whole line
+}
+
+five_seconds=$(( $(getconf CLK_TCK) * 5 ))
+ninja -C build & ninja=$!
+# Only descendants of this ninja are looked at. A kill by name alone would end
+# every compile of the user account.
+killed=
+while [ -z "$killed" ] && kill -0 "$ninja"; do
+  sleep 0.05
+  for pid in $(descendants "$ninja"); do
+    is_compiler "$pid" && has_read_source "$pid" || continue
+    sleep 0.3    # a little further into the compile
+    kill -9 "$pid" && killed=$pid && break
+  done
+done 2>/dev/null
+[ -n "$killed" ] && echo """ & KillLandedMarker & """
+
+wait "$ninja"    # and end with ninja's own exit code
+"""
+
 proc batteryD_realBuildKill(workdir: string) =
   ## SIGKILL a real compiler subprocess mid-flight in a ninja build and assert
-  ## io-mon stays honest. A large generated TU keeps cc1 alive long enough to be
+  ## io-mon stays honest. A large generated TU keeps the compiler alive long enough to be
   ## hit; configure runs UNMONITORED so only the compile/link is monitored.
   ##
   ## LF-7 SEMANTICS (the part-3 clarification): the shim publishes each read
@@ -515,8 +588,8 @@ proc batteryD_realBuildKill(workdir: string) =
   ## FAILS here.
   let proj = workdir / "killbuild"
   removeDir(proj); createDir(proj / "src")
-  # A TU large enough that cc1 lives several seconds under -O2, so a mid-flight
-  # SIGKILL reliably intercepts it (empirically ~1s per ~1000 funcs at -O2).
+  # A TU large enough that the compiler works on it for many seconds under -O2, so a mid-flight
+  # SIGKILL reliably intercepts it.
   const NFuncs = 8000
   var big = "#include <stdio.h>\n"
   for i in 0 ..< NFuncs: big.add "int f" & $i & "(int x){return x*" & $i & "+" & $i & ";}\n"
@@ -533,14 +606,8 @@ proc batteryD_realBuildKill(workdir: string) =
   if cfgCode != 0:
     fail "battery D kill: cmake configure failed: " & cfgOut
     return
-  # Killer uses EXACT comm match (pkill -x cc1) so it cannot match the wrapping
-  # bash script's own text (which contains the literal "cc1"). It fires for ~12s
-  # to cover the whole compile; ninja's real exit code is preserved (NOT masked).
-  let script = "( for _ in $(seq 1 240); do pkill -9 -x cc1 2>/dev/null; " &
-    "pkill -9 -x cc1plus 2>/dev/null; sleep 0.05; done ) & kpid=$!\n" &
-    "ninja -C build; rc=$?\n" &
-    "kill \"$kpid\" 2>/dev/null; wait \"$kpid\" 2>/dev/null\n" &
-    "exit $rc"
+  let bigC = realp(proj / "src" / "big.c")
+  let script = KilledBuildScript
 
   # ==========================================================================
   # RUN A — the pure LF-7 scenario: SIGKILL under io-mon directly (no strace).
@@ -555,22 +622,27 @@ proc batteryD_realBuildKill(workdir: string) =
   # is NOT a false complete, so it degrades to a WARN rather than a hard failure.
   # ==========================================================================
   let capA = capture(workdir / "killbuild-kill.iomon", @["bash", "-c", script], proj)
+  if capA.code == 0 or KillLandedMarker notin capA.output:
+    # Without a landed kill neither run says anything about a killed build.
+    fail "battery D kill (run A): no kill landed on this build's compiler " &
+      "(build exit " & $capA.code & "); output: " & capA.output
+    return
+  if bigC notin observedPaths(capA.dep):
+    fail "battery D kill (run A): the killed compiler's source " & bigC &
+      " is missing from the capture (" & $capA.dep.completeness & ")"
+    return
   ok "battery D kill (run A, direct): depfile produced despite mid-flight SIGKILL " &
     "(build exit " & $capA.code & ")"
-  if capA.code != 0:
-    if capA.dep.completeness == mcComplete:
-      ok "battery D kill (run A): cleanly-SIGKILLed build (exit " & $capA.code &
-        ") is mcComplete — LF-7: unbuffered publish-before-return captures every " &
-        "already-performed read, so a clean kill does NOT downgrade completeness " &
-        "(kills don't spuriously defeat caching)"
-    else:
-      echo "  [WARN] battery D kill (run A): killed build reported " &
-        $capA.dep.completeness & " (honest — a kill that raced an exec-accounting " &
-        "boundary; never a false complete). LF-7 expects mcComplete for a " &
-        "fully-observed kill."
+  if capA.dep.completeness == mcComplete:
+    ok "battery D kill (run A): cleanly-SIGKILLed build (exit " & $capA.code &
+      ") is mcComplete — LF-7: unbuffered publish-before-return captures every " &
+      "already-performed read, so a clean kill does NOT downgrade completeness " &
+      "(kills don't spuriously defeat caching)"
   else:
-    echo "  [WARN] battery D kill (run A): compile finished before a kill landed " &
-      "(build exit 0); completeness=" & $capA.dep.completeness
+    echo "  [WARN] battery D kill (run A): killed build reported " &
+      $capA.dep.completeness & " (honest — a kill that raced an exec-accounting " &
+      "boundary; never a false complete). LF-7 expects mcComplete for a " &
+      "fully-observed kill."
 
   # ==========================================================================
   # RUN B — HONESTY PROOF: re-run the SAME killed build under `strace -f`
@@ -590,7 +662,7 @@ proc batteryD_realBuildKill(workdir: string) =
     ioMonBin, "run", "--depfile", depPathB, "--", "bash", "-c", script]
   let sp = startProcess("strace", workingDir = proj, args = straceArgs,
                         env = childEnv(false), options = {poStdErrToStdOut, poUsePath})
-  discard sp.outputStream.readAll()
+  let outputB = sp.outputStream.readAll()
   let buildExitB = sp.waitForExit()
   sp.close()
   if not fileExists(depPathB):
@@ -606,6 +678,14 @@ proc batteryD_realBuildKill(workdir: string) =
   note "battery D kill (run B, strace-wrapped): strace source/header reads=" &
     $straceDomain.len & " io-mon observed=" & $observed.len &
     " completeness=" & $depB.completeness & " build-exit=" & $buildExitB
+  if buildExitB == 0 or KillLandedMarker notin outputB:
+    fail "battery D kill (run B): no kill landed on this build's compiler " &
+      "(build exit " & $buildExitB & "); output: " & outputB
+    return
+  if bigC notin straceDomain:
+    fail "battery D kill (run B): strace did not see the compiler read " & bigC &
+      ", so the kill came too early to compare anything"
+    return
   if depB.completeness == mcComplete and missing.len > 0:
     fail "battery D kill FALSE-COMPLETE (cardinal sin): io-mon reported mcComplete " &
       "but strace saw " & $missing.len & " read(s) io-mon never captured:"

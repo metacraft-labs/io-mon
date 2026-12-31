@@ -12,7 +12,8 @@
 #           A few seconds.
 #   --full  — (default when this script is run without a tier) additionally the
 #           differentials B (ninja `-t deps` / cargo dep-info) and C
-#           (`strace -f`), plus the SIGKILL-under-load battery D. ~5s more.
+#           (`strace -f`), plus the SIGKILL-under-load battery D. ~20 s more
+#           with clang, longer with gcc.
 #           CI runs this tier (`just test-realbuild-oracle --full`, the Linux
 #           Nix leg of ci.yml's Test job).
 #
