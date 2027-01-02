@@ -25,8 +25,9 @@ name: Downstream (consumers)
 #   * codetracer: `just test-nix-package-ct-test-run` -- CodeTracer's package
 #     slice (ct, ct-test and ct-io-mon built from the relocked input) and
 #     `ct test run` with real io-mon read-set capture.
-# The step prints `TEST-COUNTS:` and fails on any failed check. Nothing is
-# ever skipped: a consumer that cannot be built here is a red lane.
+# The step prints `TEST-COUNTS:` and fails on any failed check. A consumer
+# that cannot be built here is a red lane. The codetracer job as a whole runs
+# only where it is switched on (see its `if:`).
 #
 # WHAT IT DOES NOT RUN. The consumers' full suites, their macOS and Windows
 # legs, and CodeTracer's sibling-based lanes (see scripts/downstream/
@@ -72,6 +73,7 @@ permissions:
 
 jobs:
   reprobuild:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     name: reprobuild (engine + io-mon-importing tests)
     runs-on: [self-hosted, linux, x64] # nix job
     # Not measured in CI yet. Basis: reprobuild's own CI measured its dev
@@ -80,14 +82,6 @@ jobs:
     # Replace with the measured duration once a run is green.
     timeout-minutes: 180
     steps:
-      - name: Mint installation token
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-          permission-contents: read
       - uses: actions/checkout@v4
       - name: Clone reprobuild beside this checkout
         uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
@@ -95,27 +89,23 @@ jobs:
           repo: metacraft-labs/reprobuild
           ref: ${{ inputs.consumer-ref || 'dev' }}
           path: ${{ github.workspace }}/../reprobuild
-          gh-token: ${{ steps.ci_token.outputs.token }}
+          gh-token: ${{ github.token }}
           submodules: "false"
       - name: Install Nix
         uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
         with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-      # The leg's fetches (flake inputs, the dev shell) start straight away, but
-      # an installation token lasts an hour; refresh it right before the lane.
-      - name: Refresh authentication before the lane
-        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
+          # A pull request gets the pull-only cache token and never the
+          # push-capable ATTIC_TOKEN. Either may be unset: setup-nix then
+          # keeps the host's cache credential and builds what it cannot fetch.
+          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
       - name: Downstream lane (reprobuild)
         shell: bash
         env:
           IO_MON_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/reprobuild
+          # The job's own read-only token, for Nix's requests to GitHub's API.
+          NIX_CONFIG: "extra-access-tokens = github.com=${{ github.token }}"
         run: nix shell nixpkgs#just --command just test-downstream reprobuild
       - name: Upload lane logs
         if: always()
@@ -127,6 +117,12 @@ jobs:
           if-no-files-found: warn
 
   codetracer:
+    # Runs only where the repository variable IO_MON_DOWNSTREAM_CODETRACER is
+    # "on"; elsewhere the job shows as skipped. The repositories the lane's token
+    # reads are listed, one per line, in the secret IO_MON_DOWNSTREAM_REPOSITORIES:
+    # the log masks a secret's lines, and shows a variable's. A merge queue run
+    # gets no such token, so the job does not run there.
+    if: vars.IO_MON_DOWNSTREAM_CODETRACER == 'on' && github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: codetracer (ct package + ct test run)
     runs-on: [self-hosted, linux, x64] # nix job
     # Not measured in CI yet. Basis: CodeTracer's own ct-test-certificates job,
@@ -135,14 +131,6 @@ jobs:
     # from scratch. Replace with the measured duration once a run is green.
     timeout-minutes: 150
     steps:
-      - name: Mint installation token
-        id: ci_token
-        uses: actions/create-github-app-token@v2
-        with:
-          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-          permission-contents: read
       - uses: actions/checkout@v4
       - name: Clone codetracer beside this checkout
         # With submodules: CodeTracer's package recipe evaluates its flake as
@@ -153,31 +141,27 @@ jobs:
           repo: metacraft-labs/codetracer
           ref: ${{ inputs.consumer-ref || 'dev' }}
           path: ${{ github.workspace }}/../codetracer
-          gh-token: ${{ steps.ci_token.outputs.token }}
+          gh-token: ${{ github.token }}
           submodules: "true"
       - name: Install Nix
         uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
         with:
-          gh-token: ${{ steps.ci_token.outputs.token }}
           substituters: ${{ vars.SUBSTITUTERS }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
-          attic-token: ${{ secrets.ATTIC_TOKEN }}
-      - name: Refresh authentication before the lane
+          # A pull request gets the pull-only cache token and never the
+          # push-capable ATTIC_TOKEN. Either may be unset: setup-nix then
+          # keeps the host's cache credential and builds what it cannot fetch.
+          attic-token: ${{ github.event_name != 'pull_request' && (secrets.ATTIC_PULL_TOKEN || secrets.ATTIC_TOKEN) || secrets.ATTIC_PULL_TOKEN }}
+      - name: Downstream lane (codetracer)
+        # The token is read-only, names only those repositories, reaches this
+        # command alone and is revoked when it ends.
         uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        env:
+          IO_MON_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/codetracer
         with:
           app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
-      - name: Downstream lane (codetracer)
-        shell: bash
-        env:
-          IO_MON_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/codetracer
-        run: nix shell nixpkgs#just --command just test-downstream codetracer
-      - name: Upload lane logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: downstream-codetracer
-          path: build/downstream/codetracer/
-          retention-days: 7
-          if-no-files-found: warn
+          repositories: ${{ secrets.IO_MON_DOWNSTREAM_REPOSITORIES }}
+          run: nix shell nixpkgs#just --command just test-downstream codetracer
+      # The lane logs stay on the runner: an uploaded file is not masked.
